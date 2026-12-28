@@ -679,7 +679,7 @@ impl Shell {
             .items_center()
             .justify_center()
             .gap_4()
-            .bg(rgb(canvas()))
+            .bg(canvas_bg())
             .child(
                 div()
                     .flex()
@@ -1796,7 +1796,7 @@ impl Shell {
             .flex_col()
             .gap_4()
             .p_6()
-            .bg(rgb(canvas()))
+            .bg(canvas_bg())
             .child(
                 div()
                     .flex()

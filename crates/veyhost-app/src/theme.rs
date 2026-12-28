@@ -233,7 +233,7 @@ const BASE_DARK: Theme = Theme {
     memory: 0xb79cff,
     disk: 0xffb454,
     network: 0x5fd68a,
-    gpu: 0xfb7185,
+    gpu: 0xfd8a9b,
     stroke: 0xffffff14,
     stroke_strong: 0xffffff24,
     hover: 0xffffff0d,
@@ -266,7 +266,7 @@ const BASE_LIGHT: Theme = Theme {
     info: 0x0067c0,
     cpu: 0x026aa3,
     memory: 0x6d28d9,
-    disk: 0x9a5b00,
+    disk: 0x8a4f00,
     network: 0x14713c,
     gpu: 0xbe123c,
     stroke: 0x0000001a,
@@ -320,6 +320,8 @@ pub static SEPIA: Theme = Theme {
     success: 0x166534,
     warning: 0x92400e,
     info: 0x1d4ed8,
+    cpu: 0x075985,
+    disk: 0x7c3f00,
     ..BASE_LIGHT
 };
 
@@ -448,22 +450,23 @@ pub fn glass_background_appearance(glass_on: bool) -> WindowBackgroundAppearance
     if !glass_on {
         return WindowBackgroundAppearance::Opaque;
     }
-    #[cfg(target_os = "windows")]
-    {
-        WindowBackgroundAppearance::MicaBackdrop
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        WindowBackgroundAppearance::Blurred
-    }
+    // Blurred = acrylic blur-behind on Windows (GPUI composition
+    // attribute state 4) and blurred backdrop elsewhere. Mica was
+    // tried first and was invisible in practice: it is a subtle
+    // wallpaper tint, and stacked translucent surfaces hid it
+    // entirely (sooz, Windows, 2026-12-28).
+    WindowBackgroundAppearance::Blurred
 }
 
 /// Chrome surface backgrounds. In glass mode they carry alpha so the
-/// backdrop shows through; content surfaces (cards, popovers, the
-/// terminal) stay opaque enough to preserve readability.
+/// backdrop shows through. Alpha is single-layer by contract: the
+/// root paints nothing in glass mode, so each region's effective
+/// alpha is exactly the value here (stacking 0.78 over 0.72 gave
+/// ~0.94 effective and glass looked opaque). Content surfaces
+/// (cards 0.82, popovers/terminal opaque) stay readable.
 pub fn canvas_bg() -> Rgba {
     if glass() {
-        rgb(canvas()).opacity(0.78)
+        rgb(canvas()).opacity(0.55)
     } else {
         rgb(canvas())
     }
@@ -471,7 +474,7 @@ pub fn canvas_bg() -> Rgba {
 
 pub fn sidebar_bg() -> Rgba {
     if glass() {
-        rgb(sidebar()).opacity(0.72)
+        rgb(sidebar()).opacity(0.45)
     } else {
         rgb(sidebar())
     }
@@ -479,7 +482,7 @@ pub fn sidebar_bg() -> Rgba {
 
 pub fn surface_bg() -> Rgba {
     if glass() {
-        rgb(surface()).opacity(0.88)
+        rgb(surface()).opacity(0.82)
     } else {
         rgb(surface())
     }
@@ -824,6 +827,56 @@ mod tests {
     }
 
     #[test]
+    fn every_preset_status_and_metric_clears_aa() {
+        // Status/metric colors render as text and chip labels, so
+        // they owe the same 4.5:1 as body text on every surface,
+        // including their own 14% chip tint over `surface`.
+        fn blend(fg: u32, bg: u32, alpha: f64) -> u32 {
+            let mix = |shift: u32| {
+                let f = ((fg >> shift) & 0xff) as f64;
+                let b = ((bg >> shift) & 0xff) as f64;
+                (f * alpha + b * (1.0 - alpha)).round() as u32
+            };
+            (mix(16) << 16) | (mix(8) << 8) | mix(0)
+        }
+        for (name, theme) in all_preset_themes() {
+            let roles = [
+                theme.accent,
+                theme.success,
+                theme.warning,
+                theme.danger,
+                theme.info,
+                theme.cpu,
+                theme.memory,
+                theme.disk,
+                theme.network,
+                theme.gpu,
+            ];
+            for role in roles {
+                for surface in [
+                    theme.canvas,
+                    theme.sidebar,
+                    theme.surface,
+                    theme.raised,
+                    theme.inset,
+                ] {
+                    assert!(
+                        contrast_ratio(role, surface) >= 4.5,
+                        "{name}: role {role:#08x} on {surface:#08x} is {:.2}:1",
+                        contrast_ratio(role, surface)
+                    );
+                }
+                let chip_bg = blend(role, theme.surface, 0.14);
+                assert!(
+                    contrast_ratio(role, chip_bg) >= 4.5,
+                    "{name}: chip {role:#08x} is {:.2}:1",
+                    contrast_ratio(role, chip_bg)
+                );
+            }
+        }
+    }
+
+    #[test]
     fn every_terminal_scheme_is_readable() {
         for scheme in TerminalScheme::ALL {
             let palette = scheme.palette();
@@ -857,11 +910,6 @@ mod tests {
             WindowBackgroundAppearance::Opaque
         );
         #[cfg(target_os = "windows")]
-        assert_eq!(
-            glass_background_appearance(true),
-            WindowBackgroundAppearance::MicaBackdrop
-        );
-        #[cfg(not(target_os = "windows"))]
         assert_eq!(
             glass_background_appearance(true),
             WindowBackgroundAppearance::Blurred

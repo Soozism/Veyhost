@@ -25,7 +25,19 @@ canonical `#cc241d` is only 2.7:1 on its background.
 Contrast is verified by unit tests in `theme.rs`: preset text roles
 clear WCAG AA 4.5:1 on canvas/sidebar/surface, the focus ring clears
 3:1, scheme text/muted clear 4.5:1, and chromatic ANSI colors clear
-3:1 on the scheme background.
+3:1 on the scheme background. Status and metric roles (accent,
+success, warning, danger, info, cpu, memory, disk, network, gpu)
+also clear 4.5:1 on canvas/sidebar/surface/raised/inset and on
+their own 14% chip tint (audit 2026-12-28 fixed dark gpu, light
+disk, and sepia cpu/disk, which were below 4.5:1).
+
+Token contract: surfaces layer canvas → sidebar → surface → raised
+(hover/elevated) with inset for wells and popover for floating
+panels; text roles are text/secondary/muted/faint (all AA);
+accent is spent only on selection, primary action and focus ring;
+status/metric hues are semantic and identical in meaning across
+presets. Feature code references roles only — `check-tokens.sh`
+fails raw hex outside `theme.rs`/`distro.rs`.
 
 ## Persistence
 
@@ -40,14 +52,21 @@ Screenshot affordances (not persisted): `VEYHOST_THEME`,
 
 ## Glass material
 
-Settings → Glass toggles translucent chrome surfaces (canvas 78%,
-sidebar 72%, cards 88% alpha) over the platform backdrop, applied at
-window creation and live on toggle via GPUI
-`WindowBackgroundAppearance`: **Mica on Windows 11**, a blurred
-backdrop where the platform supports it, and plain translucency over
-an opaque window where neither is available — the Settings copy says
-exactly this. Cards and the terminal stay near-opaque so text remains
-readable.
+Settings → Appearance → Glass toggles translucent chrome over a
+blurred backdrop (`WindowBackgroundAppearance::Blurred` — acrylic
+blur-behind on Windows, blurred backdrop elsewhere), applied at
+window creation and live on toggle.
 
-Not yet verified on a real Windows 11 machine: Mica rendering and the
-visual result need a check on the user's PC.
+Alpha is single-layer by contract: in glass mode the root paints
+nothing, sidebar/title/inspector are 45% alpha, canvas 55%, cards
+82%, popovers and terminal opaque. The first version stacked
+78% canvas under 72% sidebar (≈94% effective) over Mica and looked
+fully opaque on Windows (sooz, 2026-12-28); both the stacking and
+Mica's subtlety were the bug. Pixel proof on Linux/Xvfb (no
+compositor, alpha composites over black): sidebar 36→16
+(=36×0.45), canvas 28→15 (=28×0.55) in
+`docs/screenshots/glass-{on,off}.png`.
+
+Not yet verified on a real Windows machine: acrylic rendering
+needs a check on the user's PC. Where no backdrop exists the
+surfaces stay translucent over an opaque window.

@@ -4843,6 +4843,32 @@ impl Shell {
         };
         let previewing = self.preview_preset.is_some() || self.preview_terminal.is_some();
 
+        // One simple Appearance box (sooz, 2026-12-28): mode,
+        // preset, terminal scheme, glass and motion grouped in a
+        // single card with label-left / control-right rows and one
+        // preview footer. Vault/demo stay separate cards below.
+        let row = |label: &'static str, hint: &'static str| {
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .w(px(220.))
+                .flex_shrink_0()
+                .child(
+                    div()
+                        .text_size(px(type_scale::BODY))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(label),
+                )
+                .child(
+                    div()
+                        .text_size(px(type_scale::META))
+                        .text_color(rgb(text_muted()))
+                        .child(hint),
+                )
+        };
+        let divider = || div().h(px(1.)).bg(stroke());
+
         div()
             .id("settings-scroll")
             .flex_1()
@@ -4863,78 +4889,101 @@ impl Shell {
                 card()
                     .flex()
                     .flex_col()
-                    .gap_3()
-                    .p_4()
+                    .gap_4()
+                    .p_5()
+                    .max_w(px(820.))
                     .child(caption("Appearance"))
                     .child(
                         div()
                             .flex()
+                            .items_center()
+                            .gap_4()
+                            .child(row(
+                                "Mode",
+                                "Fluent preset follows this. Ctrl+Shift+L toggles.",
+                            ))
+                            .child(
+                                div()
+                                    .flex()
+                                    .gap_2()
+                                    .child(theme_btn("Dark", ThemePref::Dark, cx))
+                                    .child(theme_btn("Light", ThemePref::Light, cx))
+                                    .child(theme_btn("System", ThemePref::System, cx)),
+                            ),
+                    )
+                    .child(divider())
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
                             .gap_2()
-                            .child(theme_btn("Dark", ThemePref::Dark, cx))
-                            .child(theme_btn("Light", ThemePref::Light, cx))
-                            .child(theme_btn("System", ThemePref::System, cx)),
+                            .child(caption("Theme"))
+                            .child(preset_cards),
                     )
                     .child(
                         div()
-                            .text_size(px(type_scale::META))
-                            .text_color(rgb(text_muted()))
-                            .child("Dark, light and system apply to the Fluent preset. Ctrl+Shift+L toggles dark and light."),
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .child(caption("Terminal colors"))
+                            .child(scheme_rows),
                     )
-                    .child(caption("Theme preset"))
-                    .child(preset_cards)
-                    .child(caption("Terminal color scheme"))
-                    .child(scheme_rows)
+                    .child(divider())
                     .child(
                         div()
-                            .text_size(px(type_scale::META))
-                            .text_color(rgb(text_muted()))
-                            .child("Click a preset or scheme to preview it live; nothing is saved until you apply."),
+                            .flex()
+                            .items_center()
+                            .gap_4()
+                            .child(row(
+                                "Glass",
+                                "Translucent chrome over a blurred backdrop (acrylic on Windows).",
+                            ))
+                            .child(switch(
+                                "settings-glass",
+                                "Glass material",
+                                self.glass,
+                                |s| {
+                                    s.glass = !s.glass;
+                                    s.save_appearance();
+                                },
+                                cx,
+                            )),
                     )
-                    .when(previewing, |el| el.child(preview_actions(cx))),
-            )
-            .child(
-                card()
-                    .flex()
-                    .flex_col()
-                    .gap_3()
-                    .p_4()
-                    .child(caption("Glass"))
-                    .child(switch(
-                        "settings-glass",
-                        "Glass material",
-                        self.glass,
-                        |s| {
-                            s.glass = !s.glass;
-                            s.save_appearance();
-                        },
-                        cx,
-                    ))
                     .child(
                         div()
-                            .text_size(px(type_scale::META))
-                            .text_color(rgb(text_muted()))
-                            .child("Translucent chrome over the platform backdrop: Mica on Windows 11, a blurred backdrop where the platform supports it. Where neither is available the surfaces stay translucent over an opaque window. Cards and the terminal stay near-opaque so text remains readable."),
-                    ),
-            )
-            .child(
-                card()
-                    .flex()
-                    .flex_col()
-                    .gap_3()
-                    .p_4()
-                    .child(caption("Motion"))
-                    .child(switch(
-                        "settings-reduce-motion",
-                        "Reduce motion",
-                        self.reduced_motion,
-                        |s| s.reduced_motion = !s.reduced_motion,
-                        cx,
-                    ))
+                            .flex()
+                            .items_center()
+                            .gap_4()
+                            .child(row(
+                                "Reduce motion",
+                                "Stops chart flow; values still update.",
+                            ))
+                            .child(switch(
+                                "settings-reduce-motion",
+                                "Reduce motion",
+                                self.reduced_motion,
+                                |s| s.reduced_motion = !s.reduced_motion,
+                                cx,
+                            )),
+                    )
+                    .child(divider())
                     .child(
                         div()
-                            .text_size(px(type_scale::META))
-                            .text_color(rgb(text_muted()))
-                            .child("Stops chart flow interpolation; values still update."),
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_4()
+                            .child(
+                                div()
+                                    .text_size(px(type_scale::META))
+                                    .text_color(rgb(text_muted()))
+                                    .child(if previewing {
+                                        "Previewing — apply to save, cancel to restore."
+                                    } else {
+                                        "Click a theme or terminal color to preview it live."
+                                    }),
+                            )
+                            .when(previewing, |el| el.child(preview_actions(cx))),
                     ),
             )
             .child(self.vault_settings_card(cx))
@@ -4944,6 +4993,7 @@ impl Shell {
                     .flex_col()
                     .gap_3()
                     .p_4()
+                    .max_w(px(820.))
                     .child(caption("Demo data"))
                     .child(switch(
                         "settings-demo-data",
@@ -4959,7 +5009,9 @@ impl Shell {
                         div()
                             .text_size(px(type_scale::META))
                             .text_color(rgb(text_muted()))
-                            .child("Sample hosts and metrics for design evaluation. Off by default."),
+                            .child(
+                                "Sample hosts and metrics for design evaluation. Off by default.",
+                            ),
                     ),
             )
     }
@@ -5869,7 +5921,9 @@ impl Render for Shell {
             .flex()
             .flex_col()
             .size_full()
-            .bg(canvas_bg())
+            // Glass: root paints nothing so chrome alpha is
+            // single-layer and the backdrop actually shows.
+            .when(!glass(), |el| el.bg(canvas_bg()))
             .text_color(rgb(text()))
             .font_family(UI_FONT)
             .when(gate, |el| el.child(self.vault_gate(cx)))
