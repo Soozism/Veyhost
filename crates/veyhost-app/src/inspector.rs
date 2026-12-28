@@ -494,7 +494,7 @@ impl Shell {
                         ButtonVariant::Secondary,
                     )
                     .on_click(cx.listener(|this, _, _, cx| {
-                        this.tab = Tab::Terminal;
+                        this.open_tab(Tab::Terminal);
                         cx.notify();
                     })),
                 )
@@ -506,7 +506,7 @@ impl Shell {
                         ButtonVariant::Secondary,
                     )
                     .on_click(cx.listener(|this, _, _, cx| {
-                        this.tab = Tab::Files;
+                        this.open_tab(Tab::Files);
                         cx.notify();
                     })),
                 ),

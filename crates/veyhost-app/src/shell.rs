@@ -62,11 +62,12 @@ pub(crate) const TABS: [(Tab, &str, IconName); 7] = [
     (Tab::Network, "Network", IconName::Network),
 ];
 
-pub(crate) const NAV: [(&str, IconName); 8] = [
+/// Left sidebar navigation. Monitor/Docker/Files are workspace
+/// sections, not top-level destinations: they live in the
+/// workspace sub-tabs and the right sidebar rail (sooz,
+/// 2026-12-28), so they are deliberately absent here.
+pub(crate) const NAV: [(&str, IconName); 5] = [
     ("Hosts", IconName::Server),
-    ("Monitor", IconName::Gauge),
-    ("Docker", IconName::Container),
-    ("Files", IconName::Folder),
     ("Snippets", IconName::Zap),
     ("Keys", IconName::KeyRound),
     ("Tunnels", IconName::Waypoints),
@@ -367,6 +368,10 @@ pub(crate) struct Shell {
     /// dev affordances `VEYHOST_DOCKER_INSPECTOR=1` /
     /// `VEYHOST_DOCKER_LOGS=1` start them open for screenshots.
     pub docker_inspector_open: bool,
+    /// Inspector panel visibility outside the real Docker tab
+    /// (which keeps its own default-closed state above). Toggled
+    /// from the right sidebar rail; starts open.
+    pub inspector_open: bool,
     pub docker_logs_open: bool,
     /// Set when leaving the Docker tab stopped the log stream,
     /// so returning with the drawer still open resumes it once
@@ -434,6 +439,11 @@ pub(crate) struct Shell {
     pub term_paste_focus_terminal: FocusHandle,
     pub term_paste_focus_focusbar: FocusHandle,
     pub nav_focus: Vec<FocusHandle>,
+    /// Right sidebar rail buttons: one handle per workspace
+    /// section, plus the inspector toggle's own handle
+    /// (issue #33 rule: one render site per handle).
+    pub rail_focus: Vec<FocusHandle>,
+    pub rail_inspector_focus: FocusHandle,
     pub add_focus: FocusHandle,
     pub host_search_focus: FocusHandle,
     pub host_focus: Vec<FocusHandle>,
@@ -631,10 +641,10 @@ impl Shell {
             _ => {}
         }
         let nav = match std::env::var("VEYHOST_NAV").as_deref() {
-            Ok("keys") => 5,
-            Ok("settings") => 7,
-            Ok("snippets") => 4,
-            Ok("tunnels") => 6,
+            Ok("snippets") => 1,
+            Ok("keys") => 2,
+            Ok("tunnels") => 3,
+            Ok("settings") => 4,
             _ => 0,
         };
         let pending_open = std::env::var("VEYHOST_OPEN").ok();
@@ -740,6 +750,10 @@ impl Shell {
             nav_focus: (0..NAV.len())
                 .map(|i| cx.focus_handle().tab_index(10 + i as isize).tab_stop(true))
                 .collect(),
+            rail_focus: (0..TABS.len())
+                .map(|i| cx.focus_handle().tab_index(90 + i as isize).tab_stop(true))
+                .collect(),
+            rail_inspector_focus: cx.focus_handle().tab_index(97).tab_stop(true),
             add_focus: cx.focus_handle().tab_index(20).tab_stop(true),
             host_search_focus: cx.focus_handle().tab_index(21).tab_stop(true),
             // Sidebar host rows: one handle per row from this pool.
@@ -775,6 +789,7 @@ impl Shell {
                 _ => crate::docker::DockerSubview::Containers,
             },
             docker_inspector_open: std::env::var("VEYHOST_DOCKER_INSPECTOR").as_deref() == Ok("1"),
+            inspector_open: std::env::var("VEYHOST_INSPECTOR").as_deref() != Ok("0"),
             docker_logs_open: std::env::var("VEYHOST_DOCKER_LOGS").as_deref() == Ok("1"),
             docker_logs_resume: false,
             docker_hover_row: None,
@@ -1010,7 +1025,7 @@ impl Shell {
         self.main_view != MainView::NewTab
             && self.focus_mode
             && !self.gate_visible()
-            && self.nav < 4
+            && self.nav == 0
             && self.tab == Tab::Terminal
             && (self.demo || self.active_session().is_some())
     }
@@ -1021,7 +1036,7 @@ impl Shell {
         self.main_view == MainView::NewTab
             && self.focus_mode
             && !self.gate_visible()
-            && self.nav < 4
+            && self.nav == 0
             && self.tab == Tab::Terminal
             && (self.demo || self.active_session().is_some())
     }
@@ -1073,11 +1088,20 @@ impl Shell {
             MainView::Workspace
         };
         self.nav = i;
-        match i {
-            1 => self.tab = Tab::Monitor,
-            2 => self.tab = Tab::Docker,
-            3 => self.tab = Tab::Files,
-            _ => {}
+    }
+
+    /// Open a workspace section from the right sidebar rail or a
+    /// keyboard chord: always lands in the host workspace,
+    /// whatever page was showing, so no route is dead.
+    pub fn open_tab(&mut self, tab: Tab) {
+        self.focus_mode = false;
+        self.nav = 0;
+        self.main_view = MainView::Workspace;
+        self.tab = tab;
+        if tab == Tab::Files
+            && let Some(host_id) = self.files_host_id()
+        {
+            self.ensure_files(host_id);
         }
     }
 
@@ -3190,7 +3214,7 @@ impl Shell {
             || self.pending_conflict.is_some()
             || self.files_dialog.is_some();
         let focus_eligible = self.tab == Tab::Terminal
-            && self.nav < 4
+            && self.nav == 0
             && (self.demo || self.active_session().is_some());
         if !modal_open
             && focus_eligible
@@ -4520,17 +4544,145 @@ impl Shell {
         side.child(list)
     }
 
+    // ---------- right sidebar rail ----------
+
+    /// Deliberate right sidebar (sooz, 2026-12-28): a real
+    /// layout region matching the left sidebar's surface, not a
+    /// faint strip floating at the window edge. Workspace
+    /// section icons (Terminal/Files/Monitor/Docker/…) with an
+    /// active state, and the inspector toggle pinned at the
+    /// bottom; the inspector panel opens beside the rail.
+    /// Glass-aware through `sidebar_bg()`, like the left side.
+    fn right_sidebar(&self, cx: &mut Context<Self>, inspector_visible: bool) -> Div {
+        let in_workspace = self.nav == 0 && self.main_view == MainView::Workspace;
+        let mut rail = div()
+            .flex()
+            .flex_col()
+            .items_center()
+            .w(px(52.))
+            .flex_shrink_0()
+            .h_full()
+            .bg(sidebar_bg())
+            .border_l_1()
+            .border_color(stroke())
+            .py_2()
+            .gap_1();
+
+        for (i, (tab, label, ic)) in TABS.iter().enumerate() {
+            let active = in_workspace && *tab == self.tab;
+            let tab = *tab;
+            rail = rail.child(focus_ring(
+                div()
+                    .id(("rail-tab", i))
+                    .role(Role::Button)
+                    .aria_label(*label)
+                    .tooltip(tooltip_view(SharedString::from(*label)))
+                    .relative()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .size(px(38.))
+                    .rounded(px(radius::CONTROL))
+                    .cursor_pointer()
+                    .when(active, |el| el.bg(selection()))
+                    .hover(|el| el.bg(hover()))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.open_tab(tab);
+                        cx.notify();
+                    }))
+                    .when(active, |el| {
+                        el.child(
+                            div()
+                                .absolute()
+                                .right(px(0.))
+                                .top(px(10.))
+                                .w(px(3.))
+                                .h(px(18.))
+                                .rounded_full()
+                                .bg(rgb(accent())),
+                        )
+                    })
+                    .child(icon(*ic, 18., if active { accent() } else { text_muted() })),
+                &self.rail_focus[i],
+            ));
+        }
+
+        rail.child(div().flex_1()).child(focus_ring(
+            div()
+                .id("rail-inspector")
+                .role(Role::Button)
+                .aria_label(if inspector_visible {
+                    "Hide inspector"
+                } else {
+                    "Show inspector"
+                })
+                .tooltip(tooltip_view(SharedString::from(if inspector_visible {
+                    "Hide inspector"
+                } else {
+                    "Show inspector"
+                })))
+                .relative()
+                .flex()
+                .items_center()
+                .justify_center()
+                .size(px(38.))
+                .rounded(px(radius::CONTROL))
+                .cursor_pointer()
+                .when(inspector_visible, |el| el.bg(selection()))
+                .hover(|el| el.bg(hover()))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if this.tab == Tab::Docker && !this.demo && this.nav == 0 {
+                        this.docker_inspector_open = !this.docker_inspector_open;
+                        if this.docker_inspector_open {
+                            this.main_view = MainView::Workspace;
+                        }
+                    } else {
+                        this.inspector_open = !this.inspector_open;
+                        if this.inspector_open {
+                            // The panel lives beside the rail in
+                            // the workspace; go there to show it.
+                            this.nav = 0;
+                            this.main_view = MainView::Workspace;
+                        }
+                    }
+                    cx.notify();
+                }))
+                .when(inspector_visible, |el| {
+                    el.child(
+                        div()
+                            .absolute()
+                            .right(px(0.))
+                            .top(px(10.))
+                            .w(px(3.))
+                            .h(px(18.))
+                            .rounded_full()
+                            .bg(rgb(accent())),
+                    )
+                })
+                .child(icon(
+                    IconName::PanelRight,
+                    18.,
+                    if inspector_visible {
+                        accent()
+                    } else {
+                        text_muted()
+                    },
+                )),
+            &self.rail_inspector_focus,
+        ))
+    }
+
     // ---------- placeholder pages (Snippets / Keys / Tunnels / Settings) ----------
 
     pub fn placeholder_page(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
-        if self.nav == 7 {
+        if self.nav == 4 {
             return self.settings_page(cx).into_any_element();
         }
-        if self.nav == 5 {
+        if self.nav == 2 {
             return self.keys_page(cx).into_any_element();
         }
         let (title, body, issue) = match self.nav {
-            4 => (
+            1 => (
                 "Snippets",
                 "Saved commands with variables, runnable on one host or many.",
                 "Arrives with issue #8",
@@ -5779,8 +5931,9 @@ impl Render for Shell {
         let show_inspector = !focus
             && self.main_view == MainView::Workspace
             && self.host().is_some()
-            && self.nav < 4
+            && self.nav == 0
             && ((width >= 1180.0
+                && (self.inspector_open || docker_details)
                 && (self.demo || self.tab != Tab::Docker || self.docker_inspector_open))
                 || (docker_details && width >= 900.0));
         let gate = self.gate_visible();
@@ -5834,64 +5987,49 @@ impl Render for Shell {
                 if this.term_focused {
                     return;
                 }
-                this.tab = Tab::Terminal;
+                this.open_tab(Tab::Terminal);
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &TabFiles, _, cx| {
                 if this.term_focused {
                     return;
                 }
-                this.focus_mode = false;
-                this.main_view = MainView::Workspace;
-                this.tab = Tab::Files;
-                if let Some(host_id) = this.files_host_id() {
-                    this.ensure_files(host_id);
-                }
+                this.open_tab(Tab::Files);
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &TabMonitor, _, cx| {
                 if this.term_focused {
                     return;
                 }
-                this.focus_mode = false;
-                this.main_view = MainView::Workspace;
-                this.tab = Tab::Monitor;
+                this.open_tab(Tab::Monitor);
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &TabDocker, _, cx| {
                 if this.term_focused {
                     return;
                 }
-                this.focus_mode = false;
-                this.main_view = MainView::Workspace;
-                this.tab = Tab::Docker;
+                this.open_tab(Tab::Docker);
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &TabServices, _, cx| {
                 if this.term_focused {
                     return;
                 }
-                this.focus_mode = false;
-                this.main_view = MainView::Workspace;
-                this.tab = Tab::Services;
+                this.open_tab(Tab::Services);
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &TabLogs, _, cx| {
                 if this.term_focused {
                     return;
                 }
-                this.focus_mode = false;
-                this.main_view = MainView::Workspace;
-                this.tab = Tab::Logs;
+                this.open_tab(Tab::Logs);
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &TabNetwork, _, cx| {
                 if this.term_focused {
                     return;
                 }
-                this.focus_mode = false;
-                this.main_view = MainView::Workspace;
-                this.tab = Tab::Network;
+                this.open_tab(Tab::Network);
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &ToggleTheme, _, cx| {
@@ -5958,7 +6096,7 @@ impl Render for Shell {
                             .flex_1()
                             .min_h(px(0.))
                             .child(self.sidebar(cx))
-                            .child(if self.nav >= 4 {
+                            .child(if self.nav >= 1 {
                                 self.placeholder_page(cx)
                             } else if self.main_view == MainView::NewTab {
                                 div()
@@ -5979,7 +6117,8 @@ impl Render for Shell {
                             } else {
                                 self.workspace(cx).into_any_element()
                             })
-                            .when(show_inspector, |el| el.child(self.inspector(cx))),
+                            .when(show_inspector, |el| el.child(self.inspector(cx)))
+                            .child(self.right_sidebar(cx, show_inspector)),
                     )
                     .child(self.status_bar())
             })
