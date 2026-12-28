@@ -17,6 +17,7 @@ use gpui_kit_assets::IconName;
 use uuid::Uuid;
 
 use crate::components::*;
+use crate::distro::{distro_label, distro_tile};
 use crate::session::SessionState;
 use crate::shell::{MainView, Shell, Tab};
 use crate::theme::*;
@@ -859,19 +860,7 @@ impl Shell {
                         cx.notify();
                     }),
                 )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .size(px(36.))
-                        .flex_shrink_0()
-                        .rounded(px(radius::CONTROL))
-                        .bg(tint(accent(), 0.14))
-                        .border_1()
-                        .border_color(tint(accent(), 0.3))
-                        .child(icon(IconName::Server, 18., accent())),
-                )
+                .child(distro_tile(host.distro.as_ref(), 36.))
                 .child(
                     div()
                         .flex()
@@ -910,6 +899,9 @@ impl Shell {
                         .flex_1()
                         .min_w(px(0.))
                         .child(chip(host.group.clone(), info()))
+                        .children(
+                            distro_label(host.distro.as_ref()).map(|label| chip(label, info())),
+                        )
                         .children(host.tags.iter().map(|tag| chip(tag.clone(), info()))),
                 )
                 .child(
@@ -1011,19 +1003,7 @@ impl Shell {
                     .flex()
                     .items_center()
                     .gap_3()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .size(px(40.))
-                            .flex_shrink_0()
-                            .rounded(px(radius::CONTROL))
-                            .bg(tint(accent(), 0.14))
-                            .border_1()
-                            .border_color(tint(accent(), 0.3))
-                            .child(icon(IconName::Server, 20., accent())),
-                    )
+                    .child(distro_tile(host.distro.as_ref(), 40.))
                     .child(
                         div()
                             .flex()
@@ -1038,14 +1018,13 @@ impl Shell {
                                     .gap_2()
                                     .child(
                                         div()
+                                            .flex_1()
+                                            .min_w(px(0.))
                                             .text_size(px(type_scale::BODY_STRONG))
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .truncate()
                                             .child(host.name.clone()),
                                     )
-                                    .when(host.online, |el| {
-                                        el.child(chip("● Connected", success()))
-                                    })
                                     .when(host.demo, |el| el.child(chip("Demo", warning()))),
                             )
                             .child(
@@ -1054,6 +1033,17 @@ impl Shell {
                                     .text_color(rgb(text_muted()))
                                     .truncate()
                                     .child(detail),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(rgb(text_faint()))
+                                    .truncate()
+                                    .child(match distro_label(host.distro.as_ref()) {
+                                        Some(label) => label,
+                                        None if host.demo => "Sample host".to_string(),
+                                        None => "OS not detected yet".to_string(),
+                                    }),
                             ),
                     ),
             )
@@ -1063,6 +1053,7 @@ impl Shell {
                     .flex_wrap()
                     .items_center()
                     .gap_1()
+                    .when(host.online, |el| el.child(chip("● Connected", success())))
                     .child(chip(host.group.clone(), info()))
                     .children(host.tags.iter().map(|tag| chip(tag.clone(), info()))),
             );

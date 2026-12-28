@@ -6,6 +6,7 @@ use gpui_kit_assets::IconName;
 use crate::charts;
 use crate::components::*;
 use crate::demo;
+use crate::distro::{distro_label, distro_tile};
 use crate::shell::{Confirm, Shell, Tab};
 use crate::theme::*;
 
@@ -167,6 +168,11 @@ impl Shell {
                     ),
                     ("Group", host.group.clone()),
                     (
+                        "OS",
+                        distro_label(host.distro.as_ref())
+                            .unwrap_or_else(|| "Not detected yet".into()),
+                    ),
+                    (
                         "Tags",
                         if host.tags.is_empty() {
                             "—".into()
@@ -290,7 +296,7 @@ impl Shell {
                     .items_center()
                     .gap_2()
                     .py_2()
-                    .child(
+                    .child(if matches!(self.tab, Tab::Docker | Tab::Monitor) {
                         div()
                             .flex()
                             .items_center()
@@ -300,8 +306,12 @@ impl Shell {
                             .bg(tint(accent(), 0.16))
                             .border_1()
                             .border_color(tint(accent(), 0.35))
-                            .child(icon(hero_icon, 27., accent())),
-                    )
+                            .child(icon(hero_icon, 27., accent()))
+                    } else {
+                        // Host context: the distro tile is the
+                        // identity (issue #35).
+                        distro_tile(host.distro.as_ref(), 56.)
+                    })
                     .child(
                         div()
                             .text_size(px(15.))

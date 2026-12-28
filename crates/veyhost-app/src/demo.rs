@@ -14,9 +14,34 @@ pub struct DemoHost {
     pub cpu: f32,
     pub mem: f32,
     pub os: &'static str,
+    /// Demo-only distro identity for the tile (issue #35), as a
+    /// real detection would have recorded it. Sample data only —
+    /// shown solely behind the Demo data badge.
+    pub distro_id: &'static str,
+    pub distro_like: &'static str,
+    pub distro_version: &'static str,
     pub kernel: &'static str,
     pub uptime: &'static str,
     pub latency_ms: u32,
+}
+
+impl DemoHost {
+    pub fn distro(&self) -> veyhost_core::DistroInfo {
+        veyhost_core::DistroInfo {
+            id: self.distro_id.into(),
+            id_like: self
+                .distro_like
+                .split_whitespace()
+                .map(str::to_string)
+                .collect(),
+            pretty_name: self.os.into(),
+            version_id: if self.distro_version.is_empty() {
+                None
+            } else {
+                Some(self.distro_version.into())
+            },
+        }
+    }
 }
 
 pub const HOSTS: &[DemoHost] = &[
@@ -28,6 +53,9 @@ pub const HOSTS: &[DemoHost] = &[
         cpu: 0.42,
         mem: 0.63,
         os: "Debian 13 (trixie)",
+        distro_id: "debian",
+        distro_like: "",
+        distro_version: "13",
         kernel: "6.12.41",
         uptime: "23d 7h",
         latency_ms: 38,
@@ -39,7 +67,10 @@ pub const HOSTS: &[DemoHost] = &[
         online: true,
         cpu: 0.71,
         mem: 0.82,
-        os: "Debian 13 (trixie)",
+        os: "Ubuntu 24.04 LTS",
+        distro_id: "ubuntu",
+        distro_like: "debian",
+        distro_version: "24.04",
         kernel: "6.12.41",
         uptime: "61d 2h",
         latency_ms: 41,
@@ -51,7 +82,10 @@ pub const HOSTS: &[DemoHost] = &[
         online: true,
         cpu: 0.18,
         mem: 0.35,
-        os: "Ubuntu 24.04 LTS",
+        os: "Fedora Linux 41",
+        distro_id: "fedora",
+        distro_like: "",
+        distro_version: "41",
         kernel: "6.8.0-51",
         uptime: "9d 14h",
         latency_ms: 44,
@@ -63,7 +97,10 @@ pub const HOSTS: &[DemoHost] = &[
         online: true,
         cpu: 0.09,
         mem: 0.28,
-        os: "Ubuntu 24.04 LTS",
+        os: "Arch Linux",
+        distro_id: "arch",
+        distro_like: "",
+        distro_version: "",
         kernel: "6.8.0-51",
         uptime: "3d 1h",
         latency_ms: 62,
@@ -75,7 +112,10 @@ pub const HOSTS: &[DemoHost] = &[
         online: true,
         cpu: 0.26,
         mem: 0.47,
-        os: "Debian 12 (bookworm)",
+        os: "Alpine Linux v3.21",
+        distro_id: "alpine",
+        distro_like: "",
+        distro_version: "3.21",
         kernel: "6.1.0-28",
         uptime: "44d 19h",
         latency_ms: 3,
@@ -87,7 +127,10 @@ pub const HOSTS: &[DemoHost] = &[
         online: false,
         cpu: 0.0,
         mem: 0.0,
-        os: "Alpine 3.21",
+        os: "Rocky Linux 9.4",
+        distro_id: "rocky",
+        distro_like: "rhel centos fedora",
+        distro_version: "9.4",
         kernel: "6.12.9",
         uptime: "—",
         latency_ms: 0,

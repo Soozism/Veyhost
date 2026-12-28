@@ -21,7 +21,7 @@
 //! "disk":[[name,reads,sectors_read,writes,sectors_written,io_ms]],
 //! "fs":[[source,total_kb,used_kb,avail_kb,mount]],
 //! "temp":[[label,millidegrees_c]], "freq_khz":…|null,
-//! "host":[hostname,kernel,os,cpu_model],
+//! "host":[hostname,kernel,os,cpu_model,os_id,os_id_like,os_version],
 //! "procs":[[pid,ppid,uid,user,state,utime,stime,threads,rss_kb,command]]}`
 //! A fatal collector problem is `{"v":1,"error":"…"}` and exit code 3.
 
@@ -153,6 +153,16 @@ pub struct HostFacts {
     pub os: String,
     /// First `model name` from `/proc/cpuinfo`; empty on some arches.
     pub cpu_model: String,
+    /// `ID` from `/etc/os-release` (issue #35 distro detection);
+    /// empty when unavailable or from an older collector.
+    #[serde(default)]
+    pub os_id: String,
+    /// `ID_LIKE` tokens, space-separated as reported.
+    #[serde(default)]
+    pub os_id_like: String,
+    /// `VERSION_ID` from `/etc/os-release`; empty when absent.
+    #[serde(default)]
+    pub os_version: String,
 }
 
 /// One process row. `utime`/`stime` are cumulative USER_HZ ticks.
@@ -718,7 +728,7 @@ impl History {
 mod tests {
     use super::*;
 
-    pub(crate) const SAMPLE_JSON: &str = r#"{"v":1,"hz":100,"uptime":123456.78,"load":[0.52,0.58,0.59,2,1234],"cpu":[[4705,356,1742,123456,89,0,321,45],[2400,180,900,61000,40,0,160,20],[2305,176,842,62456,49,0,161,25]],"mem":[16384000,1024000,8192000,512000,4096000,2097152,1048576],"net":[["lo",1000,10,0,1000,10,0],["eth0",987654321,123456,2,555444333,65432,1]],"disk":[["sda",1000,200000,500,100000,30000],["sda1",900,190000,400,90000,28000]],"fs":[["/dev/sda1",104857600,52428800,52428800,"/"],["tmpfs",8192000,0,8192000,"/dev/shm"],["proc",0,0,0,"/proc"],["/dev/sda1",104857600,52428800,52428800,"/var/lib/bind"]],"temp":[["coretemp Package id 0",55000],["acpitz",40000]],"freq_khz":3400000,"host":["web-1","6.8.0-45-generic","Ubuntu 24.04.1 LTS","Intel(R) Core(TM) i7"],"procs":[[1,0,0,"root","S",100,50,1,12000,"/sbin/init splash"],[4242,1,1000,"deploy","R",5000,1000,12,512000,"/usr/bin/app --config /etc/app.toml"],[99,2,0,"root","S",0,10,1,0,"[kworker/0:1H]"]]}"#;
+    pub(crate) const SAMPLE_JSON: &str = r#"{"v":1,"hz":100,"uptime":123456.78,"load":[0.52,0.58,0.59,2,1234],"cpu":[[4705,356,1742,123456,89,0,321,45],[2400,180,900,61000,40,0,160,20],[2305,176,842,62456,49,0,161,25]],"mem":[16384000,1024000,8192000,512000,4096000,2097152,1048576],"net":[["lo",1000,10,0,1000,10,0],["eth0",987654321,123456,2,555444333,65432,1]],"disk":[["sda",1000,200000,500,100000,30000],["sda1",900,190000,400,90000,28000]],"fs":[["/dev/sda1",104857600,52428800,52428800,"/"],["tmpfs",8192000,0,8192000,"/dev/shm"],["proc",0,0,0,"/proc"],["/dev/sda1",104857600,52428800,52428800,"/var/lib/bind"]],"temp":[["coretemp Package id 0",55000],["acpitz",40000]],"freq_khz":3400000,"host":["web-1","6.8.0-45-generic","Ubuntu 24.04.1 LTS","Intel(R) Core(TM) i7","ubuntu","debian","24.04"],"procs":[[1,0,0,"root","S",100,50,1,12000,"/sbin/init splash"],[4242,1,1000,"deploy","R",5000,1000,12,512000,"/usr/bin/app --config /etc/app.toml"],[99,2,0,"root","S",0,10,1,0,"[kworker/0:1H]"]]}"#;
 
     #[test]
     fn parses_collector_sample() {
@@ -729,9 +739,23 @@ mod tests {
         assert_eq!(sample.net[1].name, "eth0");
         assert_eq!(sample.net[1].tx_bytes, 555_444_333);
         assert_eq!(sample.host.hostname, "web-1");
+        assert_eq!(sample.host.os_id, "ubuntu");
+        assert_eq!(sample.host.os_id_like, "debian");
+        assert_eq!(sample.host.os_version, "24.04");
         assert_eq!(sample.procs[1].user, "deploy");
         assert_eq!(sample.procs[2].command, "[kworker/0:1H]");
         assert_eq!(sample.freq_khz, Some(3_400_000));
+    }
+
+    #[test]
+    fn older_collector_host_array_still_parses() {
+        // Samples from a collector without the distro fields
+        // (4-element host array) parse with empty detection.
+        let old = SAMPLE_JSON.replace(r#","ubuntu","debian","24.04"]"#, "]");
+        let sample = parse_sample_line(&old).unwrap();
+        assert_eq!(sample.host.os, "Ubuntu 24.04.1 LTS");
+        assert_eq!(sample.host.os_id, "");
+        assert_eq!(sample.host.os_version, "");
     }
 
     #[test]

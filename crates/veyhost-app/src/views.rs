@@ -143,7 +143,7 @@ impl Shell {
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.toggle_focus_mode(window, cx);
                                 })),
-                            &self.focus_mode_focus,
+                            &self.focus_mode_focus_views,
                         ))
                     }),
             )

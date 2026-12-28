@@ -48,6 +48,7 @@ mod charts;
 mod components;
 mod crash;
 mod demo;
+mod distro;
 mod docker;
 mod docker_resources;
 mod files;

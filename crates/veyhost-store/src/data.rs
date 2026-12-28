@@ -168,6 +168,24 @@ impl VaultData {
         }
     }
 
+    /// Record the OS detected on a host (issue #35). Returns true
+    /// only when the stored value actually changed, so the caller
+    /// persists once per detection change instead of on every
+    /// monitor sample. An empty detection never overwrites a
+    /// known distro.
+    pub fn record_distro(&mut self, host_id: Uuid, distro: veyhost_core::DistroInfo) -> bool {
+        if distro.is_empty() {
+            return false;
+        }
+        match self.hosts.iter_mut().find(|h| h.id == host_id) {
+            Some(host) if host.distro.as_ref() != Some(&distro) => {
+                host.distro = Some(distro);
+                true
+            }
+            _ => false,
+        }
+    }
+
     /// Hosts connected to before, most recent first (ties by
     /// name), capped at `limit`. Hosts never connected to are
     /// absent — the new-tab page falls back to all hosts with an
@@ -291,8 +309,10 @@ impl VaultData {
         updated.agent_forwarding = slot.agent_forwarding;
         updated.read_only = slot.read_only;
         updated.inventory = slot.inventory.clone();
-        // The form does not edit connection history.
+        // The form does not edit connection history or the
+        // detected distro (issue #35).
         updated.last_connected_at = slot.last_connected_at;
+        updated.distro = slot.distro.clone();
         updated.created_at = slot.created_at;
         *slot = updated;
         Ok(())
@@ -972,6 +992,26 @@ mod tests {
     }
 
     #[test]
+    fn distro_recorded_once_and_survives_edits() {
+        let mut data = VaultData::new_personal();
+        let a = data.add_host(&host_draft("api-01")).unwrap();
+        let ubuntu = veyhost_core::parse_os_release(
+            "ID=ubuntu\nID_LIKE=debian\nPRETTY_NAME=\"Ubuntu 24.04 LTS\"\nVERSION_ID=\"24.04\"\n",
+        )
+        .unwrap();
+        assert!(data.record_distro(a, ubuntu.clone()));
+        // Same detection again: no change, no vault save needed.
+        assert!(!data.record_distro(a, ubuntu.clone()));
+        // Empty detection never erases a known distro.
+        assert!(!data.record_distro(a, veyhost_core::DistroInfo::default()));
+        assert!(!data.record_distro(Uuid::new_v4(), ubuntu.clone()));
+        assert_eq!(data.host(a).unwrap().distro, Some(ubuntu));
+        // Editing the host keeps the detected distro.
+        data.update_host(a, &host_draft("api-01-renamed")).unwrap();
+        assert_eq!(data.host(a).unwrap().distro.as_ref().unwrap().id, "ubuntu");
+    }
+
+    #[test]
     fn old_vault_payload_without_last_connected_still_opens() {
         // A payload written before `last_connected_at` existed:
         // strip the field from every host and re-read.
@@ -980,10 +1020,12 @@ mod tests {
         let mut value = serde_json::to_value(&data).unwrap();
         for host in value["hosts"].as_array_mut().unwrap() {
             host.as_object_mut().unwrap().remove("last_connected_at");
+            host.as_object_mut().unwrap().remove("distro");
         }
         let back: VaultData = serde_json::from_value(value).unwrap();
         assert_eq!(back.hosts.len(), 1);
         assert_eq!(back.hosts[0].last_connected_at, None);
+        assert_eq!(back.hosts[0].distro, None);
         assert!(back.recent_hosts(8).is_empty());
     }
 

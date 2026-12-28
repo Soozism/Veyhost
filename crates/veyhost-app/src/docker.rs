@@ -1693,8 +1693,8 @@ impl Shell {
             .px_5()
             .pb_2()
             .child(search_field(
-                "docker-search",
-                &self.docker_search_focus,
+                "docker-search-containers",
+                &self.docker_search_focus_containers,
                 &self.docker_query,
                 "Filter containers…",
                 240.,

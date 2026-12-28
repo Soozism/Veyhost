@@ -521,7 +521,7 @@ impl Shell {
                     this.term_copy_selection(cx);
                     cx.notify();
                 })),
-                &self.term_copy_focus,
+                &self.term_copy_focus_terminal,
             ))
             .child(focus_ring(
                 icon_button(
@@ -533,7 +533,7 @@ impl Shell {
                 .on_click(cx.listener(|this, _, window, cx| {
                     this.term_paste_clipboard(window, cx);
                 })),
-                &self.term_paste_focus,
+                &self.term_paste_focus_terminal,
             ))
             .child(focus_ring(
                 icon_button(
@@ -545,7 +545,7 @@ impl Shell {
                 .on_click(cx.listener(|this, _, window, cx| {
                     this.toggle_focus_mode(window, cx);
                 })),
-                &self.focus_mode_focus,
+                &self.focus_mode_focus_terminal,
             ))
     }
 }

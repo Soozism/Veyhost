@@ -151,11 +151,22 @@ END {
   # Host facts.
   hostname = first_line("/proc/sys/kernel/hostname")
   kernel = first_line("/proc/sys/kernel/osrelease")
-  os_name = ""
+  os_name = ""; os_id = ""; os_id_like = ""; os_version = ""
   while ((getline line < "/etc/os-release") > 0) {
+    # Strip a stray CR so a CRLF os-release cannot poison values.
+    sub(/\r$/, "", line)
     if (line ~ /^PRETTY_NAME=/) {
       os_name = substr(line, 13)
       gsub(/^"|"$/, "", os_name)
+    } else if (line ~ /^ID_LIKE=/) {
+      os_id_like = substr(line, 9)
+      gsub(/^"|"$/, "", os_id_like)
+    } else if (line ~ /^ID=/) {
+      os_id = substr(line, 4)
+      gsub(/^"|"$/, "", os_id)
+    } else if (line ~ /^VERSION_ID=/) {
+      os_version = substr(line, 12)
+      gsub(/^"|"$/, "", os_version)
     }
   }
   close("/etc/os-release")
@@ -219,7 +230,7 @@ END {
   printf "],\"temp\":["
   for (i = 1; i <= ntemp_out; i++) printf "%s%s", (i > 1 ? "," : ""), temp_line[i]
   printf "],\"freq_khz\":%s", (freq_n > 0 ? sprintf("%.0f", freq_sum / freq_n) : "null")
-  printf ",\"host\":[%s,%s,%s,%s]", qs(hostname), qs(kernel), qs(os_name), qs(cpu_model)
+  printf ",\"host\":[%s,%s,%s,%s,%s,%s,%s]", qs(hostname), qs(kernel), qs(os_name), qs(cpu_model), qs(os_id), qs(os_id_like), qs(os_version)
   printf ",\"procs\":["
   for (i = 1; i <= nproc; i++) printf "%s%s", (i > 1 ? "," : ""), proc_line[i]
   printf "]}\n"

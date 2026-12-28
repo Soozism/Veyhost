@@ -562,7 +562,7 @@ impl Shell {
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.toggle_focus_mode(window, cx);
                     })),
-                    &self.focus_mode_focus,
+                    &self.focus_mode_focus_workspace,
                 ));
             }
             if let Some(host_id) = host_id {
@@ -1050,7 +1050,7 @@ impl Shell {
                     )
                     .child(search_field(
                         "demo-process-search",
-                        &self.process_search_focus,
+                        &self.process_search_focus_demo,
                         &self.process_query,
                         "Search processes",
                         220.,

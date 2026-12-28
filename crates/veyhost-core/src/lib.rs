@@ -196,6 +196,150 @@ pub enum Proxy {
     },
 }
 
+/// Operating system detected on a host from `/etc/os-release`
+/// (issue #35), recorded in the encrypted vault on each successful
+/// connection/monitor sample so host lists can show a distro tile
+/// while offline. Detection is agentless: the monitoring collector
+/// already reads os-release on its exec channel; nothing is
+/// installed on the server. Fields are exactly as reported —
+/// `id` is the os-release `ID` (lowercase, e.g. `ubuntu`),
+/// `id_like` the `ID_LIKE` tokens, `pretty_name` the
+/// `PRETTY_NAME`, `version_id` the `VERSION_ID` when present.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DistroInfo {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub id_like: Vec<String>,
+    #[serde(default)]
+    pub pretty_name: String,
+    #[serde(default)]
+    pub version_id: Option<String>,
+}
+
+/// Distro family for display (tile colour/letter). Classification
+/// is by `ID` first, then `ID_LIKE`, then the pretty name — a
+/// derivative (e.g. Rocky, `ID_LIKE="rhel centos fedora"`) keeps
+/// its own family when known and falls back to its parent family
+/// when not. Unknown is honest: the UI shows the default server
+/// tile, never a guessed logo.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DistroFamily {
+    Ubuntu,
+    Debian,
+    CentOs,
+    Rhel,
+    Rocky,
+    Alma,
+    Fedora,
+    Arch,
+    Alpine,
+    Suse,
+    Windows,
+    Unknown,
+}
+
+impl DistroInfo {
+    pub fn family(&self) -> DistroFamily {
+        fn by_id(id: &str) -> Option<DistroFamily> {
+            Some(match id {
+                "ubuntu" | "kubuntu" | "xubuntu" | "lubuntu" | "linuxmint" | "pop" => {
+                    DistroFamily::Ubuntu
+                }
+                "debian" | "raspbian" => DistroFamily::Debian,
+                "centos" => DistroFamily::CentOs,
+                "rhel" => DistroFamily::Rhel,
+                "rocky" => DistroFamily::Rocky,
+                "almalinux" | "alma" => DistroFamily::Alma,
+                "fedora" => DistroFamily::Fedora,
+                "arch" | "archlinux" | "manjaro" | "endeavouros" => DistroFamily::Arch,
+                "alpine" => DistroFamily::Alpine,
+                "sles" | "sled" | "opensuse" | "opensuse-leap" | "opensuse-tumbleweed" | "suse" => {
+                    DistroFamily::Suse
+                }
+                "windows" => DistroFamily::Windows,
+                _ => return None,
+            })
+        }
+        if let Some(family) = by_id(&self.id.to_lowercase()) {
+            return family;
+        }
+        for like in &self.id_like {
+            if let Some(family) = by_id(&like.to_lowercase()) {
+                return family;
+            }
+        }
+        // Pretty-name fallback for collectors that only reported
+        // PRETTY_NAME (older samples) — first word decides.
+        let pretty = self.pretty_name.to_lowercase();
+        for (needle, family) in [
+            ("ubuntu", DistroFamily::Ubuntu),
+            ("debian", DistroFamily::Debian),
+            ("centos", DistroFamily::CentOs),
+            ("red hat", DistroFamily::Rhel),
+            ("rocky", DistroFamily::Rocky),
+            ("alma", DistroFamily::Alma),
+            ("fedora", DistroFamily::Fedora),
+            ("arch", DistroFamily::Arch),
+            ("alpine", DistroFamily::Alpine),
+            ("suse", DistroFamily::Suse),
+            ("windows", DistroFamily::Windows),
+        ] {
+            if pretty.starts_with(needle) {
+                return family;
+            }
+        }
+        DistroFamily::Unknown
+    }
+
+    /// True when nothing was actually detected (empty id and
+    /// pretty name) — callers must not store or display a guess.
+    pub fn is_empty(&self) -> bool {
+        self.id.trim().is_empty() && self.pretty_name.trim().is_empty()
+    }
+}
+
+/// Parse `/etc/os-release` content into [`DistroInfo`]. Tolerates
+/// quoted/unquoted values, CRLF line endings (a Windows-side
+/// capture must not poison values with `\r`), comments and
+/// malformed lines (skipped). Returns `None` when neither `ID`
+/// nor `PRETTY_NAME` is present — no detection, no invention.
+pub fn parse_os_release(input: &str) -> Option<DistroInfo> {
+    let mut info = DistroInfo::default();
+    for line in input.lines() {
+        let line = line.trim().trim_end_matches('\r').trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        let value = value
+            .trim()
+            .trim_end_matches('\r')
+            .trim()
+            .trim_matches('"')
+            .trim_matches('\'')
+            .trim()
+            .to_string();
+        match key.trim() {
+            "ID" => info.id = value.to_lowercase(),
+            "ID_LIKE" => {
+                info.id_like = value
+                    .split_whitespace()
+                    .map(|token| token.to_lowercase())
+                    .collect()
+            }
+            "PRETTY_NAME" => info.pretty_name = value,
+            "VERSION_ID" => {
+                info.version_id = if value.is_empty() { None } else { Some(value) };
+            }
+            _ => {}
+        }
+    }
+    if info.is_empty() { None } else { Some(info) }
+}
+
 /// Inventory metadata for a host (provider, renewal, cost notes).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HostInventory {
@@ -235,6 +379,12 @@ pub struct Host {
     /// their hosts simply have no recents yet.
     #[serde(default)]
     pub last_connected_at: Option<DateTime<Utc>>,
+    /// OS detected from `/etc/os-release` on connect (issue #35).
+    /// `serde(default)` so vaults written before detection existed
+    /// still open — their hosts show the default tile until the
+    /// next successful connection detects the distro.
+    #[serde(default)]
+    pub distro: Option<DistroInfo>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -273,6 +423,7 @@ impl Host {
             read_only: false,
             inventory: HostInventory::default(),
             last_connected_at: None,
+            distro: None,
             created_at: ts,
             updated_at: ts,
         })
@@ -474,6 +625,79 @@ mod tests {
         let back: Host = serde_json::from_value(value).unwrap();
         assert_eq!(back.last_connected_at, None);
         assert_eq!(back.name, "web");
+    }
+
+    #[test]
+    fn parses_os_release_distros() {
+        let ubuntu = parse_os_release(
+            "PRETTY_NAME=\"Ubuntu 24.04.1 LTS\"\nNAME=\"Ubuntu\"\nVERSION_ID=\"24.04\"\nID=ubuntu\nID_LIKE=debian\n",
+        )
+        .unwrap();
+        assert_eq!(ubuntu.id, "ubuntu");
+        assert_eq!(ubuntu.id_like, vec!["debian"]);
+        assert_eq!(ubuntu.pretty_name, "Ubuntu 24.04.1 LTS");
+        assert_eq!(ubuntu.version_id.as_deref(), Some("24.04"));
+        assert_eq!(ubuntu.family(), DistroFamily::Ubuntu);
+
+        let debian = parse_os_release(
+            "PRETTY_NAME=\"Debian GNU/Linux 13 (trixie)\"\nID=debian\nVERSION_ID=\"13\"\n",
+        )
+        .unwrap();
+        assert_eq!(debian.family(), DistroFamily::Debian);
+
+        // RHEL-like derivative: own ID wins, ID_LIKE is the fallback.
+        let rocky = parse_os_release(
+            "NAME=\"Rocky Linux\"\nVERSION_ID=\"9.4\"\nID=\"rocky\"\nID_LIKE=\"rhel centos fedora\"\nPRETTY_NAME=\"Rocky Linux 9.4 (Blue Onyx)\"\n",
+        )
+        .unwrap();
+        assert_eq!(rocky.id_like, vec!["rhel", "centos", "fedora"]);
+        assert_eq!(rocky.family(), DistroFamily::Rocky);
+        let derivative = parse_os_release("ID=customos\nID_LIKE=\"rhel fedora\"\n").unwrap();
+        assert_eq!(derivative.family(), DistroFamily::Rhel);
+
+        let arch =
+            parse_os_release("NAME=\"Arch Linux\"\nPRETTY_NAME=\"Arch Linux\"\nID=arch\n").unwrap();
+        assert_eq!(arch.family(), DistroFamily::Arch);
+        assert_eq!(arch.version_id, None);
+
+        let alpine = parse_os_release(
+            "NAME=\"Alpine Linux\"\nID=alpine\nVERSION_ID=3.21.0\nPRETTY_NAME=\"Alpine Linux v3.21\"\n",
+        )
+        .unwrap();
+        assert_eq!(alpine.family(), DistroFamily::Alpine);
+
+        // Unknown distro: parsed honestly, family unknown.
+        let unknown = parse_os_release("ID=plan9\nPRETTY_NAME=\"Plan 9\"\n").unwrap();
+        assert_eq!(unknown.family(), DistroFamily::Unknown);
+
+        // Pretty-name-only (older collector samples) still classifies.
+        let pretty_only = parse_os_release("PRETTY_NAME=\"Fedora Linux 41\"\n").unwrap();
+        assert_eq!(pretty_only.family(), DistroFamily::Fedora);
+    }
+
+    #[test]
+    fn os_release_malformed_and_crlf() {
+        // CRLF must not poison values; comments/garbage are skipped.
+        let info = parse_os_release(
+            "# comment\r\nnot a key value\r\nID=ubuntu\r\nPRETTY_NAME=\"Ubuntu 24.04 LTS\"\r\nVERSION_ID=\r\n=orphan\r\n",
+        )
+        .unwrap();
+        assert_eq!(info.id, "ubuntu");
+        assert_eq!(info.pretty_name, "Ubuntu 24.04 LTS");
+        assert_eq!(info.version_id, None);
+        // Nothing detectable: None, never a guess.
+        assert_eq!(parse_os_release(""), None);
+        assert_eq!(parse_os_release("NAME=\"Mystery\"\nHOME_URL=x\n"), None);
+        assert_eq!(parse_os_release("garbage\n===\n"), None);
+    }
+
+    #[test]
+    fn host_without_distro_field_still_deserializes() {
+        let host = Host::new(Uuid::new_v4(), "web", "example.com", 22).unwrap();
+        let mut value = serde_json::to_value(&host).unwrap();
+        value.as_object_mut().unwrap().remove("distro");
+        let back: Host = serde_json::from_value(value).unwrap();
+        assert_eq!(back.distro, None);
     }
 
     #[test]

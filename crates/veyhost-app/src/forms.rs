@@ -156,6 +156,8 @@ pub(crate) struct IdentityForm {
     pub kind: IdentityKind,
     pub fields: [String; 5],
     pub active: usize,
+    /// Secret-field visibility (issue #34); resets on kind switch.
+    pub show_secret: bool,
     pub error: Option<String>,
     /// Public key of a just-generated identity, shown with a Copy action.
     pub generated_public: Option<String>,
@@ -168,6 +170,7 @@ impl IdentityForm {
             kind: IdentityKind::Password,
             fields: Default::default(),
             active: 0,
+            show_secret: false,
             error: None,
             generated_public: None,
         }
@@ -248,6 +251,41 @@ pub(crate) fn form_field(
                     el.child(div().w(px(2.)).h(px(16.)).ml_1().bg(rgb(accent())))
                 }),
         )
+}
+
+/// Show/hide eye toggle for a secret field (issue #34): one
+/// pattern everywhere — host form, connect prompt, vault gate,
+/// identity form. `id` is unique per rendered instance; the
+/// accessible name names the secret ("Show password" /
+/// "Hide passphrase" / "Show recovery key"). Callers attach the
+/// click that flips their visibility flag; every flag starts
+/// masked and resets on lock/close/submit/form switch.
+pub(crate) fn visibility_toggle(
+    id: &'static str,
+    shown: bool,
+    noun: &'static str,
+) -> gpui::Stateful<Div> {
+    icon_button(
+        id,
+        if shown {
+            IconName::EyeOff
+        } else {
+            IconName::Eye
+        },
+        &format!("{} {noun}", if shown { "Hide" } else { "Show" }),
+        34.,
+    )
+}
+
+/// Lay a secret field and its eye toggle out as one row, the
+/// toggle bottom-aligned with the input box.
+pub(crate) fn secret_field_row(field: gpui::Stateful<Div>, toggle: gpui::Stateful<Div>) -> Div {
+    div()
+        .flex()
+        .items_end()
+        .gap_2()
+        .child(div().flex_1().child(field))
+        .child(toggle)
 }
 
 fn error_line(error: &Option<String>) -> Option<Div> {
@@ -421,34 +459,52 @@ impl Shell {
                 );
         } else if creating {
             card = card
-                .child(
+                .child(secret_field_row(
                     form_field(
                         ("gate-field", 0),
                         "Master password",
                         &self.gate_password,
                         "At least 8 characters; longer is stronger",
                         self.gate_field == 0,
-                        true,
+                        !self.gate_show_password,
                     )
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.gate_field = 0;
                         cx.notify();
                     })),
-                )
-                .child(
+                    visibility_toggle(
+                        "gate-create-toggle-password",
+                        self.gate_show_password,
+                        "password",
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.gate_show_password = !this.gate_show_password;
+                        cx.notify();
+                    })),
+                ))
+                .child(secret_field_row(
                     form_field(
                         ("gate-field", 1),
                         "Repeat master password",
                         &self.gate_confirm,
                         "Type it again",
                         self.gate_field == 1,
-                        true,
+                        !self.gate_show_confirm,
                     )
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.gate_field = 1;
                         cx.notify();
                     })),
-                )
+                    visibility_toggle(
+                        "gate-create-toggle-confirm",
+                        self.gate_show_confirm,
+                        "password",
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.gate_show_confirm = !this.gate_show_confirm;
+                        cx.notify();
+                    })),
+                ))
                 .children(error_line(&self.gate_error))
                 .child(
                     div()
@@ -476,21 +532,29 @@ impl Shell {
                         ),
                 );
         } else if self.gate_mode_recovery {
-            card = card
-                .child(
-                    form_field(
-                        ("gate-field", 0),
-                        "Recovery key",
-                        &self.gate_recovery_input,
-                        "XXXX-XXXX-XXXX-…",
-                        true,
-                        false,
-                    )
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.gate_field = 0;
-                        cx.notify();
-                    })),
+            card = card.child(secret_field_row(
+                form_field(
+                    ("gate-field", 0),
+                    "Recovery key",
+                    &self.gate_recovery_input,
+                    "XXXX-XXXX-XXXX-…",
+                    true,
+                    !self.gate_show_recovery,
                 )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.gate_field = 0;
+                    cx.notify();
+                })),
+                visibility_toggle(
+                    "gate-toggle-recovery",
+                    self.gate_show_recovery,
+                    "recovery key",
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.gate_show_recovery = !this.gate_show_recovery;
+                    cx.notify();
+                })),
+            ))
                 .children(error_line(&self.gate_error))
                 .child(
                     div()
@@ -514,6 +578,7 @@ impl Shell {
                             )
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.gate_mode_recovery = false;
+                                this.reset_gate_visibility();
                                 this.gate_error = None;
                                 cx.notify();
                             })),
@@ -537,20 +602,29 @@ impl Shell {
                 );
         } else {
             card = card
-                .child(
+                .child(secret_field_row(
                     form_field(
                         ("gate-field", 0),
                         "Master password",
                         &self.gate_password,
                         "Your vault password",
                         true,
-                        true,
+                        !self.gate_show_password,
                     )
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.gate_field = 0;
                         cx.notify();
                     })),
-                )
+                    visibility_toggle(
+                        "gate-unlock-toggle-password",
+                        self.gate_show_password,
+                        "password",
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.gate_show_password = !this.gate_show_password;
+                        cx.notify();
+                    })),
+                ))
                 .children(error_line(&self.gate_error))
                 .child(
                     div()
@@ -567,6 +641,7 @@ impl Shell {
                             )
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.gate_mode_recovery = true;
+                                this.reset_gate_visibility();
                                 this.gate_error = None;
                                 cx.notify();
                             })),
@@ -893,32 +968,37 @@ impl Shell {
         placeholder_text: &'static str,
     ) -> Div {
         let form = self.host_form.as_ref().expect("host form open");
-        let (value, masked, toggle): (String, bool, Option<(&'static str, bool)>) = match index {
-            6 => (
-                form.password.clone(),
-                !form.show_password,
-                Some(("host-form-toggle-password", form.show_password)),
-            ),
-            7 => (form.key_path.clone(), false, None),
-            8 => {
-                // Never render pasted key material back; show only
-                // that something is there and how big it is.
-                let display = if form.key_text.trim().is_empty() {
-                    String::new()
-                } else {
-                    format!(
-                        "Private key pasted · {} lines",
-                        form.key_text.lines().count()
-                    )
-                };
-                (display, false, None)
-            }
-            _ => (
-                form.key_passphrase.clone(),
-                !form.show_passphrase,
-                Some(("host-form-toggle-passphrase", form.show_passphrase)),
-            ),
-        };
+        let (value, masked, toggle): (String, bool, Option<(&'static str, bool, &'static str)>) =
+            match index {
+                6 => (
+                    form.password.clone(),
+                    !form.show_password,
+                    Some(("host-form-toggle-password", form.show_password, "password")),
+                ),
+                7 => (form.key_path.clone(), false, None),
+                8 => {
+                    // Never render pasted key material back; show only
+                    // that something is there and how big it is.
+                    let display = if form.key_text.trim().is_empty() {
+                        String::new()
+                    } else {
+                        format!(
+                            "Private key pasted · {} lines",
+                            form.key_text.lines().count()
+                        )
+                    };
+                    (display, false, None)
+                }
+                _ => (
+                    form.key_passphrase.clone(),
+                    !form.show_passphrase,
+                    Some((
+                        "host-form-toggle-passphrase",
+                        form.show_passphrase,
+                        "passphrase",
+                    )),
+                ),
+            };
         let field = form_field(
             ("host-field", index),
             label,
@@ -938,28 +1018,20 @@ impl Shell {
             .items_end()
             .gap_2()
             .child(div().flex_1().child(field));
-        if let Some((toggle_id, shown)) = toggle {
+        if let Some((toggle_id, shown, noun)) = toggle {
             row = row.child(
-                icon_button(
-                    toggle_id,
-                    if shown {
-                        IconName::EyeOff
-                    } else {
-                        IconName::Eye
-                    },
-                    if shown { "Hide" } else { "Show" },
-                    34.,
-                )
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    if let Some(form) = &mut this.host_form {
-                        if index == 6 {
-                            form.show_password = !form.show_password;
-                        } else {
-                            form.show_passphrase = !form.show_passphrase;
+                visibility_toggle(toggle_id, shown, noun).on_click(cx.listener(
+                    move |this, _, _, cx| {
+                        if let Some(form) = &mut this.host_form {
+                            if index == 6 {
+                                form.show_password = !form.show_password;
+                            } else {
+                                form.show_passphrase = !form.show_passphrase;
+                            }
                         }
-                    }
-                    cx.notify();
-                })),
+                        cx.notify();
+                    },
+                )),
             );
         }
         row
@@ -995,6 +1067,8 @@ impl Shell {
                 .on_click(cx.listener(move |this, _, _, cx| {
                     if let Some(form) = &mut this.host_form {
                         form.auth_mode = mode;
+                        form.show_password = false;
+                        form.show_passphrase = false;
                         form.error = None;
                         if !form.visible_fields().contains(&form.active) {
                             form.active = 3;
@@ -1124,6 +1198,7 @@ impl Shell {
                         .on_click(cx.listener(move |this, _, _, cx| {
                             if let Some(form) = &mut this.host_form {
                                 form.key_source = source;
+                                form.show_passphrase = false;
                                 form.error = None;
                                 if !form.visible_fields().contains(&form.active) {
                                     form.active = 3;
@@ -1379,19 +1454,10 @@ impl Shell {
                         ),
                     )
                     .child(
-                        icon_button(
+                        visibility_toggle(
                             "connect-prompt-toggle-password",
-                            if prompt.show_password {
-                                IconName::EyeOff
-                            } else {
-                                IconName::Eye
-                            },
-                            if prompt.show_password {
-                                "Hide password"
-                            } else {
-                                "Show password"
-                            },
-                            34.,
+                            prompt.show_password,
+                            "password",
                         )
                         .on_click(cx.listener(|this, _, _, cx| {
                             if let Some(prompt) = &mut this.connect_prompt {
@@ -1495,6 +1561,7 @@ impl Shell {
                     cx.listener(move |this, _, _, cx| {
                         if let Some(form) = &mut this.identity_form {
                             form.kind = kind;
+                            form.show_secret = false;
                             form.error = None;
                             if !form.visible_fields().contains(&form.active) {
                                 form.active = 0;
@@ -1680,22 +1747,44 @@ impl Shell {
         index: usize,
         label: &'static str,
         placeholder_text: &'static str,
-    ) -> gpui::Stateful<Div> {
+    ) -> Div {
         let form = self.identity_form.as_ref().expect("identity form open");
-        form_field(
+        let secret = index == 2;
+        let field = form_field(
             ("identity-field", index),
             label,
             &form.fields[index],
             placeholder_text,
             form.active == index,
-            index == 2,
+            secret && !form.show_secret,
         )
         .on_click(cx.listener(move |this, _, _, cx| {
             if let Some(form) = &mut this.identity_form {
                 form.active = index;
             }
             cx.notify();
-        }))
+        }));
+        if secret {
+            // Password identity vs key passphrase: name it honestly.
+            let noun = if form.kind == IdentityKind::Password {
+                "password"
+            } else {
+                "passphrase"
+            };
+            secret_field_row(
+                field,
+                visibility_toggle("identity-toggle-secret", form.show_secret, noun).on_click(
+                    cx.listener(|this, _, _, cx| {
+                        if let Some(form) = &mut this.identity_form {
+                            form.show_secret = !form.show_secret;
+                        }
+                        cx.notify();
+                    }),
+                ),
+            )
+        } else {
+            div().child(field)
+        }
     }
 
     // ---------- Keys page ----------

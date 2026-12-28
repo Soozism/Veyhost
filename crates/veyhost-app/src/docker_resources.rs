@@ -291,8 +291,8 @@ impl Shell {
             .px_5()
             .pb_2()
             .child(search_field(
-                "docker-search",
-                &self.docker_search_focus,
+                "docker-search-resources",
+                &self.docker_search_focus_resources,
                 &self.docker_query,
                 placeholder,
                 240.,

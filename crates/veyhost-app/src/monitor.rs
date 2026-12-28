@@ -1151,7 +1151,7 @@ impl Shell {
                                 })
                                 .child(search_field(
                                     "process-search",
-                                    &self.process_search_focus,
+                                    &self.process_search_focus_monitor,
                                     &self.process_query,
                                     "Search processes",
                                     220.,

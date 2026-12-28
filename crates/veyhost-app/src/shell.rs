@@ -116,6 +116,11 @@ pub(crate) struct HostInfo {
     /// Last successful connection (real hosts only), for the
     /// new-tab page recents. Demo hosts never carry one.
     pub last_connected_at: Option<chrono::DateTime<chrono::Utc>>,
+    /// OS detected from `/etc/os-release` (issue #35): live from
+    /// the collector snapshot when connected, else the value
+    /// recorded in the vault at the last detection. `None` =
+    /// never detected; surfaces show the default tile.
+    pub distro: Option<veyhost_core::DistroInfo>,
 }
 
 impl From<&demo::DemoHost> for HostInfo {
@@ -138,7 +143,31 @@ impl From<&demo::DemoHost> for HostInfo {
             latency_ms: h.latency_ms,
             demo: true,
             last_connected_at: None,
+            distro: Some(h.distro()),
         }
+    }
+}
+
+/// Distro detection from one collector sample's host facts
+/// (issue #35). Empty when the collector reported no os-release
+/// identity — callers keep the previously recorded distro.
+pub(crate) fn distro_from_facts(facts: &veyhost_monitor::HostFacts) -> veyhost_core::DistroInfo {
+    veyhost_core::DistroInfo {
+        id: facts.os_id.trim().to_lowercase(),
+        id_like: facts
+            .os_id_like
+            .split_whitespace()
+            .map(|token| token.to_lowercase())
+            .collect(),
+        pretty_name: facts.os.trim().to_string(),
+        version_id: {
+            let version = facts.os_version.trim();
+            if version.is_empty() {
+                None
+            } else {
+                Some(version.to_string())
+            }
+        },
     }
 }
 
@@ -244,6 +273,13 @@ pub(crate) struct Shell {
     pub gate_confirm: String,
     pub gate_recovery_input: String,
     pub gate_mode_recovery: bool,
+    /// Password visibility on the gate (issue #34). Session-only,
+    /// starts masked, and resets to masked on lock, on submit and
+    /// when switching between password/recovery forms — a shown
+    /// master password must never survive into the next surface.
+    pub gate_show_password: bool,
+    pub gate_show_confirm: bool,
+    pub gate_show_recovery: bool,
     pub gate_field: usize,
     pub gate_error: Option<String>,
     pub gate_busy: bool,
@@ -311,7 +347,8 @@ pub(crate) struct Shell {
     pub next_docker_op: u64,
     pub docker_query: String,
     pub docker_log_query: String,
-    pub docker_search_focus: FocusHandle,
+    pub docker_search_focus_containers: FocusHandle,
+    pub docker_search_focus_resources: FocusHandle,
     pub docker_log_search_focus: FocusHandle,
     /// Stage F sub-view + pull/create/prune UI state.
     pub docker_subview: crate::docker::DockerSubview,
@@ -363,22 +400,35 @@ pub(crate) struct Shell {
     pub dev_send_at: Option<Instant>,
     // Focus handles, in tab order.
     pub root_focus: FocusHandle,
-    pub palette_focus: FocusHandle,
+    pub palette_focus_title: FocusHandle,
+    pub palette_focus_focusbar: FocusHandle,
     pub demo_focus: FocusHandle,
     pub theme_focus: FocusHandle,
     /// Focus-mode toggle/exit, terminal copy and paste buttons.
-    /// One handle each, reused between the normal chrome (workspace
-    /// header / terminal footer) and the slim focus bar — only one
-    /// of those surfaces renders at a time.
-    pub focus_mode_focus: FocusHandle,
-    pub term_copy_focus: FocusHandle,
-    pub term_paste_focus: FocusHandle,
+    /// EVERY rendered instance owns its own handle (issue #33):
+    /// GPUI's a11y layer calls `set_focus` once per element that
+    /// tracks the focused handle, so a handle shared by two
+    /// co-rendered elements (workspace header + terminal footer
+    /// both carried the old `focus_mode_focus`) panics on Windows
+    /// with "set_focus called more than once in a single frame".
+    /// Never share a handle between render sites, even ones that
+    /// look mutually exclusive today — `scripts/check-focus-handles.sh`
+    /// enforces one render site per handle.
+    pub focus_mode_focus_workspace: FocusHandle,
+    pub focus_mode_focus_terminal: FocusHandle,
+    pub focus_mode_focus_views: FocusHandle,
+    pub focus_mode_focus_focusbar: FocusHandle,
+    pub term_copy_focus_terminal: FocusHandle,
+    pub term_copy_focus_focusbar: FocusHandle,
+    pub term_paste_focus_terminal: FocusHandle,
+    pub term_paste_focus_focusbar: FocusHandle,
     pub nav_focus: Vec<FocusHandle>,
     pub add_focus: FocusHandle,
     pub host_search_focus: FocusHandle,
     pub host_focus: Vec<FocusHandle>,
     pub tab_focus: Vec<FocusHandle>,
-    pub process_search_focus: FocusHandle,
+    pub process_search_focus_monitor: FocusHandle,
+    pub process_search_focus_demo: FocusHandle,
     pub proc_sort_focus: Vec<FocusHandle>,
     _ticker: Task<()>,
     _session_events: Task<()>,
@@ -609,6 +659,9 @@ impl Shell {
             gate_confirm: String::new(),
             gate_recovery_input: String::new(),
             gate_mode_recovery: false,
+            gate_show_password: false,
+            gate_show_confirm: false,
+            gate_show_recovery: false,
             gate_field: 0,
             gate_error: None,
             gate_busy: false,
@@ -628,24 +681,34 @@ impl Shell {
             status_message: None,
             viewport_w: 1460.0,
             root_focus,
-            palette_focus: cx.focus_handle().tab_index(1).tab_stop(true),
+            palette_focus_title: cx.focus_handle().tab_index(1).tab_stop(true),
+            palette_focus_focusbar: cx.focus_handle().tab_index(1).tab_stop(true),
             demo_focus: cx.focus_handle().tab_index(2).tab_stop(true),
             theme_focus: cx.focus_handle().tab_index(3).tab_stop(true),
-            focus_mode_focus: cx.focus_handle().tab_index(4).tab_stop(true),
-            term_copy_focus: cx.focus_handle().tab_index(5).tab_stop(true),
-            term_paste_focus: cx.focus_handle().tab_index(6).tab_stop(true),
+            focus_mode_focus_workspace: cx.focus_handle().tab_index(4).tab_stop(true),
+            term_copy_focus_terminal: cx.focus_handle().tab_index(5).tab_stop(true),
+            term_paste_focus_terminal: cx.focus_handle().tab_index(6).tab_stop(true),
+            focus_mode_focus_terminal: cx.focus_handle().tab_index(7).tab_stop(true),
+            focus_mode_focus_views: cx.focus_handle().tab_index(8).tab_stop(true),
+            term_copy_focus_focusbar: cx.focus_handle().tab_index(5).tab_stop(true),
+            term_paste_focus_focusbar: cx.focus_handle().tab_index(6).tab_stop(true),
+            focus_mode_focus_focusbar: cx.focus_handle().tab_index(7).tab_stop(true),
             nav_focus: (0..NAV.len())
                 .map(|i| cx.focus_handle().tab_index(10 + i as isize).tab_stop(true))
                 .collect(),
             add_focus: cx.focus_handle().tab_index(20).tab_stop(true),
             host_search_focus: cx.focus_handle().tab_index(21).tab_stop(true),
-            host_focus: (0..16)
+            // Sidebar host rows: one handle per row from this pool.
+            // Rows past the pool render without a focus ring rather
+            // than sharing the last handle (issue #33).
+            host_focus: (0..64)
                 .map(|i| cx.focus_handle().tab_index(30 + i as isize).tab_stop(true))
                 .collect(),
             tab_focus: (0..TABS.len())
                 .map(|i| cx.focus_handle().tab_index(50 + i as isize).tab_stop(true))
                 .collect(),
-            process_search_focus: cx.focus_handle().tab_index(60).tab_stop(true),
+            process_search_focus_monitor: cx.focus_handle().tab_index(60).tab_stop(true),
+            process_search_focus_demo: cx.focus_handle().tab_index(66).tab_stop(true),
             proc_sort_focus: (0..5)
                 .map(|i| cx.focus_handle().tab_index(61 + i as isize).tab_stop(true))
                 .collect(),
@@ -657,7 +720,8 @@ impl Shell {
             next_docker_op: 1,
             docker_query: String::new(),
             docker_log_query: String::new(),
-            docker_search_focus: cx.focus_handle().tab_index(80).tab_stop(true),
+            docker_search_focus_containers: cx.focus_handle().tab_index(80).tab_stop(true),
+            docker_search_focus_resources: cx.focus_handle().tab_index(79).tab_stop(true),
             docker_log_search_focus: cx.focus_handle().tab_index(81).tab_stop(true),
             docker_subview: match std::env::var("VEYHOST_DOCKER_VIEW").as_deref() {
                 Ok("images") => crate::docker::DockerSubview::Images,
@@ -828,6 +892,13 @@ impl Shell {
                 latency_ms: 0,
                 demo: false,
                 last_connected_at: h.last_connected_at,
+                distro: self
+                    .monitors
+                    .get(&h.id)
+                    .and_then(|m| m.snapshot.as_ref())
+                    .map(|snap| distro_from_facts(&snap.host))
+                    .filter(|d| !d.is_empty())
+                    .or_else(|| h.distro.clone()),
             })
             .collect()
     }
@@ -887,6 +958,7 @@ impl Shell {
     }
 
     pub fn set_demo(&mut self, on: bool) {
+        self.reset_gate_visibility();
         if on {
             // Demo data never mixes with real sessions.
             self.close_all_sessions();
@@ -1080,6 +1152,13 @@ impl Shell {
     // ---------- vault lifecycle ----------
 
     /// Lock now: drop the decrypted data and zeroize the vault key.
+    /// Re-mask every gate secret field (issue #34).
+    pub fn reset_gate_visibility(&mut self) {
+        self.gate_show_password = false;
+        self.gate_show_confirm = false;
+        self.gate_show_recovery = false;
+    }
+
     pub fn lock_vault(&mut self) {
         self.close_all_sessions();
         self.vault = None;
@@ -1102,6 +1181,7 @@ impl Shell {
         self.gate_recovery_input.zeroize();
         self.gate_error = None;
         self.gate_mode_recovery = false;
+        self.reset_gate_visibility();
         self.main_view = MainView::Workspace;
         self.prev_view = MainView::Workspace;
         self.new_tab_query.clear();
@@ -1183,6 +1263,9 @@ impl Shell {
         if self.gate_busy {
             return;
         }
+        // Submitting re-masks, success or failure (issue #34):
+        // the fields are taken below, and a retry starts masked.
+        self.reset_gate_visibility();
         let creating = !self.vault_exists;
         let recovery_mode = self.gate_mode_recovery && !creating;
         let password = std::mem::take(&mut self.gate_password);
@@ -1310,6 +1393,12 @@ impl Shell {
     }
 
     pub fn submit_host_form(&mut self) {
+        // Submitting re-masks secrets, even if validation keeps
+        // the form open (issue #34).
+        if let Some(form) = &mut self.host_form {
+            form.show_password = false;
+            form.show_passphrase = false;
+        }
         let Some(form) = &self.host_form else { return };
         if form.generated_public.is_some() {
             self.host_form = None;
@@ -1565,6 +1654,9 @@ impl Shell {
     }
 
     pub fn submit_identity_form(&mut self) {
+        if let Some(form) = &mut self.identity_form {
+            form.show_secret = false;
+        }
         let Some(form) = &self.identity_form else {
             return;
         };
@@ -1909,6 +2001,9 @@ impl Shell {
     /// attached to the host), then connect — with the transient
     /// credential when not saving.
     pub fn submit_connect_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(prompt) = &mut self.connect_prompt {
+            prompt.show_password = false;
+        }
         let Some(prompt) = &self.connect_prompt else {
             return;
         };
@@ -2135,8 +2230,18 @@ impl Shell {
                     && let Some(monitor) = self.monitors.get_mut(&host_id)
                     && monitor.owner_session == id
                 {
+                    // Distro detection (issue #35): the collector
+                    // reads /etc/os-release on the same exec
+                    // channel; record it in the vault so tiles
+                    // show while offline. Saves only on change.
+                    let detected = distro_from_facts(&sample.host);
                     let epoch = self.epoch;
                     monitor.on_sample(*sample, Instant::now(), epoch);
+                    if let Some(vault) = &mut self.vault
+                        && vault.data.record_distro(host_id, detected)
+                    {
+                        self.save_vault();
+                    }
                 }
             }
             SessionEvent::MonitorError {
@@ -2446,6 +2551,42 @@ impl Shell {
     /// focused — or when a session is active and no other control
     /// (search field, nav, host list, tabs) holds focus, so typing
     /// right after connecting always reaches the shell.
+    /// Any-instance focus checks for controls that render in more
+    /// than one place, each with its own handle (issue #33). Key
+    /// routing asks "is this control focused anywhere?", never
+    /// which copy — the copies never share a handle.
+    pub fn palette_focused(&self, window: &Window) -> bool {
+        self.palette_focus_title.is_focused(window)
+            || self.palette_focus_focusbar.is_focused(window)
+    }
+
+    pub fn focus_mode_focused(&self, window: &Window) -> bool {
+        self.focus_mode_focus_workspace.is_focused(window)
+            || self.focus_mode_focus_terminal.is_focused(window)
+            || self.focus_mode_focus_views.is_focused(window)
+            || self.focus_mode_focus_focusbar.is_focused(window)
+    }
+
+    pub fn term_copy_focused(&self, window: &Window) -> bool {
+        self.term_copy_focus_terminal.is_focused(window)
+            || self.term_copy_focus_focusbar.is_focused(window)
+    }
+
+    pub fn term_paste_focused(&self, window: &Window) -> bool {
+        self.term_paste_focus_terminal.is_focused(window)
+            || self.term_paste_focus_focusbar.is_focused(window)
+    }
+
+    pub fn process_search_focused(&self, window: &Window) -> bool {
+        self.process_search_focus_monitor.is_focused(window)
+            || self.process_search_focus_demo.is_focused(window)
+    }
+
+    pub fn docker_search_focused(&self, window: &Window) -> bool {
+        self.docker_search_focus_containers.is_focused(window)
+            || self.docker_search_focus_resources.is_focused(window)
+    }
+
     pub fn terminal_capture(&self, window: &Window) -> bool {
         // Keys belong to the remote shell only while the terminal is
         // actually on screen; on the Monitor tab they sort/select.
@@ -2459,10 +2600,10 @@ impl Shell {
         if self.term_focus.is_focused(window) {
             return true;
         }
-        let other_focused = self.palette_focus.is_focused(window)
+        let other_focused = self.palette_focused(window)
             || self.host_search_focus.is_focused(window)
-            || self.process_search_focus.is_focused(window)
-            || self.docker_search_focus.is_focused(window)
+            || self.process_search_focused(window)
+            || self.docker_search_focused(window)
             || self.docker_log_search_focus.is_focused(window)
             || self.docker_pull_focus.is_focused(window)
             || self.new_tab_focus.is_focused(window)
@@ -2470,9 +2611,9 @@ impl Shell {
             || self.hosts_grid_focus.is_focused(window)
             || self.demo_focus.is_focused(window)
             || self.theme_focus.is_focused(window)
-            || self.focus_mode_focus.is_focused(window)
-            || self.term_copy_focus.is_focused(window)
-            || self.term_paste_focus.is_focused(window)
+            || self.focus_mode_focused(window)
+            || self.term_copy_focused(window)
+            || self.term_paste_focused(window)
             || self.add_focus.is_focused(window)
             || self.nav_focus.iter().any(|h| h.is_focused(window))
             || self.tab_focus.iter().any(|h| h.is_focused(window))
@@ -2948,7 +3089,7 @@ impl Shell {
         // in the field it clears the query first, as before.
         if key == "escape"
             && self.focus_active()
-            && self.palette_focus.is_focused(window)
+            && self.palette_focus_focusbar.is_focused(window)
             && self.palette_query.is_empty()
         {
             self.focus_mode = false;
@@ -3097,13 +3238,13 @@ impl Shell {
         }
 
         // Text inputs: palette, host filter, process search.
-        let input: Option<&mut String> = if self.palette_focus.is_focused(window) {
+        let input: Option<&mut String> = if self.palette_focused(window) {
             Some(&mut self.palette_query)
         } else if self.host_search_focus.is_focused(window) {
             Some(&mut self.host_query)
-        } else if self.process_search_focus.is_focused(window) {
+        } else if self.process_search_focused(window) {
             Some(&mut self.process_query)
-        } else if self.docker_search_focus.is_focused(window) {
+        } else if self.docker_search_focused(window) {
             Some(&mut self.docker_query)
         } else if self.docker_log_search_focus.is_focused(window) {
             Some(&mut self.docker_log_query)
@@ -3135,7 +3276,7 @@ impl Shell {
                                 "Image reference must not contain spaces (e.g. nginx:1.27).".into(),
                             );
                         }
-                    } else if self.palette_focus.is_focused(window) {
+                    } else if self.palette_focused(window) {
                         let q = self.palette_query.to_lowercase();
                         if let Some(i) = self
                             .hosts()
@@ -3377,12 +3518,12 @@ impl Shell {
 
         match key {
             "enter" | "space" => {
-                if self.focus_mode_focus.is_focused(window) {
+                if self.focus_mode_focused(window) {
                     self.toggle_focus_mode(window, cx);
                     return;
-                } else if self.term_copy_focus.is_focused(window) {
+                } else if self.term_copy_focused(window) {
                     self.term_copy_selection(cx);
-                } else if self.term_paste_focus.is_focused(window) {
+                } else if self.term_paste_focused(window) {
                     self.term_paste_clipboard(window, cx);
                 } else if self.demo_focus.is_focused(window) {
                     let on = !self.demo;
@@ -3425,8 +3566,9 @@ impl Shell {
                     if len > 0 {
                         self.host =
                             (self.host as isize + delta).clamp(0, len as isize - 1) as usize;
-                        let handle = self.host_focus[self.host.min(15)].clone();
-                        window.focus(&handle, cx);
+                        if let Some(handle) = self.host_focus.get(self.host).cloned() {
+                            window.focus(&handle, cx);
+                        }
                     }
                 } else if let Some(i) = self.nav_focus.iter().position(|h| h.is_focused(window)) {
                     let next = (i as isize + delta).clamp(0, NAV.len() as isize - 1) as usize;
@@ -3698,8 +3840,8 @@ impl Shell {
             bar = bar.child(tabs);
         }
         bar = bar.child(div().flex_1()).child(search_field(
-            "palette",
-            &self.palette_focus,
+            "palette-focus-bar",
+            &self.palette_focus_focusbar,
             &self.palette_query,
             "Search hosts\u{2026}",
             if self.viewport_w < 1180.0 { 200. } else { 280. },
@@ -3718,7 +3860,7 @@ impl Shell {
                         this.term_copy_selection(cx);
                         cx.notify();
                     })),
-                    &self.term_copy_focus,
+                    &self.term_copy_focus_focusbar,
                 ))
                 .child(focus_ring(
                     icon_button(
@@ -3730,7 +3872,7 @@ impl Shell {
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.term_paste_clipboard(window, cx);
                     })),
-                    &self.term_paste_focus,
+                    &self.term_paste_focus_focusbar,
                 ));
         }
         bar.child(focus_ring(
@@ -3739,7 +3881,7 @@ impl Shell {
                     this.toggle_focus_mode(window, cx);
                 }),
             ),
-            &self.focus_mode_focus,
+            &self.focus_mode_focus_focusbar,
         ))
     }
 
@@ -3786,8 +3928,8 @@ impl Shell {
 
         bar.child(div().flex_1())
             .child(search_field(
-                "palette",
-                &self.palette_focus,
+                "palette-title",
+                &self.palette_focus_title,
                 &self.palette_query,
                 "Search hosts, run a command…",
                 if self.viewport_w < 1180.0 { 220. } else { 360. },
@@ -4053,114 +4195,165 @@ impl Shell {
                 );
             }
             let active = i == self.host;
-            let handle = self.host_focus[i.min(15)].clone();
-            list = list.child(focus_ring(
-                div()
-                    .id(("host", i))
-                    .role(Role::ListItem)
-                    .aria_label(SharedString::from(format!(
-                        "{} {}",
-                        host.name,
-                        if host.online { "online" } else { "offline" }
-                    )))
-                    .relative()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .px_3()
-                    .py_2()
-                    .rounded(px(9.))
-                    .cursor_pointer()
-                    .when(active, |el| el.bg(selection()))
-                    .hover(|el| el.bg(hover()))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.host = i;
-                        this.main_view = MainView::Workspace;
-                        if !this.sessions.contains(&i) {
-                            this.sessions.push(i);
-                        }
-                        cx.notify();
-                    }))
-                    .when(active, |el| {
-                        el.child(
+            // One handle per row from the pool; rows past the pool
+            // render unfocusable instead of sharing the last
+            // handle, which would crash a11y like issue #33.
+            let row = div()
+                .id(("host", i))
+                .role(Role::ListItem)
+                .aria_label(SharedString::from(format!(
+                    "{} {}",
+                    host.name,
+                    if host.online { "online" } else { "offline" }
+                )))
+                .relative()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .px_3()
+                .py_2()
+                .rounded(px(9.))
+                .cursor_pointer()
+                .when(active, |el| el.bg(selection()))
+                .hover(|el| el.bg(hover()))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.host = i;
+                    this.main_view = MainView::Workspace;
+                    if !this.sessions.contains(&i) {
+                        this.sessions.push(i);
+                    }
+                    cx.notify();
+                }))
+                .when(active, |el| {
+                    el.child(
+                        div()
+                            .absolute()
+                            .left(px(0.))
+                            .top(px(10.))
+                            .w(px(3.))
+                            .h(px(34.))
+                            .rounded_full()
+                            .bg(rgb(accent())),
+                    )
+                })
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            // Distro tile (issue #35) with the
+                            // online dot kept as a corner badge —
+                            // status must not be lost to branding.
                             div()
-                                .absolute()
-                                .left(px(0.))
-                                .top(px(10.))
-                                .w(px(3.))
-                                .h(px(34.))
-                                .rounded_full()
-                                .bg(rgb(accent())),
+                                .relative()
+                                .flex_shrink_0()
+                                .child(crate::distro::distro_tile(host.distro.as_ref(), 20.))
+                                .child(div().absolute().right(px(-2.)).bottom(px(-2.)).child(dot(
+                                    if host.online { success() } else { text_faint() },
+                                    7.,
+                                ))),
                         )
-                    })
-                    .child(
+                        .child(
+                            div()
+                                .flex_1()
+                                .text_size(px(type_scale::BODY_STRONG))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(if host.online || !host.demo {
+                                    text()
+                                } else {
+                                    text_muted()
+                                }))
+                                .child(host.name.clone()),
+                        )
+                        .when_some(host.id, |el, host_id| {
+                            el.child(
+                                row_action(
+                                    SharedString::from(format!("sidebar-edit-host-{host_id}")),
+                                    IconName::Pencil,
+                                    "Edit host",
+                                    false,
+                                )
+                                .on_click(cx.listener(
+                                    move |this, _, _, cx| {
+                                        this.open_edit_host(host_id);
+                                        cx.notify();
+                                    },
+                                )),
+                            )
+                        })
+                        .when(host.online && host.demo, |el| {
+                            el.child(
+                                div()
+                                    .text_size(px(type_scale::CAPTION))
+                                    .text_color(rgb(text_faint()))
+                                    .child(format!("{} ms", host.latency_ms)),
+                            )
+                        }),
+                )
+                .child(
+                    div()
+                        .pl(px(28.))
+                        .text_size(px(11.5))
+                        .text_color(rgb(text_muted()))
+                        .truncate()
+                        .child(if host.demo {
+                            host.address.clone()
+                        } else if host.username.is_empty() {
+                            format!("{}:{}", host.address, host.port)
+                        } else {
+                            format!("{}@{}:{}", host.username, host.address, host.port)
+                        }),
+                )
+                .when(!host.tags.is_empty(), |el| {
+                    el.child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap_1()
+                            .pl(px(28.))
+                            .children(host.tags.iter().map(|tag| chip(tag.clone(), info()))),
+                    )
+                })
+                .when(host.online && host.demo, |el| {
+                    el.child(
                         div()
                             .flex()
                             .items_center()
                             .gap_2()
-                            .child(dot(if host.online { success() } else { text_faint() }, 8.))
+                            .pl(px(16.))
+                            .pt(px(2.))
+                            .child(meter(host.cpu, cpu(), px(64.)))
+                            .child(meter(host.mem, memory(), px(64.)))
                             .child(
                                 div()
-                                    .flex_1()
-                                    .text_size(px(type_scale::BODY_STRONG))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(if host.online || !host.demo {
-                                        text()
-                                    } else {
-                                        text_muted()
-                                    }))
-                                    .child(host.name.clone()),
-                            )
-                            .when_some(host.id, |el, host_id| {
-                                el.child(
-                                    row_action(
-                                        SharedString::from(format!("sidebar-edit-host-{host_id}")),
-                                        IconName::Pencil,
-                                        "Edit host",
-                                        false,
-                                    )
-                                    .on_click(cx.listener(
-                                        move |this, _, _, cx| {
-                                            this.open_edit_host(host_id);
-                                            cx.notify();
-                                        },
+                                    .text_size(px(10.5))
+                                    .text_color(rgb(text_faint()))
+                                    .child(format!(
+                                        "{:.0}% · {:.0}%",
+                                        host.cpu * 100.0,
+                                        host.mem * 100.0
                                     )),
+                            ),
+                    )
+                })
+                .when_some(
+                    // Live mini-bars for a connected real host,
+                    // from the agentless collector snapshot.
+                    if host.online && !host.demo {
+                        host.id.and_then(|id| self.monitors.get(&id)).and_then(|m| {
+                            m.snapshot.as_ref().map(|snap| {
+                                (
+                                    snap.cpu_percent.map(|p| (p / 100.0) as f32).unwrap_or(0.0),
+                                    (snap.mem.used_percent() / 100.0) as f32,
+                                    m.is_stale(Instant::now()),
                                 )
                             })
-                            .when(host.online && host.demo, |el| {
-                                el.child(
-                                    div()
-                                        .text_size(px(type_scale::CAPTION))
-                                        .text_color(rgb(text_faint()))
-                                        .child(format!("{} ms", host.latency_ms)),
-                                )
-                            }),
-                    )
-                    .child(
-                        div()
-                            .pl(px(16.))
-                            .text_size(px(11.5))
-                            .text_color(rgb(text_muted()))
-                            .truncate()
-                            .child(if host.demo {
-                                host.address.clone()
-                            } else if host.username.is_empty() {
-                                format!("{}:{}", host.address, host.port)
-                            } else {
-                                format!("{}@{}:{}", host.username, host.address, host.port)
-                            }),
-                    )
-                    .when(!host.tags.is_empty(), |el| {
-                        el.child(
-                            div()
-                                .flex()
-                                .flex_wrap()
-                                .gap_1()
-                                .pl(px(16.))
-                                .children(host.tags.iter().map(|tag| chip(tag.clone(), info()))),
-                        )
-                    })
-                    .when(host.online && host.demo, |el| {
+                        })
+                    } else {
+                        None
+                    },
+                    |el, (cpu_fraction, mem_fraction, stale)| {
                         el.child(
                             div()
                                 .flex()
@@ -4168,77 +4361,41 @@ impl Shell {
                                 .gap_2()
                                 .pl(px(16.))
                                 .pt(px(2.))
-                                .child(meter(host.cpu, cpu(), px(64.)))
-                                .child(meter(host.mem, memory(), px(64.)))
+                                .child(meter(
+                                    cpu_fraction,
+                                    if stale { text_faint() } else { cpu() },
+                                    px(64.),
+                                ))
+                                .child(meter(
+                                    mem_fraction,
+                                    if stale { text_faint() } else { memory() },
+                                    px(64.),
+                                ))
                                 .child(
                                     div()
                                         .text_size(px(10.5))
-                                        .text_color(rgb(text_faint()))
-                                        .child(format!(
-                                            "{:.0}% · {:.0}%",
-                                            host.cpu * 100.0,
-                                            host.mem * 100.0
-                                        )),
+                                        .text_color(rgb(if stale {
+                                            warning()
+                                        } else {
+                                            text_faint()
+                                        }))
+                                        .child(if stale {
+                                            "stale".to_string()
+                                        } else {
+                                            format!(
+                                                "{:.0}% · {:.0}%",
+                                                cpu_fraction * 100.0,
+                                                mem_fraction * 100.0
+                                            )
+                                        }),
                                 ),
                         )
-                    })
-                    .when_some(
-                        // Live mini-bars for a connected real host,
-                        // from the agentless collector snapshot.
-                        if host.online && !host.demo {
-                            host.id.and_then(|id| self.monitors.get(&id)).and_then(|m| {
-                                m.snapshot.as_ref().map(|snap| {
-                                    (
-                                        snap.cpu_percent.map(|p| (p / 100.0) as f32).unwrap_or(0.0),
-                                        (snap.mem.used_percent() / 100.0) as f32,
-                                        m.is_stale(Instant::now()),
-                                    )
-                                })
-                            })
-                        } else {
-                            None
-                        },
-                        |el, (cpu_fraction, mem_fraction, stale)| {
-                            el.child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .pl(px(16.))
-                                    .pt(px(2.))
-                                    .child(meter(
-                                        cpu_fraction,
-                                        if stale { text_faint() } else { cpu() },
-                                        px(64.),
-                                    ))
-                                    .child(meter(
-                                        mem_fraction,
-                                        if stale { text_faint() } else { memory() },
-                                        px(64.),
-                                    ))
-                                    .child(
-                                        div()
-                                            .text_size(px(10.5))
-                                            .text_color(rgb(if stale {
-                                                warning()
-                                            } else {
-                                                text_faint()
-                                            }))
-                                            .child(if stale {
-                                                "stale".to_string()
-                                            } else {
-                                                format!(
-                                                    "{:.0}% · {:.0}%",
-                                                    cpu_fraction * 100.0,
-                                                    mem_fraction * 100.0
-                                                )
-                                            }),
-                                    ),
-                            )
-                        },
-                    ),
-                &handle,
-            ));
+                    },
+                );
+            list = list.child(match self.host_focus.get(i) {
+                Some(handle) => focus_ring(row, handle),
+                None => row,
+            });
         }
         side.child(list)
     }
@@ -5216,7 +5373,14 @@ impl Render for Shell {
                     let handle = this.new_tab_focus.clone();
                     window.focus(&handle, cx);
                 } else if !this.term_focused {
-                    let handle = this.palette_focus.clone();
+                    // Focus the palette copy that is actually
+                    // rendered: focus bar in focus mode, title
+                    // bar otherwise (issue #33).
+                    let handle = if this.focus_active() {
+                        this.palette_focus_focusbar.clone()
+                    } else {
+                        this.palette_focus_title.clone()
+                    };
                     window.focus(&handle, cx);
                 }
             }))
