@@ -5,8 +5,8 @@
 //! use the danger variant and always confirm.
 
 use gpui::{
-    AnyView, App, Context, Div, FocusHandle, FontWeight, Render, Role, SharedString, Stateful,
-    Window, div, prelude::*, px, rgb,
+    AnyView, App, Context, Div, ElementId, FocusHandle, FontWeight, Render, Role, SharedString,
+    Stateful, Window, div, prelude::*, px, rgb,
 };
 use gpui_kit_assets::IconName;
 
@@ -53,9 +53,22 @@ impl Render for TooltipView {
 }
 
 /// Text button with icon. Callers attach `on_click` and a focus handle.
-pub(crate) fn action_button(ic: IconName, label: &str, variant: ButtonVariant) -> Stateful<Div> {
+///
+/// `id` must be unique among every element rendered in the same frame
+/// and stable across frames: GPUI derives the accessibility node id
+/// from the element-id path, and most ancestors carry no id, so two
+/// same-labelled buttons (sidebar + empty state + dialog "Add host")
+/// collide and panic debug builds with "Duplicate a11y node id".
+/// Never derive an id from the label alone — name the instance
+/// (`"empty-add-host"`, `("container-remove", i)`, …).
+pub(crate) fn action_button(
+    id: impl Into<ElementId>,
+    ic: IconName,
+    label: &str,
+    variant: ButtonVariant,
+) -> Stateful<Div> {
     div()
-        .id(SharedString::from(format!("btn-{label}")))
+        .id(id)
         .role(Role::Button)
         .aria_label(SharedString::from(label.to_string()))
         .flex()
@@ -97,9 +110,15 @@ pub(crate) fn action_button(ic: IconName, label: &str, variant: ButtonVariant) -
 }
 
 /// Icon-only button: always carries an accessible name and a tooltip.
-pub(crate) fn icon_button(ic: IconName, label: &str, size: f32) -> Stateful<Div> {
+/// `id` follows the same uniqueness rule as [`action_button`].
+pub(crate) fn icon_button(
+    id: impl Into<ElementId>,
+    ic: IconName,
+    label: &str,
+    size: f32,
+) -> Stateful<Div> {
     div()
-        .id(SharedString::from(format!("icon-{label}")))
+        .id(id)
         .role(Role::Button)
         .aria_label(SharedString::from(label.to_string()))
         .tooltip(tooltip_view(SharedString::from(label.to_string())))
@@ -115,9 +134,16 @@ pub(crate) fn icon_button(ic: IconName, label: &str, size: f32) -> Stateful<Div>
 }
 
 /// Row action (table icon button) with label, tooltip, danger treatment.
-pub(crate) fn row_action(ic: IconName, label: &str, destructive: bool) -> Stateful<Div> {
+/// `id` follows the same uniqueness rule as [`action_button`] — in a
+/// list it must carry the row identity, e.g. `("container-remove", i)`.
+pub(crate) fn row_action(
+    id: impl Into<ElementId>,
+    ic: IconName,
+    label: &str,
+    destructive: bool,
+) -> Stateful<Div> {
     div()
-        .id(SharedString::from(format!("row-{label}")))
+        .id(id)
         .role(Role::Button)
         .aria_label(SharedString::from(label.to_string()))
         .tooltip(tooltip_view(SharedString::from(label.to_string())))
@@ -142,9 +168,10 @@ pub(crate) fn row_action(ic: IconName, label: &str, destructive: bool) -> Statef
 }
 
 /// Toolbar button with visible label (split, copy, …).
-pub(crate) fn tool_button(ic: IconName, label: &str) -> Stateful<Div> {
+/// `id` follows the same uniqueness rule as [`action_button`].
+pub(crate) fn tool_button(id: impl Into<ElementId>, ic: IconName, label: &str) -> Stateful<Div> {
     div()
-        .id(SharedString::from(format!("tool-{label}")))
+        .id(id)
         .role(Role::Button)
         .aria_label(SharedString::from(label.to_string()))
         .flex()

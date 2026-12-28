@@ -510,6 +510,7 @@ impl Shell {
             {
                 banner = banner.child(
                     tool_button(
+                        "monitor-banner-toggle",
                         IconName::RefreshCw,
                         if monitor.state == MonitorState::Paused {
                             "Resume monitoring"
@@ -548,12 +549,14 @@ impl Shell {
         if monitor.state == MonitorState::Live
             && let Some(host_id) = host_id
         {
-            footer = footer.child(tool_button(IconName::Pause, "Pause monitoring").on_click(
-                cx.listener(move |this, _, _, cx| {
-                    this.pause_monitor(host_id);
-                    cx.notify();
-                }),
-            ));
+            footer = footer.child(
+                tool_button("monitor-banner-pause", IconName::Pause, "Pause monitoring").on_click(
+                    cx.listener(move |this, _, _, cx| {
+                        this.pause_monitor(host_id);
+                        cx.notify();
+                    }),
+                ),
+            );
         }
         page.child(footer).into_any_element()
     }
@@ -635,6 +638,7 @@ impl Shell {
             if has_live_session {
                 card = card.child(
                     action_button(
+                        "monitor-restart-collector",
                         IconName::RefreshCw,
                         "Restart collector",
                         ButtonVariant::Primary,
@@ -646,11 +650,16 @@ impl Shell {
                 );
             } else if !connecting {
                 card = card.child(
-                    action_button(IconName::SquareTerminal, "Connect", ButtonVariant::Primary)
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.connect_host(host_id, window, cx);
-                            cx.notify();
-                        })),
+                    action_button(
+                        "monitor-connect",
+                        IconName::SquareTerminal,
+                        "Connect",
+                        ButtonVariant::Primary,
+                    )
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.connect_host(host_id, window, cx);
+                        cx.notify();
+                    })),
                 );
             }
         }
@@ -1075,6 +1084,7 @@ impl Shell {
                                 .when_some(host_id, |el, host_id| {
                                     el.child(
                                         tool_button(
+                                            "monitor-process-toggle",
                                             if monitor.state == MonitorState::Paused {
                                                 IconName::Play
                                             } else {
@@ -1125,7 +1135,7 @@ impl Shell {
             };
             focus_ring(
                 div()
-                    .id(SharedString::from(format!("proc-sort-{label}")))
+                    .id(("proc-sort", focus_index))
                     .role(Role::Button)
                     .aria_label(SharedString::from(format!("Sort by {}", sort.label())))
                     .flex()

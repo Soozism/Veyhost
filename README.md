@@ -42,6 +42,10 @@ stored connection details and pinned host key — no simulated metrics. The shel
 layouts render demo data only when the user opts in, behind the visible
 Demo-data badge; first run asks the user to create an encrypted vault.
 
+A panic writes `crash.log` next to the vault file (timestamp, message,
+location, backtrace) and the next launch shows a banner naming it until
+dismissed — a double-clicked GUI build has no terminal to report to.
+
 The vault file lives in the platform data directory
 (`%APPDATA%\Veyhost` on Windows, `~/Library/Application Support/Veyhost`
 on macOS, `$XDG_DATA_HOME/veyhost` or `~/.local/share/veyhost` on Linux);

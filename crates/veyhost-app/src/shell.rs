@@ -207,6 +207,9 @@ pub(crate) struct Shell {
     pub confirm: Option<Confirm>,
     pub notifications_open: bool,
     pub split_terminal: bool,
+    /// Crash log left by a previous run, shown as a banner until
+    /// dismissed (see `crash.rs`). Path of the log file.
+    pub crash_notice: Option<PathBuf>,
     pub transfer_progress: f32,
     pub transfer_paused: bool,
     pub status_message: Option<String>,
@@ -394,6 +397,9 @@ impl Shell {
             _ => 0,
         };
         let pending_open = std::env::var("VEYHOST_OPEN").ok();
+        let crash_notice = vault_path
+            .parent()
+            .and_then(crate::crash::pending_crash_log);
         let mut shell = Self {
             tab,
             nav,
@@ -429,6 +435,7 @@ impl Shell {
             last_activity: Instant::now(),
             pending_open,
             split_terminal: false,
+            crash_notice,
             transfer_progress: 0.68,
             transfer_paused: false,
             status_message: None,
@@ -2199,12 +2206,14 @@ impl Shell {
                         ),
                 );
             }
-            sessions = sessions.child(icon_button(IconName::Plus, "Add host", 26.).on_click(
-                cx.listener(|this, _, _, cx| {
-                    this.open_add_host();
-                    cx.notify();
-                }),
-            ));
+            sessions = sessions.child(
+                icon_button("title-add-host-real", IconName::Plus, "Add host", 26.).on_click(
+                    cx.listener(|this, _, _, cx| {
+                        this.open_add_host();
+                        cx.notify();
+                    }),
+                ),
+            );
             bar = bar.child(sessions);
         } else if !hosts.is_empty() {
             let mut sessions = div().flex().items_center().gap_1().ml_2();
@@ -2257,12 +2266,14 @@ impl Shell {
                         ),
                 );
             }
-            sessions = sessions.child(icon_button(IconName::Plus, "Add host", 26.).on_click(
-                cx.listener(|this, _, _, cx| {
-                    this.open_add_host();
-                    cx.notify();
-                }),
-            ));
+            sessions = sessions.child(
+                icon_button("title-add-host-demo", IconName::Plus, "Add host", 26.).on_click(
+                    cx.listener(|this, _, _, cx| {
+                        this.open_add_host();
+                        cx.notify();
+                    }),
+                ),
+            );
             bar = bar.child(sessions);
         }
 
@@ -2311,6 +2322,7 @@ impl Shell {
             ))
             .child(focus_ring(
                 icon_button(
+                    "title-theme",
                     match self.theme_pref {
                         ThemePref::Light => IconName::Moon,
                         _ => IconName::Sun,
@@ -2328,22 +2340,22 @@ impl Shell {
                 &self.theme_focus,
             ))
             .child(
-                icon_button(IconName::Bell, "Notifications", 30.).on_click(cx.listener(
-                    |this, _, _, cx| {
+                icon_button("title-notifications", IconName::Bell, "Notifications", 30.).on_click(
+                    cx.listener(|this, _, _, cx| {
                         this.notifications_open = !this.notifications_open;
                         cx.notify();
-                    },
-                )),
+                    }),
+                ),
             )
             .child(
-                icon_button(IconName::Lock, "Lock vault (Ctrl+L)", 30.).on_click(cx.listener(
-                    |this, _, _, cx| {
+                icon_button("title-lock", IconName::Lock, "Lock vault (Ctrl+L)", 30.).on_click(
+                    cx.listener(|this, _, _, cx| {
                         this.set_demo(false);
                         this.lock_vault();
                         this.status_message = Some("Vault locked".into());
                         cx.notify();
-                    },
-                )),
+                    }),
+                ),
             )
     }
 
@@ -2513,13 +2525,23 @@ impl Shell {
                         .child(icon(IconName::ChevronDown, 12., text_faint()))
                         .child(div().flex_1().child(caption(&host.group)))
                         .when_some(group_id, |el, group_id| {
-                            el.child(row_action(IconName::Trash, "Delete group", true).on_click(
-                                cx.listener(move |this, _, _, cx| {
-                                    this.confirm =
-                                        Some(Confirm::DeleteGroup(group_id, group_name.clone()));
-                                    cx.notify();
-                                }),
-                            ))
+                            el.child(
+                                row_action(
+                                    SharedString::from(format!("sidebar-delete-group-{group_id}")),
+                                    IconName::Trash,
+                                    "Delete group",
+                                    true,
+                                )
+                                .on_click(cx.listener(
+                                    move |this, _, _, cx| {
+                                        this.confirm = Some(Confirm::DeleteGroup(
+                                            group_id,
+                                            group_name.clone(),
+                                        ));
+                                        cx.notify();
+                                    },
+                                )),
+                            )
                         }),
                 );
             }
@@ -2582,12 +2604,20 @@ impl Shell {
                                     .child(host.name.clone()),
                             )
                             .when_some(host.id, |el, host_id| {
-                                el.child(row_action(IconName::Pencil, "Edit host", false).on_click(
-                                    cx.listener(move |this, _, _, cx| {
-                                        this.open_edit_host(host_id);
-                                        cx.notify();
-                                    }),
-                                ))
+                                el.child(
+                                    row_action(
+                                        SharedString::from(format!("sidebar-edit-host-{host_id}")),
+                                        IconName::Pencil,
+                                        "Edit host",
+                                        false,
+                                    )
+                                    .on_click(cx.listener(
+                                        move |this, _, _, cx| {
+                                            this.open_edit_host(host_id);
+                                            cx.notify();
+                                        },
+                                    )),
+                                )
                             })
                             .when(host.online && host.demo, |el| {
                                 el.child(
@@ -2754,7 +2784,7 @@ impl Shell {
         let theme_btn = |label: &'static str, pref: ThemePref, cx: &mut Context<Self>| {
             let active = self.theme_pref == pref;
             div()
-                .id(label)
+                .id(("settings-theme", pref as usize))
                 .role(Role::Button)
                 .aria_label(label)
                 .px(px(12.))
@@ -2779,36 +2809,39 @@ impl Shell {
                 }))
                 .child(label)
         };
-        let switch =
-            |label: &'static str, on: bool, on_click: fn(&mut Shell), cx: &mut Context<Self>| {
-                div()
-                    .id(label)
-                    .role(Role::Switch)
-                    .aria_label(label)
-                    .flex()
-                    .items_center()
-                    .gap_3()
-                    .cursor_pointer()
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        on_click(this);
-                        cx.notify();
-                    }))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .w(px(40.))
-                            .h(px(22.))
-                            .rounded_full()
-                            .px(px(3.))
-                            .when(on, |el| el.bg(rgb(accent_deep())).justify_end())
-                            .when(!on, |el| {
-                                el.bg(rgb(inset())).border_1().border_color(stroke())
-                            })
-                            .child(div().size(px(16.)).rounded_full().bg(rgb(on_accent()))),
-                    )
-                    .child(div().text_size(px(type_scale::BODY)).child(label))
-            };
+        let switch = |id: &'static str,
+                      label: &'static str,
+                      on: bool,
+                      on_click: fn(&mut Shell),
+                      cx: &mut Context<Self>| {
+            div()
+                .id(id)
+                .role(Role::Switch)
+                .aria_label(label)
+                .flex()
+                .items_center()
+                .gap_3()
+                .cursor_pointer()
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    on_click(this);
+                    cx.notify();
+                }))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .w(px(40.))
+                        .h(px(22.))
+                        .rounded_full()
+                        .px(px(3.))
+                        .when(on, |el| el.bg(rgb(accent_deep())).justify_end())
+                        .when(!on, |el| {
+                            el.bg(rgb(inset())).border_1().border_color(stroke())
+                        })
+                        .child(div().size(px(16.)).rounded_full().bg(rgb(on_accent()))),
+                )
+                .child(div().text_size(px(type_scale::BODY)).child(label))
+        };
 
         div()
             .flex_1()
@@ -2853,6 +2886,7 @@ impl Shell {
                     .p_4()
                     .child(caption("Motion"))
                     .child(switch(
+                        "settings-reduce-motion",
                         "Reduce motion",
                         self.reduced_motion,
                         |s| s.reduced_motion = !s.reduced_motion,
@@ -2874,6 +2908,7 @@ impl Shell {
                     .p_4()
                     .child(caption("Demo data"))
                     .child(switch(
+                        "settings-demo-data",
                         "Preview with demo data",
                         self.demo,
                         |s| {
@@ -2919,11 +2954,11 @@ impl Shell {
             (Some(60), "60 min"),
         ];
         let mut chips = div().flex().gap_2();
-        for (value, label) in options {
+        for (index, (value, label)) in options.into_iter().enumerate() {
             let active = current == value;
             chips = chips.child(
                 div()
-                    .id(label)
+                    .id(("settings-auto-lock", index))
                     .role(Role::Button)
                     .aria_label(SharedString::from(format!("Auto-lock {label}")))
                     .px(px(12.))
@@ -2977,7 +3012,7 @@ impl Shell {
             )
             .child(
                 div().flex().child(
-                    action_button(IconName::Lock, "Lock vault now", ButtonVariant::Secondary)
+                    action_button("settings-lock-vault", IconName::Lock, "Lock vault now", ButtonVariant::Secondary)
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.set_demo(false);
                             this.lock_vault();
@@ -3108,13 +3143,19 @@ impl Shell {
                     .pt_2()
                     .children(if changed {
                         vec![
-                            action_button(IconName::X, "Disconnect", ButtonVariant::Primary)
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.decide_host_key(false);
-                                    cx.notify();
-                                }))
-                                .into_any_element(),
                             action_button(
+                                "hostkey-disconnect",
+                                IconName::X,
+                                "Disconnect",
+                                ButtonVariant::Primary,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.decide_host_key(false);
+                                cx.notify();
+                            }))
+                            .into_any_element(),
+                            action_button(
+                                "hostkey-replace",
                                 IconName::TriangleAlert,
                                 "Replace pinned key",
                                 ButtonVariant::Danger,
@@ -3127,13 +3168,19 @@ impl Shell {
                         ]
                     } else {
                         vec![
-                            action_button(IconName::X, "Cancel", ButtonVariant::Secondary)
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.decide_host_key(false);
-                                    cx.notify();
-                                }))
-                                .into_any_element(),
                             action_button(
+                                "hostkey-cancel",
+                                IconName::X,
+                                "Cancel",
+                                ButtonVariant::Secondary,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.decide_host_key(false);
+                                cx.notify();
+                            }))
+                            .into_any_element(),
+                            action_button(
+                                "hostkey-trust",
                                 IconName::ShieldCheck,
                                 "Trust and connect",
                                 ButtonVariant::Primary,
@@ -3279,14 +3326,22 @@ impl Shell {
                                 .gap_2()
                                 .pt_2()
                                 .child(
-                                    action_button(IconName::X, "Cancel", ButtonVariant::Secondary)
-                                        .on_click(cx.listener(|this, _, _, cx| {
+                                    action_button(
+                                        "confirm-cancel",
+                                        IconName::X,
+                                        "Cancel",
+                                        ButtonVariant::Secondary,
+                                    )
+                                    .on_click(cx.listener(
+                                        |this, _, _, cx| {
                                             this.confirm = None;
                                             cx.notify();
-                                        })),
+                                        },
+                                    )),
                                 )
                                 .child(
                                     action_button(
+                                        "confirm-apply",
                                         IconName::TriangleAlert,
                                         action_label,
                                         ButtonVariant::Danger,
@@ -3298,6 +3353,94 @@ impl Shell {
                                         },
                                     )),
                                 ),
+                        ),
+                ),
+        )
+    }
+
+    /// Next-launch crash notice: names the log file so a crash on a
+    /// machine without a terminal (double-clicked Windows build)
+    /// still leaves evidence the user can send. Dismissing renames
+    /// the log aside; it is never deleted silently.
+    fn crash_banner(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let path = self.crash_notice.as_ref()?;
+        Some(
+            div()
+                .absolute()
+                .top(px(54.))
+                .left(px(12.))
+                .flex()
+                .flex_col()
+                .gap_2()
+                .w(px(420.))
+                .p_4()
+                .rounded(px(radius::PANEL))
+                .bg(rgb(popover()))
+                .border_1()
+                .border_color(tint(danger(), 0.55))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(icon(IconName::TriangleAlert, 16., danger()))
+                        .child(
+                            div()
+                                .text_size(px(13.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child("Veyhost crashed last time"),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_size(px(type_scale::META))
+                        .text_color(rgb(text_secondary()))
+                        .child(format!(
+                            "Details were written to {}. Please send that file with your report; it contains no vault secrets.",
+                            path.display()
+                        )),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .justify_end()
+                        .gap_2()
+                        .child(
+                            action_button(
+                                "crash-copy-path",
+                                IconName::Copy,
+                                "Copy path",
+                                ButtonVariant::Secondary,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if let Some(path) = &this.crash_notice {
+                                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+                                        path.display().to_string(),
+                                    ));
+                                    this.status_message = Some("Crash log path copied".into());
+                                }
+                                cx.notify();
+                            })),
+                        )
+                        .child(
+                            action_button(
+                                "crash-dismiss",
+                                IconName::Check,
+                                "Dismiss",
+                                ButtonVariant::Primary,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if let Some(dir) = this.vault_path.parent() {
+                                    match crate::crash::dismiss_crash_log(dir) {
+                                        Ok(_) => this.crash_notice = None,
+                                        Err(e) => {
+                                            this.status_message =
+                                                Some(format!("Could not dismiss crash log: {e}"))
+                                        }
+                                    }
+                                }
+                                cx.notify();
+                            })),
                         ),
                 ),
         )
@@ -3464,6 +3607,7 @@ impl Render for Shell {
                     )
                     .child(self.status_bar())
             })
+            .children(self.crash_banner(cx))
             .children(self.notifications_popover())
             .children(self.host_key_dialog(cx))
             .children(self.confirm_dialog(cx))

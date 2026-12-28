@@ -29,11 +29,15 @@
 //! `VEYHOST_DEV_CONNECT=<host name>` (auto-connect after unlock),
 //! `VEYHOST_DEV_TRUST_HOST_KEY=1` (auto-trust + pin the host key),
 //! `VEYHOST_DEV_SEND=<text>` (send after connect; `\n` = Enter).
-//! The DEV_* affordances are for screenshot verification against
+//! A panic writes `crash.log` next to the vault file (message,
+//! location, backtrace); the next launch shows a banner naming it
+//! until dismissed. The DEV_* affordances are for screenshot
+//! verification against
 //! throwaway vaults/servers only — never set them for a real vault.
 
 mod charts;
 mod components;
+mod crash;
 mod demo;
 mod forms;
 mod inspector;
@@ -150,6 +154,12 @@ fn window_size() -> (f32, f32) {
 }
 
 fn main() {
+    // Crash log next to the vault file, installed before anything
+    // can panic: a double-clicked GUI app has no terminal, so the
+    // log file (and the next-launch banner) is the only evidence.
+    if let Some(data_dir) = veyhost_store::vault_path().parent() {
+        crash::install_panic_hook(data_dir.to_path_buf());
+    }
     application().with_assets(AppAssets).run(|cx: &mut App| {
         // Keyboard is a first-class citizen: Tab order is explicit on every
         // interactive element, Ctrl+1..7 switch workspace tabs (Argus uses

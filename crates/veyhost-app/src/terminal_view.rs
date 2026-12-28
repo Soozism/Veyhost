@@ -469,14 +469,17 @@ impl Shell {
             .when(offset > 0, |el| {
                 el.child(chip(format!("Scrolled back {offset} lines"), warning()))
                     .child(
-                        tool_button(IconName::ArrowDown, "Back to live tail").on_click(
-                            cx.listener(|this, _, _, cx| {
-                                if let Some(session) = this.active_session_mut() {
-                                    session.term.scroll_to_bottom();
-                                }
-                                cx.notify();
-                            }),
-                        ),
+                        tool_button(
+                            "terminal-back-to-tail",
+                            IconName::ArrowDown,
+                            "Back to live tail",
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if let Some(session) = this.active_session_mut() {
+                                session.term.scroll_to_bottom();
+                            }
+                            cx.notify();
+                        })),
                     )
             })
             .child(div().flex_1())

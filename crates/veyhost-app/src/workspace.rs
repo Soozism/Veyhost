@@ -65,14 +65,14 @@ impl Shell {
                         .gap_2()
                         .pt_2()
                         .child(
-                            action_button(IconName::Plus, "Add host", ButtonVariant::Primary)
+                            action_button("empty-add-host", IconName::Plus, "Add host", ButtonVariant::Primary)
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.open_add_host();
                                     cx.notify();
                                 })),
                         )
                         .child(
-                            action_button(
+                            action_button("empty-import-ssh-config", 
                                 IconName::Download,
                                 "Import from ~/.ssh/config",
                                 ButtonVariant::Secondary,
@@ -84,7 +84,7 @@ impl Shell {
                             })),
                         )
                         .child(
-                            action_button(
+                            action_button("empty-demo-preview", 
                                 IconName::Gauge,
                                 "Preview with demo data",
                                 ButtonVariant::Secondary,
@@ -168,6 +168,7 @@ impl Shell {
                     .when(self.viewport_w >= 1180.0, |el| {
                         el.child(
                             action_button(
+                                "demo-header-terminal",
                                 IconName::SquareTerminal,
                                 "Terminal",
                                 ButtonVariant::Secondary,
@@ -179,6 +180,7 @@ impl Shell {
                         )
                         .child(
                             action_button(
+                                "demo-header-reconnect",
                                 IconName::RefreshCw,
                                 "Reconnect",
                                 ButtonVariant::Secondary,
@@ -195,29 +197,42 @@ impl Shell {
                             })),
                         )
                         .child(
-                            action_button(IconName::Power, "Power", ButtonVariant::Danger)
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.confirm = Some(Confirm::PowerHost);
-                                    cx.notify();
-                                })),
+                            action_button(
+                                "demo-header-power",
+                                IconName::Power,
+                                "Power",
+                                ButtonVariant::Danger,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.confirm = Some(Confirm::PowerHost);
+                                cx.notify();
+                            })),
                         )
                     })
                     .when(self.viewport_w < 1180.0, |el| {
                         el.child(
-                            icon_button(IconName::SquareTerminal, "Open terminal", 34.).on_click(
-                                cx.listener(|this, _, _, cx| {
-                                    this.tab = Tab::Terminal;
-                                    cx.notify();
-                                }),
-                            ),
+                            icon_button(
+                                "demo-header-terminal-icon",
+                                IconName::SquareTerminal,
+                                "Open terminal",
+                                34.,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.tab = Tab::Terminal;
+                                cx.notify();
+                            })),
                         )
                         .child(
-                            icon_button(IconName::Power, "Power actions", 34.).on_click(
-                                cx.listener(|this, _, _, cx| {
-                                    this.confirm = Some(Confirm::PowerHost);
-                                    cx.notify();
-                                }),
-                            ),
+                            icon_button(
+                                "demo-header-power-icon",
+                                IconName::Power,
+                                "Power actions",
+                                34.,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.confirm = Some(Confirm::PowerHost);
+                                cx.notify();
+                            })),
                         )
                     }),
             )
@@ -267,7 +282,7 @@ impl Shell {
             let focus_index = TABS.iter().position(|(t, _, _)| *t == tab).unwrap_or(0);
             segmented = segmented.child(focus_ring(
                 div()
-                    .id(label)
+                    .id(("workspace-tab", focus_index))
                     .role(Role::Tab)
                     .aria_label(label)
                     .flex()
@@ -375,6 +390,7 @@ impl Shell {
                     .pt_2()
                     .child(
                         action_button(
+                            "placeholder-open-terminal",
                             IconName::SquareTerminal,
                             "Open terminal",
                             ButtonVariant::Secondary,
@@ -385,11 +401,16 @@ impl Shell {
                         })),
                     )
                     .child(
-                        action_button(IconName::Activity, "Open monitor", ButtonVariant::Secondary)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.tab = Tab::Monitor;
-                                cx.notify();
-                            })),
+                        action_button(
+                            "placeholder-open-monitor",
+                            IconName::Activity,
+                            "Open monitor",
+                            ButtonVariant::Secondary,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.tab = Tab::Monitor;
+                            cx.notify();
+                        })),
                     ),
             )
     }
@@ -423,37 +444,57 @@ impl Shell {
             let session_id = session.id;
             if session.is_live() {
                 header_actions = header_actions.child(
-                    action_button(IconName::Power, "Disconnect", ButtonVariant::Secondary)
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.disconnect_session(session_id);
-                            cx.notify();
-                        })),
+                    action_button(
+                        "real-header-disconnect",
+                        IconName::Power,
+                        "Disconnect",
+                        ButtonVariant::Secondary,
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.disconnect_session(session_id);
+                        cx.notify();
+                    })),
                 );
             } else {
                 header_actions = header_actions.child(
-                    action_button(IconName::RefreshCw, "Reconnect", ButtonVariant::Primary)
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.reconnect_session(session_id, window, cx);
-                            cx.notify();
-                        })),
+                    action_button(
+                        "real-header-reconnect",
+                        IconName::RefreshCw,
+                        "Reconnect",
+                        ButtonVariant::Primary,
+                    )
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.reconnect_session(session_id, window, cx);
+                        cx.notify();
+                    })),
                 );
             }
             if let Some(host_id) = host_id {
                 header_actions = header_actions.child(
-                    action_button(IconName::Plus, "New session", ButtonVariant::Secondary)
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.connect_host(host_id, window, cx);
-                            cx.notify();
-                        })),
-                );
-            }
-        } else if let Some(host_id) = host_id {
-            header_actions = header_actions.child(
-                action_button(IconName::SquareTerminal, "Connect", ButtonVariant::Primary)
+                    action_button(
+                        "real-header-new-session",
+                        IconName::Plus,
+                        "New session",
+                        ButtonVariant::Secondary,
+                    )
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.connect_host(host_id, window, cx);
                         cx.notify();
                     })),
+                );
+            }
+        } else if let Some(host_id) = host_id {
+            header_actions = header_actions.child(
+                action_button(
+                    "real-header-connect",
+                    IconName::SquareTerminal,
+                    "Connect",
+                    ButtonVariant::Primary,
+                )
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.connect_host(host_id, window, cx);
+                    cx.notify();
+                })),
             );
         }
         if let Some(host_id) = host_id
@@ -461,22 +502,30 @@ impl Shell {
         {
             header_actions = header_actions
                 .child(
-                    action_button(IconName::Pencil, "Edit host", ButtonVariant::Secondary)
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.open_edit_host(host_id);
-                            cx.notify();
-                        })),
+                    action_button(
+                        "real-header-edit-host",
+                        IconName::Pencil,
+                        "Edit host",
+                        ButtonVariant::Secondary,
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.open_edit_host(host_id);
+                        cx.notify();
+                    })),
                 )
                 .child(
-                    action_button(IconName::Trash, "Delete host", ButtonVariant::Danger).on_click(
-                        cx.listener(move |this, _, _, cx| {
-                            if let Some(host) = this.host() {
-                                this.confirm =
-                                    Some(Confirm::DeleteHost(host_id, host.name.clone()));
-                            }
-                            cx.notify();
-                        }),
-                    ),
+                    action_button(
+                        "real-header-delete-host",
+                        IconName::Trash,
+                        "Delete host",
+                        ButtonVariant::Danger,
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if let Some(host) = this.host() {
+                            this.confirm = Some(Confirm::DeleteHost(host_id, host.name.clone()));
+                        }
+                        cx.notify();
+                    })),
                 );
         }
 
@@ -766,13 +815,16 @@ impl Shell {
                                         .text_color(rgb(text_secondary()))
                                         .child(format!("{key_type} {fingerprint}")),
                                 )
-                                .child(tool_button(IconName::Trash, "Forget pin").on_click(
-                                    cx.listener(move |this, _, _, cx| {
-                                        this.confirm =
-                                            Some(Confirm::ForgetHostKey(hostname.clone(), port));
-                                        cx.notify();
-                                    }),
-                                )),
+                                .child(
+                                    tool_button("real-forget-pin", IconName::Trash, "Forget pin")
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.confirm = Some(Confirm::ForgetHostKey(
+                                                hostname.clone(),
+                                                port,
+                                            ));
+                                            cx.notify();
+                                        })),
+                                ),
                         ),
                 );
             }
@@ -994,7 +1046,7 @@ impl Shell {
                             .child(chip("214 total", accent())),
                     )
                     .child(search_field(
-                        "process-search",
+                        "demo-process-search",
                         &self.process_search_focus,
                         &self.process_query,
                         "Search processes",

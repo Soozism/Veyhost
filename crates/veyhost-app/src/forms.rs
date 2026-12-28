@@ -8,7 +8,7 @@
 //! wired to the encrypted store or labelled with its issue number. Dialogs
 //! grow from the center over a scrim; keyboard actions never animate.
 
-use gpui::{Context, Div, FontWeight, Role, SharedString, div, prelude::*, px, rgb};
+use gpui::{Context, Div, ElementId, FontWeight, Role, SharedString, div, prelude::*, px, rgb};
 use gpui_kit_assets::IconName;
 use uuid::Uuid;
 use veyhost_store::{auth_label, identity_public_key};
@@ -174,9 +174,11 @@ fn error_line(error: &Option<String>) -> Option<Div> {
 }
 
 /// A selectable chip (identity choice, group suggestion, kind selector).
-fn choice_chip(label: String, active: bool) -> gpui::Stateful<Div> {
+/// `id` must be unique per rendered instance (see `components::action_button`):
+/// two identities can share a display label, so the label is never the id.
+fn choice_chip(id: impl Into<ElementId>, label: String, active: bool) -> gpui::Stateful<Div> {
     div()
-        .id(SharedString::from(format!("choice-{label}")))
+        .id(id)
         .role(Role::Button)
         .aria_label(SharedString::from(label.clone()))
         .px(px(10.))
@@ -302,7 +304,7 @@ impl Shell {
                         .justify_end()
                         .gap_2()
                         .child(
-                            action_button(
+                            action_button("gate-copy-recovery", 
                                 IconName::Copy,
                                 "Copy recovery key",
                                 ButtonVariant::Secondary,
@@ -316,7 +318,7 @@ impl Shell {
                             })),
                         )
                         .child(
-                            action_button(IconName::Check, "I saved it", ButtonVariant::Primary)
+                            action_button("gate-recovery-saved", IconName::Check, "I saved it", ButtonVariant::Primary)
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.recovery_to_show = None;
                                     cx.notify();
@@ -363,6 +365,7 @@ impl Shell {
                         .child(self.demo_preview_link(cx))
                         .child(
                             action_button(
+                                "gate-create-vault",
                                 IconName::ShieldCheck,
                                 if self.gate_busy {
                                     "Creating vault…"
@@ -410,7 +413,7 @@ impl Shell {
                         .justify_between()
                         .pt_1()
                         .child(
-                            action_button(
+                            action_button("gate-use-password", 
                                 IconName::Lock,
                                 "Use master password",
                                 ButtonVariant::Secondary,
@@ -422,7 +425,7 @@ impl Shell {
                             })),
                         )
                         .child(
-                            action_button(
+                            action_button("gate-unlock-recovery", 
                                 IconName::LockOpen,
                                 if self.gate_busy {
                                     "Unlocking…"
@@ -463,6 +466,7 @@ impl Shell {
                         .pt_1()
                         .child(
                             action_button(
+                                "gate-use-recovery",
                                 IconName::KeyRound,
                                 "Use recovery key",
                                 ButtonVariant::Secondary,
@@ -475,6 +479,7 @@ impl Shell {
                         )
                         .child(
                             action_button(
+                                "gate-unlock",
                                 IconName::LockOpen,
                                 if self.gate_busy {
                                     "Unlocking…"
@@ -612,14 +617,19 @@ impl Shell {
             for group in &vault.data.groups {
                 let name = group.name.clone();
                 let active = form.fields[4].eq_ignore_ascii_case(&name);
-                chips = chips.child(choice_chip(name.clone(), active).on_click(cx.listener(
-                    move |this, _, _, cx| {
+                chips = chips.child(
+                    choice_chip(
+                        SharedString::from(format!("host-form-group-{}", group.id)),
+                        name.clone(),
+                        active,
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
                         if let Some(form) = &mut this.host_form {
                             form.fields[4] = name.clone();
                         }
                         cx.notify();
-                    },
-                )));
+                    })),
+                );
             }
             body = body.child(
                 div()
@@ -633,28 +643,34 @@ impl Shell {
 
         // Identity choice: none, or one of the keychain identities.
         let mut identity_chips = div().flex().flex_wrap().gap_1().child(
-            choice_chip("No identity".into(), form.identity_id.is_none()).on_click(cx.listener(
-                |this, _, _, cx| {
-                    if let Some(form) = &mut this.host_form {
-                        form.identity_id = None;
-                    }
-                    cx.notify();
-                },
-            )),
+            choice_chip(
+                "host-form-identity-none",
+                "No identity".into(),
+                form.identity_id.is_none(),
+            )
+            .on_click(cx.listener(|this, _, _, cx| {
+                if let Some(form) = &mut this.host_form {
+                    form.identity_id = None;
+                }
+                cx.notify();
+            })),
         );
         if let Some(vault) = &self.vault {
             for identity in &vault.data.identities {
                 let id = identity.id;
                 let label = format!("{} ({})", identity.name, identity.username);
                 identity_chips = identity_chips.child(
-                    choice_chip(label, form.identity_id == Some(id)).on_click(cx.listener(
-                        move |this, _, _, cx| {
-                            if let Some(form) = &mut this.host_form {
-                                form.identity_id = Some(id);
-                            }
-                            cx.notify();
-                        },
-                    )),
+                    choice_chip(
+                        SharedString::from(format!("host-form-identity-{id}")),
+                        label,
+                        form.identity_id == Some(id),
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if let Some(form) = &mut this.host_form {
+                            form.identity_id = Some(id);
+                        }
+                        cx.notify();
+                    })),
                 );
             }
         }
@@ -701,14 +717,22 @@ impl Shell {
                             .flex()
                             .gap_2()
                             .child(
-                                action_button(IconName::X, "Cancel", ButtonVariant::Secondary)
-                                    .on_click(cx.listener(|this, _, _, cx| {
+                                action_button(
+                                    "host-form-cancel",
+                                    IconName::X,
+                                    "Cancel",
+                                    ButtonVariant::Secondary,
+                                )
+                                .on_click(cx.listener(
+                                    |this, _, _, cx| {
                                         this.host_form = None;
                                         cx.notify();
-                                    })),
+                                    },
+                                )),
                             )
                             .child(
                                 action_button(
+                                    "host-form-submit",
                                     if editing {
                                         IconName::Check
                                     } else {
@@ -763,19 +787,21 @@ impl Shell {
             (IdentityKind::Generate, "Generate Ed25519"),
         ];
         let mut kind_chips = div().flex().gap_1();
-        for (kind, label) in kinds {
-            kind_chips = kind_chips.child(choice_chip(label.into(), form.kind == kind).on_click(
-                cx.listener(move |this, _, _, cx| {
-                    if let Some(form) = &mut this.identity_form {
-                        form.kind = kind;
-                        form.error = None;
-                        if !form.visible_fields().contains(&form.active) {
-                            form.active = 0;
+        for (index, (kind, label)) in kinds.into_iter().enumerate() {
+            kind_chips = kind_chips.child(
+                choice_chip(("identity-kind", index), label.into(), form.kind == kind).on_click(
+                    cx.listener(move |this, _, _, cx| {
+                        if let Some(form) = &mut this.identity_form {
+                            form.kind = kind;
+                            form.error = None;
+                            if !form.visible_fields().contains(&form.active) {
+                                form.active = 0;
+                            }
                         }
-                    }
-                    cx.notify();
-                }),
-            ));
+                        cx.notify();
+                    }),
+                ),
+            );
         }
 
         let mut body = div()
@@ -871,6 +897,7 @@ impl Shell {
                         .gap_2()
                         .child(
                             action_button(
+                                "identity-form-copy-public",
                                 IconName::Copy,
                                 "Copy public key",
                                 ButtonVariant::Secondary,
@@ -888,11 +915,16 @@ impl Shell {
                             })),
                         )
                         .child(
-                            action_button(IconName::Check, "Done", ButtonVariant::Primary)
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.identity_form = None;
-                                    cx.notify();
-                                })),
+                            action_button(
+                                "identity-form-done",
+                                IconName::Check,
+                                "Done",
+                                ButtonVariant::Primary,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.identity_form = None;
+                                cx.notify();
+                            })),
                         ),
                 );
             return Some(dialog_shell(560., body));
@@ -905,15 +937,20 @@ impl Shell {
                 .gap_2()
                 .pt_1()
                 .child(
-                    action_button(IconName::X, "Cancel", ButtonVariant::Secondary).on_click(
-                        cx.listener(|this, _, _, cx| {
-                            this.identity_form = None;
-                            cx.notify();
-                        }),
-                    ),
+                    action_button(
+                        "identity-form-cancel",
+                        IconName::X,
+                        "Cancel",
+                        ButtonVariant::Secondary,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.identity_form = None;
+                        cx.notify();
+                    })),
                 )
                 .child(
                     action_button(
+                        "identity-form-submit",
                         if editing {
                             IconName::Check
                         } else {
@@ -994,7 +1031,7 @@ impl Shell {
                             ),
                     )
                     .child(
-                        action_button(IconName::Plus, "Add identity", ButtonVariant::Primary)
+                        action_button("keys-add-identity", IconName::Plus, "Add identity", ButtonVariant::Primary)
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.open_add_identity();
                                 cx.notify();
@@ -1099,35 +1136,47 @@ impl Shell {
                 );
             if let Some(public) = public {
                 row = row.child(
-                    action_button(IconName::Copy, "Copy public key", ButtonVariant::Secondary)
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            cx.write_to_clipboard(gpui::ClipboardItem::new_string(public.clone()));
-                            this.status_message = Some("Public key copied".into());
-                            cx.notify();
-                        })),
+                    action_button(
+                        SharedString::from(format!("identity-copy-public-{id}")),
+                        IconName::Copy,
+                        "Copy public key",
+                        ButtonVariant::Secondary,
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(public.clone()));
+                        this.status_message = Some("Public key copied".into());
+                        cx.notify();
+                    })),
                 );
             }
             row = row
                 .child(
-                    row_action(IconName::Pencil, "Edit identity", false).on_click(cx.listener(
-                        move |this, _, _, cx| {
-                            this.open_edit_identity(id);
-                            cx.notify();
-                        },
-                    )),
+                    row_action(
+                        SharedString::from(format!("identity-edit-{id}")),
+                        IconName::Pencil,
+                        "Edit identity",
+                        false,
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.open_edit_identity(id);
+                        cx.notify();
+                    })),
                 )
                 .child(
-                    row_action(IconName::Trash, "Delete identity", true).on_click(cx.listener(
-                        move |this, _, _, cx| {
-                            if let Some(vault) = &this.vault
-                                && let Some(identity) = vault.data.identity(Some(id))
-                            {
-                                this.confirm =
-                                    Some(Confirm::DeleteIdentity(id, identity.name.clone()));
-                            }
-                            cx.notify();
-                        },
-                    )),
+                    row_action(
+                        SharedString::from(format!("identity-delete-{id}")),
+                        IconName::Trash,
+                        "Delete identity",
+                        true,
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if let Some(vault) = &this.vault
+                            && let Some(identity) = vault.data.identity(Some(id))
+                        {
+                            this.confirm = Some(Confirm::DeleteIdentity(id, identity.name.clone()));
+                        }
+                        cx.notify();
+                    })),
                 );
             list = list.child(row);
         }

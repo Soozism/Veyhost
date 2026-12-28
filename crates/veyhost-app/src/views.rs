@@ -1,6 +1,6 @@
 //! Terminal, Docker, Files, Services, Logs and Network views.
 
-use gpui::{AnyElement, Context, Div, FontWeight, Role, div, prelude::*, px, rgb};
+use gpui::{AnyElement, Context, Div, FontWeight, Role, SharedString, div, prelude::*, px, rgb};
 use gpui_kit_assets::IconName;
 
 use crate::components::*;
@@ -104,39 +104,47 @@ impl Shell {
                     .child(chip(format!("{} · bash", host.name), accent()))
                     .child(chip("logs · journalctl -f", text_muted()))
                     .child(
-                        icon_button(IconName::Plus, "New terminal session", 24.).on_click(
-                            cx.listener(|this, _, _, cx| {
-                                this.status_message = Some("New session opened (demo)".into());
-                                cx.notify();
-                            }),
-                        ),
+                        icon_button(
+                            "demo-terminal-new-session",
+                            IconName::Plus,
+                            "New terminal session",
+                            24.,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.status_message = Some("New session opened (demo)".into());
+                            cx.notify();
+                        })),
                     )
                     .child(div().flex_1())
                     .child(
-                        tool_button(IconName::Columns2, "Split right").on_click(cx.listener(
-                            |this, _, _, cx| {
-                                this.split_terminal = !this.split_terminal;
-                                cx.notify();
-                            },
-                        )),
+                        tool_button(
+                            "demo-terminal-split-right",
+                            IconName::Columns2,
+                            "Split right",
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.split_terminal = !this.split_terminal;
+                            cx.notify();
+                        })),
                     )
                     .child(
-                        tool_button(IconName::Rows2, "Split down").on_click(cx.listener(
-                            |this, _, _, cx| {
+                        tool_button("demo-terminal-split-down", IconName::Rows2, "Split down")
+                            .on_click(cx.listener(|this, _, _, cx| {
                                 this.split_terminal = !this.split_terminal;
                                 cx.notify();
-                            },
-                        )),
+                            })),
                     )
-                    .child(tool_button(IconName::Copy, "Copy").on_click(cx.listener(
-                        |this, _, _, cx| {
-                            cx.write_to_clipboard(gpui::ClipboardItem::new_string(
-                                "deploy@api-prod-01:~$ uptime".into(),
-                            ));
-                            this.status_message = Some("Copied to clipboard".into());
-                            cx.notify();
-                        },
-                    ))),
+                    .child(
+                        tool_button("demo-terminal-copy", IconName::Copy, "Copy").on_click(
+                            cx.listener(|this, _, _, cx| {
+                                cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+                                    "deploy@api-prod-01:~$ uptime".into(),
+                                ));
+                                this.status_message = Some("Copied to clipboard".into());
+                                cx.notify();
+                            }),
+                        ),
+                    ),
             )
             .child(
                 div()
@@ -273,6 +281,7 @@ impl Shell {
                             .gap_2()
                             .child(
                                 action_button(
+                                    "demo-docker-pull-image",
                                     IconName::Download,
                                     "Pull image",
                                     ButtonVariant::Secondary,
@@ -287,6 +296,7 @@ impl Shell {
                             )
                             .child(
                                 action_button(
+                                    "demo-docker-new-container",
                                     IconName::Plus,
                                     "New container",
                                     ButtonVariant::Primary,
@@ -410,6 +420,7 @@ impl Shell {
                             .gap_1()
                             .child(
                                 row_action(
+                                    ("demo-container-toggle", i),
                                     if running {
                                         IconName::Pause
                                     } else {
@@ -436,34 +447,60 @@ impl Shell {
                                 )),
                             )
                             .child(
-                                row_action(IconName::RotateCw, "Restart container", false)
-                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                row_action(
+                                    ("demo-container-restart", i),
+                                    IconName::RotateCw,
+                                    "Restart container",
+                                    false,
+                                )
+                                .on_click(cx.listener(
+                                    move |this, _, _, cx| {
                                         this.confirm = Some(Confirm::RestartContainer(i));
                                         cx.notify();
-                                    })),
+                                    },
+                                )),
                             )
                             .child(
-                                row_action(IconName::ScrollText, "Container logs", false).on_click(
-                                    cx.listener(move |this, _, _, cx| {
+                                row_action(
+                                    ("demo-container-logs", i),
+                                    IconName::ScrollText,
+                                    "Container logs",
+                                    false,
+                                )
+                                .on_click(cx.listener(
+                                    move |this, _, _, cx| {
                                         this.tab = Tab::Logs;
                                         cx.notify();
-                                    }),
-                                ),
+                                    },
+                                )),
                             )
                             .child(
-                                row_action(IconName::SquareTerminal, "Exec into container", false)
-                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                row_action(
+                                    ("demo-container-exec", i),
+                                    IconName::SquareTerminal,
+                                    "Exec into container",
+                                    false,
+                                )
+                                .on_click(cx.listener(
+                                    move |this, _, _, cx| {
                                         this.tab = Tab::Terminal;
                                         cx.notify();
-                                    })),
+                                    },
+                                )),
                             )
                             .child(
-                                row_action(IconName::Trash, "Remove container", true).on_click(
-                                    cx.listener(move |this, _, _, cx| {
+                                row_action(
+                                    ("demo-container-remove", i),
+                                    IconName::Trash,
+                                    "Remove container",
+                                    true,
+                                )
+                                .on_click(cx.listener(
+                                    move |this, _, _, cx| {
                                         this.confirm = Some(Confirm::RemoveContainer(i));
                                         cx.notify();
-                                    }),
-                                ),
+                                    },
+                                )),
                             ),
                     ),
             );
@@ -509,24 +546,38 @@ impl Shell {
                             .justify_center()
                             .gap_2()
                             .child(
-                                row_action(IconName::Upload, "Upload selected file", false)
-                                    .on_click(cx.listener(|this, _, _, cx| {
+                                row_action(
+                                    "demo-files-upload",
+                                    IconName::Upload,
+                                    "Upload selected file",
+                                    false,
+                                )
+                                .on_click(cx.listener(
+                                    |this, _, _, cx| {
                                         this.transfer_paused = false;
                                         this.transfer_progress = 0.0;
                                         this.status_message =
                                             Some("Upload started (demo transfer)".into());
                                         cx.notify();
-                                    })),
+                                    },
+                                )),
                             )
                             .child(
-                                row_action(IconName::Download, "Download selected file", false)
-                                    .on_click(cx.listener(|this, _, _, cx| {
+                                row_action(
+                                    "demo-files-download",
+                                    IconName::Download,
+                                    "Download selected file",
+                                    false,
+                                )
+                                .on_click(cx.listener(
+                                    |this, _, _, cx| {
                                         this.transfer_paused = false;
                                         this.transfer_progress = 0.0;
                                         this.status_message =
                                             Some("Download started (demo transfer)".into());
                                         cx.notify();
-                                    })),
+                                    },
+                                )),
                             ),
                     )
                     .child(file_pane(
@@ -576,6 +627,7 @@ impl Shell {
                     )
                     .child(
                         tool_button(
+                            "demo-files-transfer-toggle",
                             if self.transfer_paused {
                                 IconName::Play
                             } else {
@@ -662,29 +714,49 @@ impl Shell {
                             .w(px(120.))
                             .flex()
                             .gap_1()
-                            .child(row_action(IconName::Play, "Start service", false).on_click(
-                                cx.listener(move |this, _, _, cx| {
-                                    this.status_message =
-                                        Some(format!("Service {unit} started (demo)"));
-                                    cx.notify();
-                                }),
-                            ))
                             .child(
-                                row_action(IconName::RotateCw, "Restart service", false).on_click(
-                                    cx.listener(move |this, _, _, cx| {
-                                        this.confirm = Some(Confirm::RestartService(unit2.clone()));
+                                row_action(
+                                    SharedString::from(format!("demo-service-start-{unit}")),
+                                    IconName::Play,
+                                    "Start service",
+                                    false,
+                                )
+                                .on_click(cx.listener(
+                                    move |this, _, _, cx| {
+                                        this.status_message =
+                                            Some(format!("Service {unit} started (demo)"));
                                         cx.notify();
-                                    }),
-                                ),
+                                    },
+                                )),
                             )
                             .child(
-                                row_action(IconName::ScrollText, "Service logs", false).on_click(
-                                    cx.listener(move |this, _, _, cx| {
+                                row_action(
+                                    SharedString::from(format!("demo-service-restart-{unit2}")),
+                                    IconName::RotateCw,
+                                    "Restart service",
+                                    false,
+                                )
+                                .on_click(cx.listener(
+                                    move |this, _, _, cx| {
+                                        this.confirm = Some(Confirm::RestartService(unit2.clone()));
+                                        cx.notify();
+                                    },
+                                )),
+                            )
+                            .child(
+                                row_action(
+                                    SharedString::from(format!("demo-service-logs-{unit3}")),
+                                    IconName::ScrollText,
+                                    "Service logs",
+                                    false,
+                                )
+                                .on_click(cx.listener(
+                                    move |this, _, _, cx| {
                                         this.log_unit = Some(unit3.clone());
                                         this.tab = Tab::Logs;
                                         cx.notify();
-                                    }),
-                                ),
+                                    },
+                                )),
                             ),
                     ),
             );

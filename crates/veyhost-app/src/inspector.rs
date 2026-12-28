@@ -357,21 +357,31 @@ impl Shell {
                     .flex()
                     .gap_2()
                     .child(
-                        action_button(IconName::Pencil, "Edit host", ButtonVariant::Secondary)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.open_edit_host(host_id);
-                                cx.notify();
-                            })),
+                        action_button(
+                            "inspector-edit-host",
+                            IconName::Pencil,
+                            "Edit host",
+                            ButtonVariant::Secondary,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.open_edit_host(host_id);
+                            cx.notify();
+                        })),
                     )
                     .child(
-                        action_button(IconName::Trash, "Delete host", ButtonVariant::Danger)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                if let Some(host) = this.host() {
-                                    this.confirm =
-                                        Some(Confirm::DeleteHost(host_id, host.name.clone()));
-                                }
-                                cx.notify();
-                            })),
+                        action_button(
+                            "inspector-delete-host",
+                            IconName::Trash,
+                            "Delete host",
+                            ButtonVariant::Danger,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if let Some(host) = this.host() {
+                                this.confirm =
+                                    Some(Confirm::DeleteHost(host_id, host.name.clone()));
+                            }
+                            cx.notify();
+                        })),
                     ),
             );
         }
@@ -381,6 +391,7 @@ impl Shell {
                 .gap_2()
                 .child(
                     action_button(
+                        "inspector-open-terminal",
                         IconName::SquareTerminal,
                         "Open terminal",
                         ButtonVariant::Secondary,
@@ -391,12 +402,16 @@ impl Shell {
                     })),
                 )
                 .child(
-                    action_button(IconName::Folder, "Files", ButtonVariant::Secondary).on_click(
-                        cx.listener(|this, _, _, cx| {
-                            this.tab = Tab::Files;
-                            cx.notify();
-                        }),
-                    ),
+                    action_button(
+                        "inspector-files",
+                        IconName::Folder,
+                        "Files",
+                        ButtonVariant::Secondary,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.tab = Tab::Files;
+                        cx.notify();
+                    })),
                 ),
         )
     }
