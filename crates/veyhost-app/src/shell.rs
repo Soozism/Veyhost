@@ -33,6 +33,7 @@ use crate::forms::{
 };
 use crate::monitor::{HostMonitor, MonitorState, ProcSort};
 use crate::session::{SessionEvent, SessionState, TermSession, spawn_session};
+use crate::settings::{AppearanceSettings, ThemePref, settings_path};
 use crate::terminal_view::TermGeometry;
 use crate::theme::*;
 use crate::{
@@ -82,13 +83,6 @@ pub(crate) enum MainView {
     NewTab,
     /// Hosts grid/list + quick-connect (the Hosts nav landing).
     Hosts,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ThemePref {
-    Dark,
-    Light,
-    System,
 }
 
 /// Owned host record shown in the sidebar. Demo hosts are converted into
@@ -256,6 +250,19 @@ pub(crate) struct Shell {
     pub host: usize,
     pub demo: bool,
     pub theme_pref: ThemePref,
+    /// Applied appearance (issues #36/#37), persisted next to the
+    /// vault. `preview_*` hold the not-yet-applied Settings choice:
+    /// rendering uses the preview so the user sees it live, and only
+    /// Apply persists it.
+    pub preset: ThemePreset,
+    pub terminal_scheme: TerminalScheme,
+    pub glass: bool,
+    pub preview_preset: Option<ThemePreset>,
+    pub preview_terminal: Option<TerminalScheme>,
+    /// Last glass value pushed to the window backdrop, so render
+    /// only calls `set_background_appearance` on change.
+    pub glass_applied: Option<bool>,
+    pub appearance_path: PathBuf,
     pub reduced_motion: bool,
     /// Fractional sample phase; charts interpolate between samples so the
     /// curve flows instead of jumping every 480 ms.
@@ -455,11 +462,6 @@ impl Shell {
         };
         // Sample data is opt-in. First run is a true empty state.
         let demo = std::env::var("VEYHOST_DEMO").as_deref() == Ok("1");
-        let theme_pref = match std::env::var("VEYHOST_THEME").as_deref() {
-            Ok("light") => ThemePref::Light,
-            Ok("system") => ThemePref::System,
-            _ => ThemePref::Dark,
-        };
         let reduced_motion = std::env::var("VEYHOST_REDUCED_MOTION").as_deref() == Ok("1");
 
         // Chart flow: repaint on interpolation frames between 480 ms data
@@ -593,6 +595,34 @@ impl Shell {
         let term_focus = cx.focus_handle().tab_index(55).tab_stop(true);
         let vault_path = vault_path();
         let vault_exists = vault_exists(&vault_path);
+        // Persisted appearance (issues #36/#37); the VEYHOST_* env
+        // affordances override it for screenshots without persisting.
+        let appearance_path = vault_path
+            .parent()
+            .map(settings_path)
+            .unwrap_or_else(|| PathBuf::from("appearance.settings"));
+        let mut appearance = AppearanceSettings::load(&appearance_path);
+        match std::env::var("VEYHOST_THEME").as_deref() {
+            Ok("light") => appearance.theme_pref = ThemePref::Light,
+            Ok("system") => appearance.theme_pref = ThemePref::System,
+            Ok("dark") => appearance.theme_pref = ThemePref::Dark,
+            _ => {}
+        }
+        if let Ok(id) = std::env::var("VEYHOST_PRESET")
+            && let Some(preset) = ThemePreset::from_id(&id)
+        {
+            appearance.preset = preset;
+        }
+        if let Ok(id) = std::env::var("VEYHOST_TERMINAL_SCHEME")
+            && let Some(scheme) = TerminalScheme::from_id(&id)
+        {
+            appearance.terminal_scheme = scheme;
+        }
+        match std::env::var("VEYHOST_GLASS").as_deref() {
+            Ok("1") => appearance.glass = true,
+            Ok("0") => appearance.glass = false,
+            _ => {}
+        }
         let nav = match std::env::var("VEYHOST_NAV").as_deref() {
             Ok("keys") => 5,
             Ok("settings") => 7,
@@ -609,7 +639,14 @@ impl Shell {
             nav,
             host: 0,
             demo,
-            theme_pref,
+            theme_pref: appearance.theme_pref,
+            preset: appearance.preset,
+            terminal_scheme: appearance.terminal_scheme,
+            glass: appearance.glass,
+            preview_preset: None,
+            preview_terminal: None,
+            glass_applied: None,
+            appearance_path,
             reduced_motion,
             phase: 90.0,
             selected_process: 1,
@@ -807,6 +844,30 @@ impl Shell {
                 WindowAppearance::Light | WindowAppearance::VibrantLight => ThemeKind::Light,
                 WindowAppearance::Dark | WindowAppearance::VibrantDark => ThemeKind::Dark,
             },
+        }
+    }
+
+    /// The preset rendering should use: the Settings preview while
+    /// one is active, otherwise the applied preset (issue #36).
+    pub fn effective_preset(&self) -> ThemePreset {
+        self.preview_preset.unwrap_or(self.preset)
+    }
+
+    pub fn effective_terminal(&self) -> TerminalScheme {
+        self.preview_terminal.unwrap_or(self.terminal_scheme)
+    }
+
+    /// Persist the applied appearance next to the vault. A failed
+    /// save is surfaced in the status bar, never silently dropped.
+    pub fn save_appearance(&mut self) {
+        let settings = AppearanceSettings {
+            theme_pref: self.theme_pref,
+            preset: self.preset,
+            terminal_scheme: self.terminal_scheme,
+            glass: self.glass,
+        };
+        if let Err(error) = settings.save(&self.appearance_path) {
+            self.status_message = Some(format!("Could not save appearance settings: {error}"));
         }
     }
 
@@ -3819,7 +3880,7 @@ impl Shell {
             .gap_2()
             .h(px(40.))
             .px_2()
-            .bg(rgb(sidebar()))
+            .bg(sidebar_bg())
             .border_b_1()
             .border_color(stroke())
             .child(
@@ -3892,7 +3953,7 @@ impl Shell {
             .gap_3()
             .h(px(48.))
             .px_3()
-            .bg(rgb(sidebar()))
+            .bg(sidebar_bg())
             .border_b_1()
             .border_color(stroke())
             .child(
@@ -4017,7 +4078,7 @@ impl Shell {
             .w(px(264.))
             .flex_shrink_0()
             .h_full()
-            .bg(rgb(sidebar()))
+            .bg(sidebar_bg())
             .border_r_1()
             .border_color(stroke())
             .p_2()
@@ -4402,12 +4463,12 @@ impl Shell {
 
     // ---------- placeholder pages (Snippets / Keys / Tunnels / Settings) ----------
 
-    pub fn placeholder_page(&self, cx: &mut Context<Self>) -> Div {
+    pub fn placeholder_page(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
         if self.nav == 7 {
-            return self.settings_page(cx);
+            return self.settings_page(cx).into_any_element();
         }
         if self.nav == 5 {
-            return self.keys_page(cx);
+            return self.keys_page(cx).into_any_element();
         }
         let (title, body, issue) = match self.nav {
             4 => (
@@ -4428,7 +4489,7 @@ impl Shell {
             .items_center()
             .justify_center()
             .gap_3()
-            .bg(rgb(canvas()))
+            .bg(canvas_bg())
             .child(icon(NAV[self.nav].1, 40., text_faint()))
             .child(
                 div()
@@ -4443,9 +4504,10 @@ impl Shell {
                     .child(body),
             )
             .child(chip(issue, info()))
+            .into_any_element()
     }
 
-    fn settings_page(&self, cx: &mut Context<Self>) -> Div {
+    fn settings_page(&self, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
         let theme_btn = |label: &'static str, pref: ThemePref, cx: &mut Context<Self>| {
             let active = self.theme_pref == pref;
             div()
@@ -4470,6 +4532,7 @@ impl Shell {
                 .hover(|el| el.bg(rgb(raised())))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.theme_pref = pref;
+                    this.save_appearance();
                     cx.notify();
                 }))
                 .child(label)
@@ -4508,13 +4571,229 @@ impl Shell {
                 .child(div().text_size(px(type_scale::BODY)).child(label))
         };
 
+        // Theme preset cards (issue #36): each card previews its own
+        // tokens; clicking previews live across the whole window,
+        // and only Apply persists. Cancel restores the applied one.
+        let fluent_kind = match self.theme_pref {
+            ThemePref::Light => ThemeKind::Light,
+            _ => ThemeKind::Dark,
+        };
+        let mut preset_cards = div().flex().gap_3().flex_wrap();
+        for (index, preset) in ThemePreset::ALL.into_iter().enumerate() {
+            let tokens = preset.theme(fluent_kind);
+            let applied = self.preset == preset;
+            let previewing = self.preview_preset == Some(preset);
+            preset_cards = preset_cards.child(
+                div()
+                    .id(("settings-preset", index))
+                    .role(Role::Button)
+                    .aria_label(SharedString::from(format!(
+                        "Preview {} theme{}",
+                        preset.label(),
+                        if applied { " (applied)" } else { "" }
+                    )))
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .p_2()
+                    .rounded(px(radius::CARD))
+                    .cursor_pointer()
+                    .border_1()
+                    .when(
+                        previewing || (applied && self.preview_preset.is_none()),
+                        |el| el.border_color(rgb(accent())),
+                    )
+                    .when(
+                        !previewing && !(applied && self.preview_preset.is_none()),
+                        |el| el.border_color(stroke()),
+                    )
+                    .hover(|el| el.bg(rgb(raised())))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.preview_preset = Some(preset);
+                        cx.notify();
+                    }))
+                    .child(
+                        // Miniature of the preset: sidebar strip,
+                        // surface card, text lines, accent dot.
+                        div()
+                            .flex()
+                            .w(px(132.))
+                            .h(px(76.))
+                            .rounded(px(radius::CONTROL))
+                            .overflow_hidden()
+                            .bg(rgb(tokens.canvas))
+                            .child(div().w(px(30.)).h_full().bg(rgb(tokens.sidebar)))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .flex_1()
+                                    .p_2()
+                                    .child(
+                                        div()
+                                            .h(px(7.))
+                                            .w(px(56.))
+                                            .rounded_full()
+                                            .bg(rgb(tokens.text)),
+                                    )
+                                    .child(
+                                        div()
+                                            .h(px(7.))
+                                            .w(px(78.))
+                                            .rounded_full()
+                                            .bg(rgb(tokens.text_muted)),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_1()
+                                            .mt_1()
+                                            .child(dot(tokens.accent, 9.))
+                                            .child(
+                                                div()
+                                                    .h(px(7.))
+                                                    .w(px(40.))
+                                                    .rounded_full()
+                                                    .bg(rgb(tokens.surface)),
+                                            ),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_size(px(type_scale::BODY))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(preset.label()),
+                            )
+                            .when(applied, |el| el.child(chip("Applied", success())))
+                            .when(previewing && !applied, |el| {
+                                el.child(chip("Previewing", info()))
+                            }),
+                    ),
+            );
+        }
+
+        // Terminal scheme rows (issue #36): sample prompt rendered
+        // in the scheme itself; same preview/apply contract.
+        let mut scheme_rows = div().flex().flex_col().gap_2();
+        for (index, scheme) in TerminalScheme::ALL.into_iter().enumerate() {
+            let palette = scheme.palette();
+            let applied = self.terminal_scheme == scheme;
+            let previewing = self.preview_terminal == Some(scheme);
+            scheme_rows = scheme_rows.child(
+                div()
+                    .id(("settings-terminal-scheme", index))
+                    .role(Role::Button)
+                    .aria_label(SharedString::from(format!(
+                        "Preview {} terminal scheme{}",
+                        scheme.label(),
+                        if applied { " (applied)" } else { "" }
+                    )))
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .px_3()
+                    .py_2()
+                    .rounded(px(radius::CONTROL))
+                    .cursor_pointer()
+                    .border_1()
+                    .bg(rgb(palette.background))
+                    .when(
+                        previewing || (applied && self.preview_terminal.is_none()),
+                        |el| el.border_color(rgb(accent())),
+                    )
+                    .when(
+                        !previewing && !(applied && self.preview_terminal.is_none()),
+                        |el| el.border_color(stroke()),
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.preview_terminal = Some(scheme);
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .w(px(130.))
+                            .flex_shrink_0()
+                            .text_size(px(type_scale::BODY))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(palette.text))
+                            .child(scheme.label()),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .gap_2()
+                            .font_family(MONO_FONT)
+                            .text_size(px(12.))
+                            .child(div().text_color(rgb(palette.accent)).child("user@host:~$"))
+                            .child(div().text_color(rgb(palette.text)).child("ls -la"))
+                            .child(div().text_color(rgb(palette.ansi[4])).child("src/"))
+                            .child(div().text_color(rgb(palette.ansi[2])).child("run.sh"))
+                            .child(div().text_color(rgb(palette.muted)).child("# ok")),
+                    )
+                    .when(applied, |el| el.child(chip("Applied", success())))
+                    .when(previewing && !applied, |el| {
+                        el.child(chip("Previewing", info()))
+                    }),
+            );
+        }
+
+        let preview_actions = |cx: &mut Context<Self>| {
+            div()
+                .flex()
+                .gap_2()
+                .child(
+                    action_button(
+                        "settings-appearance-apply",
+                        IconName::Check,
+                        "Apply preview",
+                        ButtonVariant::Primary,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if let Some(preset) = this.preview_preset.take() {
+                            this.preset = preset;
+                        }
+                        if let Some(scheme) = this.preview_terminal.take() {
+                            this.terminal_scheme = scheme;
+                        }
+                        this.save_appearance();
+                        this.status_message = Some("Appearance applied".into());
+                        cx.notify();
+                    })),
+                )
+                .child(
+                    action_button(
+                        "settings-appearance-cancel",
+                        IconName::X,
+                        "Cancel preview",
+                        ButtonVariant::Secondary,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.preview_preset = None;
+                        this.preview_terminal = None;
+                        cx.notify();
+                    })),
+                )
+        };
+        let previewing = self.preview_preset.is_some() || self.preview_terminal.is_some();
+
         div()
+            .id("settings-scroll")
             .flex_1()
+            .min_h(px(0.))
             .flex()
             .flex_col()
             .gap_4()
             .p_6()
-            .bg(rgb(canvas()))
+            .overflow_y_scroll()
+            .bg(canvas_bg())
             .child(
                 div()
                     .text_size(px(type_scale::TITLE))
@@ -4540,7 +4819,42 @@ impl Shell {
                         div()
                             .text_size(px(type_scale::META))
                             .text_color(rgb(text_muted()))
-                            .child("System follows the OS appearance. Ctrl+Shift+L toggles dark and light."),
+                            .child("Dark, light and system apply to the Fluent preset. Ctrl+Shift+L toggles dark and light."),
+                    )
+                    .child(caption("Theme preset"))
+                    .child(preset_cards)
+                    .child(caption("Terminal color scheme"))
+                    .child(scheme_rows)
+                    .child(
+                        div()
+                            .text_size(px(type_scale::META))
+                            .text_color(rgb(text_muted()))
+                            .child("Click a preset or scheme to preview it live; nothing is saved until you apply."),
+                    )
+                    .when(previewing, |el| el.child(preview_actions(cx))),
+            )
+            .child(
+                card()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .p_4()
+                    .child(caption("Glass"))
+                    .child(switch(
+                        "settings-glass",
+                        "Glass material",
+                        self.glass,
+                        |s| {
+                            s.glass = !s.glass;
+                            s.save_appearance();
+                        },
+                        cx,
+                    ))
+                    .child(
+                        div()
+                            .text_size(px(type_scale::META))
+                            .text_color(rgb(text_muted()))
+                            .child("Translucent chrome over the platform backdrop: Mica on Windows 11, a blurred backdrop where the platform supports it. Where neither is available the surfaces stay translucent over an opaque window. Cards and the terminal stay near-opaque so text remains readable."),
                     ),
             )
             .child(
@@ -5326,7 +5640,16 @@ impl Shell {
 
 impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        set_current(self.theme_kind(window));
+        set_appearance(
+            self.theme_kind(window),
+            self.effective_preset(),
+            self.effective_terminal(),
+            self.glass,
+        );
+        if self.glass_applied != Some(self.glass) {
+            window.set_background_appearance(glass_background_appearance(self.glass));
+            self.glass_applied = Some(self.glass);
+        }
         self.term_focused = self.terminal_capture(window);
         let width = window.viewport_size().width.as_f32();
         self.viewport_w = width;
@@ -5465,6 +5788,9 @@ impl Render for Shell {
                     ThemePref::Dark => ThemePref::Light,
                     _ => ThemePref::Dark,
                 };
+                this.preset = ThemePreset::Fluent;
+                this.preview_preset = None;
+                this.save_appearance();
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &Quit, _, cx| {
@@ -5484,7 +5810,7 @@ impl Render for Shell {
             .flex()
             .flex_col()
             .size_full()
-            .bg(rgb(canvas()))
+            .bg(canvas_bg())
             .text_color(rgb(text()))
             .font_family(UI_FONT)
             .when(gate, |el| el.child(self.vault_gate(cx)))
@@ -5528,6 +5854,7 @@ impl Render for Shell {
                                     .flex_1()
                                     .min_w(px(0.))
                                     .child(self.new_tab_page(cx))
+                                    .into_any_element()
                             } else if self.main_view == MainView::Hosts {
                                 div()
                                     .flex()
@@ -5535,8 +5862,9 @@ impl Render for Shell {
                                     .flex_1()
                                     .min_w(px(0.))
                                     .child(self.hosts_page(cx))
+                                    .into_any_element()
                             } else {
-                                self.workspace(cx)
+                                self.workspace(cx).into_any_element()
                             })
                             .when(show_inspector, |el| el.child(self.inspector(cx))),
                     )

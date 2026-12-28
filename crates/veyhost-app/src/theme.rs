@@ -20,7 +20,7 @@
 
 use std::cell::Cell;
 
-use gpui::{Div, Pixels, Rgba, div, prelude::*, px, rgb, rgba, svg};
+use gpui::{Div, Pixels, Rgba, WindowBackgroundAppearance, div, prelude::*, px, rgb, rgba, svg};
 use gpui_kit_assets::IconName;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -39,7 +39,124 @@ impl ThemeKind {
     }
 }
 
+/// A named app-theme preset (issue #36). `Fluent` is the original
+/// dark/light pair and follows the dark/light/system preference;
+/// the other presets are complete fixed token sets.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ThemePreset {
+    Fluent,
+    Midnight,
+    Sepia,
+    Contrast,
+}
+
+impl ThemePreset {
+    pub const ALL: [ThemePreset; 4] = [
+        ThemePreset::Fluent,
+        ThemePreset::Midnight,
+        ThemePreset::Sepia,
+        ThemePreset::Contrast,
+    ];
+
+    pub fn id(self) -> &'static str {
+        match self {
+            ThemePreset::Fluent => "fluent",
+            ThemePreset::Midnight => "midnight",
+            ThemePreset::Sepia => "sepia",
+            ThemePreset::Contrast => "contrast",
+        }
+    }
+
+    pub fn from_id(id: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|preset| preset.id() == id)
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ThemePreset::Fluent => "Fluent",
+            ThemePreset::Midnight => "Midnight",
+            ThemePreset::Sepia => "Sepia",
+            ThemePreset::Contrast => "High contrast",
+        }
+    }
+
+    /// The token set for this preset. `fluent_kind` resolves the
+    /// dark/light/system preference and only matters for `Fluent`.
+    pub fn theme(self, fluent_kind: ThemeKind) -> &'static Theme {
+        match self {
+            ThemePreset::Fluent => match fluent_kind {
+                ThemeKind::Dark => &DARK,
+                ThemeKind::Light => &LIGHT,
+            },
+            ThemePreset::Midnight => &MIDNIGHT,
+            ThemePreset::Sepia => &SEPIA,
+            ThemePreset::Contrast => &CONTRAST,
+        }
+    }
+}
+
+/// A named terminal color scheme (issue #36), independent of the
+/// app preset: background, text and the ANSI 16-color palette.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum TerminalScheme {
+    OneDark,
+    SolarizedDark,
+    GruvboxDark,
+    TokyoNight,
+}
+
+pub struct TerminalPalette {
+    pub background: u32,
+    pub text: u32,
+    pub muted: u32,
+    pub accent: u32,
+    pub ansi: [u32; 16],
+    pub cursor: u32,
+    pub selection: u32,
+}
+
+impl TerminalScheme {
+    pub const ALL: [TerminalScheme; 4] = [
+        TerminalScheme::OneDark,
+        TerminalScheme::SolarizedDark,
+        TerminalScheme::GruvboxDark,
+        TerminalScheme::TokyoNight,
+    ];
+
+    pub fn id(self) -> &'static str {
+        match self {
+            TerminalScheme::OneDark => "one-dark",
+            TerminalScheme::SolarizedDark => "solarized-dark",
+            TerminalScheme::GruvboxDark => "gruvbox-dark",
+            TerminalScheme::TokyoNight => "tokyo-night",
+        }
+    }
+
+    pub fn from_id(id: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|scheme| scheme.id() == id)
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            TerminalScheme::OneDark => "One Dark",
+            TerminalScheme::SolarizedDark => "Solarized Dark",
+            TerminalScheme::GruvboxDark => "Gruvbox Dark",
+            TerminalScheme::TokyoNight => "Tokyo Night",
+        }
+    }
+
+    pub fn palette(self) -> &'static TerminalPalette {
+        match self {
+            TerminalScheme::OneDark => &ONE_DARK,
+            TerminalScheme::SolarizedDark => &SOLARIZED_DARK,
+            TerminalScheme::GruvboxDark => &GRUVBOX_DARK,
+            TerminalScheme::TokyoNight => &TOKYO_NIGHT,
+        }
+    }
+}
+
 /// The semantic token set. Every field is a role, not an appearance.
+#[derive(Clone, Copy)]
 pub struct Theme {
     #[allow(dead_code)]
     pub kind: ThemeKind,
@@ -50,10 +167,6 @@ pub struct Theme {
     pub raised: u32,
     pub inset: u32,
     pub popover: u32,
-    /// Terminal stays dark in both themes (like Windows Terminal).
-    pub terminal: u32,
-    pub terminal_text: u32,
-    pub terminal_muted: u32,
     // Text.
     pub text: u32,
     pub text_secondary: u32,
@@ -86,14 +199,6 @@ pub struct Theme {
     pressed: u32,
     meter_track: u32,
     scrim: u32,
-    terminal_accent: u32,
-    /// ANSI 16-color terminal palette (normal + bright). The terminal
-    /// surface is dark in both themes, so both themes carry the same
-    /// palette, tuned for contrast on `terminal` (#0c0c0c): every color
-    /// except black/bright-black clears 4.5:1 there.
-    pub terminal_ansi: [u32; 16],
-    pub terminal_cursor: u32,
-    terminal_selection: u32,
 }
 
 /// Shared ANSI palette for the always-dark terminal surface.
@@ -102,7 +207,7 @@ const TERMINAL_ANSI: [u32; 16] = [
     0xff7b86, 0xb5e48c, 0xffd479, 0x82b4ff, 0xe39bff, 0x7ee0e8, 0xffffff,
 ];
 
-pub static DARK: Theme = Theme {
+const BASE_DARK: Theme = Theme {
     kind: ThemeKind::Dark,
     canvas: 0x1c1c1c,
     sidebar: 0x242424,
@@ -110,9 +215,6 @@ pub static DARK: Theme = Theme {
     raised: 0x323232,
     inset: 0x1f1f1f,
     popover: 0x2c2c2c,
-    terminal: 0x0c0c0c,
-    terminal_text: 0xf3f3f3,
-    terminal_muted: 0x9a9a9a,
     text: 0xf3f3f3,
     text_secondary: 0xc9c9c9,
     text_muted: 0x9a9a9a,
@@ -138,13 +240,9 @@ pub static DARK: Theme = Theme {
     pressed: 0xffffff1a,
     meter_track: 0xffffff1a,
     scrim: 0x00000080,
-    terminal_accent: 0x6ccb5f,
-    terminal_ansi: TERMINAL_ANSI,
-    terminal_cursor: 0x6ccb5f,
-    terminal_selection: 0x4cc2ff59,
 };
 
-pub static LIGHT: Theme = Theme {
+const BASE_LIGHT: Theme = Theme {
     kind: ThemeKind::Light,
     canvas: 0xf3f3f3,
     sidebar: 0xececec,
@@ -152,9 +250,6 @@ pub static LIGHT: Theme = Theme {
     raised: 0xf9f9f9,
     inset: 0xe6e6e6,
     popover: 0xffffff,
-    terminal: 0x0c0c0c,
-    terminal_text: 0xf3f3f3,
-    terminal_muted: 0x9a9a9a,
     text: 0x1b1b1b,
     text_secondary: 0x3f3f3f,
     text_muted: 0x5c5c5c,
@@ -180,28 +275,237 @@ pub static LIGHT: Theme = Theme {
     pressed: 0x0000001a,
     meter_track: 0x0000001a,
     scrim: 0x00000059,
-    terminal_accent: 0x6ccb5f,
-    terminal_ansi: TERMINAL_ANSI,
-    terminal_cursor: 0x6ccb5f,
-    terminal_selection: 0x4cc2ff59,
+};
+
+pub static DARK: Theme = BASE_DARK;
+pub static LIGHT: Theme = BASE_LIGHT;
+
+/// Midnight: deep-navy dark preset (issue #36).
+pub static MIDNIGHT: Theme = Theme {
+    canvas: 0x0f172a,
+    sidebar: 0x111c33,
+    surface: 0x16233d,
+    raised: 0x1d2c4d,
+    inset: 0x0b1220,
+    popover: 0x16233d,
+    text: 0xe6edf7,
+    text_secondary: 0xc3cede,
+    text_muted: 0x9fb0c9,
+    text_faint: 0x93a5c0,
+    placeholder: 0x93a5c0,
+    accent: 0x38bdf8,
+    accent_deep: 0x0369a1,
+    focus_ring: 0x38bdf8,
+    info: 0x38bdf8,
+    ..BASE_DARK
+};
+
+/// Sepia: warm-paper light preset (issue #36).
+pub static SEPIA: Theme = Theme {
+    kind: ThemeKind::Light,
+    canvas: 0xf5efe4,
+    sidebar: 0xeee4d3,
+    surface: 0xfffaf0,
+    raised: 0xfbf5e9,
+    inset: 0xe9dfcd,
+    popover: 0xfffaf0,
+    text: 0x2b2118,
+    text_secondary: 0x4a3a2c,
+    text_muted: 0x6b5744,
+    text_faint: 0x75604c,
+    placeholder: 0x75604c,
+    accent: 0x9a3412,
+    accent_deep: 0x9a3412,
+    focus_ring: 0x9a3412,
+    success: 0x166534,
+    warning: 0x92400e,
+    info: 0x1d4ed8,
+    ..BASE_LIGHT
+};
+
+/// High contrast: near-black surfaces, maximum-luminance text and a
+/// yellow accent (issue #36).
+pub static CONTRAST: Theme = Theme {
+    canvas: 0x000000,
+    sidebar: 0x0a0a0a,
+    surface: 0x111111,
+    raised: 0x1a1a1a,
+    inset: 0x000000,
+    popover: 0x111111,
+    text: 0xffffff,
+    text_secondary: 0xe8e8e8,
+    text_muted: 0xc8c8c8,
+    text_faint: 0xbdbdbd,
+    placeholder: 0xbdbdbd,
+    accent: 0xffd60a,
+    accent_deep: 0xffd60a,
+    on_accent: 0x000000,
+    focus_ring: 0xffd60a,
+    success: 0x00e676,
+    warning: 0xffd60a,
+    danger: 0xff6b6b,
+    info: 0x40c4ff,
+    ..BASE_DARK
+};
+
+/// Terminal palettes (issue #36). Text and muted clear 4.5:1 on the
+/// scheme background; chromatic ANSI colors clear 3:1 (terminal text
+/// is large/bold relative to UI captions). Black and bright-black are
+/// background-adjacent by design in every scheme. Verified by tests.
+pub static ONE_DARK: TerminalPalette = TerminalPalette {
+    background: 0x0c0c0c,
+    text: 0xf3f3f3,
+    muted: 0x9a9a9a,
+    accent: 0x6ccb5f,
+    ansi: TERMINAL_ANSI,
+    cursor: 0x6ccb5f,
+    selection: 0x4cc2ff59,
+};
+
+pub static SOLARIZED_DARK: TerminalPalette = TerminalPalette {
+    background: 0x002b36,
+    text: 0x93a1a1,
+    muted: 0x839496,
+    accent: 0x859900,
+    ansi: [
+        0x073642, 0xdc322f, 0x859900, 0xb58900, 0x268bd2, 0xd33682, 0x2aa198, 0xeee8d5, 0x586e75,
+        0xcb4b16, 0x859900, 0xb58900, 0x268bd2, 0x6c71c4, 0x2aa198, 0xfdf6e3,
+    ],
+    cursor: 0x93a1a1,
+    selection: 0x268bd259,
+};
+
+pub static GRUVBOX_DARK: TerminalPalette = TerminalPalette {
+    background: 0x282828,
+    text: 0xebdbb2,
+    muted: 0xa89984,
+    accent: 0xb8bb26,
+    ansi: [
+        // Normal red uses the bright value: the canonical #cc241d is
+        // only 2.7:1 on this background.
+        0x3c3836, 0xfb4934, 0x98971a, 0xd79921, 0x458588, 0xb16286, 0x689d6a, 0xa89984, 0x928374,
+        0xfb4934, 0xb8bb26, 0xfabd2f, 0x83a598, 0xd3869b, 0x8ec07c, 0xebdbb2,
+    ],
+    cursor: 0xebdbb2,
+    selection: 0x83a59859,
+};
+
+pub static TOKYO_NIGHT: TerminalPalette = TerminalPalette {
+    background: 0x1a1b26,
+    text: 0xc0caf5,
+    muted: 0x9aa5ce,
+    accent: 0x9ece6a,
+    ansi: [
+        0x15161e, 0xf7768e, 0x9ece6a, 0xe0af68, 0x7aa2f7, 0xbb9af7, 0x7dcfff, 0xa9b1d6, 0x414868,
+        0xf7768e, 0x9ece6a, 0xe0af68, 0x7aa2f7, 0xbb9af7, 0x7dcfff, 0xc0caf5,
+    ],
+    cursor: 0xc0caf5,
+    selection: 0x7aa2f759,
 };
 
 thread_local! {
-    /// The UI thread is thread-affine in GPUI; the active theme lives here
-    /// so component builders can read tokens without threading `cx` through
-    /// every helper. `Shell::render` sets it before building the tree.
+    /// The UI thread is thread-affine in GPUI; the active appearance
+    /// lives here so component builders can read tokens without
+    /// threading `cx` through every helper. `Shell::render` sets it
+    /// before building the tree (applied values, or the preview
+    /// values while the user is previewing in Settings).
     static CURRENT: Cell<ThemeKind> = const { Cell::new(ThemeKind::Dark) };
+    static CURRENT_PRESET: Cell<ThemePreset> = const { Cell::new(ThemePreset::Fluent) };
+    static CURRENT_TERMINAL: Cell<TerminalScheme> =
+        const { Cell::new(TerminalScheme::OneDark) };
+    static GLASS: Cell<bool> = const { Cell::new(false) };
 }
 
-pub fn set_current(kind: ThemeKind) {
+/// Set the full active appearance for this frame (issues #36/#37).
+pub fn set_appearance(kind: ThemeKind, preset: ThemePreset, scheme: TerminalScheme, glass: bool) {
     CURRENT.with(|c| c.set(kind));
+    CURRENT_PRESET.with(|c| c.set(preset));
+    CURRENT_TERMINAL.with(|c| c.set(scheme));
+    GLASS.with(|c| c.set(glass));
 }
 
 pub fn current() -> &'static Theme {
-    match CURRENT.with(|c| c.get()) {
-        ThemeKind::Dark => &DARK,
-        ThemeKind::Light => &LIGHT,
+    let kind = CURRENT.with(|c| c.get());
+    CURRENT_PRESET.with(|c| c.get()).theme(kind)
+}
+
+pub fn current_terminal() -> &'static TerminalPalette {
+    CURRENT_TERMINAL.with(|c| c.get()).palette()
+}
+
+/// Glass material mode (issue #37): translucent chrome surfaces over
+/// the platform backdrop (Mica on Windows 11, blurred where the
+/// platform supports it, plain translucency otherwise).
+pub fn glass() -> bool {
+    GLASS.with(|c| c.get())
+}
+
+/// The window backdrop that matches the glass setting. Honest
+/// fallback: platforms without Mica/blur get `Blurred`, which GPUI
+/// documents as "not always supported" — the translucent surfaces
+/// still render, just over an opaque window.
+pub fn glass_background_appearance(glass_on: bool) -> WindowBackgroundAppearance {
+    if !glass_on {
+        return WindowBackgroundAppearance::Opaque;
     }
+    #[cfg(target_os = "windows")]
+    {
+        WindowBackgroundAppearance::MicaBackdrop
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        WindowBackgroundAppearance::Blurred
+    }
+}
+
+/// Chrome surface backgrounds. In glass mode they carry alpha so the
+/// backdrop shows through; content surfaces (cards, popovers, the
+/// terminal) stay opaque enough to preserve readability.
+pub fn canvas_bg() -> Rgba {
+    if glass() {
+        rgb(canvas()).opacity(0.78)
+    } else {
+        rgb(canvas())
+    }
+}
+
+pub fn sidebar_bg() -> Rgba {
+    if glass() {
+        rgb(sidebar()).opacity(0.72)
+    } else {
+        rgb(sidebar())
+    }
+}
+
+pub fn surface_bg() -> Rgba {
+    if glass() {
+        rgb(surface()).opacity(0.88)
+    } else {
+        rgb(surface())
+    }
+}
+
+/// WCAG 2.x contrast ratio between two opaque sRGB colors.
+#[cfg(test)]
+pub fn contrast_ratio(a: u32, b: u32) -> f64 {
+    fn luminance(color: u32) -> f64 {
+        fn channel(value: u32) -> f64 {
+            let v = value as f64 / 255.0;
+            if v <= 0.03928 {
+                v / 12.92
+            } else {
+                ((v + 0.055) / 1.055).powf(2.4)
+            }
+        }
+        0.2126 * channel((color >> 16) & 0xff)
+            + 0.7152 * channel((color >> 8) & 0xff)
+            + 0.0722 * channel(color & 0xff)
+    }
+    let (hi, lo) = {
+        let (x, y) = (luminance(a), luminance(b));
+        if x >= y { (x, y) } else { (y, x) }
+    };
+    (hi + 0.05) / (lo + 0.05)
 }
 
 // Token accessors used across feature code. Roles, never raw values.
@@ -224,13 +528,13 @@ pub fn popover() -> u32 {
     current().popover
 }
 pub fn terminal() -> u32 {
-    current().terminal
+    current_terminal().background
 }
 pub fn terminal_text() -> u32 {
-    current().terminal_text
+    current_terminal().text
 }
 pub fn terminal_muted() -> u32 {
-    current().terminal_muted
+    current_terminal().muted
 }
 pub fn text() -> u32 {
     current().text
@@ -305,20 +609,20 @@ pub fn scrim() -> Rgba {
 }
 
 pub fn terminal_accent() -> u32 {
-    current().terminal_accent
+    current_terminal().accent
 }
 
 /// ANSI palette color by index 0..=15.
 pub fn terminal_ansi(index: u8) -> u32 {
-    current().terminal_ansi[(index % 16) as usize]
+    current_terminal().ansi[(index % 16) as usize]
 }
 
 pub fn terminal_cursor() -> u32 {
-    current().terminal_cursor
+    current_terminal().cursor
 }
 
 pub fn terminal_selection() -> Rgba {
-    rgba(current().terminal_selection)
+    rgba(current_terminal().selection)
 }
 
 pub fn pressed() -> Rgba {
@@ -399,7 +703,7 @@ pub fn icon(name: IconName, size: f32, color: u32) -> impl IntoElement {
 /// Rounded card with hairline stroke — the basic Fluent container.
 pub fn card() -> Div {
     div()
-        .bg(rgb(surface()))
+        .bg(surface_bg())
         .border_1()
         .border_color(stroke())
         .rounded(px(radius::CARD))
@@ -456,4 +760,111 @@ pub fn caption(label: &str) -> Div {
         .font_weight(gpui::FontWeight::SEMIBOLD)
         .text_color(rgb(text_faint()))
         .child(label.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn all_preset_themes() -> Vec<(&'static str, &'static Theme)> {
+        vec![
+            ("fluent-dark", &DARK),
+            ("fluent-light", &LIGHT),
+            ("midnight", &MIDNIGHT),
+            ("sepia", &SEPIA),
+            ("contrast", &CONTRAST),
+        ]
+    }
+
+    #[test]
+    fn preset_and_scheme_ids_round_trip() {
+        for preset in ThemePreset::ALL {
+            assert_eq!(ThemePreset::from_id(preset.id()), Some(preset));
+        }
+        for scheme in TerminalScheme::ALL {
+            assert_eq!(TerminalScheme::from_id(scheme.id()), Some(scheme));
+        }
+        assert_eq!(ThemePreset::from_id("nope"), None);
+        assert_eq!(TerminalScheme::from_id("nope"), None);
+    }
+
+    #[test]
+    fn every_preset_text_clears_wcag_aa_on_chrome_surfaces() {
+        for (name, theme) in all_preset_themes() {
+            for surface in [theme.canvas, theme.sidebar, theme.surface] {
+                for text in [
+                    theme.text,
+                    theme.text_secondary,
+                    theme.text_muted,
+                    theme.text_faint,
+                ] {
+                    assert!(
+                        contrast_ratio(text, surface) >= 4.5,
+                        "{name}: text {text:#08x} on {surface:#08x} is {:.2}:1",
+                        contrast_ratio(text, surface)
+                    );
+                }
+            }
+            // Focus ring is a non-text indicator: 3:1.
+            assert!(
+                contrast_ratio(theme.focus_ring, theme.canvas) >= 3.0,
+                "{name} focus"
+            );
+            assert!(
+                contrast_ratio(theme.focus_ring, theme.surface) >= 3.0,
+                "{name} focus"
+            );
+            // Primary-button label on the deep accent.
+            assert!(
+                contrast_ratio(theme.on_accent, theme.accent_deep) >= 4.5,
+                "{name}: on_accent on accent_deep is {:.2}:1",
+                contrast_ratio(theme.on_accent, theme.accent_deep)
+            );
+        }
+    }
+
+    #[test]
+    fn every_terminal_scheme_is_readable() {
+        for scheme in TerminalScheme::ALL {
+            let palette = scheme.palette();
+            assert!(
+                contrast_ratio(palette.text, palette.background) >= 4.5,
+                "{} text",
+                scheme.label()
+            );
+            assert!(
+                contrast_ratio(palette.muted, palette.background) >= 4.5,
+                "{} muted",
+                scheme.label()
+            );
+            // Chromatic ANSI colors (skip black/bright-black, which are
+            // background-adjacent by design): 3:1 for terminal glyphs.
+            for index in (1..=7).chain(9..=15) {
+                assert!(
+                    contrast_ratio(palette.ansi[index], palette.background) >= 3.0,
+                    "{} ansi[{index}] is {:.2}:1",
+                    scheme.label(),
+                    contrast_ratio(palette.ansi[index], palette.background)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn glass_background_appearance_maps_honestly() {
+        assert_eq!(
+            glass_background_appearance(false),
+            WindowBackgroundAppearance::Opaque
+        );
+        #[cfg(target_os = "windows")]
+        assert_eq!(
+            glass_background_appearance(true),
+            WindowBackgroundAppearance::MicaBackdrop
+        );
+        #[cfg(not(target_os = "windows"))]
+        assert_eq!(
+            glass_background_appearance(true),
+            WindowBackgroundAppearance::Blurred
+        );
+    }
 }

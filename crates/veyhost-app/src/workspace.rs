@@ -34,7 +34,7 @@ impl Shell {
                 .items_center()
                 .justify_center()
                 .gap_3()
-                .bg(rgb(canvas()))
+                .bg(canvas_bg())
                 .child(
                     div()
                         .flex()
@@ -254,7 +254,7 @@ impl Shell {
             .flex_1()
             .min_w(px(0.))
             .h_full()
-            .bg(rgb(canvas()))
+            .bg(canvas_bg())
             // Focus mode collapses the host header + sub-tabs too;
             // the slim focus bar above carries session switching.
             .when(!self.focus_active(), |el| el.child(header))
@@ -514,7 +514,7 @@ impl Shell {
                 .flex_1()
                 .min_w(px(0.))
                 .h_full()
-                .bg(rgb(canvas()))
+                .bg(canvas_bg())
                 .child(self.terminal_with_banner(cx, session, true));
         }
 
@@ -634,7 +634,7 @@ impl Shell {
             .flex_1()
             .min_w(px(0.))
             .h_full()
-            .bg(rgb(canvas()))
+            .bg(canvas_bg())
             .child(
                 div()
                     .flex()

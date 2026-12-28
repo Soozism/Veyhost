@@ -23,7 +23,10 @@
 //! terminal|docker|files|services|logs|network`,
 //! `VEYHOST_DOCKER_VIEW=containers|images|volumes|networks|compose`,
 //! `VEYHOST_DEMO=1`,
-//! `VEYHOST_THEME=dark|light|system`, `VEYHOST_SIZE=1460x900`,
+//! `VEYHOST_THEME=dark|light|system`,
+//! `VEYHOST_PRESET=fluent|midnight|sepia|contrast`,
+//! `VEYHOST_TERMINAL_SCHEME=one-dark|solarized-dark|gruvbox-dark|tokyo-night`,
+//! `VEYHOST_GLASS=1|0`, `VEYHOST_SIZE=1460x900`,
 //! `VEYHOST_REDUCED_MOTION=1`, `VEYHOST_DATA_DIR=<dir>` (vault location),
 //! `VEYHOST_DEV_UNLOCK_PASSWORD=<pw>` (unlock a throwaway vault),
 //! `VEYHOST_NAV=keys|settings|snippets|tunnels`,
@@ -57,6 +60,7 @@ mod hosts_page;
 mod inspector;
 mod monitor;
 mod session;
+mod settings;
 mod shell;
 mod terminal_view;
 mod theme;
@@ -233,8 +237,20 @@ fn main() {
 
         let (w, h) = window_size();
         let bounds = Bounds::centered(None, size(px(w), px(h)), cx);
+        // Glass material (issue #37) must be set at window creation
+        // for the backdrop to exist from the first frame; the shell
+        // re-applies it live when the Settings toggle changes.
+        let glass = match std::env::var("VEYHOST_GLASS").as_deref() {
+            Ok("1") => true,
+            Ok("0") => false,
+            _ => veyhost_store::vault_path()
+                .parent()
+                .map(|dir| settings::AppearanceSettings::load(&settings::settings_path(dir)).glass)
+                .unwrap_or(false),
+        };
         cx.open_window(
             WindowOptions {
+                window_background: theme::glass_background_appearance(glass),
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 // Regions have minimums; below ~960px the inspector
                 // collapses instead of crushing the workspace.

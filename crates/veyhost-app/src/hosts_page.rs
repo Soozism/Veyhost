@@ -562,7 +562,7 @@ impl Shell {
             .flex_1()
             .min_w(px(0.))
             .overflow_y_scroll()
-            .bg(rgb(canvas()))
+            .bg(canvas_bg())
             .child(
                 div()
                     .flex()
@@ -1162,7 +1162,7 @@ impl Shell {
             .flex_1()
             .min_w(px(0.))
             .overflow_y_scroll()
-            .bg(rgb(canvas()))
+            .bg(canvas_bg())
             .child(
                 div()
                     .flex()
