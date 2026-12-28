@@ -7,6 +7,8 @@ members = [
     "crates/veyhost-sync",
     "crates/veyhost-server",
     "crates/veyhost-ssh",
+    "crates/veyhost-store",
+    "crates/veyhost-terminal",
     "crates/veyhost-app",
 ]
 # The GPUI desktop shell is excluded from default builds: it needs platform
@@ -19,6 +21,8 @@ default-members = [
     "crates/veyhost-sync",
     "crates/veyhost-server",
     "crates/veyhost-ssh",
+    "crates/veyhost-store",
+    "crates/veyhost-terminal",
 ]
 
 [workspace.package]

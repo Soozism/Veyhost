@@ -252,7 +252,7 @@ pub(crate) fn cell(text_value: String, w: f32, color: u32) -> Div {
         .child(text_value)
 }
 
-pub(crate) fn chart_card(title: &str, sub: &str, color: u32, series: Vec<f32>) -> Div {
+pub(crate) fn chart_card(title: &str, sub: &str, color: u32, series: Vec<Option<f32>>) -> Div {
     card()
         .flex()
         .flex_col()

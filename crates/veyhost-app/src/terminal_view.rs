@@ -1,0 +1,492 @@
+//! Real terminal rendering: alacritty grid snapshot painted on a GPUI
+//! canvas, colors resolved through the theme token contract.
+//!
+//! The terminal surface stays dark in both themes (terminal
+//! convention); the ANSI palette, cursor and selection are tokens in
+//! `theme.rs`. Painting groups cells into same-style runs, draws
+//! background/selection/cursor rects first, then shaped text runs —
+//! the same approach Zed's terminal takes, at our scale.
+
+use std::cell::RefCell;
+use std::rc::Rc;
+
+use gpui::{
+    Bounds, Context, Div, Font, FontStyle, FontWeight, Hsla, MouseButton, Pixels, Role,
+    SharedString, Stateful, StrikethroughStyle, TextAlign, TextRun, UnderlineStyle, Window, canvas,
+    div, fill, point, prelude::*, px, rgb, size,
+};
+use gpui_kit_assets::IconName;
+use veyhost_terminal::{CellSnapshot, CursorKind, Snapshot, TermColor};
+
+use crate::components::*;
+use crate::session::{SessionState, TermSession};
+use crate::shell::Shell;
+use crate::theme::*;
+
+pub(crate) const TERM_FONT_SIZE: f32 = 13.0;
+pub(crate) const TERM_LINE_HEIGHT: f32 = 18.0;
+/// Padding inside the terminal surface.
+const TERM_PADDING: f32 = 10.0;
+
+/// Last painted terminal geometry, shared with mouse handlers and the
+/// resize watcher in the shell ticker.
+#[derive(Clone, Copy)]
+pub(crate) struct TermGeometry {
+    pub origin_x: f32,
+    pub origin_y: f32,
+    pub cell_w: f32,
+    pub cell_h: f32,
+    pub cols: usize,
+    pub rows: usize,
+}
+
+impl TermGeometry {
+    /// Cell under a window position, clamped to the grid.
+    pub fn cell_at(&self, x: f32, y: f32) -> (usize, usize) {
+        let col = ((x - self.origin_x - TERM_PADDING) / self.cell_w).floor();
+        let row = ((y - self.origin_y - TERM_PADDING) / self.cell_h).floor();
+        (
+            col.clamp(0.0, self.cols.saturating_sub(1) as f32) as usize,
+            row.clamp(0.0, self.rows.saturating_sub(1) as f32) as usize,
+        )
+    }
+}
+
+fn resolve(color: TermColor) -> u32 {
+    match color {
+        TermColor::Foreground => terminal_text(),
+        TermColor::Background => terminal(),
+        TermColor::Cursor => terminal_cursor(),
+        TermColor::Ansi(index) => terminal_ansi(index),
+        TermColor::Indexed(index) => indexed_color(index),
+        TermColor::Rgb(r, g, b) => ((r as u32) << 16) | ((g as u32) << 8) | b as u32,
+    }
+}
+
+/// xterm 256-color palette beyond the first 16: 6×6×6 cube + grays.
+/// Computed, not a raw palette table.
+fn indexed_color(index: u8) -> u32 {
+    match index {
+        0..=15 => terminal_ansi(index),
+        16..=231 => {
+            let n = index - 16;
+            let level = |v: u8| -> u32 { if v == 0 { 0 } else { 55 + 40 * v as u32 } };
+            (level(n / 36) << 16) | (level((n / 6) % 6) << 8) | level(n % 6)
+        }
+        _ => {
+            let gray = 8 + 10 * (index - 232) as u32;
+            (gray << 16) | (gray << 8) | gray
+        }
+    }
+}
+
+/// Blend a color toward the terminal background (dim attribute).
+fn dimmed(color: u32) -> u32 {
+    let bg = terminal();
+    let mix = |shift: u32| {
+        let c = (color >> shift) & 0xff;
+        let b = (bg >> shift) & 0xff;
+        (c * 55 + b * 45) / 100
+    };
+    (mix(16) << 16) | (mix(8) << 8) | mix(0)
+}
+
+/// Effective (fg, bg) for a cell after inverse/dim/hidden.
+fn cell_colors(cell: &CellSnapshot) -> (u32, u32) {
+    let mut fg = resolve(cell.fg);
+    let mut bg = resolve(cell.bg);
+    if cell.bold && matches!(cell.fg, TermColor::Ansi(0..=7)) {
+        // Bold brightens normal ANSI colors, terminal convention.
+        if let TermColor::Ansi(index) = cell.fg {
+            fg = terminal_ansi(index + 8);
+        }
+    }
+    if cell.dim {
+        fg = dimmed(fg);
+    }
+    if cell.inverse {
+        std::mem::swap(&mut fg, &mut bg);
+    }
+    if cell.hidden {
+        fg = bg;
+    }
+    (fg, bg)
+}
+
+fn term_font(bold: bool, italic: bool) -> Font {
+    Font {
+        family: SharedString::from(MONO_FONT),
+        weight: if bold {
+            FontWeight::BOLD
+        } else {
+            FontWeight::NORMAL
+        },
+        style: if italic {
+            FontStyle::Italic
+        } else {
+            FontStyle::Normal
+        },
+        ..Default::default()
+    }
+}
+
+fn paint_terminal(
+    bounds: Bounds<Pixels>,
+    snapshot: &Snapshot,
+    focused: bool,
+    geometry: &Rc<RefCell<Option<TermGeometry>>>,
+    window: &mut Window,
+    cx: &mut gpui::App,
+) {
+    window.paint_quad(fill(bounds, rgb(terminal())));
+
+    // Measure the mono advance once per frame (shaping is cached).
+    let probe = window.text_system().shape_line(
+        SharedString::from("MMMMMMMMMM"),
+        px(TERM_FONT_SIZE),
+        &[TextRun {
+            len: 10,
+            font: term_font(false, false),
+            color: rgb(terminal_text()).into(),
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        }],
+        None,
+    );
+    let cell_w = (probe.width.as_f32() / 10.0).max(1.0);
+    let cell_h = TERM_LINE_HEIGHT;
+    let avail_w = bounds.size.width.as_f32() - TERM_PADDING * 2.0;
+    let avail_h = bounds.size.height.as_f32() - TERM_PADDING * 2.0;
+    let cols = ((avail_w / cell_w).floor() as usize).clamp(2, 1000);
+    let rows = ((avail_h / cell_h).floor() as usize).clamp(1, 500);
+    *geometry.borrow_mut() = Some(TermGeometry {
+        origin_x: bounds.origin.x.as_f32(),
+        origin_y: bounds.origin.y.as_f32(),
+        cell_w,
+        cell_h,
+        cols,
+        rows,
+    });
+
+    let origin_x = bounds.origin.x.as_f32() + TERM_PADDING;
+    let origin_y = bounds.origin.y.as_f32() + TERM_PADDING;
+    let cell_rect = |col: usize, row: usize, span: usize| {
+        Bounds::new(
+            point(
+                px(origin_x + col as f32 * cell_w),
+                px(origin_y + row as f32 * cell_h),
+            ),
+            size(px(span as f32 * cell_w), px(cell_h)),
+        )
+    };
+
+    // Backgrounds + selection.
+    for (row_index, row) in snapshot.rows.iter().enumerate() {
+        let mut col = 0;
+        while col < row.len() {
+            let cell = &row[col];
+            let (_, bg) = cell_colors(cell);
+            let mut span = 1;
+            while col + span < row.len() {
+                let next = &row[col + span];
+                if cell_colors(next).1 == bg && next.selected == cell.selected {
+                    span += 1;
+                } else {
+                    break;
+                }
+            }
+            if bg != terminal() {
+                window.paint_quad(fill(cell_rect(col, row_index, span), rgb(bg)));
+            }
+            if cell.selected {
+                window.paint_quad(fill(cell_rect(col, row_index, span), terminal_selection()));
+            }
+            col += span;
+        }
+    }
+
+    // Cursor (hollow when the terminal is not focused).
+    if let Some((col, row, kind)) = snapshot.cursor {
+        let rect = cell_rect(col, row, 1);
+        let cursor_color = rgb(terminal_cursor());
+        match (kind, focused) {
+            (CursorKind::Block, true) => window.paint_quad(fill(rect, cursor_color)),
+            (CursorKind::Beam, _) => window.paint_quad(fill(
+                Bounds::new(rect.origin, size(px(2.), px(cell_h))),
+                cursor_color,
+            )),
+            (CursorKind::Underline, _) => window.paint_quad(fill(
+                Bounds::new(
+                    point(rect.origin.x, px(rect.origin.y.as_f32() + cell_h - 2.)),
+                    size(px(cell_w), px(2.)),
+                ),
+                cursor_color,
+            )),
+            _ => {
+                // Hollow block: four 1px edges.
+                let (x, y) = (rect.origin.x.as_f32(), rect.origin.y.as_f32());
+                for edge in [
+                    Bounds::new(point(px(x), px(y)), size(px(cell_w), px(1.))),
+                    Bounds::new(point(px(x), px(y + cell_h - 1.)), size(px(cell_w), px(1.))),
+                    Bounds::new(point(px(x), px(y)), size(px(1.), px(cell_h))),
+                    Bounds::new(point(px(x + cell_w - 1.), px(y)), size(px(1.), px(cell_h))),
+                ] {
+                    window.paint_quad(fill(edge, cursor_color));
+                }
+            }
+        }
+    }
+
+    // Text runs grouped by style.
+    for (row_index, row) in snapshot.rows.iter().enumerate() {
+        let mut col = 0;
+        while col < row.len() {
+            let cell = &row[col];
+            if cell.spacer {
+                col += 1;
+                continue;
+            }
+            let style = (
+                cell_colors(cell).0,
+                cell.bold,
+                cell.italic,
+                cell.underline,
+                cell.strikeout,
+            );
+            let start = col;
+            let mut text = String::new();
+            while col < row.len() {
+                let c = &row[col];
+                if c.spacer {
+                    col += 1;
+                    continue;
+                }
+                let s = (cell_colors(c).0, c.bold, c.italic, c.underline, c.strikeout);
+                if s != style {
+                    break;
+                }
+                text.push_str(&c.text);
+                col += 1;
+            }
+            if text.trim().is_empty() {
+                continue;
+            }
+            let (fg, bold, italic, underline, strikeout) = style;
+            let run = TextRun {
+                len: text.len(),
+                font: term_font(bold, italic),
+                color: Hsla::from(rgb(fg)),
+                background_color: None,
+                underline: underline.then_some(UnderlineStyle {
+                    thickness: px(1.),
+                    color: Some(Hsla::from(rgb(fg))),
+                    wavy: false,
+                }),
+                strikethrough: strikeout.then_some(StrikethroughStyle {
+                    thickness: px(1.),
+                    color: Some(Hsla::from(rgb(fg))),
+                }),
+            };
+            let line = window.text_system().shape_line(
+                SharedString::from(text),
+                px(TERM_FONT_SIZE),
+                &[run],
+                None,
+            );
+            let _ = line.paint(
+                point(
+                    px(origin_x + start as f32 * cell_w),
+                    px(origin_y + row_index as f32 * cell_h),
+                ),
+                px(cell_h),
+                TextAlign::Left,
+                None,
+                window,
+                cx,
+            );
+        }
+    }
+
+    // Cursor glyph in background color over the block.
+    if focused
+        && let Some((col, row, CursorKind::Block)) = snapshot.cursor
+        && let Some(cell) = snapshot.rows.get(row).and_then(|r| r.get(col))
+        && cell.text.trim() != ""
+    {
+        let run = TextRun {
+            len: cell.text.len(),
+            font: term_font(cell.bold, cell.italic),
+            color: Hsla::from(rgb(terminal())),
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        };
+        let line = window.text_system().shape_line(
+            SharedString::from(cell.text.clone()),
+            px(TERM_FONT_SIZE),
+            &[run],
+            None,
+        );
+        let _ = line.paint(
+            point(
+                px(origin_x + col as f32 * cell_w),
+                px(origin_y + row as f32 * cell_h),
+            ),
+            px(cell_h),
+            TextAlign::Left,
+            None,
+            window,
+            cx,
+        );
+    }
+
+    // Scrollbar thumb when there is history.
+    if snapshot.total_lines > snapshot.rows.len() {
+        let track_h = bounds.size.height.as_f32() - TERM_PADDING * 2.0;
+        let visible = snapshot.rows.len() as f32;
+        let total = snapshot.total_lines as f32;
+        let thumb_h = (track_h * visible / total).max(24.0);
+        let max_offset = (snapshot.total_lines - snapshot.rows.len()) as f32;
+        let frac = if max_offset > 0.0 {
+            1.0 - snapshot.display_offset as f32 / max_offset
+        } else {
+            1.0
+        };
+        let thumb_y = bounds.origin.y.as_f32() + TERM_PADDING + (track_h - thumb_h) * frac;
+        window.paint_quad(fill(
+            Bounds::new(
+                point(
+                    px(bounds.origin.x.as_f32() + bounds.size.width.as_f32() - 5.),
+                    px(thumb_y),
+                ),
+                size(px(3.), px(thumb_h)),
+            ),
+            rgb(terminal_muted()).opacity(0.55),
+        ));
+    }
+}
+
+impl Shell {
+    /// The terminal surface for the active session, with mouse wiring.
+    pub(crate) fn terminal_pane(
+        &self,
+        cx: &mut Context<Self>,
+        session: &TermSession,
+    ) -> Stateful<Div> {
+        let snapshot = session.term.snapshot();
+        let geometry = self.term_geometry.clone();
+        let focused = self.term_focused;
+        div()
+            .id("terminal-pane")
+            .role(Role::TextInput)
+            .aria_label(SharedString::from(format!(
+                "Terminal for {}",
+                session.host_name
+            )))
+            .relative()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h(px(0.))
+            .rounded(px(radius::PANEL))
+            .overflow_hidden()
+            .bg(rgb(terminal()))
+            .border_1()
+            .border_color(if focused {
+                rgb(focus_ring_color())
+            } else {
+                stroke_strong()
+            })
+            .track_focus(&self.term_focus)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, event: &gpui::MouseDownEvent, window, cx| {
+                    this.term_mouse_down(event, window, cx);
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Middle,
+                cx.listener(|this, _, window, cx| {
+                    this.term_paste_clipboard(window, cx);
+                }),
+            )
+            .on_mouse_move(cx.listener(|this, event: &gpui::MouseMoveEvent, _, cx| {
+                this.term_mouse_move(event, cx);
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, event: &gpui::MouseUpEvent, _, cx| {
+                    this.term_mouse_up(event, cx);
+                }),
+            )
+            .on_scroll(cx.listener(|this, event: &gpui::ScrollEvent, _, cx| {
+                this.term_scroll_wheel(event, cx);
+            }))
+            .child(
+                canvas(
+                    |_, _, _| (),
+                    move |bounds, _, window, cx| {
+                        paint_terminal(bounds, &snapshot, focused, &geometry, window, cx);
+                    },
+                )
+                .flex_1()
+                .min_h(px(0.)),
+            )
+            .child(self.terminal_footer(cx, session))
+    }
+
+    fn terminal_footer(&self, cx: &mut Context<Self>, session: &TermSession) -> Div {
+        let offset = session.term.display_offset();
+        let (dot_color, state_text) = match &session.state {
+            SessionState::Connecting => (warning(), "Connecting…".to_string()),
+            SessionState::Connected => (
+                success(),
+                format!(
+                    "SSH · {} · {}×{} · xterm-256color · UTF-8",
+                    session.address_label,
+                    session.term.cols(),
+                    session.term.rows()
+                ),
+            ),
+            SessionState::Disconnected(reason) => (
+                text_faint(),
+                reason.clone().unwrap_or_else(|| "Disconnected".into()),
+            ),
+            SessionState::Failed(_) => (danger(), "Connection failed".to_string()),
+        };
+        div()
+            .flex()
+            .items_center()
+            .gap_3()
+            .px_4()
+            .py_2()
+            .bg(hover())
+            .text_size(px(11.5))
+            .text_color(rgb(text_muted()))
+            .child(dot(dot_color, 7.))
+            .child(state_text)
+            .when(offset > 0, |el| {
+                el.child(chip(format!("Scrolled back {offset} lines"), warning()))
+                    .child(
+                        tool_button(IconName::ArrowDown, "Back to live tail").on_click(
+                            cx.listener(|this, _, _, cx| {
+                                if let Some(session) = this.active_session_mut() {
+                                    session.term.scroll_to_bottom();
+                                }
+                                cx.notify();
+                            }),
+                        ),
+                    )
+            })
+            .child(div().flex_1())
+            .when(self.viewport_w >= 1180.0, |el| {
+                el.child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(rgb(text_faint()))
+                        .child("Ctrl+Shift+C copy · Ctrl+Shift+V paste · Ctrl+Shift+K search"),
+                )
+            })
+    }
+}

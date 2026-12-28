@@ -18,15 +18,35 @@ Foundation in progress. What exists today:
 |---|---|---|
 | `veyhost-core` | Domain model: hosts, groups, tags, identities, snippets, tunnels, vaults, workspaces, known hosts; validation | Implemented + tested |
 | `veyhost-vault` | Argon2id KDF, XChaCha20-Poly1305 record encryption, vault-key wrapping, recovery keys | Implemented + tested |
-| `veyhost-monitor` | Parsers for `/proc/stat`, `/proc/meminfo`, `/proc/loadavg`, `/proc/net/dev`, `df`, uptime | Implemented + tested |
+| `veyhost-monitor` | Agentless collector (POSIX sh + awk script streamed over SSH exec stdin, JSON lines every 2s, nothing persisted on the server) plus parsers/derivation for CPU per-core, memory/swap, load, network/disk rates, filesystems, temperatures, processes, and chart history | Implemented + tested; collector verified live against OpenSSH |
 | `veyhost-sync` | Sync protocol types: encrypted record envelopes, revisions, tombstones, delta push/pull, field merge | Implemented + tested |
 | `veyhost-server` | Axum sync server: accounts (Argon2 password hashing), devices, vaults, encrypted record push/pull on SQLite | Implemented + integration-tested |
-| `veyhost-ssh` | russh connection layer: host-key verification callback, password/key auth, exec channels | Compile-checked; not yet tested against a live SSH server |
-| `veyhost-app` | GPUI desktop shell in the Argus/RustyFiles Fluent language: merged sidebar, overview band with flowing charts, Monitor/Terminal/Docker/Files/Services/Logs/Network layouts, inspector, status bar | UI shell, dark+light themes, keyboard navigation; demo data is opt-in (off by default, toggle in title bar); screenshot-verified on Linux/Xvfb, see `docs/screenshots/`; excluded from default workspace builds |
+| `veyhost-ssh` | russh connection layer: classified connect errors, async TOFU host-key decisions, password/keyboard-interactive/key (incl. passphrase) auth, PTY + exec channels, jump hosts | Implemented; integration-tested against an in-process russh server and verified live against OpenSSH sshd |
+| `veyhost-store` | Local encrypted vault file (Argon2id-wrapped vault key, XChaCha20-Poly1305 payload, recovery-key slot, atomic writes), host/group/tag/identity CRUD and search, Ed25519 generation and private-key import validation | Implemented + tested |
+| `veyhost-terminal` | Terminal emulation on `alacritty_terminal`: grid snapshots with abstract colors, selection, scrollback, key/paste/mouse encoding | Implemented + tested |
+| `veyhost-app` | GPUI desktop shell in the Argus/RustyFiles Fluent language: merged sidebar, overview band with flowing charts, Monitor/Terminal/Docker/Files/Services/Logs/Network layouts, inspector, status bar | Stage A: create/unlock vault gate with auto-lock, real host CRUD with groups/tags/search, identity keychain. Stage B: real SSH terminal — connect from the vault (password/key/passphrase, jump hosts), TOFU host-key prompt with pins in the encrypted vault and a blocking changed-key warning, session tabs, scrollback, copy/paste, resize, honest connection errors; demo data is opt-in, labelled, and never mixes with real records; screenshot-verified live against OpenSSH on Linux/Xvfb (`docs/screenshots/stage-a-*.png`, `stage-b-*.png`); excluded from default workspace builds. Stage C: agentless live monitoring — collector on a separate exec channel of the same SSH connection, Monitor tab with overview band/flowing charts/detail cards, real sortable process table with inspector, sidebar mini-bars, pause/resume, stale/disconnected states with data age, honest not-connected state (`docs/screenshots/stage-c-*.png`) |
 
-Not yet implemented: real terminal rendering, SFTP, tunnels, monitoring
-collectors, Docker/service/log data wiring, team vaults, mobile. The shell
-layouts above render demo data only when the user opts in, behind the visible Demo-data badge; first run starts on an honest empty state.
+Not yet implemented: terminal splits/broadcast/search and local terminal
+(rest of issue #5), proxies, agent/certificate/interactive auth and
+automatic reconnect (rest of #4), jump-host selection in the host form,
+SFTP, tunnels, Docker/service/log data wiring,
+sync of the local vault (issue #10), ssh-config import, team vaults,
+mobile. Of monitoring: logged-in users, recent/failed logins, pending
+updates, reboot-required, SMART and Windows/PowerShell hosts (rest of
+#11), process actions/tree view/per-process I/O/open ports (rest of
+#12), and multi-host dashboard, persistent history and threshold
+alerts (#13) are not done; history is in-memory only, filesystems are
+local mounts only (`df -l`), and temperature/frequency appear only
+when the server exposes them. A real host with no session shows its
+stored connection details and pinned host key — no simulated metrics. The shell
+layouts render demo data only when the user opts in, behind the visible
+Demo-data badge; first run asks the user to create an encrypted vault.
+
+The vault file lives in the platform data directory
+(`%APPDATA%\Veyhost` on Windows, `~/Library/Application Support/Veyhost`
+on macOS, `$XDG_DATA_HOME/veyhost` or `~/.local/share/veyhost` on Linux);
+`VEYHOST_DATA_DIR` overrides it. Private keys are imported into the
+encrypted vault, never referenced by path.
 See `docs/issues.md` for the full deliverable list and `docs/features.md`
 for the approved feature checklist.
 

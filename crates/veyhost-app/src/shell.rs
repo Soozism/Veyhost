@@ -5,7 +5,13 @@
 //! a logical tab order (title bar → sidebar → workspace tabs → content),
 //! and every control either works, is disabled with a reason, or is absent.
 
-use std::time::Duration;
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::time::{Duration, Instant};
+
+use futures::channel::{mpsc, oneshot};
 
 use gpui::{
     Context, Div, FocusHandle, FontWeight, KeyDownEvent, Role, SharedString, Task, Window,
@@ -13,12 +19,23 @@ use gpui::{
 };
 use gpui_kit_assets::IconName;
 
+use uuid::Uuid;
+use veyhost_store::{
+    HostDraft, IdentityAuthDraft, IdentityDraft, UnlockedVault, create_vault, generate_ed25519,
+    import_private_key_file, unlock_vault, unlock_vault_with_recovery, vault_exists, vault_path,
+};
+use zeroize::Zeroize;
+
 use crate::components::*;
 use crate::demo;
+use crate::forms::{HostForm, IdentityForm, IdentityKind};
+use crate::monitor::{HostMonitor, MonitorState, ProcSort};
+use crate::session::{SessionEvent, SessionState, TermSession, spawn_session};
+use crate::terminal_view::TermGeometry;
 use crate::theme::*;
 use crate::{
-    FocusNext, FocusPrev, FocusSearch, Quit, TabDocker, TabFiles, TabLogs, TabMonitor, TabNetwork,
-    TabServices, TabTerminal, ToggleTheme,
+    FocusNext, FocusPrev, FocusSearch, FocusSearchAlt, Quit, TabDocker, TabFiles, TabLogs,
+    TabMonitor, TabNetwork, TabServices, TabTerminal, ToggleTheme,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -65,9 +82,15 @@ pub(crate) enum ThemePref {
 /// empty state is a working surface, not a dead end.
 #[derive(Clone)]
 pub(crate) struct HostInfo {
+    /// Vault record id for real hosts; `None` for demo hosts.
+    pub id: Option<Uuid>,
     pub name: String,
     pub address: String,
+    pub port: u16,
+    pub username: String,
     pub group: String,
+    pub tags: Vec<String>,
+    pub identity_name: Option<String>,
     pub online: bool,
     pub cpu: f32,
     pub mem: f32,
@@ -81,9 +104,14 @@ pub(crate) struct HostInfo {
 impl From<&demo::DemoHost> for HostInfo {
     fn from(h: &demo::DemoHost) -> Self {
         Self {
+            id: None,
             name: h.name.into(),
             address: h.address.into(),
+            port: 22,
+            username: "deploy".into(),
             group: h.group.into(),
+            tags: Vec::new(),
+            identity_name: None,
             online: h.online,
             cpu: h.cpu,
             mem: h.mem,
@@ -127,6 +155,10 @@ impl From<&demo::DemoContainer> for ContainerInfo {
 /// dialog that names exactly what will happen.
 #[derive(Clone)]
 pub(crate) enum Confirm {
+    ForgetHostKey(String, u16),
+    DeleteHost(Uuid, String),
+    DeleteIdentity(Uuid, String),
+    DeleteGroup(Uuid, String),
     PowerHost,
     StopContainer(usize),
     RestartContainer(usize),
@@ -147,25 +179,65 @@ pub(crate) struct Shell {
     pub selected_process: usize,
     pub selected_container: usize,
     pub sessions: Vec<usize>,
-    pub extra_hosts: Vec<HostInfo>,
     pub containers: Vec<ContainerInfo>,
+    /// The unlocked encrypted vault; `None` while locked. Dropping it
+    /// zeroizes the vault key (see veyhost-store).
+    pub vault: Option<Box<UnlockedVault>>,
+    pub vault_path: PathBuf,
+    pub vault_exists: bool,
+    pub gate_password: String,
+    pub gate_confirm: String,
+    pub gate_recovery_input: String,
+    pub gate_mode_recovery: bool,
+    pub gate_field: usize,
+    pub gate_error: Option<String>,
+    pub gate_busy: bool,
+    /// Recovery key to show once after vault creation.
+    pub recovery_to_show: Option<String>,
+    pub host_form: Option<HostForm>,
+    pub identity_form: Option<IdentityForm>,
+    pub last_activity: Instant,
+    /// Dev/screenshot affordance: dialog or page to open after unlock.
+    pub pending_open: Option<String>,
     pub palette_query: String,
     pub host_query: String,
     pub process_query: String,
     pub log_filter: String,
     pub log_unit: Option<String>,
     pub confirm: Option<Confirm>,
-    pub locked: bool,
     pub notifications_open: bool,
-    pub add_host_open: bool,
-    pub add_name: String,
-    pub add_address: String,
-    pub add_field: usize,
     pub split_terminal: bool,
     pub transfer_progress: f32,
     pub transfer_paused: bool,
     pub status_message: Option<String>,
     pub viewport_w: f32,
+    /// Real SSH terminal sessions (never demo). Operation ids are
+    /// monotonic; events for removed sessions are ignored.
+    pub term_sessions: Vec<TermSession>,
+    pub active_session: Option<u64>,
+    /// Live monitoring per real host (Stage C). One collector per
+    /// host, carried by one session's connection; demo hosts never
+    /// appear here.
+    pub monitors: HashMap<Uuid, HostMonitor>,
+    pub selected_pid: Option<u32>,
+    pub proc_sort: ProcSort,
+    pub proc_sort_desc: bool,
+    /// Monotonic epoch for chart-history timestamps.
+    pub epoch: Instant,
+    last_age_notify: Instant,
+    pub next_session_id: u64,
+    pub session_event_tx: mpsc::UnboundedSender<SessionEvent>,
+    /// Host-key decision waiting on the user, if any.
+    pub pending_host_key: Option<PendingHostKey>,
+    pub term_focus: FocusHandle,
+    pub term_focused: bool,
+    pub term_geometry: Rc<RefCell<Option<TermGeometry>>>,
+    pub term_selecting: bool,
+    /// Dev/screenshot affordances (see main.rs): auto-trust host keys,
+    /// auto-send text after connect. Never set for a real vault.
+    pub dev_trust_host_key: bool,
+    pub dev_send: Option<String>,
+    pub dev_send_at: Option<Instant>,
     // Focus handles, in tab order.
     pub root_focus: FocusHandle,
     pub palette_focus: FocusHandle,
@@ -177,7 +249,17 @@ pub(crate) struct Shell {
     pub host_focus: Vec<FocusHandle>,
     pub tab_focus: Vec<FocusHandle>,
     pub process_search_focus: FocusHandle,
+    pub proc_sort_focus: Vec<FocusHandle>,
     _ticker: Task<()>,
+    _session_events: Task<()>,
+    _term_focus_subs: Vec<gpui::Subscription>,
+}
+
+/// A host-key prompt awaiting the user's decision in the dialog.
+pub(crate) struct PendingHostKey {
+    pub session_id: u64,
+    pub prompt: veyhost_ssh::HostKeyPrompt,
+    pub reply: oneshot::Sender<bool>,
 }
 
 impl Shell {
@@ -204,9 +286,19 @@ impl Shell {
         // samples. Reduced motion steps sample-to-sample with no flow.
         let ticker = cx.spawn_in(window, async move |this, cx| {
             loop {
-                let (delay, step) = match this.read_with(cx, |s, _| s.reduced_motion) {
-                    Ok(true) => (motion::CHART_SAMPLE_MS, 1.0),
-                    Ok(false) => (
+                let (delay, step) = match this.read_with(cx, |s, _| {
+                    (
+                        s.reduced_motion,
+                        s.term_sessions.iter().any(|t| t.is_live()),
+                    )
+                }) {
+                    // Live terminal: poll geometry/dev-send at frame rate.
+                    Ok((_, true)) => (
+                        motion::CHART_FRAME_MS,
+                        motion::CHART_FRAME_MS as f64 / motion::CHART_SAMPLE_MS as f64,
+                    ),
+                    Ok((true, false)) => (motion::CHART_SAMPLE_MS, 1.0),
+                    Ok((false, false)) => (
                         motion::CHART_FRAME_MS,
                         motion::CHART_FRAME_MS as f64 / motion::CHART_SAMPLE_MS as f64,
                     ),
@@ -217,8 +309,69 @@ impl Shell {
                     .await;
                 let alive = this.update_in(cx, |this, _, cx| {
                     this.phase += step;
+                    // Auto-lock: idle means no keyboard or mouse-click
+                    // activity for the configured span.
+                    if let Some(vault) = &this.vault
+                        && let Some(minutes) = vault.data.settings.auto_lock_minutes
+                        && this.last_activity.elapsed() > Duration::from_secs(minutes as u64 * 60)
+                    {
+                        this.lock_vault();
+                        this.status_message = Some("Vault locked after inactivity".into());
+                    }
                     if this.demo && !this.transfer_paused && this.transfer_progress < 1.0 {
                         this.transfer_progress = (this.transfer_progress + 0.004).min(1.0);
+                    }
+                    let resized = this.sync_terminal_size();
+                    // Live chart flow (monitor tab) interpolates between
+                    // 2 s samples; reduced motion steps. Data-age text
+                    // refreshes once a second whenever monitoring exists.
+                    let monitor_flow = !this.reduced_motion
+                        && !this.demo
+                        && this.tab == Tab::Monitor
+                        && this
+                            .monitor_for(this.host().and_then(|h| h.id))
+                            .is_some_and(|m| m.state == MonitorState::Live);
+                    let age_tick = !this.monitors.is_empty()
+                        && this.last_age_notify.elapsed() >= Duration::from_secs(1);
+                    if age_tick {
+                        this.last_age_notify = Instant::now();
+                    }
+                    // Dev affordance: send queued text shortly after a
+                    // dev auto-connect lands (screenshot verification).
+                    if let (Some(at), Some(text)) = (this.dev_send_at, this.dev_send.clone())
+                        && Instant::now() >= at
+                    {
+                        this.dev_send_at = None;
+                        this.dev_send = None;
+                        if let Some(session) = this.active_session() {
+                            session.send_input(text.into_bytes());
+                        }
+                    }
+                    // Repaint for chart flow (demo) or a terminal resize;
+                    // an idle live terminal does not re-render at 30fps.
+                    if this.demo || resized || monitor_flow || age_tick {
+                        cx.notify();
+                    }
+                });
+                if alive.is_err() {
+                    return;
+                }
+            }
+        });
+
+        // Session worker events arrive on a futures channel; drain all
+        // pending events per wakeup so output bursts render once.
+        let (session_event_tx, mut session_event_rx) = mpsc::unbounded::<SessionEvent>();
+        let session_events = cx.spawn_in(window, async move |this, cx| {
+            use futures::StreamExt as _;
+            while let Some(first) = session_event_rx.next().await {
+                let mut batch = vec![first];
+                while let Ok(event) = session_event_rx.try_recv() {
+                    batch.push(event);
+                }
+                let alive = this.update_in(cx, |this, window, cx| {
+                    for event in batch {
+                        this.on_session_event(event, window, cx);
                     }
                     cx.notify();
                 });
@@ -230,9 +383,20 @@ impl Shell {
 
         let root_focus = cx.focus_handle();
         window.focus(&root_focus, cx);
-        Self {
+        let term_focus = cx.focus_handle().tab_index(55).tab_stop(true);
+        let vault_path = vault_path();
+        let vault_exists = vault_exists(&vault_path);
+        let nav = match std::env::var("VEYHOST_NAV").as_deref() {
+            Ok("keys") => 5,
+            Ok("settings") => 7,
+            Ok("snippets") => 4,
+            Ok("tunnels") => 6,
+            _ => 0,
+        };
+        let pending_open = std::env::var("VEYHOST_OPEN").ok();
+        let mut shell = Self {
             tab,
-            nav: 0,
+            nav,
             host: 0,
             demo,
             theme_pref,
@@ -241,7 +405,6 @@ impl Shell {
             selected_process: 1,
             selected_container: 0,
             sessions: vec![0, 1, 2],
-            extra_hosts: Vec::new(),
             containers: demo::CONTAINERS.iter().map(ContainerInfo::from).collect(),
             palette_query: String::new(),
             host_query: String::new(),
@@ -249,12 +412,22 @@ impl Shell {
             log_filter: "All".into(),
             log_unit: None,
             confirm: None,
-            locked: false,
             notifications_open: false,
-            add_host_open: false,
-            add_name: String::new(),
-            add_address: String::new(),
-            add_field: 0,
+            vault: None,
+            vault_path,
+            vault_exists,
+            gate_password: String::new(),
+            gate_confirm: String::new(),
+            gate_recovery_input: String::new(),
+            gate_mode_recovery: false,
+            gate_field: 0,
+            gate_error: None,
+            gate_busy: false,
+            recovery_to_show: None,
+            host_form: None,
+            identity_form: None,
+            last_activity: Instant::now(),
+            pending_open,
             split_terminal: false,
             transfer_progress: 0.68,
             transfer_paused: false,
@@ -276,8 +449,56 @@ impl Shell {
                 .map(|i| cx.focus_handle().tab_index(50 + i as isize).tab_stop(true))
                 .collect(),
             process_search_focus: cx.focus_handle().tab_index(60).tab_stop(true),
+            proc_sort_focus: (0..5)
+                .map(|i| cx.focus_handle().tab_index(61 + i as isize).tab_stop(true))
+                .collect(),
+            term_sessions: Vec::new(),
+            active_session: None,
+            monitors: HashMap::new(),
+            selected_pid: None,
+            proc_sort: ProcSort::Cpu,
+            proc_sort_desc: true,
+            epoch: Instant::now(),
+            last_age_notify: Instant::now(),
+            next_session_id: 1,
+            session_event_tx,
+            pending_host_key: None,
+            term_focus,
+            term_focused: false,
+            term_geometry: Rc::new(RefCell::new(None)),
+            term_selecting: false,
+            dev_trust_host_key: std::env::var("VEYHOST_DEV_TRUST_HOST_KEY").as_deref() == Ok("1"),
+            dev_send: std::env::var("VEYHOST_DEV_SEND")
+                .ok()
+                .map(|text| text.replace("\\n", "\n").replace("\\r", "\r")),
+            dev_send_at: None,
             _ticker: ticker,
+            _session_events: session_events,
+            _term_focus_subs: Vec::new(),
+        };
+        // Track terminal focus for cursor rendering and key routing.
+        let focus_handle = shell.term_focus.clone();
+        let on_focus = cx.on_focus(&focus_handle, window, |this, _, cx| {
+            this.term_focused = true;
+            cx.notify();
+        });
+        let on_blur = cx.on_focus_out(&focus_handle, window, |this, _, _, cx| {
+            this.term_focused = false;
+            cx.notify();
+        });
+        shell._term_focus_subs = vec![on_focus, on_blur];
+        // Dev/screenshot affordance only: unlock a throwaway vault without
+        // typing. Never set this for a real vault; the password is read
+        // from the environment the user themselves launched with.
+        if !demo
+            && shell.vault_exists
+            && let Ok(password) = std::env::var("VEYHOST_DEV_UNLOCK_PASSWORD")
+            && !password.is_empty()
+        {
+            shell.gate_password = password;
+            shell.submit_gate(window, cx);
         }
+        shell
     }
 
     pub fn theme_kind(&self, window: &Window) -> ThemeKind {
@@ -291,16 +512,99 @@ impl Shell {
         }
     }
 
-    /// All hosts currently visible: demo hosts only while demo is on, plus
-    /// hosts the user added (those are real records, kept either way).
+    /// All hosts currently visible. Demo mode shows only the labelled
+    /// sample hosts; otherwise only real records from the unlocked vault.
+    /// The two never mix, so sample data can never be mistaken for real.
     pub fn hosts(&self) -> Vec<HostInfo> {
-        let mut out: Vec<HostInfo> = if self.demo {
-            demo::HOSTS.iter().map(HostInfo::from).collect()
-        } else {
-            Vec::new()
+        if self.demo {
+            return demo::HOSTS.iter().map(HostInfo::from).collect();
+        }
+        let Some(vault) = &self.vault else {
+            return Vec::new();
         };
-        out.extend(self.extra_hosts.iter().cloned());
-        out
+        vault
+            .data
+            .search_hosts("")
+            .into_iter()
+            .map(|h| HostInfo {
+                id: Some(h.id),
+                name: h.name.clone(),
+                address: h.hostname.clone(),
+                port: h.port,
+                username: h
+                    .username
+                    .clone()
+                    .or_else(|| {
+                        vault
+                            .data
+                            .identity(h.identity_id)
+                            .map(|i| i.username.clone())
+                    })
+                    .unwrap_or_default(),
+                group: vault
+                    .data
+                    .group_name(h.group_id)
+                    .unwrap_or("Ungrouped")
+                    .into(),
+                tags: vault.data.tag_names(h),
+                identity_name: vault.data.identity(h.identity_id).map(|i| i.name.clone()),
+                online: self
+                    .term_sessions
+                    .iter()
+                    .any(|t| t.host_id == h.id && t.state == SessionState::Connected),
+                // Live values only when a real collector snapshot
+                // exists; otherwise zeros that no surface renders as
+                // metrics for a disconnected host.
+                cpu: self
+                    .monitors
+                    .get(&h.id)
+                    .and_then(|m| m.snapshot.as_ref())
+                    .and_then(|snap| snap.cpu_percent)
+                    .map(|p| (p / 100.0) as f32)
+                    .unwrap_or(0.0),
+                mem: self
+                    .monitors
+                    .get(&h.id)
+                    .and_then(|m| m.snapshot.as_ref())
+                    .map(|snap| (snap.mem.used_percent() / 100.0) as f32)
+                    .unwrap_or(0.0),
+                os: match self.monitors.get(&h.id).and_then(|m| m.snapshot.as_ref()) {
+                    Some(snap) if !snap.host.os.is_empty() => snap.host.os.clone(),
+                    _ if self
+                        .term_sessions
+                        .iter()
+                        .any(|t| t.host_id == h.id && t.state == SessionState::Connected) =>
+                    {
+                        "Connected".into()
+                    }
+                    _ => "Not connected".into(),
+                },
+                kernel: self
+                    .monitors
+                    .get(&h.id)
+                    .and_then(|m| m.snapshot.as_ref())
+                    .map(|snap| snap.host.kernel.clone())
+                    .unwrap_or_else(|| "—".into()),
+                uptime: self
+                    .monitors
+                    .get(&h.id)
+                    .and_then(|m| m.snapshot.as_ref())
+                    .map(|snap| crate::monitor::fmt_uptime(snap.uptime_s))
+                    .unwrap_or_else(|| "—".into()),
+                latency_ms: 0,
+                demo: false,
+            })
+            .collect()
+    }
+
+    pub fn vault_unlocked(&self) -> bool {
+        self.vault.is_some()
+    }
+
+    /// The gate replaces the whole shell while locked (demo off), so no
+    /// real host name can render on a locked screen.
+    pub fn gate_visible(&self) -> bool {
+        !self.demo && (self.vault.is_none() || self.recovery_to_show.is_some())
     }
 
     pub fn host(&self) -> Option<HostInfo> {
@@ -308,9 +612,13 @@ impl Shell {
     }
 
     pub fn set_demo(&mut self, on: bool) {
+        if on {
+            // Demo data never mixes with real sessions.
+            self.close_all_sessions();
+        }
         self.demo = on;
         self.host = 0;
-        self.sessions = vec![0, 1, 2];
+        self.reset_sessions();
         self.status_message = Some(if on {
             "Demo data on — sample hosts and metrics".into()
         } else {
@@ -330,6 +638,51 @@ impl Shell {
 
     fn apply_confirm(&mut self) {
         match self.confirm.take() {
+            Some(Confirm::ForgetHostKey(hostname, port)) => {
+                if let Some(vault) = &mut self.vault
+                    && vault.data.forget_host_key(&hostname, port)
+                {
+                    self.save_vault();
+                    self.status_message = Some(format!(
+                        "Host key pin for {hostname}:{port} forgotten; next connection will ask again"
+                    ));
+                }
+            }
+            Some(Confirm::DeleteHost(id, name)) => {
+                self.monitors.remove(&id);
+                if let Some(vault) = &mut self.vault {
+                    match vault.data.delete_host(id) {
+                        Ok(()) => {
+                            self.save_vault();
+                            self.host = 0;
+                            self.reset_sessions();
+                            self.status_message = Some(format!("Host {name} deleted"));
+                        }
+                        Err(e) => self.status_message = Some(e.to_string()),
+                    }
+                }
+            }
+            Some(Confirm::DeleteIdentity(id, name)) => {
+                if let Some(vault) = &mut self.vault {
+                    match vault.data.delete_identity(id) {
+                        Ok(()) => {
+                            self.save_vault();
+                            self.status_message = Some(format!(
+                                "Identity {name} deleted and detached from its hosts"
+                            ));
+                        }
+                        Err(e) => self.status_message = Some(e.to_string()),
+                    }
+                }
+            }
+            Some(Confirm::DeleteGroup(id, name)) => {
+                if let Some(vault) = &mut self.vault {
+                    vault.data.delete_group(id);
+                    self.save_vault();
+                    self.status_message =
+                        Some(format!("Group {name} deleted; its hosts are ungrouped"));
+                }
+            }
             Some(Confirm::PowerHost) => {
                 if let Some(h) = self.host() {
                     self.status_message = Some(format!("Power action sent to {} (demo)", h.name));
@@ -365,55 +718,1144 @@ impl Shell {
         }
     }
 
-    fn save_new_host(&mut self) {
-        let name = self.add_name.trim().to_string();
-        let address = self.add_address.trim().to_string();
-        if name.is_empty() || address.is_empty() {
-            self.status_message = Some("Name and address are required".into());
+    // ---------- vault lifecycle ----------
+
+    /// Lock now: drop the decrypted data and zeroize the vault key.
+    pub fn lock_vault(&mut self) {
+        self.close_all_sessions();
+        self.vault = None;
+        self.host_form = None;
+        self.identity_form = None;
+        self.confirm = None;
+        self.gate_password.zeroize();
+        self.gate_confirm.zeroize();
+        self.gate_recovery_input.zeroize();
+        self.gate_error = None;
+        self.gate_mode_recovery = false;
+        self.host = 0;
+        self.reset_sessions();
+    }
+
+    /// Persist after a mutation. A save failure is reported, never hidden;
+    /// the in-memory change stays visible so the user can retry by making
+    /// another change or locking/unlocking to see what is on disk.
+    pub fn save_vault(&mut self) {
+        if let Some(vault) = &self.vault
+            && let Err(e) = vault.save()
+        {
+            self.status_message = Some(format!("Could not save vault: {e}"));
+        }
+    }
+
+    fn reset_sessions(&mut self) {
+        let len = self.hosts().len();
+        self.sessions = if self.demo {
+            (0..len.min(3)).collect()
+        } else if len > 0 {
+            vec![self.host.min(len - 1)]
+        } else {
+            Vec::new()
+        };
+    }
+
+    fn select_host_id(&mut self, id: Uuid) {
+        if let Some(i) = self.hosts().iter().position(|h| h.id == Some(id)) {
+            self.host = i;
+            self.sessions = vec![i];
+        }
+    }
+
+    fn after_unlock(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.vault_exists = true;
+        self.gate_error = None;
+        self.gate_busy = false;
+        self.last_activity = Instant::now();
+        self.host = 0;
+        self.reset_sessions();
+        if let Some(open) = self.pending_open.take() {
+            match open.as_str() {
+                "add-host" => self.open_add_host(),
+                "add-identity" => self.open_add_identity(),
+                _ => {}
+            }
+        }
+        // Dev/screenshot affordance: auto-connect a named host in a
+        // throwaway vault (VEYHOST_DEV_CONNECT=<host name>).
+        if let Ok(name) = std::env::var("VEYHOST_DEV_CONNECT")
+            && let Some(host_id) = self
+                .vault
+                .as_ref()
+                .and_then(|v| v.data.hosts.iter().find(|h| h.name == name).map(|h| h.id))
+        {
+            self.connect_host(host_id, window, cx);
+        }
+    }
+
+    /// Create or unlock, with Argon2id on a background thread so the UI
+    /// never freezes (rust-ui skill: no I/O or heavy CPU on the UI thread).
+    pub fn submit_gate(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.gate_busy {
             return;
         }
-        self.extra_hosts.push(HostInfo {
-            name: name.clone(),
-            address,
-            group: "My hosts".into(),
-            online: false,
-            cpu: 0.0,
-            mem: 0.0,
-            os: "Unknown until first connection".into(),
-            kernel: "—".into(),
-            uptime: "—".into(),
-            latency_ms: 0,
-            demo: false,
-        });
-        self.host = self.hosts().len() - 1;
-        if !self.sessions.contains(&self.host) {
-            self.sessions.push(self.host);
+        let creating = !self.vault_exists;
+        let recovery_mode = self.gate_mode_recovery && !creating;
+        let password = std::mem::take(&mut self.gate_password);
+        let confirm = std::mem::take(&mut self.gate_confirm);
+        let recovery_input = std::mem::take(&mut self.gate_recovery_input);
+        if creating {
+            if password.chars().count() < veyhost_store::MIN_MASTER_PASSWORD_LEN {
+                self.gate_error = Some(format!(
+                    "Master password must be at least {} characters.",
+                    veyhost_store::MIN_MASTER_PASSWORD_LEN
+                ));
+                return;
+            }
+            if password != confirm {
+                self.gate_error = Some("The two passwords do not match.".into());
+                return;
+            }
+        } else if recovery_mode {
+            if recovery_input.trim().is_empty() {
+                self.gate_error = Some("Enter the recovery key.".into());
+                return;
+            }
+        } else if password.is_empty() {
+            self.gate_error = Some("Enter your master password.".into());
+            return;
         }
-        self.add_host_open = false;
-        self.add_name.clear();
-        self.add_address.clear();
-        self.status_message = Some(format!("Host {name} added"));
+        self.gate_busy = true;
+        self.gate_error = None;
+        let path = self.vault_path.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    if creating {
+                        create_vault(&path, &password)
+                            .map(|(vault, recovery)| (vault, Some(recovery)))
+                    } else if recovery_mode {
+                        unlock_vault_with_recovery(&path, &recovery_input)
+                            .map(|vault| (vault, None))
+                    } else {
+                        unlock_vault(&path, &password).map(|vault| (vault, None))
+                    }
+                })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.gate_busy = false;
+                match result {
+                    Ok((vault, recovery)) => {
+                        this.vault = Some(Box::new(vault));
+                        this.recovery_to_show = recovery;
+                        this.status_message = Some("Vault unlocked".into());
+                        this.after_unlock(window, cx);
+                    }
+                    Err(e) => {
+                        this.gate_error = Some(match e {
+                            veyhost_store::StoreError::WrongPassword => {
+                                if recovery_mode {
+                                    "That recovery key does not unlock this vault.".into()
+                                } else {
+                                    "Wrong master password. Try again, or use the recovery key."
+                                        .into()
+                                }
+                            }
+                            other => other.to_string(),
+                        });
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    // ---------- host / identity forms ----------
+
+    pub fn open_add_host(&mut self) {
+        if self.demo {
+            self.status_message = Some(
+                "Demo data is on — turn it off and unlock your vault to add a real host".into(),
+            );
+            return;
+        }
+        if self.vault.is_none() {
+            self.status_message = Some("Unlock your vault first".into());
+            return;
+        }
+        self.host_form = Some(HostForm::new());
+    }
+
+    pub fn open_edit_host(&mut self, id: Uuid) {
+        if let Some(vault) = &self.vault
+            && let Some(host) = vault.data.host(id)
+        {
+            let draft = HostDraft::from_host(&vault.data, host);
+            self.host_form = Some(HostForm {
+                editing: Some(id),
+                fields: [
+                    draft.name,
+                    draft.hostname,
+                    draft.port,
+                    draft.username,
+                    draft.group,
+                    draft.tags,
+                ],
+                active: 0,
+                identity_id: draft.identity_id,
+                error: None,
+            });
+        }
+    }
+
+    pub fn submit_host_form(&mut self) {
+        let Some(form) = &self.host_form else { return };
+        let draft = HostDraft {
+            name: form.fields[0].clone(),
+            hostname: form.fields[1].clone(),
+            port: form.fields[2].clone(),
+            username: form.fields[3].clone(),
+            group: form.fields[4].clone(),
+            tags: form.fields[5].clone(),
+            identity_id: form.identity_id,
+        };
+        let editing = form.editing;
+        let Some(vault) = &mut self.vault else { return };
+        let result = match editing {
+            Some(id) => vault.data.update_host(id, &draft).map(|()| id),
+            None => vault.data.add_host(&draft),
+        };
+        match result {
+            Ok(id) => {
+                self.save_vault();
+                self.host_form = None;
+                self.nav = 0;
+                self.select_host_id(id);
+                self.status_message = Some(if editing.is_some() {
+                    format!("Host {} saved", draft.name.trim())
+                } else {
+                    format!("Host {} added to your vault", draft.name.trim())
+                });
+            }
+            Err(e) => {
+                if let Some(form) = &mut self.host_form {
+                    form.error = Some(e.to_string());
+                }
+            }
+        }
+    }
+
+    pub fn open_add_identity(&mut self) {
+        if self.demo {
+            self.status_message = Some(
+                "Demo data is on — turn it off and unlock your vault to add a real identity".into(),
+            );
+            return;
+        }
+        if self.vault.is_none() {
+            self.status_message = Some("Unlock your vault first".into());
+            return;
+        }
+        self.identity_form = Some(IdentityForm::new());
+    }
+
+    pub fn open_edit_identity(&mut self, id: Uuid) {
+        if let Some(vault) = &self.vault
+            && let Some(identity) = vault.data.identity(Some(id))
+        {
+            let kind = match &identity.auth {
+                veyhost_core::AuthMethod::PrivateKey { .. }
+                | veyhost_core::AuthMethod::Certificate { .. } => IdentityKind::KeyFile,
+                _ => IdentityKind::Password,
+            };
+            let mut form = IdentityForm::new();
+            form.editing = Some(id);
+            form.kind = kind;
+            form.fields[0] = identity.name.clone();
+            form.fields[1] = identity.username.clone();
+            // Secrets are never prefilled into the form.
+            self.identity_form = Some(form);
+        }
+    }
+
+    pub fn submit_identity_form(&mut self) {
+        let Some(form) = &self.identity_form else {
+            return;
+        };
+        let name = form.fields[0].clone();
+        let username = form.fields[1].clone();
+        let secret = form.fields[2].clone();
+        let editing = form.editing;
+        // Resolve key material first; generation/import errors stay inline.
+        let mut generated_public = None;
+        let auth = match form.kind {
+            IdentityKind::Password => IdentityAuthDraft::Password { password: secret },
+            IdentityKind::KeyFile => {
+                if editing.is_some() && form.fields[3].trim().is_empty() {
+                    // Editing name/username only: keep stored key material.
+                    match self
+                        .vault
+                        .as_ref()
+                        .and_then(|v| v.data.identity(editing))
+                        .map(|i| i.auth.clone())
+                    {
+                        Some(veyhost_core::AuthMethod::PrivateKey {
+                            key_pem,
+                            passphrase,
+                        }) => IdentityAuthDraft::PrivateKey {
+                            key_pem,
+                            passphrase,
+                        },
+                        _ => {
+                            if let Some(form) = &mut self.identity_form {
+                                form.error = Some(
+                                    "Enter the private key file path to replace the key.".into(),
+                                );
+                            }
+                            return;
+                        }
+                    }
+                } else {
+                    let raw_path = form.fields[3].trim().to_string();
+                    let path = expand_home(&raw_path);
+                    match import_private_key_file(
+                        &path,
+                        if secret.is_empty() {
+                            None
+                        } else {
+                            Some(secret.as_str())
+                        },
+                    ) {
+                        Ok(pem) => IdentityAuthDraft::PrivateKey {
+                            key_pem: pem.to_string(),
+                            passphrase: if secret.is_empty() {
+                                None
+                            } else {
+                                Some(secret)
+                            },
+                        },
+                        Err(e) => {
+                            if let Some(form) = &mut self.identity_form {
+                                form.error = Some(e.to_string());
+                            }
+                            return;
+                        }
+                    }
+                }
+            }
+            IdentityKind::Generate => {
+                let comment = if form.fields[4].trim().is_empty() {
+                    format!("{}@veyhost", username.trim())
+                } else {
+                    form.fields[4].trim().to_string()
+                };
+                match generate_ed25519(
+                    &comment,
+                    if secret.is_empty() {
+                        None
+                    } else {
+                        Some(secret.as_str())
+                    },
+                ) {
+                    Ok(generated) => {
+                        generated_public = Some(generated.public_openssh.clone());
+                        IdentityAuthDraft::PrivateKey {
+                            key_pem: generated.private_pem.to_string(),
+                            passphrase: if secret.is_empty() {
+                                None
+                            } else {
+                                Some(secret)
+                            },
+                        }
+                    }
+                    Err(e) => {
+                        if let Some(form) = &mut self.identity_form {
+                            form.error = Some(e.to_string());
+                        }
+                        return;
+                    }
+                }
+            }
+        };
+        let draft = IdentityDraft {
+            name: name.clone(),
+            username,
+            auth,
+        };
+        let Some(vault) = &mut self.vault else { return };
+        let result = match editing {
+            Some(id) => vault.data.update_identity(id, &draft),
+            None => vault.data.add_identity(&draft).map(|_| ()),
+        };
+        match result {
+            Ok(()) => {
+                self.save_vault();
+                self.status_message = Some(format!("Identity {} saved in your vault", name.trim()));
+                if let Some(public) = generated_public {
+                    // Keep the dialog open to show/copy the public key.
+                    if let Some(form) = &mut self.identity_form {
+                        form.generated_public = Some(public);
+                        form.error = None;
+                        form.fields[2].zeroize();
+                    }
+                } else {
+                    self.identity_form = None;
+                }
+            }
+            Err(e) => {
+                if let Some(form) = &mut self.identity_form {
+                    form.error = Some(e.to_string());
+                }
+            }
+        }
+    }
+
+    // ---------- real SSH sessions ----------
+
+    pub fn active_session(&self) -> Option<&TermSession> {
+        self.active_session
+            .and_then(|id| self.term_sessions.iter().find(|t| t.id == id))
+    }
+
+    pub fn active_session_mut(&mut self) -> Option<&mut TermSession> {
+        let id = self.active_session?;
+        self.term_sessions.iter_mut().find(|t| t.id == id)
+    }
+
+    pub fn sessions_for_host(&self, host_id: Uuid) -> Vec<&TermSession> {
+        self.term_sessions
+            .iter()
+            .filter(|t| t.host_id == host_id)
+            .collect()
+    }
+
+    fn close_all_sessions(&mut self) {
+        for session in &self.term_sessions {
+            session.request_close();
+        }
+        self.term_sessions.clear();
+        // Vault lock / demo switch: collectors die with their
+        // connections and no stale metrics survive the lock.
+        self.monitors.clear();
+        self.selected_pid = None;
+        self.active_session = None;
+        // Dropping the reply counts as rejection in the worker.
+        self.pending_host_key = None;
+        self.term_selecting = false;
+    }
+
+    /// Connect to a real host from the vault. Builds the hop chain
+    /// (jump hosts first, target last) from vault records; every hop's
+    /// pinned fingerprint travels with its parameters.
+    pub fn connect_host(&mut self, host_id: Uuid, window: &mut Window, cx: &mut Context<Self>) {
+        if self.demo {
+            self.status_message =
+                Some("Demo data is on — turn it off to connect to a real host".into());
+            return;
+        }
+        let Some(vault) = &self.vault else {
+            self.status_message = Some("Unlock your vault first".into());
+            return;
+        };
+        // Walk the jump chain (nearest first in the record), guarding
+        // against cycles and missing records.
+        let mut chain: Vec<Uuid> = Vec::new();
+        let mut current = Some(host_id);
+        while let Some(id) = current {
+            if chain.contains(&id) {
+                self.status_message = Some("Jump host chain loops back on itself".into());
+                return;
+            }
+            chain.push(id);
+            current = vault
+                .data
+                .host(id)
+                .and_then(|h| h.jump_host_ids.first().copied());
+        }
+        chain.reverse(); // outermost jump first, target last
+
+        let mut hops = Vec::new();
+        for id in &chain {
+            let Some(host) = vault.data.host(*id) else {
+                self.status_message = Some("A host in the jump chain no longer exists".into());
+                return;
+            };
+            let Some(identity) = vault.data.identity(host.identity_id) else {
+                self.status_message = Some(format!(
+                    "Host {} has no identity attached — add one under Keys, then edit the host",
+                    host.name
+                ));
+                return;
+            };
+            let pinned = vault
+                .data
+                .known_host(&host.hostname, host.port)
+                .map(|k| k.fingerprint_sha256.clone());
+            match veyhost_ssh::ConnectParams::from_host_identity(host, identity, pinned) {
+                Ok(params) => hops.push(params),
+                Err(e) => {
+                    self.status_message = Some(e.user_message());
+                    return;
+                }
+            }
+        }
+        let target = vault.data.host(host_id).expect("checked in chain walk");
+        let host_name = target.name.clone();
+        let identity = vault.data.identity(target.identity_id);
+        let address_label = format!(
+            "{}@{}:{}",
+            identity.map(|i| i.username.as_str()).unwrap_or(""),
+            target.hostname,
+            target.port
+        );
+        let (cols, rows) = self
+            .term_geometry
+            .borrow()
+            .map(|g| (g.cols as u32, g.rows as u32))
+            .unwrap_or((100, 30));
+        let id = self.next_session_id;
+        self.next_session_id += 1;
+        let session = spawn_session(
+            id,
+            host_id,
+            host_name.clone(),
+            address_label,
+            hops,
+            cols,
+            rows,
+            self.session_event_tx.clone(),
+        );
+        self.term_sessions.push(session);
+        self.active_session = Some(id);
+        self.nav = 0;
+        // Connecting from the Monitor tab stays there: live metrics
+        // appear in place. Everywhere else the terminal is the point.
+        if self.tab != Tab::Monitor {
+            self.tab = Tab::Terminal;
+        }
+        if let Some(i) = self.hosts().iter().position(|h| h.id == Some(host_id)) {
+            self.host = i;
+        }
+        self.status_message = Some(format!("Connecting to {host_name}…"));
+        if self.tab == Tab::Terminal {
+            let handle = self.term_focus.clone();
+            window.focus(&handle, cx);
+        }
+    }
+
+    pub fn disconnect_session(&mut self, id: u64) {
+        if let Some(session) = self.term_sessions.iter_mut().find(|t| t.id == id) {
+            session.request_close();
+            if session.is_live() {
+                self.status_message = Some(format!("Disconnected from {}", session.host_name));
+                session.state = SessionState::Disconnected(Some("Disconnected by you.".into()));
+            }
+        }
+        self.release_monitor(id);
+    }
+
+    pub fn close_session(&mut self, id: u64) {
+        if let Some(session) = self.term_sessions.iter().find(|t| t.id == id) {
+            session.request_close();
+        }
+        self.release_monitor(id);
+        self.term_sessions.retain(|t| t.id != id);
+        if self.active_session == Some(id) {
+            self.active_session = self.term_sessions.last().map(|t| t.id);
+        }
+        if self
+            .pending_host_key
+            .as_ref()
+            .is_some_and(|p| p.session_id == id)
+        {
+            self.pending_host_key = None;
+        }
+    }
+
+    /// Reconnect: replace a dead session in place with a fresh attempt
+    /// to the same host, keeping tab order.
+    pub fn reconnect_session(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(position) = self.term_sessions.iter().position(|t| t.id == id) else {
+            return;
+        };
+        let host_id = self.term_sessions[position].host_id;
+        self.close_session(id);
+        self.connect_host(host_id, window, cx);
+        // Move the new session back to the old tab position.
+        if let Some(new) = self.term_sessions.pop() {
+            let at = position.min(self.term_sessions.len());
+            self.term_sessions.insert(at, new);
+        }
+    }
+
+    fn on_session_event(
+        &mut self,
+        event: SessionEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            SessionEvent::HostKeyPrompt { id, prompt, reply } => {
+                if !self.term_sessions.iter().any(|t| t.id == id) {
+                    let _ = reply.send(false);
+                    return;
+                }
+                self.pending_host_key = Some(PendingHostKey {
+                    session_id: id,
+                    prompt,
+                    reply,
+                });
+                if self.dev_trust_host_key {
+                    // Dev/screenshot only: same pinning path as a click.
+                    self.decide_host_key(true);
+                }
+            }
+            SessionEvent::Connected { id } => {
+                let host_id = self
+                    .term_sessions
+                    .iter()
+                    .find(|t| t.id == id)
+                    .map(|t| t.host_id);
+                if let Some(session) = self.term_sessions.iter_mut().find(|t| t.id == id) {
+                    session.state = SessionState::Connected;
+                    session.connected_at = Some(Instant::now());
+                    session.send_resize(session.term.cols() as u32, session.term.rows() as u32);
+                    self.status_message = Some(format!("Connected to {}", session.host_name));
+                    if self.active_session == Some(id) && self.tab == Tab::Terminal {
+                        let handle = self.term_focus.clone();
+                        window.focus(&handle, cx);
+                    }
+                    if self.dev_send.is_some() {
+                        self.dev_send_at = Some(Instant::now() + Duration::from_millis(900));
+                    }
+                }
+                // Agentless monitoring starts with the connection, on
+                // its own exec channel; sidebar mini-bars and the
+                // Monitor tab fill in as samples arrive.
+                if let Some(host_id) = host_id {
+                    self.ensure_monitor(id, host_id);
+                }
+            }
+            SessionEvent::MonitorSample {
+                id,
+                host_id,
+                sample,
+            } => {
+                if self.term_sessions.iter().any(|t| t.id == id)
+                    && let Some(monitor) = self.monitors.get_mut(&host_id)
+                    && monitor.owner_session == id
+                {
+                    let epoch = self.epoch;
+                    monitor.on_sample(*sample, Instant::now(), epoch);
+                }
+            }
+            SessionEvent::MonitorError {
+                id,
+                host_id,
+                message,
+            } => {
+                if let Some(monitor) = self.monitors.get_mut(&host_id)
+                    && monitor.owner_session == id
+                {
+                    monitor.state = MonitorState::Error(message.clone());
+                    if self.host().and_then(|h| h.id) == Some(host_id) {
+                        self.status_message = Some(message);
+                    }
+                }
+            }
+            SessionEvent::MonitorClosed {
+                id,
+                host_id,
+                reason,
+            } => {
+                if let Some(monitor) = self.monitors.get_mut(&host_id)
+                    && monitor.owner_session == id
+                    && monitor.state == MonitorState::Live
+                {
+                    monitor.state = MonitorState::Disconnected;
+                    if self.host().and_then(|h| h.id) == Some(host_id)
+                        && let Some(reason) = reason
+                    {
+                        self.status_message = Some(reason);
+                    }
+                }
+            }
+            SessionEvent::Output { id, bytes } => {
+                let mut replies: Vec<Vec<u8>> = Vec::new();
+                if let Some(session) = self.term_sessions.iter_mut().find(|t| t.id == id) {
+                    for event in session.term.feed(&bytes) {
+                        match event {
+                            veyhost_terminal::TermEvent::PtyWrite(bytes) => replies.push(bytes),
+                            veyhost_terminal::TermEvent::Title(title) => {
+                                session.title = Some(title);
+                            }
+                            veyhost_terminal::TermEvent::ResetTitle => session.title = None,
+                            veyhost_terminal::TermEvent::ClipboardStore(_) => {
+                                // OSC 52 from a remote program must not
+                                // silently overwrite the local clipboard.
+                            }
+                            veyhost_terminal::TermEvent::Bell => {}
+                        }
+                    }
+                    for bytes in replies {
+                        session.send_input(bytes);
+                    }
+                }
+            }
+            SessionEvent::ExitStatus { id, code } => {
+                if let Some(session) = self.term_sessions.iter_mut().find(|t| t.id == id) {
+                    session.exit_status = Some(code);
+                }
+            }
+            SessionEvent::Closed { id, reason } => {
+                if let Some(session) = self.term_sessions.iter_mut().find(|t| t.id == id)
+                    && session.is_live()
+                {
+                    self.status_message = Some(match &reason {
+                        Some(reason) => {
+                            format!("Disconnected from {} — {reason}", session.host_name)
+                        }
+                        None => format!("Disconnected from {}", session.host_name),
+                    });
+                    session.state = SessionState::Disconnected(reason);
+                }
+                self.release_monitor(id);
+            }
+            SessionEvent::Failed { id, message } => {
+                if let Some(session) = self.term_sessions.iter_mut().find(|t| t.id == id) {
+                    session.state = SessionState::Failed(message.clone());
+                    self.status_message = Some(message);
+                }
+                self.release_monitor(id);
+            }
+        }
+    }
+
+    /// Apply the user's host-key decision. Accepting pins the key in
+    /// the encrypted vault first, then lets the handshake continue.
+    pub fn decide_host_key(&mut self, accept: bool) {
+        let Some(pending) = self.pending_host_key.take() else {
+            return;
+        };
+        if accept {
+            let prompt = &pending.prompt;
+            let replaced = if let Some(vault) = &mut self.vault {
+                let replaced = vault.data.trust_host_key(
+                    &prompt.hostname,
+                    prompt.port,
+                    &prompt.key_type,
+                    &prompt.fingerprint_sha256,
+                );
+                self.save_vault();
+                replaced
+            } else {
+                false
+            };
+            self.status_message = Some(if replaced {
+                format!(
+                    "Pinned host key for {}:{} replaced",
+                    prompt.hostname, prompt.port
+                )
+            } else {
+                format!(
+                    "Host key for {}:{} pinned in your vault",
+                    prompt.hostname, prompt.port
+                )
+            });
+        }
+        let _ = pending.reply.send(accept);
+    }
+
+    /// Resize watcher: when the painted geometry disagrees with the
+    /// active session's grid, resize the emulator and tell the PTY.
+    fn sync_terminal_size(&mut self) -> bool {
+        let Some(geometry) = *self.term_geometry.borrow() else {
+            return false;
+        };
+        if let Some(session) = self.active_session_mut()
+            && (session.term.cols() != geometry.cols || session.term.rows() != geometry.rows)
+        {
+            session.term.resize(geometry.cols, geometry.rows);
+            if session.state == SessionState::Connected {
+                session.send_resize(geometry.cols as u32, geometry.rows as u32);
+            }
+            return true;
+        }
+        false
+    }
+
+    // ---------- terminal input ----------
+
+    /// Keys belong to the remote shell when the terminal pane is
+    /// focused — or when a session is active and no other control
+    /// (search field, nav, host list, tabs) holds focus, so typing
+    /// right after connecting always reaches the shell.
+    pub fn terminal_capture(&self, window: &Window) -> bool {
+        // Keys belong to the remote shell only while the terminal is
+        // actually on screen; on the Monitor tab they sort/select.
+        if self.active_session().is_none() || self.demo || self.tab != Tab::Terminal {
+            return false;
+        }
+        if self.term_focus.is_focused(window) {
+            return true;
+        }
+        let other_focused = self.palette_focus.is_focused(window)
+            || self.host_search_focus.is_focused(window)
+            || self.process_search_focus.is_focused(window)
+            || self.demo_focus.is_focused(window)
+            || self.theme_focus.is_focused(window)
+            || self.add_focus.is_focused(window)
+            || self.nav_focus.iter().any(|h| h.is_focused(window))
+            || self.tab_focus.iter().any(|h| h.is_focused(window))
+            || self.proc_sort_focus.iter().any(|h| h.is_focused(window))
+            || self.host_focus.iter().any(|h| h.is_focused(window));
+        !other_focused && self.nav == 0
+    }
+
+    pub fn term_paste_clipboard(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) else {
+            return;
+        };
+        if let Some(session) = self.active_session_mut()
+            && session.state == SessionState::Connected
+        {
+            let bytes = veyhost_terminal::encode_paste(&text, session.term.bracketed_paste());
+            session.term.scroll_to_bottom();
+            session.send_input(bytes);
+        }
+        cx.notify();
+    }
+
+    pub fn term_copy_selection(&mut self, cx: &mut Context<Self>) {
+        if let Some(session) = self.active_session()
+            && let Some(text) = session.term.selection_text()
+            && !text.is_empty()
+        {
+            cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
+            self.status_message = Some("Selection copied".into());
+        }
+    }
+
+    fn term_cell_at(&self, position: gpui::Point<gpui::Pixels>) -> Option<(usize, usize)> {
+        self.term_geometry
+            .borrow()
+            .map(|g| g.cell_at(position.x.as_f32(), position.y.as_f32()))
+    }
+
+    pub fn term_mouse_down(
+        &mut self,
+        event: &gpui::MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.last_activity = Instant::now();
+        let handle = self.term_focus.clone();
+        window.focus(&handle, cx);
+        let Some((col, row)) = self.term_cell_at(event.position) else {
+            return;
+        };
+        let shift = event.modifiers.shift;
+        if let Some(session) = self.active_session_mut() {
+            if session.term.mouse_mode() && !shift && session.state == SessionState::Connected {
+                let bytes = veyhost_terminal::encode_mouse(
+                    veyhost_terminal::MouseButton::Left,
+                    col,
+                    row,
+                    true,
+                    false,
+                    shift,
+                    event.modifiers.alt,
+                    event.modifiers.control,
+                    session.term.sgr_mouse(),
+                );
+                session.send_input(bytes);
+            } else {
+                session.term.selection_start(col, row);
+                self.term_selecting = true;
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn term_mouse_move(&mut self, event: &gpui::MouseMoveEvent, cx: &mut Context<Self>) {
+        let Some((col, row)) = self.term_cell_at(event.position) else {
+            return;
+        };
+        if self.term_selecting {
+            if let Some(session) = self.active_session_mut() {
+                session.term.selection_update(col, row);
+            }
+            cx.notify();
+        } else if event.pressed_button == Some(gpui::MouseButton::Left)
+            && !event.modifiers.shift
+            && let Some(session) = self.active_session_mut()
+            && session.term.mouse_mode()
+            && session.state == SessionState::Connected
+        {
+            let bytes = veyhost_terminal::encode_mouse(
+                veyhost_terminal::MouseButton::Left,
+                col,
+                row,
+                true,
+                true,
+                event.modifiers.shift,
+                event.modifiers.alt,
+                event.modifiers.control,
+                session.term.sgr_mouse(),
+            );
+            session.send_input(bytes);
+        }
+    }
+
+    pub fn term_mouse_up(&mut self, event: &gpui::MouseUpEvent, cx: &mut Context<Self>) {
+        let cell = self.term_cell_at(event.position);
+        if self.term_selecting {
+            self.term_selecting = false;
+            if let (Some((col, row)), Some(session)) = (cell, self.active_session_mut()) {
+                session.term.selection_update(col, row);
+            }
+            // Copy on select, like Termius/iTerm2 defaults.
+            self.term_copy_selection(cx);
+        } else if !event.modifiers.shift
+            && let Some((col, row)) = cell
+            && let Some(session) = self.active_session_mut()
+            && session.term.mouse_mode()
+            && session.state == SessionState::Connected
+        {
+            let bytes = veyhost_terminal::encode_mouse(
+                veyhost_terminal::MouseButton::Left,
+                col,
+                row,
+                false,
+                false,
+                event.modifiers.shift,
+                event.modifiers.alt,
+                event.modifiers.control,
+                session.term.sgr_mouse(),
+            );
+            session.send_input(bytes);
+        }
+        cx.notify();
+    }
+
+    pub fn term_scroll_wheel(&mut self, event: &gpui::ScrollEvent, cx: &mut Context<Self>) {
+        self.last_activity = Instant::now();
+        let lines = match event.delta {
+            gpui::ScrollDelta::Lines(delta) => delta.y,
+            gpui::ScrollDelta::Pixels(delta) => {
+                delta.y.as_f32() / crate::terminal_view::TERM_LINE_HEIGHT
+            }
+        };
+        if lines == 0.0 {
+            return;
+        }
+        let Some((col, row)) = self.term_cell_at(event.position) else {
+            return;
+        };
+        if let Some(session) = self.active_session_mut() {
+            if session.term.mouse_mode()
+                && !event.modifiers.shift
+                && session.state == SessionState::Connected
+            {
+                let button = if lines > 0.0 {
+                    veyhost_terminal::MouseButton::WheelUp
+                } else {
+                    veyhost_terminal::MouseButton::WheelDown
+                };
+                let count = lines.abs().ceil().clamp(1.0, 10.0) as usize;
+                for _ in 0..count {
+                    let bytes = veyhost_terminal::encode_mouse(
+                        button,
+                        col,
+                        row,
+                        true,
+                        false,
+                        event.modifiers.shift,
+                        event.modifiers.alt,
+                        event.modifiers.control,
+                        session.term.sgr_mouse(),
+                    );
+                    session.send_input(bytes);
+                }
+            } else {
+                // Positive delta = scroll up into history.
+                session.term.scroll_lines(lines.round() as i32);
+            }
+        }
+        cx.notify();
     }
 
     // ---------- keyboard ----------
 
     fn on_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        self.last_activity = Instant::now();
         let key = event.keystroke.key.as_str();
         let mods = event.keystroke.modifiers;
 
-        // Text inputs first: palette, host filter, process search, dialog.
+        // Paste into whichever text field is active.
+        let paste = if mods.control && key == "v" {
+            cx.read_from_clipboard()
+                .and_then(|item| item.text())
+                .map(|text| text.replace(['\n', '\r'], ""))
+        } else {
+            None
+        };
+
+        // Vault gate first: nothing behind it is reachable while locked.
+        if self.gate_visible() {
+            if self.recovery_to_show.is_some() {
+                if key == "enter" || key == "escape" {
+                    self.recovery_to_show = None;
+                    cx.notify();
+                }
+                return;
+            }
+            let buf: &mut String = if self.gate_mode_recovery && self.vault_exists {
+                &mut self.gate_recovery_input
+            } else if self.gate_field == 1 && !self.vault_exists {
+                &mut self.gate_confirm
+            } else {
+                &mut self.gate_password
+            };
+            match key {
+                "backspace" => {
+                    buf.pop();
+                }
+                "enter" => {
+                    if !self.vault_exists && self.gate_field == 0 {
+                        self.gate_field = 1;
+                    } else {
+                        self.submit_gate(window, cx);
+                    }
+                }
+                "tab" | "down" => {
+                    if !self.vault_exists {
+                        self.gate_field = 1;
+                    }
+                }
+                "up" => self.gate_field = 0,
+                _ => {
+                    if let Some(text) = paste {
+                        buf.push_str(&text);
+                    } else if !mods.control
+                        && !mods.platform
+                        && let Some(ch) = &event.keystroke.key_char
+                    {
+                        buf.push_str(ch);
+                    }
+                }
+            }
+            cx.notify();
+            return;
+        }
+
+        // Host form.
+        if self.host_form.is_some() {
+            match key {
+                "escape" => self.host_form = None,
+                "enter" => {
+                    let form = self.host_form.as_mut().expect("checked above");
+                    if form.active < 5 {
+                        form.active += 1;
+                    } else {
+                        self.submit_host_form();
+                    }
+                }
+                "down" => {
+                    let form = self.host_form.as_mut().expect("checked above");
+                    form.active = (form.active + 1).min(5);
+                }
+                "up" => {
+                    let form = self.host_form.as_mut().expect("checked above");
+                    form.active = form.active.saturating_sub(1);
+                }
+                "backspace" => {
+                    let form = self.host_form.as_mut().expect("checked above");
+                    let active = form.active;
+                    form.fields[active].pop();
+                }
+                _ => {
+                    if let Some(text) = paste {
+                        let form = self.host_form.as_mut().expect("checked above");
+                        let active = form.active;
+                        form.fields[active].push_str(&text);
+                    } else if !mods.control
+                        && !mods.platform
+                        && let Some(ch) = &event.keystroke.key_char
+                    {
+                        let form = self.host_form.as_mut().expect("checked above");
+                        let active = form.active;
+                        form.fields[active].push_str(ch);
+                    }
+                }
+            }
+            cx.notify();
+            return;
+        }
+
+        // Identity form.
+        if self.identity_form.is_some() {
+            let generated_shown = self
+                .identity_form
+                .as_ref()
+                .map(|f| f.generated_public.is_some())
+                .unwrap_or(false);
+            if generated_shown {
+                if key == "enter" || key == "escape" {
+                    self.identity_form = None;
+                    cx.notify();
+                }
+                return;
+            }
+            match key {
+                "escape" => self.identity_form = None,
+                "enter" | "down" => {
+                    let form = self.identity_form.as_mut().expect("checked above");
+                    let visible = form.visible_fields();
+                    let pos = visible.iter().position(|f| *f == form.active).unwrap_or(0);
+                    if pos + 1 < visible.len() {
+                        form.active = visible[pos + 1];
+                    } else if key == "enter" {
+                        self.submit_identity_form();
+                    }
+                }
+                "up" => {
+                    let form = self.identity_form.as_mut().expect("checked above");
+                    let visible = form.visible_fields();
+                    let pos = visible.iter().position(|f| *f == form.active).unwrap_or(0);
+                    form.active = visible[pos.saturating_sub(1)];
+                }
+                "backspace" => {
+                    let form = self.identity_form.as_mut().expect("checked above");
+                    let active = form.active;
+                    form.fields[active].pop();
+                }
+                _ => {
+                    if let Some(text) = paste {
+                        let form = self.identity_form.as_mut().expect("checked above");
+                        let active = form.active;
+                        form.fields[active].push_str(&text);
+                    } else if !mods.control
+                        && !mods.platform
+                        && let Some(ch) = &event.keystroke.key_char
+                    {
+                        let form = self.identity_form.as_mut().expect("checked above");
+                        let active = form.active;
+                        form.fields[active].push_str(ch);
+                    }
+                }
+            }
+            cx.notify();
+            return;
+        }
+
+        // Text inputs: palette, host filter, process search.
         let input: Option<&mut String> = if self.palette_focus.is_focused(window) {
             Some(&mut self.palette_query)
         } else if self.host_search_focus.is_focused(window) {
             Some(&mut self.host_query)
         } else if self.process_search_focus.is_focused(window) {
             Some(&mut self.process_query)
-        } else if self.add_host_open {
-            Some(if self.add_field == 0 {
-                &mut self.add_name
-            } else {
-                &mut self.add_address
-            })
         } else {
             None
         };
@@ -427,13 +1869,7 @@ impl Shell {
                     window.focus(&self.root_focus, cx);
                 }
                 "enter" => {
-                    if self.add_host_open {
-                        if self.add_field == 0 {
-                            self.add_field = 1;
-                        } else {
-                            self.save_new_host();
-                        }
-                    } else if self.palette_focus.is_focused(window) {
+                    if self.palette_focus.is_focused(window) {
                         let q = self.palette_query.to_lowercase();
                         if let Some(i) = self
                             .hosts()
@@ -447,7 +1883,9 @@ impl Shell {
                     }
                 }
                 _ => {
-                    if !mods.control
+                    if let Some(text) = paste {
+                        buf.push_str(&text);
+                    } else if !mods.control
                         && !mods.platform
                         && let Some(ch) = &event.keystroke.key_char
                     {
@@ -468,11 +1906,107 @@ impl Shell {
             cx.notify();
             return;
         }
-        if self.locked {
-            if key == "enter" || key == "space" {
-                self.locked = false;
-                cx.notify();
+
+        // Host-key decision dialog: Enter trusts a *new* key; for a
+        // changed key Enter/Escape both disconnect (safe default) and
+        // replacing the pin requires the explicit danger button.
+        if let Some(pending) = &self.pending_host_key {
+            let changed = pending.prompt.is_changed();
+            match key {
+                "enter" if !changed => self.decide_host_key(true),
+                "enter" | "escape" => self.decide_host_key(false),
+                _ => {}
             }
+            cx.notify();
+            return;
+        }
+
+        // Monitor tab (real host): sort + process selection keys.
+        // Text inputs above already claimed typing when focused.
+        if self.tab == Tab::Monitor && !self.demo && !mods.control && !mods.alt && !mods.platform {
+            let sort = match key {
+                "c" => Some(ProcSort::Cpu),
+                "m" => Some(ProcSort::Memory),
+                "p" => Some(ProcSort::Pid),
+                "t" => Some(ProcSort::Threads),
+                "n" => Some(ProcSort::Name),
+                _ => None,
+            };
+            if let Some(sort) = sort {
+                self.set_proc_sort(sort);
+                cx.notify();
+                return;
+            }
+            if (key == "down" || key == "up")
+                && !self.host_focus.iter().any(|h| h.is_focused(window))
+                && !self.nav_focus.iter().any(|h| h.is_focused(window))
+                && !self.tab_focus.iter().any(|h| h.is_focused(window))
+                && !self.proc_sort_focus.iter().any(|h| h.is_focused(window))
+            {
+                let pids = self.visible_process_pids();
+                if !pids.is_empty() {
+                    let current = self
+                        .selected_pid
+                        .and_then(|pid| pids.iter().position(|p| *p == pid));
+                    let next = match (current, key) {
+                        (Some(i), "down") => (i + 1).min(pids.len() - 1),
+                        (Some(i), _) => i.saturating_sub(1),
+                        (None, "down") => 0,
+                        (None, _) => pids.len() - 1,
+                    };
+                    self.selected_pid = Some(pids[next]);
+                    cx.notify();
+                    return;
+                }
+            }
+        }
+
+        // Terminal capture: while the terminal is focused, keys belong
+        // to the remote shell (Ctrl+C, Ctrl+K, Tab completion, …).
+        // App chords that still work: Ctrl+Shift+C/V copy/paste,
+        // Ctrl+Shift+K search, Ctrl+Shift+L theme (action handlers).
+        if self.terminal_capture(window) {
+            if mods.control && mods.shift {
+                match key {
+                    "c" => self.term_copy_selection(cx),
+                    "v" => self.term_paste_clipboard(window, cx),
+                    _ => {}
+                }
+                cx.notify();
+                return;
+            }
+            if mods.shift && (key == "pageup" || key == "pagedown") {
+                if let Some(session) = self.active_session_mut() {
+                    session.term.scroll_page(key == "pageup");
+                }
+                cx.notify();
+                return;
+            }
+            let input = veyhost_terminal::KeyInput {
+                key,
+                key_char: event.keystroke.key_char.as_deref(),
+                ctrl: mods.control,
+                alt: mods.alt,
+                shift: mods.shift,
+                platform: mods.platform,
+            };
+            if let Some(session) = self.active_session_mut()
+                && session.state == SessionState::Connected
+                && let Some(bytes) = veyhost_terminal::encode_key(&input, session.term.app_cursor())
+            {
+                session.term.scroll_to_bottom();
+                session.term.selection_clear();
+                session.send_input(bytes);
+            }
+            cx.notify();
+            return;
+        }
+
+        if mods.control && key == "l" {
+            self.set_demo(false);
+            self.lock_vault();
+            self.status_message = Some("Vault locked".into());
+            cx.notify();
             return;
         }
 
@@ -487,8 +2021,20 @@ impl Shell {
                         _ => ThemePref::Dark,
                     };
                 } else if self.add_focus.is_focused(window) {
-                    self.add_host_open = true;
-                    self.add_field = 0;
+                    self.open_add_host();
+                } else if let Some(i) = self
+                    .proc_sort_focus
+                    .iter()
+                    .position(|h| h.is_focused(window))
+                {
+                    let sort = [
+                        ProcSort::Pid,
+                        ProcSort::Name,
+                        ProcSort::Cpu,
+                        ProcSort::Memory,
+                        ProcSort::Threads,
+                    ][i];
+                    self.set_proc_sort(sort);
                 } else if let Some(i) = self.nav_focus.iter().position(|h| h.is_focused(window)) {
                     self.activate_nav(i);
                 } else if let Some(i) = self.tab_focus.iter().position(|h| h.is_focused(window)) {
@@ -529,7 +2075,6 @@ impl Shell {
             }
             "escape" => {
                 self.notifications_open = false;
-                self.add_host_open = false;
                 cx.notify();
             }
             _ => {}
@@ -578,8 +2123,90 @@ impl Shell {
                     ),
             );
 
-        // Session tabs for open hosts; close removes the session.
-        if !hosts.is_empty() {
+        // Session tabs: real SSH sessions, or demo host tabs in demo mode.
+        // Real session tabs: one per SSH session, status dot + close.
+        if !self.demo && !self.term_sessions.is_empty() {
+            let mut sessions = div().flex().items_center().gap_1().ml_2();
+            for session in &self.term_sessions {
+                let id = session.id;
+                let host_id = session.host_id;
+                let active = self.active_session == Some(id);
+                let dot_color = match session.state {
+                    SessionState::Connected => success(),
+                    SessionState::Connecting => warning(),
+                    SessionState::Failed(_) => danger(),
+                    SessionState::Disconnected(_) => text_faint(),
+                };
+                let label = session
+                    .title
+                    .clone()
+                    .unwrap_or_else(|| session.host_name.clone());
+                sessions = sessions.child(
+                    div()
+                        .id(("term-session", id as usize))
+                        .role(Role::Tab)
+                        .aria_label(SharedString::from(format!(
+                            "Session {} ({})",
+                            session.host_name,
+                            session.state.label()
+                        )))
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .px(px(10.))
+                        .py(px(5.))
+                        .rounded(px(radius::CONTROL))
+                        .cursor_pointer()
+                        .text_size(px(12.5))
+                        .text_color(rgb(if active { text() } else { text_muted() }))
+                        .when(active, |el| {
+                            el.bg(rgb(raised())).border_1().border_color(stroke())
+                        })
+                        .hover(|el| el.bg(rgb(surface())))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.active_session = Some(id);
+                            this.nav = 0;
+                            this.tab = Tab::Terminal;
+                            if let Some(i) = this.hosts().iter().position(|h| h.id == Some(host_id))
+                            {
+                                this.host = i;
+                            }
+                            let handle = this.term_focus.clone();
+                            window.focus(&handle, cx);
+                            cx.notify();
+                        }))
+                        .child(dot(dot_color, 7.))
+                        .child(div().max_w(px(180.)).truncate().child(label))
+                        .child(
+                            div()
+                                .id(("term-session-close", id as usize))
+                                .role(Role::Button)
+                                .aria_label(SharedString::from(format!(
+                                    "Close session {}",
+                                    session.host_name
+                                )))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .size(px(18.))
+                                .rounded(px(5.))
+                                .hover(|el| el.bg(pressed()))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.close_session(id);
+                                    cx.notify();
+                                }))
+                                .child(icon(IconName::X, 12., text_faint())),
+                        ),
+                );
+            }
+            sessions = sessions.child(icon_button(IconName::Plus, "Add host", 26.).on_click(
+                cx.listener(|this, _, _, cx| {
+                    this.open_add_host();
+                    cx.notify();
+                }),
+            ));
+            bar = bar.child(sessions);
+        } else if !hosts.is_empty() {
             let mut sessions = div().flex().items_center().gap_1().ml_2();
             for &i in &self.sessions {
                 let Some(host) = hosts.get(i) else { continue };
@@ -630,10 +2257,9 @@ impl Shell {
                         ),
                 );
             }
-            sessions = sessions.child(icon_button(IconName::Plus, "New session", 26.).on_click(
+            sessions = sessions.child(icon_button(IconName::Plus, "Add host", 26.).on_click(
                 cx.listener(|this, _, _, cx| {
-                    this.add_host_open = true;
-                    this.add_field = 0;
+                    this.open_add_host();
                     cx.notify();
                 }),
             ));
@@ -710,9 +2336,11 @@ impl Shell {
                 )),
             )
             .child(
-                icon_button(IconName::Lock, "Lock vault", 30.).on_click(cx.listener(
+                icon_button(IconName::Lock, "Lock vault (Ctrl+L)", 30.).on_click(cx.listener(
                     |this, _, _, cx| {
-                        this.locked = true;
+                        this.set_demo(false);
+                        this.lock_vault();
+                        this.status_message = Some("Vault locked".into());
                         cx.notify();
                     },
                 )),
@@ -802,8 +2430,7 @@ impl Shell {
                         .text_color(rgb(accent()))
                         .hover(|el| el.bg(tint(accent(), 0.24)))
                         .on_click(cx.listener(|this, _, _, cx| {
-                            this.add_host_open = true;
-                            this.add_field = 0;
+                            this.open_add_host();
                             cx.notify();
                         }))
                         .child(icon(IconName::Plus, 12., accent()))
@@ -830,6 +2457,9 @@ impl Shell {
                 query.is_empty()
                     || h.name.to_lowercase().contains(&query)
                     || h.address.to_lowercase().contains(&query)
+                    || h.group.to_lowercase().contains(&query)
+                    || h.username.to_lowercase().contains(&query)
+                    || h.tags.iter().any(|t| t.to_lowercase().contains(&query))
             })
             .collect();
 
@@ -860,6 +2490,18 @@ impl Shell {
         for (i, host) in visible {
             if host.group != last_group {
                 last_group = host.group.clone();
+                let group_id = if self.demo {
+                    None
+                } else {
+                    self.vault.as_ref().and_then(|v| {
+                        v.data
+                            .groups
+                            .iter()
+                            .find(|g| g.name == host.group)
+                            .map(|g| g.id)
+                    })
+                };
+                let group_name = host.group.clone();
                 list = list.child(
                     div()
                         .flex()
@@ -869,7 +2511,16 @@ impl Shell {
                         .pt_2()
                         .pb_1()
                         .child(icon(IconName::ChevronDown, 12., text_faint()))
-                        .child(caption(&host.group)),
+                        .child(div().flex_1().child(caption(&host.group)))
+                        .when_some(group_id, |el, group_id| {
+                            el.child(row_action(IconName::Trash, "Delete group", true).on_click(
+                                cx.listener(move |this, _, _, cx| {
+                                    this.confirm =
+                                        Some(Confirm::DeleteGroup(group_id, group_name.clone()));
+                                    cx.notify();
+                                }),
+                            ))
+                        }),
                 );
             }
             let active = i == self.host;
@@ -923,14 +2574,22 @@ impl Shell {
                                     .flex_1()
                                     .text_size(px(type_scale::BODY_STRONG))
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(if host.online {
+                                    .text_color(rgb(if host.online || !host.demo {
                                         text()
                                     } else {
                                         text_muted()
                                     }))
                                     .child(host.name.clone()),
                             )
-                            .when(host.online, |el| {
+                            .when_some(host.id, |el, host_id| {
+                                el.child(row_action(IconName::Pencil, "Edit host", false).on_click(
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.open_edit_host(host_id);
+                                        cx.notify();
+                                    }),
+                                ))
+                            })
+                            .when(host.online && host.demo, |el| {
                                 el.child(
                                     div()
                                         .text_size(px(type_scale::CAPTION))
@@ -945,9 +2604,25 @@ impl Shell {
                             .text_size(px(11.5))
                             .text_color(rgb(text_muted()))
                             .truncate()
-                            .child(host.address.clone()),
+                            .child(if host.demo {
+                                host.address.clone()
+                            } else if host.username.is_empty() {
+                                format!("{}:{}", host.address, host.port)
+                            } else {
+                                format!("{}@{}:{}", host.username, host.address, host.port)
+                            }),
                     )
-                    .when(host.online, |el| {
+                    .when(!host.tags.is_empty(), |el| {
+                        el.child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .gap_1()
+                                .pl(px(16.))
+                                .children(host.tags.iter().map(|tag| chip(tag.clone(), info()))),
+                        )
+                    })
+                    .when(host.online && host.demo, |el| {
                         el.child(
                             div()
                                 .flex()
@@ -968,7 +2643,62 @@ impl Shell {
                                         )),
                                 ),
                         )
-                    }),
+                    })
+                    .when_some(
+                        // Live mini-bars for a connected real host,
+                        // from the agentless collector snapshot.
+                        if host.online && !host.demo {
+                            host.id.and_then(|id| self.monitors.get(&id)).and_then(|m| {
+                                m.snapshot.as_ref().map(|snap| {
+                                    (
+                                        snap.cpu_percent.map(|p| (p / 100.0) as f32).unwrap_or(0.0),
+                                        (snap.mem.used_percent() / 100.0) as f32,
+                                        m.is_stale(Instant::now()),
+                                    )
+                                })
+                            })
+                        } else {
+                            None
+                        },
+                        |el, (cpu_fraction, mem_fraction, stale)| {
+                            el.child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .pl(px(16.))
+                                    .pt(px(2.))
+                                    .child(meter(
+                                        cpu_fraction,
+                                        if stale { text_faint() } else { cpu() },
+                                        px(64.),
+                                    ))
+                                    .child(meter(
+                                        mem_fraction,
+                                        if stale { text_faint() } else { memory() },
+                                        px(64.),
+                                    ))
+                                    .child(
+                                        div()
+                                            .text_size(px(10.5))
+                                            .text_color(rgb(if stale {
+                                                warning()
+                                            } else {
+                                                text_faint()
+                                            }))
+                                            .child(if stale {
+                                                "stale".to_string()
+                                            } else {
+                                                format!(
+                                                    "{:.0}% · {:.0}%",
+                                                    cpu_fraction * 100.0,
+                                                    mem_fraction * 100.0
+                                                )
+                                            }),
+                                    ),
+                            )
+                        },
+                    ),
                 &handle,
             ));
         }
@@ -981,16 +2711,14 @@ impl Shell {
         if self.nav == 7 {
             return self.settings_page(cx);
         }
+        if self.nav == 5 {
+            return self.keys_page(cx);
+        }
         let (title, body, issue) = match self.nav {
             4 => (
                 "Snippets",
                 "Saved commands with variables, runnable on one host or many.",
                 "Arrives with issue #8",
-            ),
-            5 => (
-                "Keys",
-                "SSH identities and certificates, stored in the encrypted vault.",
-                "Arrives with issue #3",
             ),
             _ => (
                 "Tunnels",
@@ -1137,6 +2865,7 @@ impl Shell {
                             .child("Stops chart flow interpolation; values still update."),
                     ),
             )
+            .child(self.vault_settings_card(cx))
             .child(
                 card()
                     .flex()
@@ -1162,10 +2891,301 @@ impl Shell {
             )
     }
 
-    // ---------- overlays: confirm, add host, lock, notifications ----------
+    fn vault_settings_card(&self, cx: &mut Context<Self>) -> Div {
+        let mut card = card()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .p_4()
+            .child(caption("Vault"));
+        let Some(vault) = &self.vault else {
+            return card.child(
+                div()
+                    .text_size(px(type_scale::META))
+                    .text_color(rgb(text_muted()))
+                    .child(if self.demo {
+                        "Demo data is on. Turn it off and unlock your vault to change vault settings."
+                    } else {
+                        "Vault is locked."
+                    }),
+            );
+        };
+        let current = vault.data.settings.auto_lock_minutes;
+        let options: [(Option<u32>, &str); 5] = [
+            (None, "Never"),
+            (Some(5), "5 min"),
+            (Some(15), "15 min"),
+            (Some(30), "30 min"),
+            (Some(60), "60 min"),
+        ];
+        let mut chips = div().flex().gap_2();
+        for (value, label) in options {
+            let active = current == value;
+            chips = chips.child(
+                div()
+                    .id(label)
+                    .role(Role::Button)
+                    .aria_label(SharedString::from(format!("Auto-lock {label}")))
+                    .px(px(12.))
+                    .py(px(6.))
+                    .rounded(px(radius::CONTROL))
+                    .cursor_pointer()
+                    .text_size(px(12.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .when(active, |el| {
+                        el.bg(rgb(accent_deep())).text_color(rgb(on_accent()))
+                    })
+                    .when(!active, |el| {
+                        el.bg(rgb(surface()))
+                            .border_1()
+                            .border_color(stroke())
+                            .text_color(rgb(text_secondary()))
+                    })
+                    .hover(|el| el.bg(rgb(raised())))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if let Some(vault) = &mut this.vault {
+                            vault.data.settings.auto_lock_minutes = value;
+                        }
+                        this.save_vault();
+                        this.last_activity = Instant::now();
+                        this.status_message = Some(match value {
+                            Some(minutes) => {
+                                format!("Vault will auto-lock after {minutes} idle minutes")
+                            }
+                            None => "Vault auto-lock off".into(),
+                        });
+                        cx.notify();
+                    }))
+                    .child(label),
+            );
+        }
+        card = card
+            .child(
+                div()
+                    .text_size(px(type_scale::BODY))
+                    .child("Auto-lock after inactivity"),
+            )
+            .child(chips)
+            .child(
+                div()
+                    .text_size(px(type_scale::META))
+                    .text_color(rgb(text_muted()))
+                    .child(format!(
+                        "Encrypted vault file: {}. Ctrl+L locks immediately. Sync with other devices arrives with issue #10.",
+                        self.vault_path.display()
+                    )),
+            )
+            .child(
+                div().flex().child(
+                    action_button(IconName::Lock, "Lock vault now", ButtonVariant::Secondary)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.set_demo(false);
+                            this.lock_vault();
+                            this.status_message = Some("Vault locked".into());
+                            cx.notify();
+                        })),
+                ),
+            );
+        card
+    }
+
+    // ---------- overlays: confirm, notifications ----------
+
+    /// TOFU prompt / changed-key hard warning. A changed key blocks the
+    /// connection: disconnect is the safe default, replacing the pin is
+    /// an explicit danger action naming the consequence.
+    fn host_key_dialog(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let pending = self.pending_host_key.as_ref()?;
+        let prompt = &pending.prompt;
+        let changed = prompt.is_changed();
+        let fingerprint_row = |label: &'static str, value: String, color: u32| {
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(2.))
+                .child(caption(label))
+                .child(
+                    div()
+                        .px_3()
+                        .py_2()
+                        .rounded(px(radius::CONTROL))
+                        .bg(rgb(inset()))
+                        .border_1()
+                        .border_color(stroke())
+                        .font_family(MONO_FONT)
+                        .text_size(px(12.))
+                        .text_color(rgb(color))
+                        .child(value),
+                )
+        };
+        let mut card = div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .w(px(480.))
+            .p_5()
+            .rounded(px(radius::PANEL))
+            .bg(rgb(popover()))
+            .border_1()
+            .border_color(if changed {
+                tint(danger(), 0.55)
+            } else {
+                stroke_strong()
+            })
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(icon(
+                        if changed {
+                            IconName::TriangleAlert
+                        } else {
+                            IconName::ShieldCheck
+                        },
+                        20.,
+                        if changed { danger() } else { accent() },
+                    ))
+                    .child(
+                        div()
+                            .text_size(px(16.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(if changed {
+                                "Host key changed — connection blocked"
+                            } else {
+                                "Trust this host key?"
+                            }),
+                    ),
+            )
+            .child(
+                div()
+                    .text_size(px(type_scale::BODY))
+                    .text_color(rgb(text_secondary()))
+                    .child(if changed {
+                        format!(
+                            "The key presented by {}:{} does not match the key pinned in your vault. This can mean the server was rebuilt — or that someone is intercepting the connection. The connection is blocked until you decide.",
+                            prompt.hostname, prompt.port
+                        )
+                    } else {
+                        format!(
+                            "First connection to {}:{}. Verify the fingerprint through a trusted channel (server console, provider panel), then trust it. It will be pinned in your encrypted vault.",
+                            prompt.hostname, prompt.port
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .flex()
+                    .gap_2()
+                    .child(chip(
+                        format!("{}:{}", prompt.hostname, prompt.port),
+                        info(),
+                    ))
+                    .child(chip(prompt.key_type.clone(), text_muted())),
+            );
+        if changed {
+            card = card.child(fingerprint_row(
+                "Pinned in your vault",
+                prompt.previously_trusted.clone().unwrap_or_default(),
+                text_secondary(),
+            ));
+        }
+        card = card
+            .child(fingerprint_row(
+                if changed {
+                    "Presented now"
+                } else {
+                    "Fingerprint (SHA-256)"
+                },
+                prompt.fingerprint_sha256.clone(),
+                if changed { danger() } else { text() },
+            ))
+            .child(
+                div()
+                    .flex()
+                    .justify_end()
+                    .gap_2()
+                    .pt_2()
+                    .children(if changed {
+                        vec![
+                            action_button(IconName::X, "Disconnect", ButtonVariant::Primary)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.decide_host_key(false);
+                                    cx.notify();
+                                }))
+                                .into_any_element(),
+                            action_button(
+                                IconName::TriangleAlert,
+                                "Replace pinned key",
+                                ButtonVariant::Danger,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.decide_host_key(true);
+                                cx.notify();
+                            }))
+                            .into_any_element(),
+                        ]
+                    } else {
+                        vec![
+                            action_button(IconName::X, "Cancel", ButtonVariant::Secondary)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.decide_host_key(false);
+                                    cx.notify();
+                                }))
+                                .into_any_element(),
+                            action_button(
+                                IconName::ShieldCheck,
+                                "Trust and connect",
+                                ButtonVariant::Primary,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.decide_host_key(true);
+                                cx.notify();
+                            }))
+                            .into_any_element(),
+                        ]
+                    }),
+            );
+        Some(
+            div()
+                .absolute()
+                .inset_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(scrim())
+                .child(card),
+        )
+    }
 
     fn confirm_dialog(&self, cx: &mut Context<Self>) -> Option<Div> {
         let (title, body, action_label) = match &self.confirm {
+            Some(Confirm::ForgetHostKey(hostname, port)) => (
+                "Forget host key".to_string(),
+                format!(
+                    "Forget the pinned host key for {hostname}:{port}? The next connection will ask you to trust the presented key again."
+                ),
+                "Forget host key",
+            ),
+            Some(Confirm::DeleteHost(_, name)) => (
+                "Delete host".to_string(),
+                format!(
+                    "Delete host {name} from your vault? This cannot be undone. The server itself is not touched."
+                ),
+                "Delete host",
+            ),
+            Some(Confirm::DeleteIdentity(_, name)) => (
+                "Delete identity".to_string(),
+                format!(
+                    "Delete identity {name}? Hosts using it will be detached and will need another identity before they can connect."
+                ),
+                "Delete identity",
+            ),
+            Some(Confirm::DeleteGroup(_, name)) => (
+                "Delete group".to_string(),
+                format!("Delete group {name}? Its hosts are kept and become ungrouped."),
+                "Delete group",
+            ),
             Some(Confirm::PowerHost) => (
                 "Power action".to_string(),
                 format!(
@@ -1283,159 +3303,6 @@ impl Shell {
         )
     }
 
-    fn add_host_dialog(&self, cx: &mut Context<Self>) -> Option<Div> {
-        if !self.add_host_open {
-            return None;
-        }
-        let field = |label: &'static str,
-                     value: &str,
-                     placeholder_text: &'static str,
-                     index: usize,
-                     cx: &mut Context<Self>| {
-            let active = self.add_field == index;
-            div().flex().flex_col().gap_1().child(caption(label)).child(
-                div()
-                    .id(("add-field", index))
-                    .role(Role::TextInput)
-                    .aria_label(label)
-                    .flex()
-                    .items_center()
-                    .px_3()
-                    .py(px(8.))
-                    .rounded(px(radius::CONTROL))
-                    .bg(rgb(inset()))
-                    .border_1()
-                    .border_color(if active {
-                        rgb(focus_ring_color())
-                    } else {
-                        stroke()
-                    })
-                    .text_size(px(type_scale::BODY))
-                    .cursor_pointer()
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.add_field = index;
-                        cx.notify();
-                    }))
-                    .child(if value.is_empty() {
-                        div().text_color(rgb(placeholder())).child(placeholder_text)
-                    } else {
-                        div().child(value.to_string())
-                    })
-                    .when(active, |el| {
-                        el.child(div().w(px(2.)).h(px(16.)).ml_1().bg(rgb(accent())))
-                    }),
-            )
-        };
-        Some(
-            div()
-                .absolute()
-                .inset_0()
-                .flex()
-                .items_center()
-                .justify_center()
-                .bg(scrim())
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap_3()
-                        .w(px(440.))
-                        .p_5()
-                        .rounded(px(radius::PANEL))
-                        .bg(rgb(popover()))
-                        .border_1()
-                        .border_color(stroke_strong())
-                        .child(
-                            div()
-                                .text_size(px(15.))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .child("Add host"),
-                        )
-                        .child(field("Name", &self.add_name, "api-prod-01", 0, cx))
-                        .child(field(
-                            "Address",
-                            &self.add_address,
-                            "deploy@example.com",
-                            1,
-                            cx,
-                        ))
-                        .child(
-                            div()
-                                .text_size(px(type_scale::META))
-                                .text_color(rgb(text_muted()))
-                                .child("Stored in your vault. Credentials are added when you first connect."),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .justify_end()
-                                .gap_2()
-                                .pt_2()
-                                .child(
-                                    action_button(
-                                        IconName::X,
-                                        "Cancel",
-                                        ButtonVariant::Secondary,
-                                    )
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.add_host_open = false;
-                                        cx.notify();
-                                    })),
-                                )
-                                .child(
-                                    action_button(
-                                        IconName::Plus,
-                                        "Add host",
-                                        ButtonVariant::Primary,
-                                    )
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.save_new_host();
-                                        cx.notify();
-                                    })),
-                                ),
-                        ),
-                ),
-        )
-    }
-
-    fn lock_overlay(&self, cx: &mut Context<Self>) -> Option<Div> {
-        if !self.locked {
-            return None;
-        }
-        Some(
-            div()
-                .absolute()
-                .inset_0()
-                .flex()
-                .flex_col()
-                .items_center()
-                .justify_center()
-                .gap_3()
-                .bg(scrim())
-                .child(icon(IconName::Lock, 40., text_secondary()))
-                .child(
-                    div()
-                        .text_size(px(17.))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child("Vault locked"),
-                )
-                .child(
-                    div()
-                        .text_size(px(type_scale::BODY))
-                        .text_color(rgb(text_muted()))
-                        .child("Your hosts and keys stay encrypted until you unlock."),
-                )
-                .child(
-                    action_button(IconName::Lock, "Unlock", ButtonVariant::Primary).on_click(
-                        cx.listener(|this, _, _, cx| {
-                            this.locked = false;
-                            cx.notify();
-                        }),
-                    ),
-                ),
-        )
-    }
-
     fn notifications_popover(&self) -> Option<Div> {
         if !self.notifications_open {
             return None;
@@ -1468,46 +3335,86 @@ impl Shell {
 impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         set_current(self.theme_kind(window));
+        self.term_focused = self.terminal_capture(window);
         let width = window.viewport_size().width.as_f32();
         self.viewport_w = width;
         // Inspector collapses below the width where it would crush the
         // workspace; it also hides when there is nothing to inspect.
         let show_inspector = width >= 1180.0 && self.host().is_some() && self.nav < 4;
+        let gate = self.gate_visible();
 
         div()
             .id("root")
             .track_focus(&self.root_focus)
-            .on_action(cx.listener(|_, _: &FocusNext, window, cx| window.focus_next(cx)))
-            .on_action(cx.listener(|_, _: &FocusPrev, window, cx| window.focus_prev(cx)))
+            .on_action(cx.listener(|this, _: &FocusNext, window, cx| {
+                // Tab belongs to the remote shell while terminal focused.
+                if !this.term_focused {
+                    window.focus_next(cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &FocusPrev, window, cx| {
+                if !this.term_focused {
+                    window.focus_prev(cx);
+                }
+            }))
             .on_action(cx.listener(|this, _: &FocusSearch, window, cx| {
+                // Ctrl+K is kill-line in the terminal; Ctrl+Shift+K is
+                // the search chord that works from inside it.
+                if !this.term_focused {
+                    let handle = this.palette_focus.clone();
+                    window.focus(&handle, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &FocusSearchAlt, window, cx| {
                 let handle = this.palette_focus.clone();
                 window.focus(&handle, cx);
             }))
             .on_action(cx.listener(|this, _: &TabTerminal, _, cx| {
+                if this.term_focused {
+                    return;
+                }
                 this.tab = Tab::Terminal;
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &TabFiles, _, cx| {
+                if this.term_focused {
+                    return;
+                }
                 this.tab = Tab::Files;
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &TabMonitor, _, cx| {
+                if this.term_focused {
+                    return;
+                }
                 this.tab = Tab::Monitor;
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &TabDocker, _, cx| {
+                if this.term_focused {
+                    return;
+                }
                 this.tab = Tab::Docker;
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &TabServices, _, cx| {
+                if this.term_focused {
+                    return;
+                }
                 this.tab = Tab::Services;
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &TabLogs, _, cx| {
+                if this.term_focused {
+                    return;
+                }
                 this.tab = Tab::Logs;
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &TabNetwork, _, cx| {
+                if this.term_focused {
+                    return;
+                }
                 this.tab = Tab::Network;
                 cx.notify();
             }))
@@ -1518,8 +3425,19 @@ impl Render for Shell {
                 };
                 cx.notify();
             }))
-            .on_action(cx.listener(|_, _: &Quit, _, cx| cx.quit()))
+            .on_action(cx.listener(|this, _: &Quit, _, cx| {
+                // Ctrl+Q is XON in the terminal.
+                if !this.term_focused {
+                    cx.quit();
+                }
+            }))
             .on_key_down(cx.listener(Self::on_key))
+            .on_mouse_down(
+                gpui::MouseButton::Left,
+                cx.listener(|this, _, _, _| {
+                    this.last_activity = Instant::now();
+                }),
+            )
             .relative()
             .flex()
             .flex_col()
@@ -1527,25 +3445,39 @@ impl Render for Shell {
             .bg(rgb(canvas()))
             .text_color(rgb(text()))
             .font_family(UI_FONT)
-            .child(self.title_bar(cx))
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .flex_1()
-                    .min_h(px(0.))
-                    .child(self.sidebar(cx))
-                    .child(if self.nav >= 4 {
-                        self.placeholder_page(cx)
-                    } else {
-                        self.workspace(cx)
-                    })
-                    .when(show_inspector, |el| el.child(self.inspector(cx))),
-            )
-            .child(self.status_bar())
+            .when(gate, |el| el.child(self.vault_gate(cx)))
+            .when(!gate, |el| {
+                el.child(self.title_bar(cx))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .flex_1()
+                            .min_h(px(0.))
+                            .child(self.sidebar(cx))
+                            .child(if self.nav >= 4 {
+                                self.placeholder_page(cx)
+                            } else {
+                                self.workspace(cx)
+                            })
+                            .when(show_inspector, |el| el.child(self.inspector(cx))),
+                    )
+                    .child(self.status_bar())
+            })
             .children(self.notifications_popover())
+            .children(self.host_key_dialog(cx))
             .children(self.confirm_dialog(cx))
-            .children(self.add_host_dialog(cx))
-            .children(self.lock_overlay(cx))
+            .children(self.host_form_dialog(cx))
+            .children(self.identity_form_dialog(cx))
     }
+}
+
+/// Expand a leading `~/` in a user-typed key path.
+fn expand_home(path: &str) -> PathBuf {
+    if let Some(rest) = path.strip_prefix("~/")
+        && let Ok(home) = std::env::var("HOME")
+    {
+        return PathBuf::from(home).join(rest);
+    }
+    PathBuf::from(path)
 }

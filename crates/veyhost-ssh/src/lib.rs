@@ -1,67 +1,232 @@
 //! SSH connection layer for Veyhost, built on `russh`.
 //!
 //! One connection per host carries many channels (PTY, SFTP, exec for
-//! monitoring/ops, Docker socket forwarding, tunnels). This foundation
-//! implements connect + host-key verification + password/key auth + exec.
-//! Jump hosts, proxies, PTY, SFTP and forwarding build on the same
-//! [`SshConnection`] handle in later issues.
+//! monitoring/ops, Docker socket forwarding, tunnels). This layer
+//! implements connect (direct or through one jump host) + host-key
+//! verification + password / keyboard-interactive / private-key auth +
+//! PTY shell channels + exec channels. SFTP and forwarding build on the
+//! same [`SshConnection`] handle in later issues.
 //!
-//! Host-key policy is TOFU with an explicit decision callback: the caller
-//! (UI) receives the SHA-256 fingerprint and decides. Unknown or changed
-//! keys are never accepted silently.
+//! Host-key policy is TOFU with an explicit asynchronous decision
+//! callback: the caller (UI) receives the SHA-256 fingerprint and decides,
+//! however long that takes — the handshake timeout pauses while a prompt
+//! is outstanding. Unknown or changed keys are never accepted silently;
+//! a changed key is reported as its own error so the UI can block with a
+//! hard warning instead of a routine prompt.
+//!
+//! Errors are classified for honest UI surfacing: DNS failure, connection
+//! refused, timeout, host-key rejected/changed, authentication failure
+//! and invalid key material are distinct variants with user-facing
+//! messages ([`SshError::user_message`]).
 
-use std::sync::Arc;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use russh::keys::{HashAlg, PrivateKeyWithHashAlg, decode_secret_key};
 use russh::{ChannelMsg, Disconnect, client};
 use veyhost_core::{AuthMethod, Host, Identity};
+use zeroize::Zeroizing;
+
+/// Default budget for TCP connect + SSH handshake (excluding time spent
+/// waiting for the user's host-key decision) and for authentication.
+pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+pub const DEFAULT_AUTH_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Debug, thiserror::Error)]
 pub enum SshError {
-    #[error("ssh transport error: {0}")]
-    Transport(#[from] russh::Error),
+    #[error("could not resolve {hostname}")]
+    Dns { hostname: String, detail: String },
+    #[error("connection refused by {hostname}:{port}")]
+    ConnectionRefused { hostname: String, port: u16 },
+    #[error("timed out connecting to {hostname}:{port}")]
+    Timeout { hostname: String, port: u16 },
     #[error("host key rejected by user")]
-    HostKeyRejected,
-    #[error("authentication failed")]
-    AuthFailed,
-    #[error("unsupported auth method for this layer: {0}")]
+    HostKeyRejected(Box<HostKeyPrompt>),
+    #[error("host key changed for {hostname}:{port}", hostname = .prompt.hostname, port = .prompt.port)]
+    HostKeyChanged {
+        prompt: Box<HostKeyPrompt>,
+        expected_fingerprint: String,
+    },
+    #[error("authentication failed for {username}@{hostname}")]
+    AuthFailed { username: String, hostname: String },
+    #[error("unsupported auth method: {0}")]
     UnsupportedAuth(&'static str),
     #[error("invalid private key: {0}")]
     InvalidKey(String),
+    #[error("ssh transport error: {0}")]
+    Transport(String),
     #[error("command did not report an exit status")]
     NoExitStatus,
 }
 
+impl SshError {
+    /// One honest sentence for the UI: what happened, where, and (where it
+    /// helps) what to check. Never includes secret material.
+    pub fn user_message(&self) -> String {
+        match self {
+            SshError::Dns { hostname, detail } => {
+                format!("Could not resolve {hostname} ({detail}). Check the address and your DNS.")
+            }
+            SshError::ConnectionRefused { hostname, port } => format!(
+                "Connection refused by {hostname}:{port}. Is an SSH server running on that port?"
+            ),
+            SshError::Timeout { hostname, port } => format!(
+                "Timed out connecting to {hostname}:{port}. The host may be down or a firewall is dropping the connection."
+            ),
+            SshError::HostKeyRejected(prompt) => format!(
+                "Connection cancelled: the host key for {}:{} was not trusted.",
+                prompt.hostname, prompt.port
+            ),
+            SshError::HostKeyChanged {
+                prompt,
+                expected_fingerprint,
+            } => format!(
+                "Host key for {}:{} changed (pinned {expected_fingerprint}, presented {}). Connection blocked.",
+                prompt.hostname, prompt.port, prompt.fingerprint_sha256
+            ),
+            SshError::AuthFailed { username, hostname } => format!(
+                "Authentication failed for {username}@{hostname}. Check the password or key in the identity."
+            ),
+            SshError::UnsupportedAuth(what) => format!("Unsupported authentication: {what}."),
+            SshError::InvalidKey(detail) => {
+                format!("The stored private key could not be used: {detail}.")
+            }
+            SshError::Transport(detail) => format!("SSH transport error: {detail}"),
+            SshError::NoExitStatus => "The command did not report an exit status.".into(),
+        }
+    }
+}
+
 pub type Result<T> = std::result::Result<T, SshError>;
 
+impl From<russh::Error> for SshError {
+    fn from(e: russh::Error) -> Self {
+        SshError::Transport(e.to_string())
+    }
+}
+
 /// Information shown to the user when a host key must be decided on.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostKeyPrompt {
     pub hostname: String,
     pub port: u16,
     pub key_type: String,
     pub fingerprint_sha256: String,
-    /// Fingerprint previously trusted for this host, if any. When set and
-    /// different, the key has changed — the UI must warn loudly.
+    /// Fingerprint previously trusted for this address, if any. When set
+    /// and different from `fingerprint_sha256`, the key has changed — the
+    /// UI must warn loudly and block, not offer a routine accept.
     pub previously_trusted: Option<String>,
 }
 
-/// The caller decides whether to trust a presented host key.
-/// Implementations typically check the vault's known-hosts store first and
-/// only prompt the user for unknown or changed keys.
-pub trait HostKeyVerifier: Send + Sync {
-    fn verify(&self, prompt: &HostKeyPrompt) -> bool;
+impl HostKeyPrompt {
+    pub fn is_changed(&self) -> bool {
+        self.previously_trusted
+            .as_deref()
+            .is_some_and(|trusted| trusted != self.fingerprint_sha256)
+    }
 }
 
-/// Verifier that trusts only an exact fingerprint match. Used when the
-/// known-hosts store already has an entry; anything else is rejected
-/// without prompting.
+/// The caller decides whether to trust a presented host key. The future
+/// may take as long as the user needs; the handshake timeout pauses while
+/// it is pending. Implementations typically auto-trust an exact pin match
+/// and prompt otherwise.
+pub trait HostKeyVerifier: Send + Sync {
+    fn verify(&self, prompt: HostKeyPrompt) -> Pin<Box<dyn Future<Output = bool> + Send>>;
+}
+
+/// Verifier that trusts only an exact fingerprint match, without
+/// prompting. Used in tests and for non-interactive callers.
 pub struct PinnedFingerprint(pub String);
 
 impl HostKeyVerifier for PinnedFingerprint {
-    fn verify(&self, prompt: &HostKeyPrompt) -> bool {
-        prompt.fingerprint_sha256 == self.0
+    fn verify(&self, prompt: HostKeyPrompt) -> Pin<Box<dyn Future<Output = bool> + Send>> {
+        let trusted = prompt.fingerprint_sha256 == self.0;
+        Box::pin(async move { trusted })
+    }
+}
+
+/// Verifier that trusts every key. Only for tests against throwaway
+/// servers; never wire this into the app.
+pub struct TrustAllKeys;
+
+impl HostKeyVerifier for TrustAllKeys {
+    fn verify(&self, _prompt: HostKeyPrompt) -> Pin<Box<dyn Future<Output = bool> + Send>> {
+        Box::pin(async { true })
+    }
+}
+
+/// Authentication material, zeroized on drop. Copied out of the vault
+/// identity at connect time; the vault copy stays encrypted at rest.
+pub enum SshAuth {
+    Password(Zeroizing<String>),
+    PrivateKey {
+        key_pem: Zeroizing<String>,
+        passphrase: Option<Zeroizing<String>>,
+    },
+}
+
+/// Everything needed to open one SSH connection.
+pub struct ConnectParams {
+    pub hostname: String,
+    pub port: u16,
+    pub username: String,
+    pub auth: SshAuth,
+    /// Pinned fingerprint for this address from the vault, if any.
+    pub previously_trusted: Option<String>,
+    pub keepalive_secs: Option<u32>,
+    pub connect_timeout: Duration,
+    pub auth_timeout: Duration,
+}
+
+impl ConnectParams {
+    /// Build connect parameters from a vault host + identity pair.
+    /// The identity's username wins; `host.username` is only the display
+    /// override used when no identity is attached.
+    pub fn from_host_identity(
+        host: &Host,
+        identity: &Identity,
+        previously_trusted: Option<String>,
+    ) -> Result<Self> {
+        let auth = match &identity.auth {
+            AuthMethod::Password { password } => {
+                SshAuth::Password(Zeroizing::new(password.clone()))
+            }
+            AuthMethod::PrivateKey {
+                key_pem,
+                passphrase,
+            } => SshAuth::PrivateKey {
+                key_pem: Zeroizing::new(key_pem.clone()),
+                passphrase: passphrase.clone().map(Zeroizing::new),
+            },
+            AuthMethod::Certificate { .. } => {
+                return Err(SshError::UnsupportedAuth(
+                    "certificate auth lands with the keychain issue (#3)",
+                ));
+            }
+            AuthMethod::Agent => {
+                return Err(SshError::UnsupportedAuth(
+                    "ssh-agent auth lands with the keychain issue (#3); attach a password or key identity",
+                ));
+            }
+            AuthMethod::Interactive => {
+                return Err(SshError::UnsupportedAuth(
+                    "interactive auth needs a connect-time prompt (issue #4 follow-up); attach a password or key identity",
+                ));
+            }
+        };
+        Ok(Self {
+            hostname: host.hostname.clone(),
+            port: host.port,
+            username: identity.username.clone(),
+            auth,
+            previously_trusted,
+            keepalive_secs: host.keepalive_secs,
+            connect_timeout: DEFAULT_CONNECT_TIMEOUT,
+            auth_timeout: DEFAULT_AUTH_TIMEOUT,
+        })
     }
 }
 
@@ -70,6 +235,12 @@ struct Handler {
     port: u16,
     previously_trusted: Option<String>,
     verifier: Arc<dyn HostKeyVerifier>,
+    /// The last prompt presented, so a rejected handshake can be
+    /// classified (rejected vs changed) after `connect_stream` errors.
+    presented: Arc<Mutex<Option<HostKeyPrompt>>>,
+    /// True while the verifier future is pending; pauses the handshake
+    /// timeout so reading a fingerprint never times the connection out.
+    prompt_pending: Arc<AtomicBool>,
 }
 
 impl client::Handler for Handler {
@@ -87,13 +258,22 @@ impl client::Handler for Handler {
             fingerprint_sha256: public_key.fingerprint(HashAlg::Sha256).to_string(),
             previously_trusted: self.previously_trusted.clone(),
         };
-        Ok(self.verifier.verify(&prompt))
+        if let Ok(mut slot) = self.presented.lock() {
+            *slot = Some(prompt.clone());
+        }
+        self.prompt_pending.store(true, Ordering::SeqCst);
+        let trusted = self.verifier.verify(prompt).await;
+        self.prompt_pending.store(false, Ordering::SeqCst);
+        Ok(trusted)
     }
 }
 
 /// An authenticated SSH connection to one host.
 pub struct SshConnection {
     handle: client::Handle<Handler>,
+    /// When reached through a jump host, the jump connection must stay
+    /// alive for the tunnelled stream to keep working.
+    _jump: Option<Box<SshConnection>>,
 }
 
 pub struct ExecOutput {
@@ -103,81 +283,154 @@ pub struct ExecOutput {
 }
 
 impl SshConnection {
-    /// Connect and authenticate. `previously_trusted` is the fingerprint
-    /// from the known-hosts store, if this host was seen before.
+    /// Connect directly over TCP and authenticate.
     pub async fn connect(
-        host: &Host,
-        identity: &Identity,
-        previously_trusted: Option<String>,
+        params: ConnectParams,
         verifier: Arc<dyn HostKeyVerifier>,
     ) -> Result<Self> {
-        let mut config = client::Config::default();
-        if let Some(secs) = host.keepalive_secs {
-            config.keepalive_interval = Some(Duration::from_secs(secs as u64));
-        }
-        let handler = Handler {
-            hostname: host.hostname.clone(),
-            port: host.port,
-            previously_trusted,
+        let stream = tcp_connect(&params).await?;
+        Self::connect_over_stream(params, verifier, stream, None).await
+    }
+
+    /// Connect through an already-authenticated jump host connection
+    /// (`direct-tcpip` channel + SSH over it, like OpenSSH ProxyJump).
+    /// The jump connection is kept alive inside the returned connection.
+    /// One jump level is wired here; chains compose by nesting calls.
+    pub async fn connect_via_jump(
+        jump: SshConnection,
+        params: ConnectParams,
+        verifier: Arc<dyn HostKeyVerifier>,
+    ) -> Result<Self> {
+        let channel = jump
+            .handle
+            .channel_open_direct_tcpip(params.hostname.clone(), params.port as u32, "127.0.0.1", 0)
+            .await
+            .map_err(|e| {
+                SshError::Transport(format!(
+                    "jump host refused a tunnel to {}:{}: {e}",
+                    params.hostname, params.port
+                ))
+            })?;
+        Self::connect_over_stream(
+            params,
             verifier,
-        };
-        let mut handle = client::connect(
-            Arc::new(config),
-            (host.hostname.as_str(), host.port),
-            handler,
+            channel.into_stream(),
+            Some(Box::new(jump)),
         )
         .await
-        .map_err(|e| match e {
-            russh::Error::UnknownKey => SshError::HostKeyRejected,
-            other => SshError::Transport(other),
-        })?;
+    }
 
-        let authenticated = match &identity.auth {
-            AuthMethod::Password { password } => handle
-                .authenticate_password(&identity.username, password)
-                .await?
-                .success(),
-            AuthMethod::PrivateKey {
-                key_pem,
-                passphrase,
-            } => {
-                let key = decode_secret_key(key_pem, passphrase.as_deref())
-                    .map_err(|e| SshError::InvalidKey(e.to_string()))?;
-                let hash_alg = handle.best_supported_rsa_hash().await?.flatten();
-                handle
-                    .authenticate_publickey(
-                        &identity.username,
-                        PrivateKeyWithHashAlg::new(Arc::new(key), hash_alg),
-                    )
-                    .await?
-                    .success()
-            }
-            AuthMethod::Certificate { .. } => {
-                return Err(SshError::UnsupportedAuth(
-                    "certificate auth lands with the keychain issue",
-                ));
-            }
-            AuthMethod::Agent => {
-                return Err(SshError::UnsupportedAuth(
-                    "agent auth lands with the keychain issue",
-                ));
-            }
-            AuthMethod::Interactive => {
-                return Err(SshError::UnsupportedAuth(
-                    "interactive auth needs a UI prompt channel",
-                ));
+    async fn connect_over_stream<S>(
+        params: ConnectParams,
+        verifier: Arc<dyn HostKeyVerifier>,
+        stream: S,
+        jump: Option<Box<SshConnection>>,
+    ) -> Result<Self>
+    where
+        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    {
+        let mut config = client::Config::default();
+        config.nodelay = true;
+        if let Some(secs) = params.keepalive_secs.filter(|s| *s > 0) {
+            config.keepalive_interval = Some(Duration::from_secs(secs as u64));
+            config.keepalive_max = 3;
+        }
+        let presented = Arc::new(Mutex::new(None));
+        let prompt_pending = Arc::new(AtomicBool::new(false));
+        let handler = Handler {
+            hostname: params.hostname.clone(),
+            port: params.port,
+            previously_trusted: params.previously_trusted.clone(),
+            verifier,
+            presented: presented.clone(),
+            prompt_pending: prompt_pending.clone(),
+        };
+
+        // Handshake with a timeout that pauses while the user is deciding
+        // on a host key: a silent server times out, a slow reader doesn't.
+        let connect_fut = client::connect_stream(Arc::new(config), stream, handler);
+        tokio::pin!(connect_fut);
+        let mut budget = params.connect_timeout;
+        let mut handle = loop {
+            let tick = Duration::from_millis(100).min(budget);
+            tokio::select! {
+                result = &mut connect_fut => {
+                    break result.map_err(|e| classify_handshake_error(
+                        e, &presented, &params,
+                    ))?;
+                }
+                _ = tokio::time::sleep(tick) => {
+                    if !prompt_pending.load(Ordering::SeqCst) {
+                        budget = budget.saturating_sub(tick);
+                        if budget.is_zero() {
+                            return Err(SshError::Timeout {
+                                hostname: params.hostname.clone(),
+                                port: params.port,
+                            });
+                        }
+                    }
+                }
             }
         };
-        if !authenticated {
-            return Err(SshError::AuthFailed);
+
+        let auth_fut = authenticate(&mut handle, &params);
+        match tokio::time::timeout(params.auth_timeout, auth_fut).await {
+            Ok(result) => result?,
+            Err(_) => {
+                return Err(SshError::Timeout {
+                    hostname: params.hostname.clone(),
+                    port: params.port,
+                });
+            }
         }
-        Ok(Self { handle })
+        Ok(Self {
+            handle,
+            _jump: jump,
+        })
+    }
+
+    /// Open an interactive PTY shell channel. Takes `&self`: channels
+    /// multiplex over the one connection, so a PTY, the monitoring
+    /// collector exec channel and later SFTP/Docker channels coexist.
+    pub async fn open_pty(&self, cols: u32, rows: u32) -> Result<PtySession> {
+        let mut channel = self.handle.channel_open_session().await?;
+        channel
+            .request_pty(true, "xterm-256color", cols, rows, 0, 0, &[])
+            .await?;
+        let mut pending = await_channel_success(&mut channel, "PTY request").await?;
+        channel.request_shell(true).await?;
+        pending.extend(await_channel_success(&mut channel, "shell request").await?);
+        let (read, write) = channel.split();
+        Ok(PtySession {
+            read,
+            write,
+            pending: pending.into_iter().filter_map(pty_event).collect(),
+        })
+    }
+
+    /// Open a streaming exec channel: run `command`, then read its
+    /// output as events and write its stdin. This is how the agentless
+    /// monitoring collector runs — a separate channel on the existing
+    /// connection, so no second login and no extra host-key prompt.
+    /// Closing the channel (or dropping the connection) ends the
+    /// remote process; see `veyhost-monitor` for the collector's side
+    /// of that contract.
+    pub async fn open_exec(&self, command: &str) -> Result<ExecSession> {
+        let mut channel = self.handle.channel_open_session().await?;
+        channel.exec(true, command).await?;
+        let pending = await_channel_success(&mut channel, "exec request").await?;
+        let (read, write) = channel.split();
+        Ok(ExecSession {
+            read,
+            write,
+            pending: pending.into_iter().filter_map(exec_event).collect(),
+        })
     }
 
     /// Run a command on an exec channel and collect its output.
     /// Used by monitoring collectors and ops actions; interactive shells
     /// use a PTY channel instead.
-    pub async fn exec(&mut self, command: &str) -> Result<ExecOutput> {
+    pub async fn exec(&self, command: &str) -> Result<ExecOutput> {
         let mut channel = self.handle.channel_open_session().await?;
         channel.exec(true, command).await?;
         let mut stdout = Vec::new();
@@ -210,12 +463,335 @@ impl SshConnection {
     }
 }
 
+/// Wait for a channel request's success reply. Data can theoretically
+/// arrive first (the shell/collector is clearly running then); buffer
+/// it and hand it to the session so no output is ever dropped.
+async fn await_channel_success(
+    channel: &mut russh::Channel<client::Msg>,
+    what: &str,
+) -> Result<Vec<ChannelMsg>> {
+    let mut buffered = Vec::new();
+    while let Some(msg) = channel.wait().await {
+        match msg {
+            ChannelMsg::Success => return Ok(buffered),
+            ChannelMsg::Failure => {
+                return Err(SshError::Transport(format!("server refused the {what}")));
+            }
+            ChannelMsg::Data { .. } | ChannelMsg::ExtendedData { .. } => {
+                buffered.push(msg);
+                return Ok(buffered);
+            }
+            ChannelMsg::Close | ChannelMsg::Eof => {
+                return Err(SshError::Transport(format!(
+                    "connection closed during the {what}"
+                )));
+            }
+            _ => {}
+        }
+    }
+    Err(SshError::Transport(format!(
+        "connection closed during the {what}"
+    )))
+}
+
+fn pty_event(msg: ChannelMsg) -> Option<PtyEvent> {
+    match msg {
+        ChannelMsg::Data { data } | ChannelMsg::ExtendedData { data, .. } => {
+            Some(PtyEvent::Data(data.to_vec()))
+        }
+        ChannelMsg::ExitStatus { exit_status } => Some(PtyEvent::ExitStatus(exit_status)),
+        ChannelMsg::Eof | ChannelMsg::Close => Some(PtyEvent::Closed),
+        _ => None,
+    }
+}
+
+fn exec_event(msg: ChannelMsg) -> Option<ExecEvent> {
+    match msg {
+        ChannelMsg::Data { data } => Some(ExecEvent::Data(data.to_vec())),
+        ChannelMsg::ExtendedData { data, ext } => {
+            if ext == 1 {
+                Some(ExecEvent::Stderr(data.to_vec()))
+            } else {
+                Some(ExecEvent::Data(data.to_vec()))
+            }
+        }
+        ChannelMsg::ExitStatus { exit_status } => Some(ExecEvent::ExitStatus(exit_status)),
+        ChannelMsg::Eof | ChannelMsg::Close => Some(ExecEvent::Closed),
+        _ => None,
+    }
+}
+
+/// Resolve + TCP connect with classified errors, so "refused", "DNS" and
+/// "timeout" are never collapsed into one vague transport error.
+async fn tcp_connect(params: &ConnectParams) -> Result<tokio::net::TcpStream> {
+    let addrs: Vec<std::net::SocketAddr> =
+        tokio::net::lookup_host((params.hostname.as_str(), params.port))
+            .await
+            .map_err(|e| SshError::Dns {
+                hostname: params.hostname.clone(),
+                detail: e.to_string(),
+            })?
+            .collect();
+    if addrs.is_empty() {
+        return Err(SshError::Dns {
+            hostname: params.hostname.clone(),
+            detail: "no addresses returned".into(),
+        });
+    }
+    let mut last_err: Option<std::io::Error> = None;
+    for addr in addrs {
+        match tokio::time::timeout(params.connect_timeout, tokio::net::TcpStream::connect(addr))
+            .await
+        {
+            Ok(Ok(stream)) => {
+                let _ = stream.set_nodelay(true);
+                return Ok(stream);
+            }
+            Ok(Err(e)) => last_err = Some(e),
+            Err(_) => {
+                return Err(SshError::Timeout {
+                    hostname: params.hostname.clone(),
+                    port: params.port,
+                });
+            }
+        }
+    }
+    match last_err {
+        Some(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => {
+            Err(SshError::ConnectionRefused {
+                hostname: params.hostname.clone(),
+                port: params.port,
+            })
+        }
+        Some(e) if e.kind() == std::io::ErrorKind::TimedOut => Err(SshError::Timeout {
+            hostname: params.hostname.clone(),
+            port: params.port,
+        }),
+        Some(e) => Err(SshError::Transport(format!(
+            "could not connect to {}:{}: {e}",
+            params.hostname, params.port
+        ))),
+        None => Err(SshError::Transport("no address to connect to".into())),
+    }
+}
+
+fn classify_handshake_error(
+    e: russh::Error,
+    presented: &Arc<Mutex<Option<HostKeyPrompt>>>,
+    params: &ConnectParams,
+) -> SshError {
+    if matches!(e, russh::Error::UnknownKey)
+        && let Ok(slot) = presented.lock()
+        && let Some(prompt) = slot.clone()
+    {
+        if prompt.is_changed() {
+            return SshError::HostKeyChanged {
+                expected_fingerprint: prompt.previously_trusted.clone().unwrap_or_default(),
+                prompt: Box::new(prompt),
+            };
+        }
+        return SshError::HostKeyRejected(Box::new(prompt));
+    }
+    match e {
+        russh::Error::IO(io) if io.kind() == std::io::ErrorKind::ConnectionRefused => {
+            SshError::ConnectionRefused {
+                hostname: params.hostname.clone(),
+                port: params.port,
+            }
+        }
+        russh::Error::ConnectionTimeout | russh::Error::KeepaliveTimeout => SshError::Timeout {
+            hostname: params.hostname.clone(),
+            port: params.port,
+        },
+        other => SshError::Transport(other.to_string()),
+    }
+}
+
+async fn authenticate(handle: &mut client::Handle<Handler>, params: &ConnectParams) -> Result<()> {
+    let authenticated = match &params.auth {
+        SshAuth::Password(password) => {
+            if handle
+                .authenticate_password(&params.username, password.as_str())
+                .await?
+                .success()
+            {
+                true
+            } else {
+                // Many servers (OpenSSH + PAM) disable plain password auth
+                // and only offer keyboard-interactive; answer its prompts
+                // with the stored password, like OpenSSH does.
+                keyboard_interactive_password(handle, &params.username, password).await?
+            }
+        }
+        SshAuth::PrivateKey {
+            key_pem,
+            passphrase,
+        } => {
+            let key = decode_secret_key(key_pem, passphrase.as_deref().map(|p| p.as_str()))
+                .map_err(|e| SshError::InvalidKey(e.to_string()))?;
+            let hash_alg = handle.best_supported_rsa_hash().await?.flatten();
+            handle
+                .authenticate_publickey(
+                    &params.username,
+                    PrivateKeyWithHashAlg::new(Arc::new(key), hash_alg),
+                )
+                .await?
+                .success()
+        }
+    };
+    if authenticated {
+        Ok(())
+    } else {
+        Err(SshError::AuthFailed {
+            username: params.username.clone(),
+            hostname: params.hostname.clone(),
+        })
+    }
+}
+
+async fn keyboard_interactive_password(
+    handle: &mut client::Handle<Handler>,
+    username: &str,
+    password: &str,
+) -> Result<bool> {
+    use client::KeyboardInteractiveAuthResponse as Response;
+    let mut response = handle
+        .authenticate_keyboard_interactive_start(username, None::<String>)
+        .await?;
+    // Bound the prompt rounds so a hostile server cannot loop us forever.
+    for _ in 0..8 {
+        match response {
+            Response::Success => return Ok(true),
+            Response::Failure { .. } => return Ok(false),
+            Response::InfoRequest { prompts, .. } => {
+                // Answer every prompt with the password. Servers ask one
+                // "Password:" prompt in practice; multi-factor prompts
+                // will simply fail auth, honestly.
+                let answers = prompts.iter().map(|_| password.to_string()).collect();
+                response = handle
+                    .authenticate_keyboard_interactive_respond(answers)
+                    .await?;
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// Events from a PTY shell channel.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PtyEvent {
+    Data(Vec<u8>),
+    ExitStatus(u32),
+    /// Remote sent EOF/close; no more data will arrive.
+    Closed,
+}
+
+/// An interactive shell channel, split so the caller can read output and
+/// write input concurrently (the app's session worker selects on both).
+pub struct PtySession {
+    read: russh::ChannelReadHalf,
+    write: russh::ChannelWriteHalf<client::Msg>,
+    /// Output that arrived before the shell request was confirmed.
+    pending: std::collections::VecDeque<PtyEvent>,
+}
+
+impl PtySession {
+    /// Next output event, or `None` when the channel is fully closed.
+    pub async fn next_event(&mut self) -> Option<PtyEvent> {
+        if let Some(event) = self.pending.pop_front() {
+            return Some(event);
+        }
+        loop {
+            match self.read.wait().await {
+                Some(msg) => {
+                    if let Some(event) = pty_event(msg) {
+                        return Some(event);
+                    }
+                }
+                None => return None,
+            }
+        }
+    }
+
+    pub async fn write(&self, bytes: &[u8]) -> Result<()> {
+        self.write.data_bytes(bytes.to_vec()).await?;
+        Ok(())
+    }
+
+    pub async fn resize(&self, cols: u32, rows: u32) -> Result<()> {
+        self.write.window_change(cols, rows, 0, 0).await?;
+        Ok(())
+    }
+
+    pub async fn close(&self) -> Result<()> {
+        self.write.eof().await?;
+        self.write.close().await?;
+        Ok(())
+    }
+}
+
+/// Events from a streaming exec channel.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExecEvent {
+    Data(Vec<u8>),
+    Stderr(Vec<u8>),
+    ExitStatus(u32),
+    /// Remote sent EOF/close; no more output will arrive.
+    Closed,
+}
+
+/// A streaming exec channel, split so the caller can read output and
+/// write stdin concurrently (the monitoring collector is fed its
+/// script on stdin, then EOF, then only reads).
+pub struct ExecSession {
+    read: russh::ChannelReadHalf,
+    write: russh::ChannelWriteHalf<client::Msg>,
+    pending: std::collections::VecDeque<ExecEvent>,
+}
+
+impl ExecSession {
+    /// Next output event, or `None` when the channel is fully closed.
+    pub async fn next_event(&mut self) -> Option<ExecEvent> {
+        if let Some(event) = self.pending.pop_front() {
+            return Some(event);
+        }
+        loop {
+            match self.read.wait().await {
+                Some(msg) => {
+                    if let Some(event) = exec_event(msg) {
+                        return Some(event);
+                    }
+                }
+                None => return None,
+            }
+        }
+    }
+
+    pub async fn write(&self, bytes: &[u8]) -> Result<()> {
+        self.write.data_bytes(bytes.to_vec()).await?;
+        Ok(())
+    }
+
+    /// Half-close stdin: the remote process sees EOF but can keep
+    /// writing output (how the collector script is delivered).
+    pub async fn eof(&self) -> Result<()> {
+        self.write.eof().await?;
+        Ok(())
+    }
+
+    pub async fn close(&self) -> Result<()> {
+        self.write.eof().await?;
+        self.write.close().await?;
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn pinned_fingerprint_only_accepts_exact_match() {
+    #[tokio::test]
+    async fn pinned_fingerprint_only_accepts_exact_match() {
         let verifier = PinnedFingerprint("SHA256:abc".to_string());
         let prompt = |fp: &str| HostKeyPrompt {
             hostname: "example.com".into(),
@@ -224,7 +800,19 @@ mod tests {
             fingerprint_sha256: fp.into(),
             previously_trusted: Some("SHA256:abc".into()),
         };
-        assert!(verifier.verify(&prompt("SHA256:abc")));
-        assert!(!verifier.verify(&prompt("SHA256:xyz")));
+        assert!(verifier.verify(prompt("SHA256:abc")).await);
+        assert!(!verifier.verify(prompt("SHA256:xyz")).await);
+        assert!(prompt("SHA256:xyz").is_changed());
+        assert!(!prompt("SHA256:abc").is_changed());
+    }
+
+    #[test]
+    fn error_messages_are_specific() {
+        let refused = SshError::ConnectionRefused {
+            hostname: "db.example.com".into(),
+            port: 2222,
+        };
+        assert!(refused.user_message().contains("db.example.com:2222"));
+        assert!(refused.user_message().contains("refused"));
     }
 }

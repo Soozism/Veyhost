@@ -11,16 +11,36 @@
 //! a "Preview with demo data" action, and while demo data is on a visible
 //! badge says so. Nothing in `demo.rs` is a real server.
 //!
+//! Real hosts, groups, tags and identities persist in an encrypted local
+//! vault (`veyhost-store`): create/unlock gate on launch, auto-lock, and
+//! demo data kept strictly separate and labelled. Connected hosts get
+//! live agentless monitoring (overview band, per-core/filesystem/
+//! network details, real process table) from a collector on a separate
+//! exec channel over the same SSH connection; nothing is installed on
+//! the server and disconnected hosts show no invented numbers.
+//!
 //! Dev affordances for screenshot evaluation: `VEYHOST_TAB=monitor|
 //! terminal|docker|files|services|logs|network`, `VEYHOST_DEMO=1`,
 //! `VEYHOST_THEME=dark|light|system`, `VEYHOST_SIZE=1460x900`,
-//! `VEYHOST_REDUCED_MOTION=1`.
+//! `VEYHOST_REDUCED_MOTION=1`, `VEYHOST_DATA_DIR=<dir>` (vault location),
+//! `VEYHOST_DEV_UNLOCK_PASSWORD=<pw>` (unlock a throwaway vault),
+//! `VEYHOST_NAV=keys|settings|snippets|tunnels`,
+//! `VEYHOST_OPEN=add-host|add-identity`,
+//! `VEYHOST_DEV_CONNECT=<host name>` (auto-connect after unlock),
+//! `VEYHOST_DEV_TRUST_HOST_KEY=1` (auto-trust + pin the host key),
+//! `VEYHOST_DEV_SEND=<text>` (send after connect; `\n` = Enter).
+//! The DEV_* affordances are for screenshot verification against
+//! throwaway vaults/servers only — never set them for a real vault.
 
 mod charts;
 mod components;
 mod demo;
+mod forms;
 mod inspector;
+mod monitor;
+mod session;
 mod shell;
+mod terminal_view;
 mod theme;
 mod views;
 mod workspace;
@@ -64,11 +84,13 @@ gpui_kit_assets::icon_assets!(
         Layers,
         List,
         Lock,
+        LockOpen,
         MemoryStick,
         Minus,
         Moon,
         Network,
         PanelRight,
+        Pencil,
         Pause,
         Play,
         Plus,
@@ -104,6 +126,7 @@ actions!(
         FocusNext,
         FocusPrev,
         FocusSearch,
+        FocusSearchAlt,
         TabTerminal,
         TabFiles,
         TabMonitor,
@@ -136,6 +159,9 @@ fn main() {
             KeyBinding::new("tab", FocusNext, None),
             KeyBinding::new("shift-tab", FocusPrev, None),
             KeyBinding::new("ctrl-k", FocusSearch, None),
+            // Search chord that also works from inside the terminal,
+            // where Ctrl+K belongs to the remote shell.
+            KeyBinding::new("ctrl-shift-k", FocusSearchAlt, None),
             KeyBinding::new("ctrl-1", TabTerminal, None),
             KeyBinding::new("ctrl-2", TabFiles, None),
             KeyBinding::new("ctrl-3", TabMonitor, None),

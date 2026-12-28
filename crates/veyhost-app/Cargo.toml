@@ -6,6 +6,17 @@ rust-version.workspace = true
 description = "Veyhost desktop shell (GPUI): Fluent server-operations console in the Argus/RustyFiles design language"
 
 [dependencies]
+veyhost-core = { path = "../veyhost-core" }
+veyhost-store = { path = "../veyhost-store" }
+veyhost-ssh = { path = "../veyhost-ssh" }
+veyhost-terminal = { path = "../veyhost-terminal" }
+veyhost-monitor = { path = "../veyhost-monitor" }
+# Session workers run on a dedicated Tokio runtime; futures channels
+# carry events back to the GPUI executor.
+tokio.workspace = true
+futures = "0.3"
+uuid.workspace = true
+zeroize.workspace = true
 gpui = "0.3"
 gpui_platform = { version = "0.3", features = ["font-kit", "wayland", "x11"] }
 # Lucide icon bundle from GPUI Kit (the toolkit Argus and RustyFiles build on).

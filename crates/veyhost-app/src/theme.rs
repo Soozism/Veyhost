@@ -87,7 +87,20 @@ pub struct Theme {
     meter_track: u32,
     scrim: u32,
     terminal_accent: u32,
+    /// ANSI 16-color terminal palette (normal + bright). The terminal
+    /// surface is dark in both themes, so both themes carry the same
+    /// palette, tuned for contrast on `terminal` (#0c0c0c): every color
+    /// except black/bright-black clears 4.5:1 there.
+    pub terminal_ansi: [u32; 16],
+    pub terminal_cursor: u32,
+    terminal_selection: u32,
 }
+
+/// Shared ANSI palette for the always-dark terminal surface.
+const TERMINAL_ANSI: [u32; 16] = [
+    0x3a3a3a, 0xe06c75, 0x98c379, 0xe5c07b, 0x61afef, 0xc678dd, 0x56b6c2, 0xd7dae0, 0x5c6370,
+    0xff7b86, 0xb5e48c, 0xffd479, 0x82b4ff, 0xe39bff, 0x7ee0e8, 0xffffff,
+];
 
 pub static DARK: Theme = Theme {
     kind: ThemeKind::Dark,
@@ -126,6 +139,9 @@ pub static DARK: Theme = Theme {
     meter_track: 0xffffff1a,
     scrim: 0x00000080,
     terminal_accent: 0x6ccb5f,
+    terminal_ansi: TERMINAL_ANSI,
+    terminal_cursor: 0x6ccb5f,
+    terminal_selection: 0x4cc2ff59,
 };
 
 pub static LIGHT: Theme = Theme {
@@ -165,6 +181,9 @@ pub static LIGHT: Theme = Theme {
     meter_track: 0x0000001a,
     scrim: 0x00000059,
     terminal_accent: 0x6ccb5f,
+    terminal_ansi: TERMINAL_ANSI,
+    terminal_cursor: 0x6ccb5f,
+    terminal_selection: 0x4cc2ff59,
 };
 
 thread_local! {
@@ -287,6 +306,19 @@ pub fn scrim() -> Rgba {
 
 pub fn terminal_accent() -> u32 {
     current().terminal_accent
+}
+
+/// ANSI palette color by index 0..=15.
+pub fn terminal_ansi(index: u8) -> u32 {
+    current().terminal_ansi[(index % 16) as usize]
+}
+
+pub fn terminal_cursor() -> u32 {
+    current().terminal_cursor
+}
+
+pub fn terminal_selection() -> Rgba {
+    rgba(current().terminal_selection)
 }
 
 pub fn pressed() -> Rgba {

@@ -1,0 +1,13 @@
+[package]
+name = "veyhost-terminal"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Veyhost terminal emulation on alacritty_terminal: grid snapshots, selection, scrollback, key/mouse/paste encoding"
+
+[dependencies]
+# Same emulator Zed's terminal uses; default-features off drops serde.
+alacritty_terminal = { version = "0.25", default-features = false }
+
+[lints]
+workspace = true

@@ -286,3 +286,222 @@ Enter/Space روی nav/هاست/تب، Ctrl+1..7 تب‌ها، Ctrl+K جستجو
 Ctrl+Shift+L تعویض تم، Ctrl+Q خروج. Inspector زیر عرض 1180px جمع می‌شود.
 داده نمونه پیش‌فرض خاموش است و فقط با انتخاب صریح کاربر روشن می‌شود.
 جزئیات بازبینی: `docs/ui-review.md`.
+
+## مرحله A — هاست واقعی و Vault محلی رمزدار (2026-12-28)
+
+پیاده‌سازی issueهای #2 و بخش محلی #3 و #10 در crate جدید `veyhost-store`
+و اتصال آن به پوسته GPUI:
+
+- **فایل Vault محلی** (`vault.json` در دیتا‌دایرکتوری پلتفرم؛
+  `VEYHOST_DATA_DIR` برای تست/اسکرین‌شات override می‌کند): کلید تصادفی
+  Vault با KEK مشتق‌شده از Master Password (Argon2id) و با Recovery Key
+  Wrap می‌شود؛ کل محتوای Vault (هاست، گروه، تگ، Identity شامل رازها،
+  تنظیمات) یک Payload رمز‌شده با XChaCha20-Poly1305 است و با AAD به
+  فرمت و شناسه Vault بسته شده تا Payload بین فایل‌ها جابه‌جا نشود.
+  فقط شناسه تصادفی Vault به‌صورت خوانا در فایل است؛ هیچ نام هاست یا
+  رازی plaintext نیست. نوشتن اتمیک است (فایل موقت + fsync + rename) و
+  روی Unix مجوزها 0600/0700 است؛ روی Windows فایل زیر پروفایل کاربر
+  (`%APPDATA%`) است و سخت‌سازی ACL صریح هنوز انجام نشده.
+- **قفل/بازکردن**: اجرای اول ساخت Vault (حداقل ۸ کاراکتر، تکرار رمز،
+  نمایش یک‌باره Recovery Key با دکمه Copy)، بعد Gate بازکردن با رمز یا
+  Recovery Key؛ رمز اشتباه و دستکاری فایل با خطای روشن رد می‌شوند و
+  هیچ مسیر جایگزینی نیست. Argon2 روی ترد پس‌زمینه اجرا می‌شود تا UI
+  فریز نشود. قفل دستی با دکمه یا Ctrl+L و Auto-lock قابل تنظیم
+  (پیش‌فرض ۱۵ دقیقه بی‌فعالیتی صفحه‌کلید/کلیک) کلید و داده رمزگشایی‌شده
+  را Drop می‌کند (Zeroize). تغییر Master Password هنوز نیست؛ بازکردن با
+  Recovery Key رمز را عوض نمی‌کند و UI همین را می‌گوید.
+- **تصمیم ذخیره کلید خصوصی**: ماده کلید **داخل Vault رمزدار Import
+  می‌شود** و هرگز با Path ارجاع داده نمی‌شود؛ ارجاع Path روی دستگاه
+  دیگر می‌شکند، به خواننده فایل لو می‌دهد کدام کلید استفاده می‌شود و
+  با جایگزینی فایل بی‌صدا معنایش عوض می‌شود. کلید Passphrase‌دار همان‌طور
+  رمز‌شده می‌ماند و Passphrase کنارش داخل Vault است تا اتصال Prompt دوم
+  نخواهد؛ دروازه واحد همان Master Password است. کلید تولیدی Ed25519
+  (با Passphrase اختیاری) هم همین قاعده را دارد و کلید عمومی‌اش برای
+  `authorized_keys` نمایش/Copy می‌شود.
+- **CRUD واقعی**: افزودن/ویرایش/حذف هاست (نام، آدرس، پورت، کاربر، گروه،
+  تگ، Identity) با اعتبارسنجی در `veyhost-store` (تست‌پذیر بدون GUI)؛
+  گروه و تگ با تایپ نام جدید ساخته و با نام موجود (بدون حساسیت به
+  حروف) reuse می‌شوند؛ حذف گروه هاست‌ها را Ungrouped می‌کند و حذف
+  Identity آن را از هاست‌ها جدا می‌کند؛ هر دو حذف تأیید با نام پیامد
+  می‌خواهند. جستجو/فیلتر سایدبار روی نام، آدرس، کاربر، گروه و تگ داده
+  واقعی است. صفحه Keys فهرست Identityها با نوع، کلید عمومی و Copy،
+  ویرایش و حذف است؛ رازها هرگز در فرم Prefill نمی‌شوند.
+- **صداقت داده**: حالت Demo کاملاً جدا و برچسب‌دار می‌ماند و با رکورد
+  واقعی مخلوط نمی‌شود؛ هاست واقعی متریک شبیه‌سازی‌شده ندارد و صفحه‌اش
+  جزئیات اتصال ذخیره‌شده + «Not connected» + شماره issue اتصال (#4) را
+  نشان می‌دهد. Import از `~/.ssh/config` هنوز issue #2 است و دکمه‌اش
+  همین را می‌گوید. Sync این Vault با سرور بخش بعدی #10 است؛ Payload
+  فعلی یک رکورد واحد است و هنگام Sync به Envelopeهای per-record
+  تقسیم می‌شود.
+
+## مرحله B — ترمینال واقعی SSH (2026-12-28)
+
+پیاده‌سازی هسته issueهای #4 و #5: اتصال واقعی از Vault به سرور SSH و
+ترمینال تعاملی، بدون هیچ داده شبیه‌سازی‌شده.
+
+- **لایه اتصال** (`veyhost-ssh` بازنویسی شد): پارامتر اتصال از هاست +
+  Identity داخل Vault ساخته می‌شود (پسورد، کلید خصوصی و کلید
+  Passphrase‌دار؛ احراز هویت Keyboard-interactive هم با همان پسورد
+  ذخیره‌شده پاسخ داده می‌شود چون OpenSSH+PAM معمولاً پسورد ساده را
+  خاموش می‌کند). فیچرهای russh شامل `key-rsa` و `key-ecdsa` و
+  `key-encryption` شد — قبلاً فقط Ed25519 کار می‌کرد. خطاها دسته‌بندی
+  شده‌اند و هر کدام پیام مشخص خودشان را در UI دارند: DNS،
+  Connection refused، Timeout، رد/تغییر Host Key، شکست احراز هویت و
+  کلید نامعتبر. Timeout اتصال ۱۵ ثانیه و احراز هویت ۳۰ ثانیه است و
+  هنگام انتظار برای تصمیم کاربر درباره Host Key، شمارش Timeout
+  متوقف می‌شود تا خواندن Fingerprint اتصال را قطع نکند.
+- **TOFU**: کلید ناشناخته دیالوگ اعتماد با Fingerprint ‏SHA-256، نوع
+  کلید و آدرس نشان می‌دهد؛ پذیرش آن را داخل Payload رمزدار Vault
+  Pin می‌کند (`known_hosts` در `veyhost-store`، کلیدش hostname:port
+  است مثل OpenSSH، نه رکورد هاست). کلید تغییرکرده اتصال را **بلاک**
+  می‌کند: هشدار سخت با Fingerprint پین‌شده و ارائه‌شده، دکمه پیش‌فرض
+  Disconnect و جایگزینی Pin فقط با اکشن Danger صریح. Enter برای کلید
+  جدید اعتماد است و برای کلید تغییرکرده قطع اتصال. Pin از صفحه هاست
+  قابل مشاهده و با تأیید قابل فراموش‌کردن است.
+- **Jump Host**: با `direct-tcpip` + SSH روی آن (مثل ProxyJump)؛ زنجیره
+  از `jump_host_ids` رکورد هاست خوانده می‌شود و هر Hop احراز هویت و
+  TOFU خودش را دارد. هنوز UI انتخاب Jump Host در فرم هاست نیست
+  (رکوردش از مرحله A هست)؛ Proxy ‏SOCKS/HTTP، Certificate/Agent/
+  Interactive Auth، Startup Command و Reconnect خودکار با Backoff
+  هنوز issue #4 هستند. Reconnect دستی و Disconnect هست.
+- **ترمینال** (crate جدید `veyhost-terminal` روی `alacritty_terminal`
+  ‏0.25 — همان Emulator ترمینال Zed؛ نوشتن VT Parser دستی انتخاب
+  بدتری بود): Snapshot سلول‌ها با رنگ انتزاعی به UI می‌رسد و رنگ‌ها
+  از توکن‌های تم حل می‌شوند (پالت ANSI شانزده‌رنگ + Cursor + Selection
+  در `theme.rs`؛ سطح ترمینال در هر دو تم تیره می‌ماند). رندر روی
+  Canvas ‏GPUI با Runهای هم‌استایل، پس‌زمینه/Selection/Cursor و
+  Scrollbar. ورودی: صفحه‌کلید کامل با Control/Alt/Function و حالت
+  Application Cursor، Paste با Bracketed Paste (Ctrl+Shift+V)، کپی
+  با انتخاب موس و Ctrl+Shift+C، Scrollback ده‌هزار خطی با چرخ موس و
+  Shift+PageUp/Down، گزارش موس SGR برای برنامه‌هایی مثل tmux/htop
+  (Shift انتخاب محلی را برمی‌گرداند)، Resize زنده PTY. وقتی ترمینال
+  فوکوس دارد کلیدها مال Shell راه دورند (Ctrl+C/K/Q و Tab) و
+  Ctrl+Shift+K جستجو و Ctrl+Shift+L تم را نگه می‌دارد. OSC 52 از
+  برنامه راه دور کلیپ‌بورد محلی را بی‌صدا عوض نمی‌کند.
+- **معماری Session**: هر Session یک Worker روی Runtime جدا‌ی Tokio و
+  یک Operation Id دارد؛ همه I/O شبکه خارج از ترد UI است، رویدادها
+  دسته‌ای به UI می‌رسند تا Burst خروجی یک رندر شود، رویداد Session
+  بسته‌شده نادیده گرفته می‌شود و بستن تب/قفل Vault/روشن‌کردن Demo
+  اتصال را تمیز می‌بندد. تب Session در Title Bar و نوار Session هاست،
+  چند Session هم‌زمان برای یک هاست، عنوان OSC در تب، بنر خطا/قطع
+  بالای ترمینال حفظ‌شده و Reconnect در همان جای تب.
+- **تست زنده**: تست یکپارچه خودکفا در `veyhost-ssh` یک سرور russh
+  واقعی روی Loopback بالا می‌آورد (احراز هویت پسورد/کلید/Passphrase،
+  PTY و Echo و Resize، TOFU قبول/رد/تغییر، Refused، Timeout سرور
+  ساکت، Jump Host). علاوه بر آن روی همین VM سرور OpenSSH واقعی
+  (sshd روی 127.0.0.1:2222، کاربر تست) با هر سه روش احراز هویت و
+  Jump Host از داخل اپ وصل شد و دستور واقعی (`uname -a`، `ls`،
+  tmux) اجرا شد؛ تایپ واقعی با xdotool و Ctrl+C هم بررسی شد.
+  اسکرین‌شات‌ها: `docs/screenshots/stage-b-*.png` (ترمینال تیره/روشن/
+  باریک، دیالوگ TOFU، هشدار تغییر کلید، خطای اتصال، tmux، Jump،
+  تایپ). برای بازتولید: `seed_live` در `veyhost-store` ‏Vault
+  دورانداختنی می‌سازد و `VEYHOST_DEV_CONNECT` /
+  `VEYHOST_DEV_TRUST_HOST_KEY` / `VEYHOST_DEV_SEND` فقط برای
+  اسکرین‌شات‌اند، هرگز برای Vault واقعی.
+- هنوز نیست: Split و Broadcast و جستجو در ترمینال و Local Terminal
+  (بقیه #5)، انتخاب Jump Host در فرم، Proxy، Agent/Certificate،
+  Reconnect خودکار. روی Windows واقعی (Mica/Accent/فونت/IME) هنوز
+  بررسی نشده است.
+
+## مرحله C — مانیتورینگ زنده Agentless (2026-12-28)
+
+پیاده‌سازی هسته issueهای #11 و #12: متریک و جدول پروسس واقعی از همان
+اتصال SSH، بدون نصب هیچ چیزی روی سرور و بدون هیچ عدد شبیه‌سازی‌شده
+برای هاست واقعی.
+
+- **Collector**: روی همان اتصال SSH ترمینال، یک کانال exec جدا باز
+  می‌شود و دستور فقط `exec sh` است؛ اسکریپت Collector
+  (`crates/veyhost-monitor/src/collector.sh`، POSIX sh + awk) از stdin
+  کانال فرستاده می‌شود و EOF می‌گیرد. پس نه فایلی روی سرور نوشته
+  می‌شود، نه متن اسکریپت در لیست پروسس‌های سرور دیده می‌شود (فقط
+  `sh` و `awk -f /dev/fd/3` و `sleep` دیده می‌شوند — خود Collector
+  هم صادقانه در جدول پروسس هست) و Shell کاربر فقط باید `exec sh`
+  را parse کند، پس روی sh/bash/zsh/fish/csh یکسان کار می‌کند. هر
+  ۲ ثانیه یک خط JSON (پروتکل v1، آرایه‌های فشرده) از `/proc` و
+  `/sys` خوانده می‌شود: CPU کلی و per-core، حافظه و Swap، Load و
+  Uptime، نرخ شبکه per-interface، نرخ و Busy دیسک، Filesystemها
+  (`df -P -k -l` — فقط Local، تا NFS خراب Collector را هنگ نکند؛
+  Mount شبکه‌ای عمداً نشان داده نمی‌شود)، دمای thermal/hwmon و
+  فرکانس CPU وقتی سرور ارائه‌شان کند (در این VM هیچ‌کدام نیست و UI
+  صادقانه حذفشان می‌کند)، Hostname/Kernel/OS/مدل CPU و لیست پروسس
+  (pid/ppid/uid/user/state/threads/RSS/command؛ نام کاربر از
+  `/etc/passwd` است، پس کاربر LDAP/NSS به‌صورت عددی دیده می‌شود؛
+  Command از cmdline با جداکننده NUL خوانده می‌شود — روی gawk و
+  mawk تست شده، BusyBox awk ممکن است Command را در اولین NUL قطع
+  کند و فقط argv[0] بماند). خطای مهلک یک خط
+  `{"v":1,"error":…}` می‌فرستد و با کد ۳ خارج می‌شود؛ نویز
+  Startup شل نادیده گرفته می‌شود و سه خط JSON خراب پشت سر هم
+  Collector را با خطای مشخص متوقف می‌کند، بدون اینکه ترمینال
+  آسیب ببیند.
+- **خاموش‌شدن تمیز**: بستن کانال/قطع اتصال/قفل Vault/بستن تب،
+  Collector را می‌بندد. روی سرور سه مکانیزم پشتیبان هست: trap برای
+  TERM/INT/HUP/PIPE، مرگ awk با سیگنال (SIGPIPE وقتی خواننده
+  بسته شود) حلقه را تمام می‌کند، و اگر پروسس والد بمیرد و
+  Collector یتیم شود خودش خارج می‌شود. در تست زنده، بعد از بستن
+  اپ و بعد از Disconnect داخل اپ، ظرف حدود ۳ ثانیه هیچ پروسس
+  Collectorای روی سرور نماند و هیچ فایل جدیدی در Home کاربر تست
+  ساخته نشد.
+- **مشتق‌سازی** (`veyhost-monitor::collector`): درصد CPU کلی و
+  per-core، نرخ شبکه/دیسک و CPU هر پروسس (درصد یک Core، مثل top)
+  از اختلاف Counterها حساب می‌شود؛ نمونه اول نرخ ندارد و UI «—»
+  نشان می‌دهد، نه صفر ساختگی؛ پروسس تازه هم تا نمونه بعد CPU
+  نامشخص دارد. Reset Counter منفی نمی‌شود. Filesystemهای
+  شبه‌سیستمی و Bind تکراری (از جمله زیر `/run/` و `/etc/`) حذف و
+  بر اساس اندازه مرتب می‌شوند. تاریخچه نمودار Ring Buffer
+  درون‌حافظه‌ای ۵ دقیقه‌ای است و بین نمونه‌های ۲ثانیه‌ای
+  Interpolation خطی دارد تا نمودار روان حرکت کند؛ بازه قبل از
+  شروع مانیتورینگ Gap است، نه خط تخت ساختگی؛ Reduced Motion
+  انتهای نمودار را روی آخرین نمونه قفل می‌کند (پله‌ای). فاصله
+  نمونه بیش از ۳۰ ثانیه نرخ‌ها و تاریخچه را Reset می‌کند تا
+  اختلاف Counter قدیمی به‌عنوان نرخ فعلی نشان داده نشود.
+- **UI**: هاست واقعی تب‌های Terminal | Monitor دارد (اتصال از تب
+  Monitor روی همان تب می‌ماند و کلیدها در Monitor به Shell راه
+  دور نمی‌روند). مانیتورینگ با اتصال خودکار شروع می‌شود؛ برای هر
+  هاست دقیقاً یک Collector هست و اگر Session مالک قطع شود به
+  Session زنده دیگر همان هاست تحویل داده می‌شود. Overview Band
+  (CPU/Memory/Disk/Network/Load با عدد بزرگ و نمودار روان)، کارت
+  جزئیات (per-core، Filesystem و Disk I/O، Interfaceها، دما،
+  OS/Kernel/Uptime/Threads)، Mini-Bar زنده CPU/Memory در Sidebar،
+  آمار زنده در Status Bar و نمودار CPU در Inspector همه از نمونه
+  واقعی‌اند. جدول پروسس واقعی با جستجو (command/user/pid)، مرتب‌سازی
+  PID/Process/CPU/Memory/Threads (کلیک، فوکوس+Enter، کلیدهای
+  C/M/P/T/N، پیش‌فرض CPU نزولی)، انتخاب با کلیک و ↑/↓ و Inspector
+  پروسس (Command کامل، Parent، UID، CPU/Memory، Threads، سن
+  نمونه)؛ در پنجره باریک ستون User و Threads پنهان می‌شود و جدول
+  ارتفاع ثابت با اسکرول داخلی دارد (۱۰۰ ردیف اول بعد از مرتب‌سازی
+  رندر می‌شود؛ Virtualization کامل هنوز کار بعدی است). Pause/Resume
+  مانیتورینگ از هدر جدول و بنر هست و Reconnect، Collector
+  Pauseشده را بی‌صدا روشن نمی‌کند.
+- **حالت‌های صادقانه**: هاست بدون اتصال «Not connected» با دکمه
+  Connect نشان می‌دهد و هیچ عددی ندارد؛ Connecting، انتظار نمونه
+  اول (Timeout ‏۱۲ ثانیه)، خطای Collector با Restart، Paused و
+  Disconnected همه جدا هستند. بعد از ۵ ثانیه بدون نمونه (دو نمونه
+  از دست‌رفته) داده Stale علامت می‌خورد: بنر با سن داده، Chip
+  ‏Stale روی کارت‌ها و جدول و Sidebar و Status Bar و رنگ خاموش —
+  رنگ تنها سیگنال نیست. قطع اتصال آخرین نمونه را با سن نگه می‌دارد
+  و Reconnect نمونه‌برداری را از سر می‌گیرد. تب‌های Files/Docker/
+  Services/Logs/Network برای هاست واقعی Placeholder صادقانه با
+  شماره Issue نشان می‌دهند، نه داده Demo.
+- **تست**: Fixture برای Parserها (diskstats، ‏`/proc/<pid>/stat` با
+  comm خصمانه، status، cmdline، thermal، os-release)، Parse و
+  Derive نمونه Collector، Interpolation تاریخچه و Reduced Motion،
+  اجرای واقعی اسکریپت Collector زیر `sh` و خروجش بعد از بسته‌شدن
+  stdout؛ تست یکپارچه `veyhost-ssh` کانال exec استریمی و ترمینال
+  را هم‌زمان روی یک اتصال به سرور russh درون‌پروسسی باز می‌کند و
+  خط‌های JSON واقعی Collector را Parse/Derive می‌کند. تست زنده
+  روی OpenSSH واقعی همین VM (sshd روی 127.0.0.1:2222، کاربر
+  دورانداختنی): مقادیر UI با `/proc` می‌خواند (۴ Core، ‏7.8 GB
+  RAM، Ubuntu 24.04.5، دیسک ریشه ۴٪، Load و Uptime)، یک پروسس
+  CPU-burner کاربر تست در صدر جدول دیده شد و با کلیک Inspectorش
+  باز شد، Pause/Resume و Disconnect و حالت Stale زنده بررسی شد.
+  اسکرین‌شات‌ها: `docs/screenshots/stage-c-monitor-dark.png`،
+  `stage-c-monitor-light.png`، `stage-c-monitor-narrow-dark.png`،
+  `stage-c-not-connected-dark.png`،
+  `stage-c-disconnected-dark.png`.
+- هنوز نیست: از #11 کاربران لاگین‌شده، لاگین‌های اخیر/ناموفق،
+  Updateهای معلق، Reboot-required، ‏SMART و مانیتورینگ
+  Windows/PowerShell؛ از #12 اکشن پروسس (Kill/Terminate tree/تغییر
+  Priority)، نمای درختی، دیسک/شبکه per-process و پورت‌های باز؛
+  #13 داشبورد چند‌هاست، تاریخچه پایدار منابع و Alert آستانه‌ای —
+  تاریخچه فعلی فقط درون‌حافظه‌ای است. روی Windows واقعی
+  (Mica/Accent/فونت/IME/Screen reader) هنوز بررسی نشده است.

@@ -1,0 +1,24 @@
+[package]
+name = "veyhost-store"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Veyhost local encrypted vault store: vault file, host/group/tag/identity CRUD, SSH key generation"
+
+[dependencies]
+veyhost-core = { path = "../veyhost-core" }
+veyhost-vault = { path = "../veyhost-vault" }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+uuid.workspace = true
+chrono.workspace = true
+zeroize.workspace = true
+rand.workspace = true
+# Same ssh-key version russh 0.67 already pulls in; used to generate and
+# validate OpenSSH private keys so generated keys are real SSH keys.
+ssh-key = { version = "0.7", default-features = false, features = ["alloc", "ed25519", "encryption", "std"] }
+rand_core = { version = "0.10", default-features = false }
+
+[lints]
+workspace = true
