@@ -8,6 +8,16 @@
 //! session (tab close, vault lock, demo switch) closes its command
 //! channel, which cancels the worker and tears the connection down.
 //!
+//! Docker (Stage E containers issue #16; Stage F images/volumes/
+//! networks/Compose issues #17/#18) also rides the same
+//! connection: the daemon's Unix socket is forwarded through a
+//! `direct-streamlocal` channel per Engine API request (see
+//! `veyhost-docker`), so no Docker TCP port is ever opened and
+//! jump hosts work unchanged. Container exec opens a terminal
+//! tab whose input/output is forwarded to the owner session's
+//! worker. Pull progress and aggregated Compose logs stream back
+//! as events; nothing blocks the UI thread.
+//!
 //! Monitoring (Stage C, issues #11/#12) rides the same connection:
 //! the shell asks one live session per host to start the agentless
 //! collector on a separate exec channel (`exec sh`, script on stdin,
@@ -23,7 +33,18 @@ use std::time::{Duration, Instant};
 
 use futures::channel::{mpsc, oneshot};
 use uuid::Uuid;
+use veyhost_docker::{
+    BoxStream, ComposeAction, ContainerAction, ContainerInspect, ContainerSummary,
+    DISCOVERY_SCRIPT, DockerClient, DockerError, EngineInfo, EngineVersion, ImageInspect,
+    ImageSummary, LogOptions, NetworkSummary, PrefixedLogLine, PullProgress, StreamFactory,
+    VolumeSummary, discover, mark_image_usage, mark_network_usage, mark_volume_usage,
+    parse_discovery,
+};
 use veyhost_monitor::{COLLECTOR_COMMAND, COLLECTOR_SCRIPT, ParseError, Sample};
+use veyhost_sftp::{
+    ConflictDecision, ConflictInfo, ConflictResolver, Direction, FileEntry, SftpClient,
+    TransferControl, TransferOutcome, TransferProgress, TransferSpec,
+};
 use veyhost_ssh::{
     ConnectParams, ExecEvent, ExecSession, HostKeyPrompt, HostKeyVerifier, PtyEvent, SshConnection,
     SshError,
@@ -47,7 +68,202 @@ pub enum SessionCmd {
     /// per host.
     StartMonitor,
     StopMonitor,
+    /// Open the SFTP subsystem (first use) and list the remote
+    /// home directory. `op` is the files operation id; stale
+    /// listings are ignored by the shell.
+    FilesOpen {
+        op: u64,
+    },
+    /// List one remote directory.
+    FilesList {
+        op: u64,
+        path: String,
+    },
+    /// One remote mutation (mkdir/rename/delete/chmod).
+    FilesOp {
+        kind: FilesOpKind,
+    },
+    /// Run a transfer job on its own task over the SFTP session;
+    /// terminal and monitoring stay responsive. Pause/cancel ride
+    /// the shared control; conflicts come back as events.
+    TransferStart {
+        job: u64,
+        spec: TransferSpec,
+        control: Arc<TransferControl>,
+    },
+    /// Download a remote file to a temp copy, open it in the
+    /// system editor, re-upload on every save.
+    EditStart {
+        edit: u64,
+        remote_path: String,
+    },
+    EditStop {
+        edit: u64,
+    },
+    /// Fetch daemon info + container list/stats. `op` is the
+    /// docker operation id; stale snapshots are ignored.
+    DockerRefresh {
+        op: u64,
+    },
+    DockerAction {
+        op: u64,
+        container_id: String,
+        container_name: String,
+        action: ContainerAction,
+    },
+    DockerInspect {
+        op: u64,
+        container_id: String,
+    },
+    /// Fetch images + volumes + networks with in-use marking
+    /// (Stage F). Separate from the 2s container poll: resource
+    /// lists change rarely and each is its own SSH channel.
+    DockerResourcesRefresh {
+        op: u64,
+    },
+    /// One Stage F mutation (remove/prune/create/Compose
+    /// lifecycle). The shell confirmed destructive ones already.
+    DockerResourceAction {
+        op: u64,
+        action: DockerResourceAction,
+    },
+    /// Inspect one image/volume/network for the inspector pane.
+    DockerInspectResource {
+        op: u64,
+        kind: DockerInspectKind,
+        resource_id: String,
+    },
+    /// Pull one image, streaming progress events.
+    DockerPullImage {
+        op: u64,
+        reference: String,
+    },
+    /// Pull every distinct image of a Compose project/service.
+    DockerComposePull {
+        op: u64,
+        label: String,
+        containers: Vec<ContainerSummary>,
+    },
+    /// Start streaming logs (replaces any current log stream on
+    /// this connection). Targets are `(container_id, prefix)`;
+    /// one target with an empty prefix is a plain container log,
+    /// several are aggregated Compose logs.
+    DockerLogs {
+        op: u64,
+        targets: Vec<(String, String)>,
+        options: LogOptions,
+    },
+    DockerLogsStop,
+    /// Open `/bin/sh` inside a container as terminal session
+    /// `exec_session` (the shell created that tab already).
+    DockerExecOpen {
+        exec_session: u64,
+        container_id: String,
+        container_name: String,
+        cols: u32,
+        rows: u32,
+    },
+    DockerExecInput {
+        exec_session: u64,
+        bytes: Vec<u8>,
+    },
+    DockerExecResize {
+        exec_session: u64,
+        cols: u32,
+        rows: u32,
+    },
+    DockerExecClose {
+        exec_session: u64,
+    },
     Close,
+}
+
+/// One daemon snapshot for the Docker tab.
+pub struct DockerSnapshot {
+    pub engine: EngineVersion,
+    pub socket_path: String,
+    pub info: EngineInfo,
+    pub containers: Vec<ContainerSummary>,
+}
+
+/// Images/volumes/networks with in-use marking (Stage F).
+pub struct DockerResources {
+    pub images: Vec<ImageSummary>,
+    pub volumes: Vec<VolumeSummary>,
+    pub networks: Vec<NetworkSummary>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DockerInspectKind {
+    Image,
+    Volume,
+    Network,
+}
+
+pub enum DockerInspectPayload {
+    Image(Box<ImageInspect>),
+    Volume(Box<VolumeSummary>),
+    Network(Box<NetworkSummary>),
+}
+
+/// Stage F mutations executed on the session worker. Destructive
+/// ones were confirmed in the UI with their consequences named;
+/// prune previews were shown before this is ever sent.
+pub enum DockerResourceAction {
+    RemoveImage {
+        reference: String,
+        label: String,
+    },
+    PruneImages {
+        all_unused: bool,
+    },
+    CreateVolume {
+        name: String,
+        driver: String,
+    },
+    RemoveVolume {
+        name: String,
+    },
+    PruneVolumes,
+    CreateNetwork {
+        name: String,
+        driver: String,
+        internal: bool,
+        subnet: Option<String>,
+    },
+    RemoveNetwork {
+        id: String,
+        name: String,
+    },
+    PruneNetworks,
+    /// Compose up/down/restart over existing containers.
+    /// `project_networks` are `(id, name)` pairs removed after a
+    /// project-level down (volumes are always kept).
+    Compose {
+        label: String,
+        containers: Vec<ContainerSummary>,
+        action: ComposeAction,
+        project_networks: Vec<(String, String)>,
+    },
+}
+
+/// Remote file mutations, executed off the UI thread.
+pub enum FilesOpKind {
+    Mkdir { path: String },
+    Rename { old: String, new: String },
+    Delete { paths: Vec<String> },
+    Chmod { path: String, mode: u32 },
+}
+
+/// Local file operations, executed on a blocking worker via
+/// [`run_local_files_op`] (the local pane works even while the
+/// host is disconnected).
+pub enum LocalFilesOp {
+    List { path: String },
+    Mkdir { path: String },
+    Rename { old: String, new: String },
+    Delete { paths: Vec<String> },
+    Chmod { path: String, mode: u32 },
 }
 
 /// Events from a session worker to the UI. `id` is the operation id:
@@ -101,6 +317,128 @@ pub enum SessionEvent {
         id: u64,
         message: String,
     },
+    /// Remote directory listing (also the FilesOpen home listing).
+    FilesList {
+        id: u64,
+        host_id: Uuid,
+        op: u64,
+        path: String,
+        result: Result<Vec<FileEntry>, String>,
+    },
+    /// A remote mutation finished; `message` is the success
+    /// summary or the classified error. The shell refreshes the
+    /// remote pane either way, so partial effects are visible.
+    FilesOpDone {
+        id: u64,
+        host_id: Uuid,
+        message: Result<String, String>,
+    },
+    /// Local listing/mutation finished (no session id: the local
+    /// pane is independent of the connection).
+    LocalFilesList {
+        host_id: Uuid,
+        op: u64,
+        path: String,
+        result: Result<Vec<FileEntry>, String>,
+    },
+    LocalFilesOpDone {
+        host_id: Uuid,
+        message: Result<String, String>,
+    },
+    TransferProgress {
+        job: u64,
+        progress: TransferProgress,
+    },
+    /// The transfer worker waits on `reply`; dropping it (vault
+    /// lock, disconnect) counts as Skip, the safe decision.
+    TransferConflict {
+        job: u64,
+        info: ConflictInfo,
+        reply: oneshot::Sender<(ConflictDecision, bool)>,
+    },
+    TransferDone {
+        host_id: Uuid,
+        job: u64,
+        outcome: TransferOutcome,
+    },
+    /// Remote-edit lifecycle: opened, saved back, failed, stopped.
+    EditStatus {
+        host_id: Uuid,
+        edit: u64,
+        message: String,
+        finished: bool,
+    },
+    DockerSnapshot {
+        id: u64,
+        host_id: Uuid,
+        op: u64,
+        result: Result<Box<DockerSnapshot>, String>,
+    },
+    DockerActionDone {
+        id: u64,
+        host_id: Uuid,
+        op: u64,
+        message: Result<String, String>,
+    },
+    DockerInspect {
+        id: u64,
+        host_id: Uuid,
+        op: u64,
+        container_id: String,
+        result: Result<Box<ContainerInspect>, String>,
+    },
+    DockerResources {
+        id: u64,
+        host_id: Uuid,
+        op: u64,
+        result: Result<Box<DockerResources>, String>,
+    },
+    DockerResourceDone {
+        id: u64,
+        host_id: Uuid,
+        op: u64,
+        message: Result<String, String>,
+    },
+    DockerInspectResource {
+        id: u64,
+        host_id: Uuid,
+        op: u64,
+        kind: DockerInspectKind,
+        resource_id: String,
+        result: Result<Box<DockerInspectPayload>, String>,
+    },
+    DockerPullProgress {
+        id: u64,
+        host_id: Uuid,
+        op: u64,
+        label: String,
+        progress: PullProgress,
+    },
+    DockerPullDone {
+        id: u64,
+        host_id: Uuid,
+        op: u64,
+        message: Result<String, String>,
+    },
+    DockerLogLine {
+        id: u64,
+        host_id: Uuid,
+        op: u64,
+        line: PrefixedLogLine,
+    },
+    DockerLogsEnded {
+        id: u64,
+        host_id: Uuid,
+        op: u64,
+        error: Option<String>,
+    },
+    /// One daemon event (container start/die/…), shown as the
+    /// last-event chip and used to refresh the list promptly.
+    DockerDaemonEvent {
+        id: u64,
+        host_id: Uuid,
+        label: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -124,9 +462,20 @@ impl SessionState {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionKind {
+    /// A real SSH shell on its own connection (owns monitor,
+    /// files and docker channels for its host).
+    Shell,
+    /// `/bin/sh` inside a container, forwarded through the owner
+    /// shell session's connection. Never an owner itself.
+    ContainerExec,
+}
+
 /// One terminal session as the UI owns it. The emulator state lives
 /// here (UI thread); the worker only moves bytes.
 pub struct TermSession {
+    pub kind: SessionKind,
     pub id: u64,
     pub host_id: Uuid,
     pub host_name: String,
@@ -158,8 +507,119 @@ impl TermSession {
         let _ = self.cmd_tx.unbounded_send(SessionCmd::StopMonitor);
     }
 
+    pub fn files_open(&self, op: u64) {
+        let _ = self.cmd_tx.unbounded_send(SessionCmd::FilesOpen { op });
+    }
+
+    pub fn files_list(&self, op: u64, path: String) {
+        let _ = self
+            .cmd_tx
+            .unbounded_send(SessionCmd::FilesList { op, path });
+    }
+
+    pub fn files_op(&self, kind: FilesOpKind) {
+        let _ = self.cmd_tx.unbounded_send(SessionCmd::FilesOp { kind });
+    }
+
+    pub fn transfer_start(&self, job: u64, spec: TransferSpec, control: Arc<TransferControl>) {
+        let _ = self
+            .cmd_tx
+            .unbounded_send(SessionCmd::TransferStart { job, spec, control });
+    }
+
+    pub fn edit_start(&self, edit: u64, remote_path: String) {
+        let _ = self
+            .cmd_tx
+            .unbounded_send(SessionCmd::EditStart { edit, remote_path });
+    }
+
+    pub fn edit_stop(&self, edit: u64) {
+        let _ = self.cmd_tx.unbounded_send(SessionCmd::EditStop { edit });
+    }
+
+    pub fn docker_refresh(&self, op: u64) {
+        let _ = self.cmd_tx.unbounded_send(SessionCmd::DockerRefresh { op });
+    }
+
+    pub fn docker_action(
+        &self,
+        op: u64,
+        container_id: String,
+        container_name: String,
+        action: ContainerAction,
+    ) {
+        let _ = self.cmd_tx.unbounded_send(SessionCmd::DockerAction {
+            op,
+            container_id,
+            container_name,
+            action,
+        });
+    }
+
+    pub fn docker_inspect(&self, op: u64, container_id: String) {
+        let _ = self
+            .cmd_tx
+            .unbounded_send(SessionCmd::DockerInspect { op, container_id });
+    }
+
+    pub fn docker_resources_refresh(&self, op: u64) {
+        let _ = self
+            .cmd_tx
+            .unbounded_send(SessionCmd::DockerResourcesRefresh { op });
+    }
+
+    pub fn docker_resource_action(&self, op: u64, action: DockerResourceAction) {
+        let _ = self
+            .cmd_tx
+            .unbounded_send(SessionCmd::DockerResourceAction { op, action });
+    }
+
+    pub fn docker_inspect_resource(&self, op: u64, kind: DockerInspectKind, resource_id: String) {
+        let _ = self
+            .cmd_tx
+            .unbounded_send(SessionCmd::DockerInspectResource {
+                op,
+                kind,
+                resource_id,
+            });
+    }
+
+    pub fn docker_pull_image(&self, op: u64, reference: String) {
+        let _ = self
+            .cmd_tx
+            .unbounded_send(SessionCmd::DockerPullImage { op, reference });
+    }
+
+    pub fn docker_compose_pull(&self, op: u64, label: String, containers: Vec<ContainerSummary>) {
+        let _ = self.cmd_tx.unbounded_send(SessionCmd::DockerComposePull {
+            op,
+            label,
+            containers,
+        });
+    }
+
+    pub fn docker_logs(&self, op: u64, targets: Vec<(String, String)>, options: LogOptions) {
+        let _ = self.cmd_tx.unbounded_send(SessionCmd::DockerLogs {
+            op,
+            targets,
+            options,
+        });
+    }
+
+    pub fn docker_logs_stop(&self) {
+        let _ = self.cmd_tx.unbounded_send(SessionCmd::DockerLogsStop);
+    }
+
     pub fn request_close(&self) {
         let _ = self.cmd_tx.unbounded_send(SessionCmd::Close);
+    }
+
+    pub fn cmd_sender(&self) -> mpsc::UnboundedSender<SessionCmd> {
+        self.cmd_tx.clone()
+    }
+
+    pub fn is_shell(&self) -> bool {
+        self.kind == SessionKind::Shell
     }
 
     pub fn is_live(&self) -> bool {
@@ -227,6 +687,7 @@ pub fn spawn_session(
 ) -> TermSession {
     let (cmd_tx, cmd_rx) = mpsc::unbounded::<SessionCmd>();
     let session = TermSession {
+        kind: SessionKind::Shell,
         id,
         host_id,
         host_name,
@@ -239,6 +700,67 @@ pub fn spawn_session(
         cmd_tx,
     };
     runtime().spawn(run_session(id, host_id, hops, cols, rows, cmd_rx, event_tx));
+    session
+}
+
+/// Start a container-exec terminal tab. The tab itself has no
+/// connection: a forwarder task translates its input/resize/close
+/// into owner-session commands, and the owner worker streams the
+/// exec output back as ordinary session events for `id`.
+#[allow(clippy::too_many_arguments)]
+pub fn spawn_exec_session(
+    id: u64,
+    host_id: Uuid,
+    host_name: String,
+    container_id: String,
+    container_name: String,
+    owner_cmd_tx: mpsc::UnboundedSender<SessionCmd>,
+    cols: u32,
+    rows: u32,
+) -> TermSession {
+    let (cmd_tx, mut cmd_rx) = mpsc::unbounded::<SessionCmd>();
+    let session = TermSession {
+        kind: SessionKind::ContainerExec,
+        id,
+        host_id,
+        host_name,
+        address_label: format!("container {container_name}"),
+        state: SessionState::Connecting,
+        term: Terminal::new(cols as usize, rows as usize),
+        title: Some(format!("{container_name} · sh")),
+        exit_status: None,
+        connected_at: None,
+        cmd_tx,
+    };
+    let _ = owner_cmd_tx.unbounded_send(SessionCmd::DockerExecOpen {
+        exec_session: id,
+        container_id,
+        container_name,
+        cols,
+        rows,
+    });
+    runtime().spawn(async move {
+        use futures::StreamExt as _;
+        while let Some(cmd) = cmd_rx.next().await {
+            let forwarded = match cmd {
+                SessionCmd::Input(bytes) => SessionCmd::DockerExecInput {
+                    exec_session: id,
+                    bytes,
+                },
+                SessionCmd::Resize(cols, rows) => SessionCmd::DockerExecResize {
+                    exec_session: id,
+                    cols,
+                    rows,
+                },
+                SessionCmd::Close => SessionCmd::DockerExecClose { exec_session: id },
+                _ => continue,
+            };
+            if owner_cmd_tx.unbounded_send(forwarded).is_err() {
+                break;
+            }
+        }
+        let _ = owner_cmd_tx.unbounded_send(SessionCmd::DockerExecClose { exec_session: id });
+    });
     session
 }
 
@@ -336,6 +858,9 @@ async fn run_session(
         }
     };
 
+    // Shared: docker tasks open streamlocal channels on the same
+    // connection while the PTY/monitor/SFTP keep running.
+    let connection = Arc::new(connection);
     let mut pty = match connection.open_pty(cols, rows).await {
         Ok(pty) => pty,
         Err(e) => {
@@ -355,6 +880,23 @@ async fn run_session(
     use futures::StreamExt as _;
     let mut exit_status: Option<u32> = None;
     let mut monitor: Option<MonitorChannel> = None;
+    // SFTP subsystem, opened lazily on first Files use and shared
+    // by listings, transfers and edits (requests multiplex by id).
+    let mut sftp: Option<SftpClient> = None;
+    let mut transfer_tasks: Vec<tokio::task::JoinHandle<()>> = Vec::new();
+    let mut edit_tasks: std::collections::HashMap<u64, tokio::task::JoinHandle<()>> =
+        std::collections::HashMap::new();
+    // Docker client, discovered lazily on first Docker use and
+    // shared by refresh/action/inspect/logs/exec tasks. Cleared
+    // after a failed snapshot so the next refresh re-discovers
+    // (daemon restarted, socket moved, permissions fixed).
+    let docker_client: Arc<std::sync::Mutex<Option<DockerClient>>> =
+        Arc::new(std::sync::Mutex::new(None));
+    let mut docker_tasks: Vec<tokio::task::JoinHandle<()>> = Vec::new();
+    let mut docker_logs_task: Option<tokio::task::JoinHandle<()>> = None;
+    let mut docker_events_task: Option<tokio::task::JoinHandle<()>> = None;
+    let mut exec_inputs: std::collections::HashMap<u64, mpsc::UnboundedSender<ExecInput>> =
+        std::collections::HashMap::new();
     let close_reason: Option<String>;
     'session: loop {
         // First-sample deadline for a starting collector; far future
@@ -540,6 +1082,515 @@ async fn run_session(
                         let _ = old.exec.close().await;
                     }
                 }
+                Some(SessionCmd::FilesOpen { op }) => {
+                    match ensure_sftp(&connection, &mut sftp).await {
+                        Ok(client) => {
+                            let event_tx = event_tx.clone();
+                            tokio::spawn(async move {
+                                let result = async {
+                                    let home = client.home().await?;
+                                    let entries = client.list(&home).await?;
+                                    Ok::<_, veyhost_sftp::SftpError>((home, entries))
+                                }
+                                .await;
+                                let (path, result) = match result {
+                                    Ok((home, entries)) => (home, Ok(entries)),
+                                    Err(e) => (String::new(), Err(e.user_message())),
+                                };
+                                let _ = event_tx.unbounded_send(SessionEvent::FilesList {
+                                    id,
+                                    host_id,
+                                    op,
+                                    path,
+                                    result,
+                                });
+                            });
+                        }
+                        Err(message) => {
+                            let _ = event_tx.unbounded_send(SessionEvent::FilesList {
+                                id,
+                                host_id,
+                                op,
+                                path: String::new(),
+                                result: Err(message),
+                            });
+                        }
+                    }
+                }
+                Some(SessionCmd::FilesList { op, path }) => {
+                    match ensure_sftp(&connection, &mut sftp).await {
+                        Ok(client) => {
+                            let event_tx = event_tx.clone();
+                            tokio::spawn(async move {
+                                let result = client
+                                    .list(&path)
+                                    .await
+                                    .map_err(|e| e.user_message());
+                                let _ = event_tx.unbounded_send(SessionEvent::FilesList {
+                                    id,
+                                    host_id,
+                                    op,
+                                    path,
+                                    result,
+                                });
+                            });
+                        }
+                        Err(message) => {
+                            let _ = event_tx.unbounded_send(SessionEvent::FilesList {
+                                id,
+                                host_id,
+                                op,
+                                path,
+                                result: Err(message),
+                            });
+                        }
+                    }
+                }
+                Some(SessionCmd::FilesOp { kind }) => {
+                    match ensure_sftp(&connection, &mut sftp).await {
+                        Ok(client) => {
+                            let event_tx = event_tx.clone();
+                            tokio::spawn(async move {
+                                let message = run_files_op(&client, kind).await;
+                                let _ = event_tx.unbounded_send(SessionEvent::FilesOpDone {
+                                    id,
+                                    host_id,
+                                    message,
+                                });
+                            });
+                        }
+                        Err(message) => {
+                            let _ = event_tx.unbounded_send(SessionEvent::FilesOpDone {
+                                id,
+                                host_id,
+                                message: Err(message),
+                            });
+                        }
+                    }
+                }
+                Some(SessionCmd::TransferStart { job, spec, control }) => {
+                    transfer_tasks.retain(|task| !task.is_finished());
+                    match ensure_sftp(&connection, &mut sftp).await {
+                        Ok(client) => {
+                            let event_tx = event_tx.clone();
+                            transfer_tasks.push(tokio::spawn(async move {
+                                run_transfer_job(id, host_id, job, client, spec, control, event_tx)
+                                    .await;
+                            }));
+                        }
+                        Err(message) => {
+                            let mut outcome = TransferOutcome::default();
+                            outcome.errors.push(veyhost_sftp::TransferFileError {
+                                path: spec.dest_dir.clone(),
+                                message,
+                            });
+                            let _ = event_tx.unbounded_send(SessionEvent::TransferDone {
+                                host_id,
+                                job,
+                                outcome,
+                            });
+                        }
+                    }
+                }
+                Some(SessionCmd::EditStart { edit, remote_path }) => {
+                    match ensure_sftp(&connection, &mut sftp).await {
+                        Ok(client) => {
+                            let event_tx = event_tx.clone();
+                            if let Some(old) = edit_tasks.remove(&edit) {
+                                old.abort();
+                            }
+                            edit_tasks.insert(
+                                edit,
+                                tokio::spawn(async move {
+                                    run_remote_edit(
+                                        id,
+                                        host_id,
+                                        edit,
+                                        client,
+                                        remote_path,
+                                        event_tx,
+                                    )
+                                    .await;
+                                }),
+                            );
+                        }
+                        Err(message) => {
+                            let _ = event_tx.unbounded_send(SessionEvent::EditStatus {
+                                host_id,
+                                edit,
+                                message,
+                                finished: true,
+                            });
+                        }
+                    }
+                }
+                Some(SessionCmd::EditStop { edit }) => {
+                    if let Some(task) = edit_tasks.remove(&edit) {
+                        task.abort();
+                    }
+                }
+                Some(SessionCmd::DockerRefresh { op }) => {
+                    docker_tasks.retain(|task| !task.is_finished());
+                    if docker_events_task.as_ref().is_some_and(|t| t.is_finished()) {
+                        docker_events_task = None;
+                    }
+                    let snapshot_connection = connection.clone();
+                    let snapshot_slot = docker_client.clone();
+                    let snapshot_event_tx = event_tx.clone();
+                    docker_tasks.push(tokio::spawn(async move {
+                        let result = docker_snapshot(&snapshot_connection, &snapshot_slot).await;
+                        let _ = snapshot_event_tx.unbounded_send(SessionEvent::DockerSnapshot {
+                            id,
+                            host_id,
+                            op,
+                            result,
+                        });
+                    }));
+                    // Daemon events stream, started once the client
+                    // exists; refreshes the list on container
+                    // start/die without waiting for the poll.
+                    if docker_events_task.is_none() {
+                        let connection = connection.clone();
+                        let slot = docker_client.clone();
+                        let event_tx = event_tx.clone();
+                        docker_events_task = Some(tokio::spawn(async move {
+                            // Wait briefly for discovery from the
+                            // refresh above; if it never succeeds
+                            // this task just ends.
+                            for _ in 0..50 {
+                                let client = slot.lock().unwrap().clone();
+                                if let Some(client) = client {
+                                    if let Ok(mut events) = client.events().await {
+                                        while let Some(event) = events.next_event().await {
+                                            if event_tx
+                                                .unbounded_send(SessionEvent::DockerDaemonEvent {
+                                                    id,
+                                                    host_id,
+                                                    label: event.label(),
+                                                })
+                                                .is_err()
+                                            {
+                                                return;
+                                            }
+                                        }
+                                    }
+                                    return;
+                                }
+                                tokio::time::sleep(Duration::from_millis(200)).await;
+                            }
+                            let _ = connection;
+                        }));
+                    }
+                }
+                Some(SessionCmd::DockerAction {
+                    op,
+                    container_id,
+                    container_name,
+                    action,
+                }) => {
+                    docker_tasks.retain(|task| !task.is_finished());
+                    let connection = connection.clone();
+                    let slot = docker_client.clone();
+                    let event_tx = event_tx.clone();
+                    docker_tasks.push(tokio::spawn(async move {
+                        let message = async {
+                            let client = ensure_docker(&connection, &slot).await?;
+                            let status = client
+                                .action(&container_id, action)
+                                .await
+                                .map_err(|e| e.user_message())?;
+                            Ok::<_, String>(if status == 304 {
+                                format!("{container_name} was already in that state")
+                            } else {
+                                format!("{} {container_name}", action.label())
+                            })
+                        }
+                        .await;
+                        let _ = event_tx.unbounded_send(SessionEvent::DockerActionDone {
+                            id,
+                            host_id,
+                            op,
+                            message,
+                        });
+                    }));
+                }
+                Some(SessionCmd::DockerInspect { op, container_id }) => {
+                    docker_tasks.retain(|task| !task.is_finished());
+                    let connection = connection.clone();
+                    let slot = docker_client.clone();
+                    let event_tx = event_tx.clone();
+                    docker_tasks.push(tokio::spawn(async move {
+                        let result = async {
+                            let client = ensure_docker(&connection, &slot).await?;
+                            client
+                                .inspect(&container_id)
+                                .await
+                                .map(Box::new)
+                                .map_err(|e| e.user_message())
+                        }
+                        .await;
+                        let _ = event_tx.unbounded_send(SessionEvent::DockerInspect {
+                            id,
+                            host_id,
+                            op,
+                            container_id,
+                            result,
+                        });
+                    }));
+                }
+                Some(SessionCmd::DockerResourcesRefresh { op }) => {
+                    docker_tasks.retain(|task| !task.is_finished());
+                    let connection = connection.clone();
+                    let slot = docker_client.clone();
+                    let event_tx = event_tx.clone();
+                    docker_tasks.push(tokio::spawn(async move {
+                        let result = docker_resources(&connection, &slot).await;
+                        let _ = event_tx.unbounded_send(SessionEvent::DockerResources {
+                            id,
+                            host_id,
+                            op,
+                            result,
+                        });
+                    }));
+                }
+                Some(SessionCmd::DockerResourceAction { op, action }) => {
+                    docker_tasks.retain(|task| !task.is_finished());
+                    let connection = connection.clone();
+                    let slot = docker_client.clone();
+                    let event_tx = event_tx.clone();
+                    docker_tasks.push(tokio::spawn(async move {
+                        let message = async {
+                            let client = ensure_docker(&connection, &slot).await?;
+                            run_docker_resource_action(&client, action).await
+                        }
+                        .await;
+                        let _ = event_tx.unbounded_send(SessionEvent::DockerResourceDone {
+                            id,
+                            host_id,
+                            op,
+                            message,
+                        });
+                    }));
+                }
+                Some(SessionCmd::DockerInspectResource {
+                    op,
+                    kind,
+                    resource_id,
+                }) => {
+                    docker_tasks.retain(|task| !task.is_finished());
+                    let connection = connection.clone();
+                    let slot = docker_client.clone();
+                    let event_tx = event_tx.clone();
+                    docker_tasks.push(tokio::spawn(async move {
+                        let result = async {
+                            let client = ensure_docker(&connection, &slot).await?;
+                            let payload = match kind {
+                                DockerInspectKind::Image => DockerInspectPayload::Image(Box::new(
+                                    client
+                                        .inspect_image(&resource_id)
+                                        .await
+                                        .map_err(|e| e.user_message())?,
+                                )),
+                                DockerInspectKind::Volume => {
+                                    DockerInspectPayload::Volume(Box::new(
+                                        client
+                                            .inspect_volume(&resource_id)
+                                            .await
+                                            .map_err(|e| e.user_message())?,
+                                    ))
+                                }
+                                DockerInspectKind::Network => {
+                                    DockerInspectPayload::Network(Box::new(
+                                        client
+                                            .inspect_network(&resource_id)
+                                            .await
+                                            .map_err(|e| e.user_message())?,
+                                    ))
+                                }
+                            };
+                            Ok::<_, String>(Box::new(payload))
+                        }
+                        .await;
+                        let _ = event_tx.unbounded_send(SessionEvent::DockerInspectResource {
+                            id,
+                            host_id,
+                            op,
+                            kind,
+                            resource_id,
+                            result,
+                        });
+                    }));
+                }
+                Some(SessionCmd::DockerPullImage { op, reference }) => {
+                    docker_tasks.retain(|task| !task.is_finished());
+                    let connection = connection.clone();
+                    let slot = docker_client.clone();
+                    let event_tx = event_tx.clone();
+                    docker_tasks.push(tokio::spawn(async move {
+                        let message = async {
+                            let client = ensure_docker(&connection, &slot).await?;
+                            let progress_tx = event_tx.clone();
+                            let label = reference.clone();
+                            client
+                                .pull_image_to_completion(&reference, |progress| {
+                                    let _ = progress_tx.unbounded_send(
+                                        SessionEvent::DockerPullProgress {
+                                            id,
+                                            host_id,
+                                            op,
+                                            label: label.clone(),
+                                            progress,
+                                        },
+                                    );
+                                })
+                                .await
+                                .map_err(|e| e.user_message())?;
+                            Ok::<_, String>(format!("Pulled {reference}"))
+                        }
+                        .await;
+                        let _ = event_tx.unbounded_send(SessionEvent::DockerPullDone {
+                            id,
+                            host_id,
+                            op,
+                            message,
+                        });
+                    }));
+                }
+                Some(SessionCmd::DockerComposePull {
+                    op,
+                    label,
+                    containers,
+                }) => {
+                    docker_tasks.retain(|task| !task.is_finished());
+                    let connection = connection.clone();
+                    let slot = docker_client.clone();
+                    let event_tx = event_tx.clone();
+                    docker_tasks.push(tokio::spawn(async move {
+                        let message = async {
+                            let client = ensure_docker(&connection, &slot).await?;
+                            let progress_tx = event_tx.clone();
+                            let results = client
+                                .compose_pull(&containers, |image, progress| {
+                                    let _ = progress_tx.unbounded_send(
+                                        SessionEvent::DockerPullProgress {
+                                            id,
+                                            host_id,
+                                            op,
+                                            label: image,
+                                            progress,
+                                        },
+                                    );
+                                })
+                                .await;
+                            Ok::<_, String>(compose_results_summary(
+                                &format!("Pull {label}"),
+                                &results,
+                            ))
+                        }
+                        .await;
+                        let _ = event_tx.unbounded_send(SessionEvent::DockerPullDone {
+                            id,
+                            host_id,
+                            op,
+                            message,
+                        });
+                    }));
+                }
+                Some(SessionCmd::DockerLogs {
+                    op,
+                    targets,
+                    options,
+                }) => {
+                    if let Some(old) = docker_logs_task.take() {
+                        old.abort();
+                    }
+                    let connection = connection.clone();
+                    let slot = docker_client.clone();
+                    let event_tx = event_tx.clone();
+                    docker_logs_task = Some(tokio::spawn(async move {
+                        let error = async {
+                            let client = ensure_docker(&connection, &slot).await?;
+                            let mut reader = client.compose_logs(&targets, options).await;
+                            while let Some(line) = reader.next_line().await {
+                                if event_tx
+                                    .unbounded_send(SessionEvent::DockerLogLine {
+                                        id,
+                                        host_id,
+                                        op,
+                                        line,
+                                    })
+                                    .is_err()
+                                {
+                                    return Ok(());
+                                }
+                            }
+                            Ok::<_, String>(())
+                        }
+                        .await
+                        .err();
+                        let _ = event_tx.unbounded_send(SessionEvent::DockerLogsEnded {
+                            id,
+                            host_id,
+                            op,
+                            error,
+                        });
+                    }));
+                }
+                Some(SessionCmd::DockerLogsStop) => {
+                    if let Some(old) = docker_logs_task.take() {
+                        old.abort();
+                    }
+                }
+                Some(SessionCmd::DockerExecOpen {
+                    exec_session,
+                    container_id,
+                    container_name,
+                    cols,
+                    rows,
+                }) => {
+                    let (input_tx, input_rx) = mpsc::unbounded::<ExecInput>();
+                    exec_inputs.insert(exec_session, input_tx);
+                    let connection = connection.clone();
+                    let slot = docker_client.clone();
+                    let event_tx = event_tx.clone();
+                    docker_tasks.retain(|task| !task.is_finished());
+                    docker_tasks.push(tokio::spawn(async move {
+                        run_container_exec(
+                            exec_session,
+                            container_id,
+                            container_name,
+                            cols,
+                            rows,
+                            connection,
+                            slot,
+                            input_rx,
+                            event_tx,
+                        )
+                        .await;
+                    }));
+                }
+                Some(SessionCmd::DockerExecInput {
+                    exec_session,
+                    bytes,
+                }) => {
+                    if let Some(tx) = exec_inputs.get(&exec_session) {
+                        let _ = tx.unbounded_send(ExecInput::Bytes(bytes));
+                    }
+                }
+                Some(SessionCmd::DockerExecResize {
+                    exec_session,
+                    cols,
+                    rows,
+                }) => {
+                    if let Some(tx) = exec_inputs.get(&exec_session) {
+                        let _ = tx.unbounded_send(ExecInput::Resize(cols, rows));
+                    }
+                }
+                Some(SessionCmd::DockerExecClose { exec_session }) => {
+                    if let Some(tx) = exec_inputs.remove(&exec_session) {
+                        let _ = tx.unbounded_send(ExecInput::Close);
+                    }
+                }
                 Some(SessionCmd::Close) | None => {
                     // Tab closed / vault locked / user disconnect:
                     // tear down promptly and say so. Closing the exec
@@ -558,9 +1609,762 @@ async fn run_session(
     if let Some(old) = monitor.take() {
         let _ = old.exec.close().await;
     }
+    // Transfers and edits die with the connection; the shell marks
+    // their jobs failed/disconnected honestly instead of spinning.
+    for task in transfer_tasks {
+        task.abort();
+    }
+    for (_, task) in edit_tasks {
+        task.abort();
+    }
+    for task in docker_tasks {
+        task.abort();
+    }
+    if let Some(task) = docker_logs_task {
+        task.abort();
+    }
+    if let Some(task) = docker_events_task {
+        task.abort();
+    }
+    // Exec tabs die with the owner connection; their Closed event
+    // comes from the exec task being aborted, so tell the shell
+    // directly for any that were still open.
+    for exec_session in exec_inputs.keys() {
+        let _ = event_tx.unbounded_send(SessionEvent::Closed {
+            id: *exec_session,
+            reason: Some("Host connection closed.".into()),
+        });
+    }
     let _ = connection.disconnect().await;
     let _ = event_tx.unbounded_send(SessionEvent::Closed {
         id,
         reason: close_reason,
+    });
+}
+
+/// Open the SFTP subsystem on first use. A server without SFTP
+/// (subsystem refused) or a failed handshake is a classified,
+/// user-facing error; the terminal/monitor are unaffected.
+async fn ensure_sftp(
+    connection: &SshConnection,
+    slot: &mut Option<SftpClient>,
+) -> Result<SftpClient, String> {
+    if let Some(client) = slot {
+        return Ok(client.clone());
+    }
+    let stream = connection.open_subsystem("sftp").await.map_err(|e| {
+        format!(
+            "Could not open the SFTP subsystem on this server: {}",
+            e.user_message()
+        )
+    })?;
+    let client = SftpClient::connect(stream)
+        .await
+        .map_err(|e| format!("SFTP handshake failed: {}", e.user_message()))?;
+    *slot = Some(client.clone());
+    Ok(client)
+}
+
+/// Input forwarded from a container-exec tab to its owner worker.
+enum ExecInput {
+    Bytes(Vec<u8>),
+    Resize(u32, u32),
+    Close,
+}
+
+/// Stream factory that opens one `direct-streamlocal` channel to
+/// `socket_path` on the existing SSH connection per request.
+fn ssh_docker_factory(
+    connection: Arc<SshConnection>,
+    socket_path: String,
+) -> Arc<dyn StreamFactory> {
+    Arc::new(move || {
+        let connection = connection.clone();
+        let socket_path = socket_path.clone();
+        Box::pin(async move {
+            let stream = connection
+                .open_streamlocal(&socket_path)
+                .await
+                .map_err(|e| DockerError::Transport(e.user_message()))?;
+            Ok(Box::pin(stream) as BoxStream)
+        }) as Pin<Box<dyn Future<Output = Result<BoxStream, DockerError>> + Send>>
+    })
+}
+
+/// Discover (once) and cache the Docker/Podman client for this
+/// connection: probe socket candidates over an exec channel, then
+/// verify with `/version` over streamlocal. Missing daemon,
+/// permission denied and refused forwarding are distinct,
+/// user-facing errors from `veyhost-docker`.
+async fn ensure_docker(
+    connection: &Arc<SshConnection>,
+    slot: &Arc<std::sync::Mutex<Option<DockerClient>>>,
+) -> Result<DockerClient, String> {
+    if let Some(client) = slot.lock().unwrap().clone() {
+        return Ok(client);
+    }
+    let probe_output = async {
+        let mut exec = connection.open_exec(DISCOVERY_SCRIPT).await.map_err(|e| {
+            format!(
+                "Could not probe for a Docker socket on this server: {}",
+                e.user_message()
+            )
+        })?;
+        let _ = exec.eof().await;
+        let mut stdout = Vec::new();
+        while let Some(event) = exec.next_event().await {
+            match event {
+                ExecEvent::Data(bytes) => stdout.extend_from_slice(&bytes),
+                ExecEvent::Closed => break,
+                _ => {}
+            }
+            if stdout.len() > 64 * 1024 {
+                break;
+            }
+        }
+        Ok::<_, String>(stdout)
+    };
+    let probe_output = tokio::time::timeout(Duration::from_secs(10), probe_output)
+        .await
+        .map_err(|_| "Docker socket probe timed out on this server.".to_string())??;
+    let candidates = parse_discovery(&String::from_utf8_lossy(&probe_output));
+    let connection = connection.clone();
+    let client = discover(&candidates, |path| {
+        ssh_docker_factory(connection.clone(), path.to_string())
+    })
+    .await
+    .map_err(|e| e.user_message())?;
+    *slot.lock().unwrap() = Some(client.clone());
+    Ok(client)
+}
+
+async fn docker_snapshot(
+    connection: &Arc<SshConnection>,
+    slot: &Arc<std::sync::Mutex<Option<DockerClient>>>,
+) -> Result<Box<DockerSnapshot>, String> {
+    let client = ensure_docker(connection, slot).await?;
+    let result = async {
+        let info = client.info().await?;
+        let containers = client.list_with_stats().await?;
+        Ok::<_, DockerError>((info, containers))
+    }
+    .await;
+    match result {
+        Ok((info, containers)) => Ok(Box::new(DockerSnapshot {
+            engine: client
+                .engine()
+                .cloned()
+                .unwrap_or_else(|| veyhost_docker::EngineVersion {
+                    kind: veyhost_docker::EngineKind::Docker,
+                    version: String::new(),
+                    api_version: String::new(),
+                    os: String::new(),
+                    arch: String::new(),
+                }),
+            socket_path: client.socket_path().to_string(),
+            info,
+            containers,
+        })),
+        Err(e) => {
+            // Daemon may have restarted or the socket moved;
+            // re-discover on the next refresh instead of failing
+            // forever on a stale client.
+            *slot.lock().unwrap() = None;
+            Err(e.user_message())
+        }
+    }
+}
+
+/// Images + volumes + networks with in-use marking from a fresh
+/// container list (Stage F). Any failure fails the whole fetch:
+/// a half-marked list would misstate what prune would delete.
+async fn docker_resources(
+    connection: &Arc<SshConnection>,
+    slot: &Arc<std::sync::Mutex<Option<DockerClient>>>,
+) -> Result<Box<DockerResources>, String> {
+    let client = ensure_docker(connection, slot).await?;
+    let result = async {
+        let containers = client.list_containers().await?;
+        let mut images = client.list_images().await?;
+        let mut volumes = client.list_volumes().await?;
+        let mut networks = client.list_networks().await?;
+        mark_image_usage(&mut images, &containers);
+        mark_volume_usage(&mut volumes, &containers);
+        mark_network_usage(&mut networks, &containers);
+        Ok::<_, DockerError>(Box::new(DockerResources {
+            images,
+            volumes,
+            networks,
+        }))
+    }
+    .await;
+    match result {
+        Ok(resources) => Ok(resources),
+        Err(e) => {
+            *slot.lock().unwrap() = None;
+            Err(e.user_message())
+        }
+    }
+}
+
+fn compose_results_summary(title: &str, results: &[veyhost_docker::ComposeActionResult]) -> String {
+    if results.is_empty() {
+        return format!("{title}: nothing to do (no containers).");
+    }
+    let mut lines = vec![format!("{title}:")];
+    for result in results {
+        lines.push(format!(
+            "{} {} — {}",
+            if result.ok { "✓" } else { "✕" },
+            result.container,
+            result.message
+        ));
+    }
+    lines.join("\n")
+}
+
+/// Execute one Stage F mutation; the returned message is the
+/// exact report shown to the user (prune lists what the daemon
+/// deleted, Compose lists every container's outcome).
+async fn run_docker_resource_action(
+    client: &DockerClient,
+    action: DockerResourceAction,
+) -> Result<String, String> {
+    let fmt = crate::monitor::fmt_bytes;
+    match action {
+        DockerResourceAction::RemoveImage { reference, label } => {
+            let deleted = client
+                .remove_image(&reference)
+                .await
+                .map_err(|e| e.user_message())?;
+            let mut parts = Vec::new();
+            for entry in &deleted {
+                if let Some(untagged) = &entry.untagged {
+                    parts.push(format!("untagged {untagged}"));
+                }
+                if let Some(id) = &entry.deleted {
+                    let short: String = id.chars().take(19).collect();
+                    parts.push(format!("deleted {short}"));
+                }
+            }
+            Ok(format!(
+                "Removed image {label}: {}",
+                if parts.is_empty() {
+                    "done".into()
+                } else {
+                    parts.join(", ")
+                }
+            ))
+        }
+        DockerResourceAction::PruneImages { all_unused } => {
+            let report = client
+                .prune_images(all_unused)
+                .await
+                .map_err(|e| e.user_message())?;
+            Ok(report.summary(fmt))
+        }
+        DockerResourceAction::CreateVolume { name, driver } => {
+            let volume = client
+                .create_volume(&name, &driver)
+                .await
+                .map_err(|e| e.user_message())?;
+            Ok(format!(
+                "Created volume {} ({}) at {}",
+                volume.name, volume.driver, volume.mountpoint
+            ))
+        }
+        DockerResourceAction::RemoveVolume { name } => {
+            client
+                .remove_volume(&name)
+                .await
+                .map_err(|e| e.user_message())?;
+            Ok(format!("Removed volume {name} and its data"))
+        }
+        DockerResourceAction::PruneVolumes => {
+            let report = client.prune_volumes().await.map_err(|e| e.user_message())?;
+            Ok(report.summary(fmt))
+        }
+        DockerResourceAction::CreateNetwork {
+            name,
+            driver,
+            internal,
+            subnet,
+        } => {
+            let id = client
+                .create_network(&name, &driver, internal, subnet.as_deref())
+                .await
+                .map_err(|e| e.user_message())?;
+            let short: String = id.chars().take(12).collect();
+            Ok(format!(
+                "Created network {name} ({driver}{}) · {short}",
+                if internal { ", internal" } else { "" }
+            ))
+        }
+        DockerResourceAction::RemoveNetwork { id, name } => {
+            client
+                .remove_network(&id)
+                .await
+                .map_err(|e| e.user_message())?;
+            Ok(format!("Removed network {name}"))
+        }
+        DockerResourceAction::PruneNetworks => {
+            let report = client
+                .prune_networks()
+                .await
+                .map_err(|e| e.user_message())?;
+            Ok(report.summary(fmt))
+        }
+        DockerResourceAction::Compose {
+            label,
+            containers,
+            action,
+            project_networks,
+        } => {
+            let results = client.compose_action(&containers, action).await;
+            let mut summary =
+                compose_results_summary(&format!("{} {label}", action.label()), &results);
+            if action == ComposeAction::Down {
+                // Project networks go with down (compose semantics);
+                // volumes never do. A network still in use by
+                // something else is reported, not forced.
+                for (id, name) in project_networks {
+                    match client.remove_network(&id).await {
+                        Ok(()) => summary.push_str(&format!("\n✓ network {name} — removed")),
+                        Err(e) => summary
+                            .push_str(&format!("\n✕ network {name} — kept: {}", e.user_message())),
+                    }
+                }
+                summary.push_str("\nVolumes were kept.");
+            }
+            Ok(summary)
+        }
+    }
+}
+
+/// One container exec session: hijacked stream <-> terminal tab
+/// events. Resize goes through the Engine API; close drops the
+/// stream, which ends the exec on the daemon.
+#[allow(clippy::too_many_arguments)]
+async fn run_container_exec(
+    exec_session: u64,
+    container_id: String,
+    container_name: String,
+    cols: u32,
+    rows: u32,
+    connection: Arc<SshConnection>,
+    slot: Arc<std::sync::Mutex<Option<DockerClient>>>,
+    mut input_rx: mpsc::UnboundedReceiver<ExecInput>,
+    event_tx: mpsc::UnboundedSender<SessionEvent>,
+) {
+    use futures::StreamExt as _;
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    let opened = async {
+        let client = ensure_docker(&connection, &slot).await?;
+        let (exec_id, stream) = client
+            .exec_shell(&container_id, cols, rows)
+            .await
+            .map_err(|e| {
+                format!(
+                    "Could not open a shell in {container_name}: {}. The container may have no /bin/sh (distroless/scratch image) or may have stopped.",
+                    e.user_message()
+                )
+            })?;
+        Ok::<_, String>((client, exec_id, stream))
+    }
+    .await;
+    let (client, exec_id, mut stream) = match opened {
+        Ok(opened) => opened,
+        Err(message) => {
+            let _ = event_tx.unbounded_send(SessionEvent::Failed {
+                id: exec_session,
+                message,
+            });
+            return;
+        }
+    };
+    let _ = event_tx.unbounded_send(SessionEvent::Connected { id: exec_session });
+    let mut buf = [0u8; 8192];
+    let reason = loop {
+        tokio::select! {
+            read = stream.read(&mut buf) => match read {
+                Ok(0) | Err(_) => break Some(format!("Shell in {container_name} exited.")),
+                Ok(n) => {
+                    if event_tx
+                        .unbounded_send(SessionEvent::Output {
+                            id: exec_session,
+                            bytes: buf[..n].to_vec(),
+                        })
+                        .is_err()
+                    {
+                        break None;
+                    }
+                }
+            },
+            input = input_rx.next() => match input {
+                Some(ExecInput::Bytes(bytes)) => {
+                    if stream.write_all(&bytes).await.is_err() {
+                        break Some(format!("Shell in {container_name} exited."));
+                    }
+                    let _ = stream.flush().await;
+                }
+                Some(ExecInput::Resize(cols, rows)) => {
+                    let client = client.clone();
+                    let exec_id = exec_id.clone();
+                    tokio::spawn(async move {
+                        let _ = client.exec_resize(&exec_id, cols, rows).await;
+                    });
+                }
+                Some(ExecInput::Close) | None => break None,
+            },
+        }
+    };
+    let _ = stream.shutdown().await;
+    let _ = event_tx.unbounded_send(SessionEvent::Closed {
+        id: exec_session,
+        reason,
+    });
+}
+
+async fn run_files_op(client: &SftpClient, kind: FilesOpKind) -> Result<String, String> {
+    match kind {
+        FilesOpKind::Mkdir { path } => client
+            .mkdir(&path)
+            .await
+            .map(|()| format!("Created folder {path}"))
+            .map_err(|e| e.user_message()),
+        FilesOpKind::Rename { old, new } => client
+            .rename(&old, &new)
+            .await
+            .map(|()| format!("Renamed to {new}"))
+            .map_err(|e| e.user_message()),
+        FilesOpKind::Delete { paths } => {
+            let mut removed = 0usize;
+            for path in &paths {
+                match client.remove_recursive(path).await {
+                    Ok(count) => removed += count,
+                    Err(e) => {
+                        return Err(format!(
+                            "Deleted {removed} item(s), then failed: {}",
+                            e.user_message()
+                        ));
+                    }
+                }
+            }
+            Ok(format!(
+                "Deleted {removed} item{} from the server",
+                if removed == 1 { "" } else { "s" }
+            ))
+        }
+        FilesOpKind::Chmod { path, mode } => client
+            .chmod(&path, mode)
+            .await
+            .map(|()| format!("Permissions of {path} set to {mode:03o}"))
+            .map_err(|e| e.user_message()),
+    }
+}
+
+/// One transfer job: progress throttled to ~10/s (plus file
+/// boundaries), conflicts bridged to the UI dialog. A dropped
+/// conflict reply (lock/disconnect) resolves as Skip.
+async fn run_transfer_job(
+    _id: u64,
+    host_id: Uuid,
+    job: u64,
+    client: SftpClient,
+    spec: TransferSpec,
+    control: Arc<TransferControl>,
+    event_tx: mpsc::UnboundedSender<SessionEvent>,
+) {
+    let progress_tx = event_tx.clone();
+    let mut last_sent = Instant::now() - Duration::from_secs(1);
+    let mut last_file = String::new();
+    let mut progress = move |p: &TransferProgress| {
+        let boundary = p.current_file != last_file || p.file_done >= p.file_total;
+        if boundary || last_sent.elapsed() >= Duration::from_millis(100) {
+            last_sent = Instant::now();
+            last_file = p.current_file.clone();
+            let _ = progress_tx.unbounded_send(SessionEvent::TransferProgress {
+                job,
+                progress: p.clone(),
+            });
+        }
+    };
+    let conflict_tx = event_tx.clone();
+    let mut resolver: ConflictResolver = Box::new(move |info: ConflictInfo| {
+        let conflict_tx = conflict_tx.clone();
+        Box::pin(async move {
+            let (reply_tx, reply_rx) = oneshot::channel();
+            let sent = conflict_tx.unbounded_send(SessionEvent::TransferConflict {
+                job,
+                info,
+                reply: reply_tx,
+            });
+            if sent.is_err() {
+                return (ConflictDecision::Skip, false);
+            }
+            reply_rx.await.unwrap_or((ConflictDecision::Skip, false))
+        })
+    });
+    let outcome =
+        veyhost_sftp::run_transfer(&client, &spec, &control, &mut progress, &mut resolver).await;
+    let outcome = match outcome {
+        Ok(outcome) => outcome,
+        Err(e) => {
+            let mut outcome = TransferOutcome::default();
+            outcome.errors.push(veyhost_sftp::TransferFileError {
+                path: spec.dest_dir.clone(),
+                message: e.user_message(),
+            });
+            outcome
+        }
+    };
+    let _ = event_tx.unbounded_send(SessionEvent::TransferDone {
+        host_id,
+        job,
+        outcome,
+    });
+}
+
+/// Remote edit: download to a private temp copy, open the system
+/// editor, poll the copy's mtime/size every second and re-upload
+/// (overwrite) on change. Polling instead of an OS watcher keeps
+/// one code path on Windows/macOS/Linux; the 1 s cadence is
+/// documented in design.md. Stopping (or disconnecting) aborts
+/// the task; the temp copy stays on disk and its path was named
+/// in the status message, so unsaved work is never silently lost.
+async fn run_remote_edit(
+    id: u64,
+    host_id: Uuid,
+    edit: u64,
+    client: SftpClient,
+    remote_path: String,
+    event_tx: mpsc::UnboundedSender<SessionEvent>,
+) {
+    let send = |message: String, _failed: bool, finished: bool| {
+        let _ = event_tx.unbounded_send(SessionEvent::EditStatus {
+            host_id,
+            edit,
+            message,
+            finished,
+        });
+    };
+    let name = veyhost_sftp::base_name_remote(&remote_path);
+    let dir = std::env::temp_dir()
+        .join("veyhost-edit")
+        .join(format!("{id}-{edit}"));
+    if let Err(e) = tokio::fs::create_dir_all(&dir).await {
+        send(
+            format!("Could not create the edit temp folder: {e}"),
+            true,
+            true,
+        );
+        return;
+    }
+    let control = TransferControl::new();
+    let mut resolver: ConflictResolver =
+        Box::new(|_| Box::pin(async { (ConflictDecision::Overwrite, true) }));
+    let download = TransferSpec {
+        direction: Direction::Download,
+        sources: vec![remote_path.clone()],
+        dest_dir: dir.display().to_string(),
+    };
+    match veyhost_sftp::run_transfer(&client, &download, &control, &mut |_| {}, &mut resolver).await
+    {
+        Ok(outcome) if outcome.errors.is_empty() && outcome.files_done == 1 => {}
+        Ok(outcome) => {
+            let detail = outcome
+                .errors
+                .first()
+                .map(|e| e.message.clone())
+                .unwrap_or_else(|| "download did not complete".into());
+            send(
+                format!("Could not download {remote_path} for editing: {detail}"),
+                true,
+                true,
+            );
+            return;
+        }
+        Err(e) => {
+            send(
+                format!(
+                    "Could not download {remote_path} for editing: {}",
+                    e.user_message()
+                ),
+                true,
+                true,
+            );
+            return;
+        }
+    }
+    let local_path = dir.join(&name);
+    match open_in_editor(&local_path) {
+        Ok(editor) => send(
+            format!(
+                "Editing {remote_path} in {editor} — saves upload automatically (temp copy: {})",
+                local_path.display()
+            ),
+            false,
+            false,
+        ),
+        Err(message) => {
+            send(message, true, true);
+            return;
+        }
+    }
+    let stamp = |path: &std::path::Path| {
+        std::fs::metadata(path)
+            .ok()
+            .map(|m| (m.modified().ok(), m.len()))
+    };
+    let mut last = stamp(&local_path);
+    loop {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let current = stamp(&local_path);
+        if current.is_none() {
+            send(
+                format!(
+                    "Edit temp copy of {remote_path} disappeared; stopped watching. The server file is unchanged since the last save."
+                ),
+                true,
+                true,
+            );
+            return;
+        }
+        if current != last {
+            // Let the editor finish writing before uploading.
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            last = stamp(&local_path);
+            let parent = veyhost_sftp::parent_remote(&remote_path);
+            let upload = TransferSpec {
+                direction: Direction::Upload,
+                sources: vec![local_path.display().to_string()],
+                dest_dir: parent,
+            };
+            let mut resolver: ConflictResolver =
+                Box::new(|_| Box::pin(async { (ConflictDecision::Overwrite, true) }));
+            match veyhost_sftp::run_transfer(&client, &upload, &control, &mut |_| {}, &mut resolver)
+                .await
+            {
+                Ok(outcome) if outcome.errors.is_empty() => {
+                    send(
+                        format!("Saved {remote_path} back to the server"),
+                        false,
+                        false,
+                    );
+                }
+                Ok(outcome) => {
+                    let detail = outcome
+                        .errors
+                        .first()
+                        .map(|e| e.message.clone())
+                        .unwrap_or_else(|| "upload did not complete".into());
+                    send(
+                        format!("Could not save {remote_path} back: {detail}"),
+                        true,
+                        false,
+                    );
+                }
+                Err(e) => send(
+                    format!("Could not save {remote_path} back: {}", e.user_message()),
+                    true,
+                    false,
+                ),
+            }
+        }
+    }
+}
+
+/// Open a file in the user's editor: `$VISUAL`, then `$EDITOR`
+/// (split on whitespace — no shell quoting, documented), else the
+/// platform default opener. Returns the editor name for display.
+fn open_in_editor(path: &std::path::Path) -> Result<String, String> {
+    for var in ["VISUAL", "EDITOR"] {
+        if let Ok(editor) = std::env::var(var)
+            && !editor.trim().is_empty()
+        {
+            let mut parts = editor.split_whitespace();
+            let program = parts.next().unwrap_or_default();
+            let args: Vec<&str> = parts.collect();
+            return std::process::Command::new(program)
+                .args(&args)
+                .arg(path)
+                .spawn()
+                .map(|_| editor.clone())
+                .map_err(|e| format!("Could not start editor {editor}: {e}"));
+        }
+    }
+    #[cfg(target_os = "windows")]
+    let (program, args): (&str, Vec<&str>) = ("cmd", vec!["/C", "start", ""]);
+    #[cfg(target_os = "macos")]
+    let (program, args): (&str, Vec<&str>) = ("open", vec![]);
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    let (program, args): (&str, Vec<&str>) = ("xdg-open", vec![]);
+    std::process::Command::new(program)
+        .args(&args)
+        .arg(path)
+        .spawn()
+        .map(|_| "the system editor".to_string())
+        .map_err(|e| format!("Could not open the system editor: {e}"))
+}
+
+/// Run one local filesystem operation on a blocking worker and
+/// report through the same event channel as session events.
+pub fn run_local_files_op(
+    event_tx: mpsc::UnboundedSender<SessionEvent>,
+    host_id: Uuid,
+    op: u64,
+    kind: LocalFilesOp,
+) {
+    runtime().spawn_blocking(move || match kind {
+        LocalFilesOp::List { path } => {
+            let result = veyhost_sftp::list_local(&path).map_err(|e| e.user_message());
+            let _ = event_tx.unbounded_send(SessionEvent::LocalFilesList {
+                host_id,
+                op,
+                path,
+                result,
+            });
+        }
+        LocalFilesOp::Mkdir { path } => {
+            let message = veyhost_sftp::mkdir_local(&path)
+                .map(|()| format!("Created folder {path}"))
+                .map_err(|e| e.user_message());
+            let _ = event_tx.unbounded_send(SessionEvent::LocalFilesOpDone { host_id, message });
+        }
+        LocalFilesOp::Rename { old, new } => {
+            let message = veyhost_sftp::rename_local(&old, &new)
+                .map(|()| format!("Renamed to {new}"))
+                .map_err(|e| e.user_message());
+            let _ = event_tx.unbounded_send(SessionEvent::LocalFilesOpDone { host_id, message });
+        }
+        LocalFilesOp::Delete { paths } => {
+            let mut removed = 0usize;
+            let mut message = None;
+            for path in &paths {
+                match veyhost_sftp::delete_local(path) {
+                    Ok(count) => removed += count,
+                    Err(e) => {
+                        message = Some(Err(format!(
+                            "Deleted {removed} item(s), then failed: {}",
+                            e.user_message()
+                        )));
+                        break;
+                    }
+                }
+            }
+            let message = message.unwrap_or_else(|| {
+                Ok(format!(
+                    "Deleted {removed} item{} from this computer",
+                    if removed == 1 { "" } else { "s" }
+                ))
+            });
+            let _ = event_tx.unbounded_send(SessionEvent::LocalFilesOpDone { host_id, message });
+        }
+        LocalFilesOp::Chmod { path, mode } => {
+            let message = veyhost_sftp::chmod_local(&path, mode)
+                .map(|()| format!("Permissions of {path} set to {mode:03o}"))
+                .map_err(|e| e.user_message());
+            let _ = event_tx.unbounded_send(SessionEvent::LocalFilesOpDone { host_id, message });
+        }
     });
 }

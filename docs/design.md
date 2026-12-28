@@ -535,3 +535,227 @@ Backtrace؛ به انتهای فایل اضافه می‌شود). اجرای ب�
 را به `crash-<timestamp>.log.seen` تغییر نام می‌دهد (حذف نمی‌شود).
 لاگ هیچ راز Vault ندارد. برای گرفتن خروجی زنده روی Windows:
 `$env:RUST_BACKTRACE=1; cargo run -p veyhost-app`
+
+## مرحله D — مدیریت فایل دوپنله SFTP (issue #6، 2026-12-28)
+
+تب Files برای هاست واقعی حالا مدیر فایل دوپنله است: پنل محلی (فایل‌سیستم
+واقعی همین کامپیوتر) و پنل ریموت (Subsystem ‏SFTP روی همان اتصال SSH
+ترمینال و مانیتورینگ، با `russh-sftp`؛ کرِیت جدید `veyhost-sftp`).
+Subsystem با اولین استفاده از تب Files به‌صورت Lazy روی Session صاحب
+هاست باز می‌شود؛ قطع اتصال، پنل ریموت را صادقانه Disconnected نشان
+می‌دهد (آخرین لیست با بنر هشدار) و پنل محلی به کار ادامه می‌دهد.
+هیچ داده نمونه‌ای در مسیر واقعی نیست؛ Demo جدا و برچسب‌دار می‌ماند.
+
+قابلیت‌ها: Breadcrumb و ورود مسیر (Ctrl+L، پشتیبانی `~`)، مرتب‌سازی با
+کلیک روی هدر ستون (پوشه‌ها همیشه اول)، انتخاب چندتایی (Ctrl/Shift)،
+ناوبری کیبورد (F6/Tab جابه‌جایی پنل، جهت‌ها، Enter بازکردن/ویرایش،
+Backspace بالا، F5 انتقال، F7 پوشه جدید، F2 تغییر نام، Delete حذف با
+تأیید و نام‌بردن پیامد، Ctrl+A/H/R)، درگ‌ودراپ بین پنل‌ها به‌علاوه
+دکمه‌های صریح Upload/Download و منوی راست‌کلیک، آیکون نوع فایل،
+حجم/تاریخ جدولی (ستون‌های Modified/Permissions در عرض کم به نفع نام
+کنار می‌روند؛ Permissions فایل انتخاب‌شده در فوتر پنل دیده می‌شود)،
+نمایش/پنهان فایل‌های Hidden، ساخت پوشه/تغییر نام/حذف بازگشتی/chmod
+(اکتال با پیش‌نمایش `rwx`) در هر دو سمت. حذف روی سرور و محلی هر دو
+تأیید می‌خواهند و تعداد و محل را نام می‌برند؛ Symlink حذف می‌شود،
+دنبال نمی‌شود.
+
+صف انتقال/مرکز وضعیت: هر Job اول Plan می‌شود (تعداد فایل و بایت کل
+صادقانه قبل از شروع)، بعد فایل‌به‌فایل با پیشرفت هر فایل و کلی، سرعت
+و ETA، Pause/Resume/Cancel (Cancel فایل ناقص را برای Resume نگه
+می‌دارد و همین را می‌گوید). تداخل مقصد با دیالوگ حل می‌شود:
+Overwrite/Skip/Rename/Resume-from-partial + Apply-to-all؛ Enter/Esc
+پیش‌فرض امن Skip است. Resume یعنی Append از اندازه موجود با این فرض
+که بایت‌های موجود ابتدای همان فایل‌اند — Restart (Overwrite) کنارش
+هست. خطای هر فایل ثبت می‌شود و صف ادامه پیدا می‌کند؛ پوشه‌ها بدون
+پرسش Merge می‌شوند. Mode و mtime به‌صورت Best-effort حفظ می‌شوند.
+همه I/O خارج از UI Thread است (Worker ‏Session برای ریموت، Blocking
+Worker برای محلی) با Operation ID و لغو.
+
+ویرایش ریموت: دانلود به کپی موقت خصوصی، بازکردن در ادیتور سیستم
+(`$VISUAL`/`$EDITOR`، وگرنه Opener پلتفرم)، Poll هر یک ثانیه روی
+mtime/size و آپلود مجدد هنگام Save؛ چیپ «Editing …» با دکمه توقف.
+محدودیت‌های صادقانه: Poll به‌جای OS Watcher (یک مسیر کد روی هر سه
+پلتفرم)، `$EDITOR` با Whitespace جدا می‌شود (بدون Shell Quoting)،
+کپی موقت بعد از توقف/قطع روی دیسک می‌ماند و مسیرش در پیام وضعیت گفته
+می‌شود. Preview متن/عکس داخل اپ، جست‌وجوی ریموت، آرشیو و Disk Usage
+در این مرحله نیستند (جست‌وجو/آرشیو Issue جدا). نام‌های غیر UTF-8
+محلی Lossy نمایش داده می‌شوند.
+
+راستی‌آزمایی: تست یکپارچه با سرور russh درون‌پروسسی و هندلر SFTP روی
+Temp Dir (رفت‌وبرگشت آپلود/دانلود بازگشتی با برابری Checksum،
+Rename/Chmod/حذف بازگشتی، Skip/Resume/Cancel و ادامه Resume،
+طبقه‌بندی PermissionDenied) به‌علاوه Live علیه OpenSSH واقعی روی VM
+(کاربر غیرروت `veytest`، پورت 2222): آپلود/دانلود با MD5 برابر،
+آپلود بازگشتی Merge، فایل ۷۶ و ۲۸۶ مگابایتی با پیشرفت/سرعت زنده،
+Resume فایل نصفه با MD5 برابر، Conflict با Overwrite/Skip، ساخت
+پوشه، حذف با تأیید، Rename، Hidden، درگ‌ودراپ، ویرایش ریموت با
+آپلود هنگام Save، و Permission-denied واقعی داخل پوشه Readonly با
+پیام طبقه‌بندی‌شده. Pause/Cancel در تست یکپارچه اثبات شده؛ روی
+Localhost انتقال آن‌قدر سریع بود که Pause دستی به موقع نرسید.
+اسکرین‌شات‌ها: `docs/screenshots/stage-d-files-{dark,light,narrow}.png`
+(بازبینی‌شده؛ ستون نام در نسخه اول خفه می‌شد و اصلاح شد، chmod از
+منوی راست‌کلیک اول فایل Cursor را می‌گرفت و اصلاح شد). همه شناسه‌های
+المان در کد جدید صریح و یکتا هستند، هرگز از برچسب ساخته نمی‌شوند
+(درس کرش Add host).
+
+## اصلاح UX فرم هاست — احراز هویت Inline (2026-12-28)
+
+فرم هاست قبلاً هیچ جایی برای واردکردن پسورد نداشت و کاربر را اول به
+Keys می‌فرستاد. حالا بخش **Authentication** داخل خود فرم هاست است
+(مثل Termius): **Password** (فیلد ماسک‌شده با Show/Hide)، **Private
+key** (انتخاب کلید ذخیره‌شده، Import فایل، Paste متن PEM، یا Generate
+Ed25519 درجا با نمایش Public Key بعد از ذخیره)، **Saved identity**
+(انتخاب Identity موجود) و **None** (بدون Credential ذخیره‌شده).
+ذخیره با پسورد/کلید Inline، Identity را پشت صحنه در Vault رمزدار
+می‌سازد یا به‌روز می‌کند و به هاست وصل می‌کند؛ بازدید از Keys هیچ‌وقت
+پیش‌شرط نیست. فرم Edit روش فعلی را نشان می‌دهد («Current: …»)، فیلد
+خالی یعنی نگه‌داشتن Credential ذخیره‌شده، تغییر پسورد همان را
+به‌روز می‌کند، و انتخاب None آن را Detach می‌کند (Identity در Keys
+می‌ماند). اگر Identity با هاست دیگری مشترک باشد، تغییر Credential از
+فرم این هاست آن را **Fork** می‌کند تا لاگین هاست دیگر بی‌صدا عوض
+نشود و فرم همین را می‌گوید. اگر Username+Password تایپ‌شده دقیقاً با
+Identity موجودی یکی باشد، Hint استفاده مجدد پیشنهاد می‌دهد به‌جای
+ذخیره دوباره راز، همان Identity وصل شود (در Prompt اتصال هم همین).
+اتصال به هاست بدون Credential (یا Identity از نوع «Ask at connect»)
+دیگر بن‌بست نیست: دیالوگ پسورد با User قابل ویرایش و چک‌باکس
+«Save to vault» باز می‌شود؛ بدون ذخیره، Credential فقط برای همان
+اتصال استفاده می‌شود. Certificate و FIDO2/Security-Key و SSH ID
+Passkey در فرم با ارجاع به Issue #3 نام برده می‌شوند، بدون فیلد
+ساختگی. راستی‌آزمایی: تست رفت‌وبرگشت Vault رمزدار و
+Create/Update/Fork/Reuse در `veyhost-store`، به‌علاوه Live روی OpenSSH
+واقعی VM — ساخت هاست `inline-pass` با پسورد Inline و اتصال موفق
+(`whoami` = کاربر تست)، ساخت هاست None و اتصال از Prompt با ذخیره در
+Vault، و فرم Edit با روش فعلی و هشدار Fork. اسکرین‌شات‌ها:
+`docs/screenshots/stage-ux-host-form-{dark,light}.png` و
+`stage-ux-connect-prompt-dark.png` (بازبینی‌شده؛ Hint استفاده مجدد در
+نسخه اول از دیالوگ بیرون می‌زد و اصلاح شد).
+
+## Stage E — کانتینرهای Docker/Podman (Issue #16، 2026-12-28)
+
+تب Docker برای هاست واقعی دیگر Placeholder نیست. سوکت Daemon از
+طریق همان اتصال SSH با کانال `direct-streamlocal` فوروارد می‌شود؛
+هیچ پورت TCP داکری باز نمی‌شود و Jump Host بدون تغییر کار می‌کند
+(کانال روی Hop نهایی باز می‌شود). کلاینت جدید `veyhost-docker`
+به‌جای bollard، HTTP/1.1 مستقیم روی کانال است — دلیل در مستندات
+Crate: زیرمجموعه لازم از Engine API کوچک و پایدار است و Framing
+(Chunked، فریم‌های Multiplex لاگ، Hijack اکسک، طبقه‌بندی خطا)
+صریح و تست‌پذیر می‌ماند؛ هر درخواست یک کانال تازه است. کشف سوکت
+اول با یک Probe روی کانال Exec انجام می‌شود (کاندیداها:
+`/var/run/docker.sock`، `/run/podman/podman.sock` و سوکت‌های
+Rootless زیر Runtime کاربر) تا سه حالت «نصب نیست»، «دسترسی نداری
+(گروه docker)» و «فوروارد رد شد (AllowStreamLocalForwarding)» از
+هم جدا و صادقانه نمایش داده شوند؛ بعد `/version` موتور (Docker یا
+Podman) و نسخه API را مشخص می‌کند.
+
+UI: کارت‌های خلاصه واقعی Daemon (موتور/نسخه، Running/Total،
+Images، CPU/RAM میزبان، مسیر سوکت)، جدول متراکم با چیپ State و
+Health، Image، CPU/Memory زنده (فرمول خود Docker؛ قبل از نمونه
+دوم «collecting…» نه صفر ساختگی)، Ports و Uptime، فیلتر متنی،
+Poll هر ۲ ثانیه وقتی تب باز است و چیپ آخرین رویداد Daemon
+(Events Stream). اکشن‌ها: Start/Unpause مستقیم؛
+Stop/Restart/Pause/Kill/Remove با دیالوگ تأیید که پیامد را نام
+می‌برد (SIGTERM و مهلت ۱۰ ثانیه، SIGKILL بدون Cleanup، حذف
+اجباری کانتینر در حال اجرا و نگه‌داشتن Volumeها). پنل لاگ پایین
+جدول: Follow/Tail/Search/Timestamps، جداسازی stderr با چیپ،
+بافر محدود ۲۰۰۰ خط. Exec (`/bin/sh`) یک تب ترمینال واقعی باز
+می‌کند که ورودی/Resize/Close آن از طریق Session مالک فوروارد
+می‌شود و با قطع اتصال میزبان می‌میرد؛ کانتینر بدون Shell
+(Distroless) خطای صادقانه می‌گیرد. Inspector کانتینر انتخاب‌شده:
+State/Status/Stats کامل (Network/Block I/O و PIDs)، Inspect
+(Hostname/User/Command/Restart Policy/Privileged/Health)، Port
+Bindingها، Mountها، شبکه‌ها، Labelها و Environment با ماسک‌کردن
+رازها بر اساس نام کلید و Reveal تک‌ردیفی. ستون‌های کم‌اهمیت‌تر در
+عرض کم حذف می‌شوند، نه اینکه نام کانتینر خفه شود. Images/
+Volumes/Networks/Compose ساخته نشده‌اند (Issueهای #17/#18) و
+برای هاست واقعی هیچ کارت ساختگی نشان داده نمی‌شود؛ Demo جدا و
+برچسب‌دار می‌ماند.
+
+راستی‌آزمایی: تست واحد Parserها/Demuxer/Chunked/ماسک Env و
+تست یکپارچه با Fake Daemon وفادار (Framing واقعی HTTP، لاگ
+Multiplex، Hijack اکسک، Events، خطای Daemon) به‌علاوه همان
+کلاینت از طریق کانال Streamlocal یک سرور russh واقعی و از پشت
+Jump Host. Live روی VM: Podman 4.9.3 نصب و API Service واقعی آن
+روی `/run/podman/podman.sock` اجرا شد؛ اپ از طریق OpenSSH به آن
+رسید — کشف سوکت، لیست سه کانتینر، Inspect با Env ماسک‌شده و
+Mount، لاگ، حذف `old-job` با تأیید و چیپ رویداد
+«container remove»، و خطای صادقانه Daemon هنگام Start.
+محدودیت محیط: این VM خودش کانتینر محدود است و اجرای واقعی
+کانتینر را بلاک می‌کند (`crun: create keyring … Operation not
+permitted`، User Namespace و FUSE هم بسته‌اند؛ رجیستری هم در
+دسترس نبود و Image از Scratch ساخته شد)، پس کانتینرها در حالت
+Created ماندند و Stats/لاگ زنده/Exec روی کانتینر در حال اجرا
+فقط با Fake Daemon راستی‌آزمایی شده‌اند — تأیید روی Docker/
+Podman واقعیِ ماشین سوز یا سرورش هنوز باز است و در README و
+Issue #16 همین‌طور ثبت شده. اسکرین‌شات‌ها:
+`docs/screenshots/stage-e-docker-{dark,light}.png`
+(بازبینی‌شده؛ ستون نام در نسخه اول خفه و Inspector سرریز می‌شد،
+هر دو اصلاح شدند).
+
+## Stage F — Image/Volume/Network/Compose (Issueهای #17/#18، 2026-12-28)
+
+تب Docker پنج زیرنما گرفت: Containers (Stage E) و Images /
+Volumes / Networks / Compose، با شمارش زنده روی هر زیرنما و
+همان زبان طراحی (توکن معنایی، جدول متراکم، چیپ وضعیت،
+Inspector راست، تأیید مخرب با نام پیامد). منابع هر ۱۵ ثانیه
+وقتی زیرنمایش باز است Refresh می‌شوند و بعد از هر اکشن/Pull/
+Prune بلافاصله؛ Poll دوثانیه‌ای کانتینرها دست نخورده ماند.
+رویدادهای Daemon حالا Image/Volume/Network را هم شامل می‌شوند.
+
+- **Images**: لیست با Tagها، اندازه، تاریخ ساخت و وضعیت
+  In use (نام کانتینرهای استفاده‌کننده، از `ImageID` کانتینرها
+  نه از رشته Tag) / Dangling / Unused. Pull با ورودی
+  `image:tag` و پیشرفت زنده (خط‌های Stream دیمون + درصد لایه)،
+  Pull به‌روزرسانی از ردیف، حذف با تأیید که Untag و Delete را
+  از هم جدا می‌کند و برای Image در حال استفاده بلاک است (نام
+  استفاده‌کننده‌ها گفته می‌شود؛ Force وجود ندارد). Inspector:
+  Tagها با حذف تک‌تک، Digest، لایه‌ها، Command، پورت/Volume
+  تعریف‌شده، Label و Environment ماسک‌شده با Reveal تک‌ردیفی.
+  نکته Podman: لیست آن چند Tag یک Image را در یک ورودی جمع
+  می‌کند؛ Inspector Tagها را از Inspect می‌خواند.
+- **Volumes/Networks**: لیست با Driver، Mountpoint/Subnet،
+  استفاده‌کننده‌ها و چیپ Anonymous/Predefined/Internal؛ ساخت
+  با فرم مودال (نام، Driver، Subnet و Internal برای شبکه)؛ حذف
+  با تأیید و بلاک هنگام استفاده؛ شبکه‌های Predefined
+  (bridge/host/none) دکمه حذف ندارند. Inspector جزئیات کامل
+  Inspect (IPAM، کانتینرهای متصل، Label/Option) را نشان می‌دهد.
+- **Prune با Preview دقیق**: قبل از هر Prune دیالوگ دقیقاً
+  فهرست چیزهایی را که حذف می‌شوند با اندازه و مجموع قابل
+  بازیابی (تخمینی برای Imageها به‌خاطر لایه مشترک) نشان
+  می‌دهد؛ Imageها دو حالت Dangling-only و All-unused دارند،
+  Volumeها همه Unusedها (شامل Named، صریح گفته می‌شود) و
+  شبکه‌ها فقط Customهای Unused. چیز در حال استفاده هرگز در
+  Preview نیست. بعد از Prune گزارش دقیق Daemon (چه حذف شد و
+  چقدر آزاد شد) در کارت Result می‌ماند، نه فقط Status bar.
+- **Compose**: پروژه‌ها از Labelهای `com.docker.compose.*`
+  کشف و گروه‌بندی می‌شوند (پروژه → سرویس → کانتینر، با
+  Working dir و Config fileها). Up/Down/Restart/Pull و لاگ
+  تجمیعی با Prefix سرویس برای هر پروژه و هر سرویس از Engine
+  API انجام می‌شود؛ Up به ترتیب `depends_on` Labelها کانتینرهای
+  موجود را Start می‌کند، Down (با تأیید) کانتینرها و شبکه‌های
+  پروژه را حذف می‌کند و Volumeها را نگه می‌دارد، Pull هر Image
+  متمایز را یک‌بار با پیشرفت می‌گیرد. **مرز صادقانه** (در UI و
+  Inspector هم نوشته شده): ساخت کانتینر از فایل Compose —
+  Build، Interpolation و Reconciliation — با Engine API تنها
+  شدنی نیست و Veyhost روی سرور Compose CLI اجرا نمی‌کند؛ پس
+  پروژه‌ای که کانتینرهایش حذف شده‌اند تا اجرای
+  `docker compose up` روی سرور در کشف دیده نمی‌شود و Up در
+  Veyhost یعنی Start کانتینرهای موجود.
+
+راستی‌آزمایی: تست واحد Parserها/Preview/گروه‌بندی Compose/
+ترتیب وابستگی و تست یکپارچه Fake Daemon برای همه جریان‌ها
+(Pull با پیشرفت و خطای داخل Stream، حذف بلاک‌شده در حال
+استفاده، Preview دقیقاً برابر حذف Prune، ساخت/حذف
+Volume/Network، چرخه Up/Restart/Pull/Down/لاگ تجمیعی Compose).
+Live روی VM با Podman 4.9.3 واقعی از سوکت API
+(`crates/veyhost-docker/examples/live_podman.rs`): لیست و
+نشانه‌گذاری In-use هر سه منبع، Preview هر سه Prune،
+ساخت/Inspect/حذف Volume و Network، کشف پروژه Compose از
+Labelها و Pull که به‌خاطر نبود رجیستری با خطای صادقانه
+Daemon تمام شد. محدودیت محیط Stage E پابرجاست: VM اجرای
+واقعی کانتینر را بلاک می‌کند، پس کانتینرها Created ماندند و
+Up/Restart/لاگ زنده روی کانتینر در حال اجرا و Pull موفق از
+رجیستری فقط با Fake Daemon راستی‌آزمایی شده‌اند — تأیید روی
+ماشین/سرور سوز هنوز باز است. اسکرین‌شات‌ها:
+`docs/screenshots/stage-f-{images,volumes,networks,compose,prune}-dark.png`
+و `stage-f-{images,compose}-light.png` (از اپ واقعی روی
+OpenSSH + Podman، بازبینی‌شده).

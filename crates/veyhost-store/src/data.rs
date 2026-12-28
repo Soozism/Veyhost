@@ -324,6 +324,102 @@ impl VaultData {
         Ok(())
     }
 
+    /// How many *other* hosts use this identity (excluding
+    /// `host_id`, the one being edited; `None` when adding).
+    pub fn identity_used_by_others(&self, identity_id: Uuid, host_id: Option<Uuid>) -> usize {
+        self.hosts
+            .iter()
+            .filter(|h| h.identity_id == Some(identity_id) && Some(h.id) != host_id)
+            .count()
+    }
+
+    /// An existing password identity with exactly this
+    /// username+password, for the host form's reuse hint: typing a
+    /// login another host already uses offers to share that
+    /// identity instead of storing the same secret twice.
+    pub fn find_reusable_password_identity(
+        &self,
+        username: &str,
+        password: &str,
+        exclude: Option<Uuid>,
+    ) -> Option<Uuid> {
+        if username.trim().is_empty() || password.is_empty() {
+            return None;
+        }
+        self.identities
+            .iter()
+            .find(|identity| {
+                Some(identity.id) != exclude
+                    && identity.username == username.trim()
+                    && matches!(&identity.auth, AuthMethod::Password { password: stored } if stored == password)
+            })
+            .map(|identity| identity.id)
+    }
+
+    /// Create or update the identity behind a host's inline
+    /// credential (host form Authentication section, connect-time
+    /// prompt with "save to vault"). The user never has to visit
+    /// Keys first: saving a host with a typed password/key creates
+    /// the vault identity and the caller attaches the returned id.
+    ///
+    /// Update rule: when `current` is attached only to this host
+    /// (or to no host yet), it is updated in place — changing the
+    /// password in the host form changes the stored credential.
+    /// When other hosts share it, the credential is *forked* into
+    /// a new identity for this host, so editing one host can never
+    /// silently change another host's login. Returns
+    /// `(identity_id, forked)`.
+    pub fn upsert_host_credential(
+        &mut self,
+        current: Option<Uuid>,
+        host_id: Option<Uuid>,
+        suggested_name: &str,
+        username: &str,
+        auth: IdentityAuthDraft,
+    ) -> Result<(Uuid, bool)> {
+        if let Some(current_id) = current
+            && self.identity(Some(current_id)).is_some()
+            && self.identity_used_by_others(current_id, host_id) == 0
+        {
+            let name = self
+                .identity(Some(current_id))
+                .map(|i| i.name.clone())
+                .unwrap_or_else(|| suggested_name.to_string());
+            self.update_identity(
+                current_id,
+                &IdentityDraft {
+                    name,
+                    username: username.to_string(),
+                    auth,
+                },
+            )?;
+            return Ok((current_id, false));
+        }
+        let forked = current.is_some_and(|id| self.identity(Some(id)).is_some());
+        // Forking with an untouched (empty) password field copies
+        // the stored password into the new identity.
+        let auth = match auth {
+            IdentityAuthDraft::Password { password } if password.is_empty() => {
+                match current
+                    .and_then(|id| self.identity(Some(id)))
+                    .map(|i| i.auth.clone())
+                {
+                    Some(AuthMethod::Password { password }) => {
+                        IdentityAuthDraft::Password { password }
+                    }
+                    _ => IdentityAuthDraft::Password { password },
+                }
+            }
+            other => other,
+        };
+        let id = self.add_identity(&IdentityDraft {
+            name: suggested_name.to_string(),
+            username: username.to_string(),
+            auth,
+        })?;
+        Ok((id, forked))
+    }
+
     // ---------- known hosts (TOFU pins) ----------
 
     /// The pinned host key for an address, if the user has trusted one.
@@ -660,6 +756,92 @@ mod tests {
         assert!(data.forget_host_key("example.com", 22));
         assert!(data.known_host("example.com", 22).is_none());
         assert!(!data.forget_host_key("example.com", 22));
+    }
+
+    #[test]
+    fn inline_credential_creates_updates_forks_and_is_reusable() {
+        let mut data = VaultData::new_personal();
+        // Saving a host with a typed password creates the identity
+        // behind the scenes (no Keys visit first).
+        let (identity_id, forked) = data
+            .upsert_host_credential(
+                None,
+                None,
+                "deploy@api-01",
+                "deploy",
+                IdentityAuthDraft::Password {
+                    password: "hunter2".into(),
+                },
+            )
+            .unwrap();
+        assert!(!forked);
+        let mut draft = host_draft("api-01");
+        draft.identity_id = Some(identity_id);
+        let host_id = data.add_host(&draft).unwrap();
+
+        // Editing that host's password updates the stored
+        // credential in place.
+        let (same_id, forked) = data
+            .upsert_host_credential(
+                Some(identity_id),
+                Some(host_id),
+                "deploy@api-01",
+                "deploy",
+                IdentityAuthDraft::Password {
+                    password: "hunter3".into(),
+                },
+            )
+            .unwrap();
+        assert_eq!(same_id, identity_id);
+        assert!(!forked);
+        match &data.identity(Some(identity_id)).unwrap().auth {
+            AuthMethod::Password { password } => assert_eq!(password, "hunter3"),
+            _ => panic!("auth type changed"),
+        }
+
+        // Reuse hint: the same login typed for another host finds
+        // this identity; a different password does not.
+        assert_eq!(
+            data.find_reusable_password_identity("deploy", "hunter3", None),
+            Some(identity_id)
+        );
+        assert_eq!(
+            data.find_reusable_password_identity("deploy", "wrong", None),
+            None
+        );
+        assert_eq!(
+            data.find_reusable_password_identity("deploy", "hunter3", Some(identity_id)),
+            None
+        );
+
+        // A second host shares the identity; editing the first
+        // host's password now forks instead of changing the
+        // second host's login.
+        let mut second = host_draft("api-02");
+        second.identity_id = Some(identity_id);
+        data.add_host(&second).unwrap();
+        assert_eq!(data.identity_used_by_others(identity_id, Some(host_id)), 1);
+        let (forked_id, forked) = data
+            .upsert_host_credential(
+                Some(identity_id),
+                Some(host_id),
+                "deploy@api-01",
+                "deploy",
+                IdentityAuthDraft::Password {
+                    password: "only-api-01".into(),
+                },
+            )
+            .unwrap();
+        assert!(forked);
+        assert_ne!(forked_id, identity_id);
+        match &data.identity(Some(identity_id)).unwrap().auth {
+            AuthMethod::Password { password } => assert_eq!(password, "hunter3"),
+            _ => panic!("shared credential must not change"),
+        }
+        match &data.identity(Some(forked_id)).unwrap().auth {
+            AuthMethod::Password { password } => assert_eq!(password, "only-api-01"),
+            _ => panic!("auth type changed"),
+        }
     }
 
     #[test]

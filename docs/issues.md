@@ -383,7 +383,7 @@ Labels: `docker`, `desktop`
 Docker management with a dedicated UI, reached through the SSH connection so the Docker port is never exposed.
 
 ## Scope
-- Docker API over the server's Unix socket forwarded through SSH (direct-streamlocal), bollard client
+- Docker API over the server's Unix socket forwarded through SSH (direct-streamlocal); direct HTTP client instead of bollard (justified in `veyhost-docker` crate docs)
 - Container list with live state and per-container CPU/memory
 - Start/stop/restart/pause/kill/remove with confirmation
 - Logs with follow and search; exec terminal inside a container
@@ -392,8 +392,16 @@ Docker management with a dedicated UI, reached through the SSH connection so the
 
 ## Acceptance criteria
 - [ ] Containers on a real Docker host list, start, stop and log correctly
+  (implemented Stage E; list/inspect/logs/remove/events verified live
+  against real Podman 4.9.3 over OpenSSH, start/stop/stats/exec
+  verified against fake-daemon integration tests — the build VM
+  blocks running containers (keyring/userns/fuse), so running-
+  container verification on a real Docker/Podman host is pending)
 - [ ] Exec opens a working shell inside a container
-- [ ] No Docker TCP port is opened on the server
+  (implemented; hijack round-trip verified in integration tests,
+  real-container shell pending as above)
+- [x] No Docker TCP port is opened on the server
+  (socket forwarded via SSH direct-streamlocal only)
 
 ## Out of scope
 - Images/volumes/networks and Compose (their own issues)

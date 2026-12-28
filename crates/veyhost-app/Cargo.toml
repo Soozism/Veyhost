@@ -10,6 +10,9 @@ veyhost-core = { path = "../veyhost-core" }
 veyhost-store = { path = "../veyhost-store" }
 veyhost-ssh = { path = "../veyhost-ssh" }
 veyhost-terminal = { path = "../veyhost-terminal" }
+veyhost-sftp = { path = "../veyhost-sftp" }
+veyhost-docker = { path = "../veyhost-docker" }
+chrono.workspace = true
 veyhost-monitor = { path = "../veyhost-monitor" }
 # Session workers run on a dedicated Tokio runtime; futures channels
 # carry events back to the GPUI executor.

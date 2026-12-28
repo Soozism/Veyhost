@@ -418,6 +418,58 @@ mod tests {
     }
 
     #[test]
+    fn inline_host_password_round_trips_through_encrypted_vault() {
+        // Host-form flow: type username+password inline, the
+        // identity is created behind the scenes and attached;
+        // after save + unlock the credential is back, and the
+        // password never appears in the vault file plaintext.
+        let path = temp_vault_path("inline-password");
+        let (mut unlocked, _recovery) = create_vault(&path, "master-password-1").unwrap();
+        let (identity_id, forked) = unlocked
+            .data
+            .upsert_host_credential(
+                None,
+                None,
+                "deploy@api-01",
+                "deploy",
+                IdentityAuthDraft::Password {
+                    password: "inline-secret-42".into(),
+                },
+            )
+            .unwrap();
+        assert!(!forked);
+        let host_id = unlocked
+            .data
+            .add_host(&HostDraft {
+                name: "api-01".into(),
+                hostname: "203.0.113.10".into(),
+                port: "22".into(),
+                username: "deploy".into(),
+                group: String::new(),
+                tags: String::new(),
+                identity_id: Some(identity_id),
+            })
+            .unwrap();
+        unlocked.save().unwrap();
+        drop(unlocked);
+
+        let raw = fs::read_to_string(&path).unwrap();
+        assert!(!raw.contains("inline-secret-42"));
+
+        let reopened = unlock_vault(&path, "master-password-1").unwrap();
+        let host = reopened.data.host(host_id).unwrap();
+        let identity = reopened.data.identity(host.identity_id).unwrap();
+        assert_eq!(identity.username, "deploy");
+        match &identity.auth {
+            veyhost_core::AuthMethod::Password { password } => {
+                assert_eq!(password, "inline-secret-42")
+            }
+            _ => panic!("auth type changed"),
+        }
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
     fn wrong_password_and_weak_password_and_overwrite_are_refused() {
         let path = temp_vault_path("wrong-password");
         assert!(matches!(

@@ -28,7 +28,9 @@ use zeroize::Zeroize;
 
 use crate::components::*;
 use crate::demo;
-use crate::forms::{HostForm, IdentityForm, IdentityKind};
+use crate::forms::{
+    ConnectPrompt, HostAuthMode, HostForm, HostKeySource, IdentityForm, IdentityKind,
+};
 use crate::monitor::{HostMonitor, MonitorState, ProcSort};
 use crate::session::{SessionEvent, SessionState, TermSession, spawn_session};
 use crate::terminal_view::TermGeometry;
@@ -163,6 +165,43 @@ pub(crate) enum Confirm {
     StopContainer(usize),
     RestartContainer(usize),
     RemoveContainer(usize),
+    /// Real container lifecycle action (Stage E). The dialog
+    /// names the consequence per action.
+    DockerAction {
+        host_id: Uuid,
+        container_id: String,
+        container_name: String,
+        action: veyhost_docker::ContainerAction,
+    },
+    /// Stage F removals. When `in_use_by` is non-empty the dialog
+    /// is a blocked explanation (no force path is offered).
+    DockerRemoveImage {
+        host_id: Uuid,
+        reference: String,
+        label: String,
+        in_use_by: Vec<String>,
+        other_tags: Vec<String>,
+    },
+    DockerRemoveVolume {
+        host_id: Uuid,
+        name: String,
+        mountpoint: String,
+        in_use_by: Vec<String>,
+    },
+    DockerRemoveNetwork {
+        host_id: Uuid,
+        id: String,
+        name: String,
+        in_use_by: Vec<String>,
+    },
+    /// Compose down/restart (up/pull run directly).
+    DockerCompose {
+        host_id: Uuid,
+        label: String,
+        containers: Vec<veyhost_docker::ContainerSummary>,
+        action: veyhost_docker::ComposeAction,
+        project_networks: Vec<(String, String)>,
+    },
     RestartService(String),
 }
 
@@ -195,6 +234,8 @@ pub(crate) struct Shell {
     /// Recovery key to show once after vault creation.
     pub recovery_to_show: Option<String>,
     pub host_form: Option<HostForm>,
+    /// Connect-time password prompt (host without a credential).
+    pub connect_prompt: Option<ConnectPrompt>,
     pub identity_form: Option<IdentityForm>,
     pub last_activity: Instant,
     /// Dev/screenshot affordance: dialog or page to open after unlock.
@@ -222,6 +263,27 @@ pub(crate) struct Shell {
     /// host, carried by one session's connection; demo hosts never
     /// appear here.
     pub monitors: HashMap<Uuid, HostMonitor>,
+    /// Dual-pane SFTP state per real host (Stage D, issue #6).
+    pub files: HashMap<Uuid, crate::files::HostFiles>,
+    /// Docker/Podman state per real host (Stage E, issue #16).
+    pub docker: HashMap<Uuid, crate::docker::HostDocker>,
+    pub next_docker_op: u64,
+    pub docker_query: String,
+    pub docker_log_query: String,
+    pub docker_search_focus: FocusHandle,
+    pub docker_log_search_focus: FocusHandle,
+    /// Stage F sub-view + pull/create/prune UI state.
+    pub docker_subview: crate::docker::DockerSubview,
+    pub docker_pull_query: String,
+    pub docker_pull_focus: FocusHandle,
+    pub docker_create: Option<crate::docker::DockerCreateDialog>,
+    pub docker_prune: Option<crate::docker::DockerPruneDialog>,
+    pub transfer_jobs: Vec<crate::files::TransferJob>,
+    pub pending_conflict: Option<crate::files::PendingConflict>,
+    pub files_dialog: Option<crate::files::FilesDialog>,
+    pub next_files_op: u64,
+    pub files_focus_local: FocusHandle,
+    pub files_focus_remote: FocusHandle,
     pub selected_pid: Option<u32>,
     pub proc_sort: ProcSort,
     pub proc_sort_desc: bool,
@@ -324,6 +386,33 @@ impl Shell {
                     if this.demo && !this.transfer_paused && this.transfer_progress < 1.0 {
                         this.transfer_progress = (this.transfer_progress + 0.004).min(1.0);
                     }
+                    // Files tab: make sure the shown host's panes are
+                    // loading (covers host switches and reconnects
+                    // while the tab is open; ensure_files no-ops
+                    // when everything is already loaded).
+                    if this.tab == Tab::Files
+                        && let Some(host_id) = this.files_host_id()
+                    {
+                        let needs = match this.files.get(&host_id) {
+                            None => true,
+                            Some(files) => {
+                                (!files.local.loaded && !files.local.loading)
+                                    || (files.owner_session.is_none()
+                                        && this.term_sessions.iter().any(|s| {
+                                            s.host_id == host_id
+                                                && s.state
+                                                    == crate::session::SessionState::Connected
+                                        }))
+                                    || (files.owner_session.is_some()
+                                        && !files.remote.loaded
+                                        && !files.remote.loading)
+                            }
+                        };
+                        if needs {
+                            this.ensure_files(host_id);
+                        }
+                    }
+                    let docker_changed = this.docker_tick();
                     let resized = this.sync_terminal_size();
                     // Live chart flow (monitor tab) interpolates between
                     // 2 s samples; reduced motion steps. Data-age text
@@ -352,7 +441,7 @@ impl Shell {
                     }
                     // Repaint for chart flow (demo) or a terminal resize;
                     // an idle live terminal does not re-render at 30fps.
-                    if this.demo || resized || monitor_flow || age_tick {
+                    if this.demo || resized || monitor_flow || age_tick || docker_changed {
                         cx.notify();
                     }
                 });
@@ -431,6 +520,7 @@ impl Shell {
             gate_busy: false,
             recovery_to_show: None,
             host_form: None,
+            connect_prompt: None,
             identity_form: None,
             last_activity: Instant::now(),
             pending_open,
@@ -462,6 +552,30 @@ impl Shell {
             term_sessions: Vec::new(),
             active_session: None,
             monitors: HashMap::new(),
+            files: HashMap::new(),
+            docker: HashMap::new(),
+            next_docker_op: 1,
+            docker_query: String::new(),
+            docker_log_query: String::new(),
+            docker_search_focus: cx.focus_handle().tab_index(80).tab_stop(true),
+            docker_log_search_focus: cx.focus_handle().tab_index(81).tab_stop(true),
+            docker_subview: match std::env::var("VEYHOST_DOCKER_VIEW").as_deref() {
+                Ok("images") => crate::docker::DockerSubview::Images,
+                Ok("volumes") => crate::docker::DockerSubview::Volumes,
+                Ok("networks") => crate::docker::DockerSubview::Networks,
+                Ok("compose") => crate::docker::DockerSubview::Compose,
+                _ => crate::docker::DockerSubview::Containers,
+            },
+            docker_pull_query: String::new(),
+            docker_pull_focus: cx.focus_handle().tab_index(82).tab_stop(true),
+            docker_create: None,
+            docker_prune: None,
+            transfer_jobs: Vec::new(),
+            pending_conflict: None,
+            files_dialog: None,
+            next_files_op: 1,
+            files_focus_local: cx.focus_handle().tab_index(70).tab_stop(true),
+            files_focus_remote: cx.focus_handle().tab_index(71).tab_stop(true),
             selected_pid: None,
             proc_sort: ProcSort::Cpu,
             proc_sort_desc: true,
@@ -721,6 +835,75 @@ impl Shell {
             Some(Confirm::RestartService(unit)) => {
                 self.status_message = Some(format!("Service {unit} restarted (demo)"));
             }
+            Some(Confirm::DockerAction {
+                host_id,
+                container_id,
+                container_name,
+                action,
+            }) => {
+                self.docker_run_action(host_id, container_id, container_name, action);
+            }
+            Some(Confirm::DockerRemoveImage {
+                host_id,
+                reference,
+                label,
+                in_use_by,
+                ..
+            }) => {
+                if in_use_by.is_empty() {
+                    self.docker_run_resource_action(
+                        host_id,
+                        format!("Removing image {label}…"),
+                        crate::session::DockerResourceAction::RemoveImage { reference, label },
+                    );
+                }
+            }
+            Some(Confirm::DockerRemoveVolume {
+                host_id,
+                name,
+                in_use_by,
+                ..
+            }) => {
+                if in_use_by.is_empty() {
+                    self.docker_run_resource_action(
+                        host_id,
+                        format!("Removing volume {name}…"),
+                        crate::session::DockerResourceAction::RemoveVolume { name },
+                    );
+                }
+            }
+            Some(Confirm::DockerRemoveNetwork {
+                host_id,
+                id,
+                name,
+                in_use_by,
+            }) => {
+                if in_use_by.is_empty() {
+                    self.docker_run_resource_action(
+                        host_id,
+                        format!("Removing network {name}…"),
+                        crate::session::DockerResourceAction::RemoveNetwork { id, name },
+                    );
+                }
+            }
+            Some(Confirm::DockerCompose {
+                host_id,
+                label,
+                containers,
+                action,
+                project_networks,
+            }) => {
+                self.docker_run_resource_action(
+                    host_id,
+                    format!("{} {label}…", action.label()),
+                    crate::session::DockerResourceAction::Compose {
+                        label,
+                        containers,
+                        action,
+                        project_networks,
+                    },
+                );
+            }
             None => {}
         }
     }
@@ -732,8 +915,19 @@ impl Shell {
         self.close_all_sessions();
         self.vault = None;
         self.host_form = None;
+        self.connect_prompt = None;
         self.identity_form = None;
         self.confirm = None;
+        self.files.clear();
+        self.docker.clear();
+        self.docker_query.clear();
+        self.docker_log_query.clear();
+        self.docker_pull_query.clear();
+        self.docker_create = None;
+        self.docker_prune = None;
+        self.transfer_jobs.clear();
+        self.pending_conflict = None;
+        self.files_dialog = None;
         self.gate_password.zeroize();
         self.gate_confirm.zeroize();
         self.gate_recovery_input.zeroize();
@@ -898,24 +1092,211 @@ impl Shell {
             && let Some(host) = vault.data.host(id)
         {
             let draft = HostDraft::from_host(&vault.data, host);
-            self.host_form = Some(HostForm {
-                editing: Some(id),
-                fields: [
-                    draft.name,
-                    draft.hostname,
-                    draft.port,
-                    draft.username,
-                    draft.group,
-                    draft.tags,
-                ],
-                active: 0,
-                identity_id: draft.identity_id,
-                error: None,
-            });
+            let identity = vault.data.identity(draft.identity_id);
+            // Show the current auth method as the selected mode;
+            // secrets are never prefilled (empty = keep stored).
+            let auth_mode = match identity.map(|i| &i.auth) {
+                Some(veyhost_core::AuthMethod::Password { .. }) => HostAuthMode::Password,
+                Some(veyhost_core::AuthMethod::PrivateKey { .. }) => HostAuthMode::PrivateKey,
+                Some(_) => HostAuthMode::Identity,
+                None => HostAuthMode::None,
+            };
+            let mut form = HostForm::new();
+            form.editing = Some(id);
+            form.fields = [
+                draft.name,
+                draft.hostname,
+                draft.port,
+                // The identity's username is the login; show it
+                // even when the host override is empty.
+                if draft.username.is_empty() {
+                    identity.map(|i| i.username.clone()).unwrap_or_default()
+                } else {
+                    draft.username
+                },
+                draft.group,
+                draft.tags,
+            ];
+            form.auth_mode = auth_mode;
+            form.identity_id = draft.identity_id;
+            form.original_identity_id = draft.identity_id;
+            self.host_form = Some(form);
         }
     }
 
     pub fn submit_host_form(&mut self) {
+        let Some(form) = &self.host_form else { return };
+        if form.generated_public.is_some() {
+            self.host_form = None;
+            return;
+        }
+        let editing = form.editing;
+        let auth_mode = form.auth_mode;
+        let username = form.fields[3].trim().to_string();
+        let host_name = form.fields[0].trim().to_string();
+        let hostname = form.fields[1].trim().to_string();
+        // Validate the host basics before creating any identity,
+        // so a rejected form never leaves an orphan credential.
+        let basic_error = if host_name.is_empty() {
+            Some("Host name is required.")
+        } else if hostname.is_empty() || hostname.contains(char::is_whitespace) {
+            Some("Address (hostname or IP, no spaces) is required.")
+        } else if form.fields[2]
+            .trim()
+            .parse::<u16>()
+            .map(|port| port == 0)
+            .unwrap_or(true)
+        {
+            Some("Port must be a number from 1 to 65535.")
+        } else if matches!(auth_mode, HostAuthMode::Password | HostAuthMode::PrivateKey)
+            && username.is_empty()
+        {
+            Some("User is required for password/key authentication.")
+        } else {
+            None
+        };
+        if let Some(error) = basic_error {
+            if let Some(form) = &mut self.host_form {
+                form.error = Some(error.into());
+            }
+            return;
+        }
+
+        // Resolve the Authentication section into an identity id,
+        // creating/updating/forking the vault identity behind the
+        // scenes for inline credentials.
+        let original_identity_id = form.original_identity_id;
+        let suggested_name = format!("{username}@{hostname}");
+        let mut generated_public = None;
+        let mut forked = false;
+        let identity_result: Result<Option<Uuid>, String> = match auth_mode {
+            HostAuthMode::None => Ok(None),
+            HostAuthMode::Identity => match form.identity_id {
+                Some(id) => Ok(Some(id)),
+                None => Err(
+                    "Choose a saved identity, or switch to Password / Private key / None.".into(),
+                ),
+            },
+            HostAuthMode::Password => {
+                let password = form.password.clone();
+                let has_stored = self
+                    .vault
+                    .as_ref()
+                    .and_then(|v| v.data.identity(original_identity_id))
+                    .is_some_and(|i| matches!(i.auth, veyhost_core::AuthMethod::Password { .. }));
+                if password.is_empty() && !has_stored {
+                    Err("Enter a password, or choose None to be asked when connecting.".into())
+                } else {
+                    match &mut self.vault {
+                        Some(vault) => vault
+                            .data
+                            .upsert_host_credential(
+                                original_identity_id,
+                                editing,
+                                &suggested_name,
+                                &username,
+                                IdentityAuthDraft::Password { password },
+                            )
+                            .map(|(id, was_forked)| {
+                                forked = was_forked;
+                                Some(id)
+                            })
+                            .map_err(|e| e.to_string()),
+                        None => Err("Unlock your vault first.".into()),
+                    }
+                }
+            }
+            HostAuthMode::PrivateKey => {
+                let passphrase = if form.key_passphrase.is_empty() {
+                    None
+                } else {
+                    Some(form.key_passphrase.clone())
+                };
+                let stored_key = self
+                    .vault
+                    .as_ref()
+                    .and_then(|v| v.data.identity(original_identity_id))
+                    .and_then(|i| match &i.auth {
+                        veyhost_core::AuthMethod::PrivateKey {
+                            key_pem,
+                            passphrase,
+                        } => Some((key_pem.clone(), passphrase.clone())),
+                        _ => None,
+                    });
+                let key_material: Result<(String, Option<String>), String> = match form.key_source {
+                    HostKeySource::ImportFile => {
+                        if form.key_path.trim().is_empty() {
+                            stored_key.ok_or_else(|| {
+                                "Enter the private key file path, paste a key, or generate one."
+                                    .to_string()
+                            })
+                        } else {
+                            let path = expand_home(form.key_path.trim());
+                            import_private_key_file(&path, passphrase.as_deref())
+                                .map(|pem| (pem.to_string(), passphrase.clone()))
+                                .map_err(|e| e.to_string())
+                        }
+                    }
+                    HostKeySource::Paste => {
+                        if form.key_text.trim().is_empty() {
+                            stored_key.ok_or_else(|| {
+                                "Paste the private key PEM, import a file, or generate one."
+                                    .to_string()
+                            })
+                        } else {
+                            veyhost_store::validate_private_key_pem(
+                                form.key_text.trim(),
+                                passphrase.as_deref(),
+                            )
+                            .map(|()| (form.key_text.trim().to_string(), passphrase.clone()))
+                            .map_err(|e| e.to_string())
+                        }
+                    }
+                    HostKeySource::Generate => {
+                        let comment = format!("{username}@veyhost");
+                        generate_ed25519(&comment, passphrase.as_deref())
+                            .map(|generated| {
+                                generated_public = Some(generated.public_openssh.clone());
+                                (generated.private_pem.to_string(), passphrase.clone())
+                            })
+                            .map_err(|e| e.to_string())
+                    }
+                };
+                match key_material {
+                    Ok((key_pem, key_passphrase)) => match &mut self.vault {
+                        Some(vault) => vault
+                            .data
+                            .upsert_host_credential(
+                                original_identity_id,
+                                editing,
+                                &suggested_name,
+                                &username,
+                                IdentityAuthDraft::PrivateKey {
+                                    key_pem,
+                                    passphrase: key_passphrase,
+                                },
+                            )
+                            .map(|(id, was_forked)| {
+                                forked = was_forked;
+                                Some(id)
+                            })
+                            .map_err(|e| e.to_string()),
+                        None => Err("Unlock your vault first.".into()),
+                    },
+                    Err(error) => Err(error),
+                }
+            }
+        };
+        let identity_id = match identity_result {
+            Ok(id) => id,
+            Err(error) => {
+                if let Some(form) = &mut self.host_form {
+                    form.error = Some(error);
+                }
+                return;
+            }
+        };
+
         let Some(form) = &self.host_form else { return };
         let draft = HostDraft {
             name: form.fields[0].clone(),
@@ -924,9 +1305,8 @@ impl Shell {
             username: form.fields[3].clone(),
             group: form.fields[4].clone(),
             tags: form.fields[5].clone(),
-            identity_id: form.identity_id,
+            identity_id,
         };
-        let editing = form.editing;
         let Some(vault) = &mut self.vault else { return };
         let result = match editing {
             Some(id) => vault.data.update_host(id, &draft).map(|()| id),
@@ -935,14 +1315,28 @@ impl Shell {
         match result {
             Ok(id) => {
                 self.save_vault();
-                self.host_form = None;
                 self.nav = 0;
                 self.select_host_id(id);
-                self.status_message = Some(if editing.is_some() {
-                    format!("Host {} saved", draft.name.trim())
-                } else {
-                    format!("Host {} added to your vault", draft.name.trim())
+                self.status_message = Some(match (editing.is_some(), forked) {
+                    (true, true) => format!(
+                        "Host {} saved — credential forked for this host only (the shared identity is unchanged)",
+                        draft.name.trim()
+                    ),
+                    (true, false) => format!("Host {} saved", draft.name.trim()),
+                    (false, _) => format!("Host {} added to your vault", draft.name.trim()),
                 });
+                if let Some(public) = generated_public {
+                    // Keep the dialog open to show/copy the key.
+                    if let Some(form) = &mut self.host_form {
+                        form.generated_public = Some(public);
+                        form.error = None;
+                        form.password.zeroize();
+                        form.key_text.zeroize();
+                        form.key_passphrase.zeroize();
+                    }
+                } else {
+                    self.host_form = None;
+                }
             }
             Err(e) => {
                 if let Some(form) = &mut self.host_form {
@@ -1144,6 +1538,7 @@ impl Shell {
         // Vault lock / demo switch: collectors die with their
         // connections and no stale metrics survive the lock.
         self.monitors.clear();
+        self.docker.clear();
         self.selected_pid = None;
         self.active_session = None;
         // Dropping the reply counts as rejection in the worker.
@@ -1155,6 +1550,18 @@ impl Shell {
     /// (jump hosts first, target last) from vault records; every hop's
     /// pinned fingerprint travels with its parameters.
     pub fn connect_host(&mut self, host_id: Uuid, window: &mut Window, cx: &mut Context<Self>) {
+        self.connect_host_with(host_id, window, cx, None);
+    }
+
+    /// Connect, optionally with a transient connect-time credential
+    /// for one hop (typed in the password prompt, not saved).
+    fn connect_host_with(
+        &mut self,
+        host_id: Uuid,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        transient: Option<(Uuid, veyhost_core::Identity)>,
+    ) {
         if self.demo {
             self.status_message =
                 Some("Demo data is on — turn it off to connect to a real host".into());
@@ -1187,18 +1594,48 @@ impl Shell {
                 self.status_message = Some("A host in the jump chain no longer exists".into());
                 return;
             };
-            let Some(identity) = vault.data.identity(host.identity_id) else {
-                self.status_message = Some(format!(
-                    "Host {} has no identity attached — add one under Keys, then edit the host",
-                    host.name
-                ));
-                return;
+            // No stored credential (or an "ask at connect"
+            // identity) is not a dead end: prompt for the login
+            // here, with the option to save it to the vault.
+            let stored = vault.data.identity(host.identity_id).cloned();
+            let needs_prompt = match &stored {
+                None => true,
+                Some(identity) => {
+                    matches!(identity.auth, veyhost_core::AuthMethod::Interactive)
+                }
+            };
+            let identity = if needs_prompt {
+                match &transient {
+                    Some((transient_host, identity)) if *transient_host == host.id => {
+                        identity.clone()
+                    }
+                    _ => {
+                        self.connect_prompt = Some(ConnectPrompt {
+                            target_host_id: host_id,
+                            credential_host_id: host.id,
+                            host_name: host.name.clone(),
+                            username: host
+                                .username
+                                .clone()
+                                .or_else(|| stored.as_ref().map(|i| i.username.clone()))
+                                .unwrap_or_default(),
+                            password: String::new(),
+                            show_password: false,
+                            save_to_vault: true,
+                            active: 1,
+                            error: None,
+                        });
+                        return;
+                    }
+                }
+            } else {
+                stored.expect("checked above")
             };
             let pinned = vault
                 .data
                 .known_host(&host.hostname, host.port)
                 .map(|k| k.fingerprint_sha256.clone());
-            match veyhost_ssh::ConnectParams::from_host_identity(host, identity, pinned) {
+            match veyhost_ssh::ConnectParams::from_host_identity(host, &identity, pinned) {
                 Ok(params) => hops.push(params),
                 Err(e) => {
                     self.status_message = Some(e.user_message());
@@ -1209,12 +1646,16 @@ impl Shell {
         let target = vault.data.host(host_id).expect("checked in chain walk");
         let host_name = target.name.clone();
         let identity = vault.data.identity(target.identity_id);
-        let address_label = format!(
-            "{}@{}:{}",
-            identity.map(|i| i.username.as_str()).unwrap_or(""),
-            target.hostname,
-            target.port
-        );
+        let username = identity
+            .map(|i| i.username.clone())
+            .or_else(|| {
+                transient
+                    .as_ref()
+                    .filter(|(id, _)| *id == host_id)
+                    .map(|(_, i)| i.username.clone())
+            })
+            .unwrap_or_default();
+        let address_label = format!("{}@{}:{}", username, target.hostname, target.port);
         let (cols, rows) = self
             .term_geometry
             .borrow()
@@ -1235,9 +1676,10 @@ impl Shell {
         self.term_sessions.push(session);
         self.active_session = Some(id);
         self.nav = 0;
-        // Connecting from the Monitor tab stays there: live metrics
-        // appear in place. Everywhere else the terminal is the point.
-        if self.tab != Tab::Monitor {
+        // Connecting from the Monitor or Files tab stays there:
+        // live metrics / the remote pane appear in place. Everywhere
+        // else the terminal is the point.
+        if self.tab != Tab::Monitor && self.tab != Tab::Files {
             self.tab = Tab::Terminal;
         }
         if let Some(i) = self.hosts().iter().position(|h| h.id == Some(host_id)) {
@@ -1250,6 +1692,100 @@ impl Shell {
         }
     }
 
+    /// Submit the connect-time password prompt: optionally save
+    /// the credential to the vault (identity created/updated and
+    /// attached to the host), then connect — with the transient
+    /// credential when not saving.
+    pub fn submit_connect_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(prompt) = &self.connect_prompt else {
+            return;
+        };
+        let username = prompt.username.trim().to_string();
+        let password = prompt.password.clone();
+        if username.is_empty() || password.is_empty() {
+            if let Some(prompt) = &mut self.connect_prompt {
+                prompt.error = Some("Enter both the user and the password.".into());
+                prompt.active = if username.is_empty() { 0 } else { 1 };
+            }
+            return;
+        }
+        let target_host_id = prompt.target_host_id;
+        let credential_host_id = prompt.credential_host_id;
+        let save = prompt.save_to_vault;
+        self.connect_prompt = None;
+        if save {
+            let Some(vault) = &mut self.vault else { return };
+            let Some(host) = vault.data.host(credential_host_id).cloned() else {
+                return;
+            };
+            let suggested_name = format!("{username}@{}", host.hostname);
+            // Same login already stored? Attach that identity
+            // instead of storing the secret a second time.
+            if let Some(reuse_id) =
+                vault
+                    .data
+                    .find_reusable_password_identity(&username, &password, host.identity_id)
+            {
+                let mut draft = HostDraft::from_host(&vault.data, &host);
+                draft.username = username;
+                draft.identity_id = Some(reuse_id);
+                if let Err(e) = vault.data.update_host(credential_host_id, &draft) {
+                    self.status_message = Some(format!("Could not save credential: {e}"));
+                    return;
+                }
+                self.save_vault();
+                self.status_message = Some(format!("Existing identity reused for {}", host.name));
+                self.connect_host(target_host_id, window, cx);
+                return;
+            }
+            match vault.data.upsert_host_credential(
+                host.identity_id,
+                Some(credential_host_id),
+                &suggested_name,
+                &username,
+                IdentityAuthDraft::Password { password },
+            ) {
+                Ok((identity_id, _forked)) => {
+                    let mut draft = HostDraft::from_host(&vault.data, &host);
+                    draft.username = username;
+                    draft.identity_id = Some(identity_id);
+                    if let Err(e) = vault.data.update_host(credential_host_id, &draft) {
+                        self.status_message = Some(format!("Could not save credential: {e}"));
+                        return;
+                    }
+                    self.save_vault();
+                    self.status_message =
+                        Some(format!("Credential saved to your vault for {}", host.name));
+                }
+                Err(e) => {
+                    self.status_message = Some(format!("Could not save credential: {e}"));
+                    return;
+                }
+            }
+            self.connect_host(target_host_id, window, cx);
+        } else {
+            let Some(vault) = &self.vault else { return };
+            let identity = match veyhost_core::Identity::new(
+                vault.data.vault.id,
+                "connect-time login",
+                username,
+                veyhost_core::AuthMethod::Password { password },
+            ) {
+                Ok(identity) => identity,
+                Err(e) => {
+                    self.status_message = Some(e.to_string());
+                    return;
+                }
+            };
+            self.connect_host_with(
+                target_host_id,
+                window,
+                cx,
+                Some((credential_host_id, identity)),
+            );
+        }
+    }
+
     pub fn disconnect_session(&mut self, id: u64) {
         if let Some(session) = self.term_sessions.iter_mut().find(|t| t.id == id) {
             session.request_close();
@@ -1259,6 +1795,8 @@ impl Shell {
             }
         }
         self.release_monitor(id);
+        self.release_files(id);
+        self.release_docker(id);
     }
 
     pub fn close_session(&mut self, id: u64) {
@@ -1266,6 +1804,8 @@ impl Shell {
             session.request_close();
         }
         self.release_monitor(id);
+        self.release_files(id);
+        self.release_docker(id);
         self.term_sessions.retain(|t| t.id != id);
         if self.active_session == Some(id) {
             self.active_session = self.term_sessions.last().map(|t| t.id);
@@ -1321,7 +1861,7 @@ impl Shell {
                 let host_id = self
                     .term_sessions
                     .iter()
-                    .find(|t| t.id == id)
+                    .find(|t| t.id == id && t.is_shell())
                     .map(|t| t.host_id);
                 if let Some(session) = self.term_sessions.iter_mut().find(|t| t.id == id) {
                     session.state = SessionState::Connected;
@@ -1341,6 +1881,16 @@ impl Shell {
                 // Monitor tab fill in as samples arrive.
                 if let Some(host_id) = host_id {
                     self.ensure_monitor(id, host_id);
+                    if self.tab == Tab::Files && self.files_host_id() == Some(host_id) {
+                        self.ensure_files(host_id);
+                    } else if let Some(files) = self.files.get_mut(&host_id)
+                        && files.owner_session.is_none()
+                    {
+                        files.owner_session = Some(id);
+                    }
+                    if self.tab == Tab::Docker && self.docker_host_id() == Some(host_id) {
+                        self.ensure_docker(host_id);
+                    }
                 }
             }
             SessionEvent::MonitorSample {
@@ -1427,6 +1977,8 @@ impl Shell {
                     session.state = SessionState::Disconnected(reason);
                 }
                 self.release_monitor(id);
+                self.release_files(id);
+                self.release_docker(id);
             }
             SessionEvent::Failed { id, message } => {
                 if let Some(session) = self.term_sessions.iter_mut().find(|t| t.id == id) {
@@ -1434,6 +1986,170 @@ impl Shell {
                     self.status_message = Some(message);
                 }
                 self.release_monitor(id);
+                self.release_files(id);
+                self.release_docker(id);
+            }
+            SessionEvent::FilesList {
+                id,
+                host_id,
+                op,
+                path,
+                result,
+            } => {
+                // Ignore listings from a session that no longer
+                // carries this host's files.
+                if self
+                    .files
+                    .get(&host_id)
+                    .is_some_and(|f| f.owner_session == Some(id))
+                {
+                    self.on_files_list(host_id, op, path, result, crate::files::PaneSide::Remote);
+                }
+            }
+            SessionEvent::FilesOpDone {
+                id,
+                host_id,
+                message,
+            } => {
+                if self
+                    .files
+                    .get(&host_id)
+                    .is_some_and(|f| f.owner_session == Some(id))
+                {
+                    self.on_files_op_done(host_id, message, crate::files::PaneSide::Remote);
+                }
+            }
+            SessionEvent::LocalFilesList {
+                host_id,
+                op,
+                path,
+                result,
+            } => {
+                self.on_files_list(host_id, op, path, result, crate::files::PaneSide::Local);
+            }
+            SessionEvent::LocalFilesOpDone { host_id, message } => {
+                self.on_files_op_done(host_id, message, crate::files::PaneSide::Local);
+            }
+            SessionEvent::TransferProgress { job, progress } => {
+                self.on_transfer_progress(job, progress);
+            }
+            SessionEvent::TransferConflict { job, info, reply } => {
+                self.pending_conflict = Some(crate::files::PendingConflict {
+                    job,
+                    info,
+                    reply,
+                    apply_all: false,
+                    rename_input: None,
+                });
+            }
+            SessionEvent::TransferDone {
+                host_id,
+                job,
+                outcome,
+            } => {
+                self.on_transfer_done(host_id, job, outcome);
+            }
+            SessionEvent::EditStatus {
+                host_id,
+                edit,
+                message,
+                finished,
+            } => {
+                if finished && let Some(files) = self.files.get_mut(&host_id) {
+                    files.edits.retain(|(id, _)| *id != edit);
+                }
+                let saved_back = message.starts_with("Saved ");
+                self.status_message = Some(message);
+                if saved_back {
+                    self.files_refresh(host_id, crate::files::PaneSide::Remote);
+                }
+            }
+            SessionEvent::DockerSnapshot {
+                id,
+                host_id,
+                op,
+                result,
+            } => {
+                self.on_docker_snapshot(id, host_id, op, result);
+            }
+            SessionEvent::DockerActionDone {
+                id,
+                host_id,
+                op,
+                message,
+            } => {
+                self.on_docker_action_done(id, host_id, op, message);
+            }
+            SessionEvent::DockerInspect {
+                id,
+                host_id,
+                op,
+                container_id,
+                result,
+            } => {
+                self.on_docker_inspect(id, host_id, op, container_id, result);
+            }
+            SessionEvent::DockerLogLine {
+                id,
+                host_id,
+                op,
+                line,
+            } => {
+                self.on_docker_log_line(id, host_id, op, line);
+            }
+            SessionEvent::DockerLogsEnded {
+                id,
+                host_id,
+                op,
+                error,
+            } => {
+                self.on_docker_logs_ended(id, host_id, op, error);
+            }
+            SessionEvent::DockerDaemonEvent { id, host_id, label } => {
+                self.on_docker_daemon_event(id, host_id, label);
+            }
+            SessionEvent::DockerResources {
+                id,
+                host_id,
+                op,
+                result,
+            } => {
+                self.on_docker_resources(id, host_id, op, result);
+            }
+            SessionEvent::DockerResourceDone {
+                id,
+                host_id,
+                op,
+                message,
+            } => {
+                self.on_docker_resource_done(id, host_id, op, message);
+            }
+            SessionEvent::DockerInspectResource {
+                id,
+                host_id,
+                op,
+                kind,
+                resource_id,
+                result,
+            } => {
+                self.on_docker_inspect_resource(id, host_id, op, kind, resource_id, result);
+            }
+            SessionEvent::DockerPullProgress {
+                id,
+                host_id,
+                op,
+                label,
+                progress,
+            } => {
+                self.on_docker_pull_progress(id, host_id, op, label, progress);
+            }
+            SessionEvent::DockerPullDone {
+                id,
+                host_id,
+                op,
+                message,
+            } => {
+                self.on_docker_pull_done(id, host_id, op, message);
             }
         }
     }
@@ -1509,6 +2225,9 @@ impl Shell {
         let other_focused = self.palette_focus.is_focused(window)
             || self.host_search_focus.is_focused(window)
             || self.process_search_focus.is_focused(window)
+            || self.docker_search_focus.is_focused(window)
+            || self.docker_log_search_focus.is_focused(window)
+            || self.docker_pull_focus.is_focused(window)
             || self.demo_focus.is_focused(window)
             || self.theme_focus.is_focused(window)
             || self.add_focus.is_focused(window)
@@ -1699,14 +2418,16 @@ impl Shell {
         let key = event.keystroke.key.as_str();
         let mods = event.keystroke.modifiers;
 
-        // Paste into whichever text field is active.
-        let paste = if mods.control && key == "v" {
-            cx.read_from_clipboard()
-                .and_then(|item| item.text())
-                .map(|text| text.replace(['\n', '\r'], ""))
+        // Paste into whichever text field is active. The raw
+        // variant keeps newlines for the pasted-private-key field.
+        let paste_raw = if mods.control && key == "v" {
+            cx.read_from_clipboard().and_then(|item| item.text())
         } else {
             None
         };
+        let paste = paste_raw
+            .as_ref()
+            .map(|text| text.replace(['\n', '\r'], ""));
 
         // Vault gate first: nothing behind it is reachable while locked.
         if self.gate_visible() {
@@ -1756,43 +2477,140 @@ impl Shell {
             return;
         }
 
+        // Connect-time password prompt.
+        if self.connect_prompt.is_some() {
+            match key {
+                "escape" => self.connect_prompt = None,
+                "enter" => {
+                    let active = self.connect_prompt.as_ref().expect("checked").active;
+                    if active == 0 {
+                        if let Some(prompt) = &mut self.connect_prompt {
+                            prompt.active = 1;
+                        }
+                    } else {
+                        self.submit_connect_prompt(window, cx);
+                    }
+                }
+                "tab" | "down" => {
+                    if let Some(prompt) = &mut self.connect_prompt {
+                        prompt.active = (prompt.active + 1).min(2);
+                    }
+                }
+                "up" => {
+                    if let Some(prompt) = &mut self.connect_prompt {
+                        prompt.active = prompt.active.saturating_sub(1);
+                    }
+                }
+                "space" if self.connect_prompt.as_ref().expect("checked").active == 2 => {
+                    if let Some(prompt) = &mut self.connect_prompt {
+                        prompt.save_to_vault = !prompt.save_to_vault;
+                    }
+                }
+                "backspace" => {
+                    if let Some(prompt) = &mut self.connect_prompt {
+                        match prompt.active {
+                            0 => {
+                                prompt.username.pop();
+                            }
+                            1 => {
+                                prompt.password.pop();
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                _ => {
+                    if let Some(prompt) = &mut self.connect_prompt {
+                        let text = if let Some(text) = paste.clone() {
+                            Some(text)
+                        } else if !mods.control && !mods.platform {
+                            event.keystroke.key_char.clone()
+                        } else {
+                            None
+                        };
+                        if let Some(text) = text {
+                            match prompt.active {
+                                0 => prompt.username.push_str(&text),
+                                1 => prompt.password.push_str(&text),
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            }
+            cx.notify();
+            return;
+        }
+
         // Host form.
         if self.host_form.is_some() {
+            if self
+                .host_form
+                .as_ref()
+                .is_some_and(|f| f.generated_public.is_some())
+            {
+                if key == "enter" || key == "escape" {
+                    self.host_form = None;
+                }
+                cx.notify();
+                return;
+            }
             match key {
                 "escape" => self.host_form = None,
                 "enter" => {
                     let form = self.host_form.as_mut().expect("checked above");
-                    if form.active < 5 {
-                        form.active += 1;
+                    if form.active == 8 {
+                        // Pasted key: Enter is a newline, not advance.
+                        form.key_text.push('\n');
                     } else {
-                        self.submit_host_form();
+                        let visible = form.visible_fields();
+                        let pos = visible.iter().position(|f| *f == form.active).unwrap_or(0);
+                        if pos + 1 < visible.len() {
+                            form.active = visible[pos + 1];
+                        } else {
+                            self.submit_host_form();
+                        }
                     }
                 }
-                "down" => {
+                "tab" | "down" => {
                     let form = self.host_form.as_mut().expect("checked above");
-                    form.active = (form.active + 1).min(5);
+                    let visible = form.visible_fields();
+                    let pos = visible.iter().position(|f| *f == form.active).unwrap_or(0);
+                    form.active = visible[(pos + 1).min(visible.len() - 1)];
                 }
                 "up" => {
                     let form = self.host_form.as_mut().expect("checked above");
-                    form.active = form.active.saturating_sub(1);
+                    let visible = form.visible_fields();
+                    let pos = visible.iter().position(|f| *f == form.active).unwrap_or(0);
+                    form.active = visible[pos.saturating_sub(1)];
                 }
                 "backspace" => {
                     let form = self.host_form.as_mut().expect("checked above");
                     let active = form.active;
-                    form.fields[active].pop();
+                    if let Some(field) = form.field_mut(active) {
+                        field.pop();
+                    }
                 }
                 _ => {
-                    if let Some(text) = paste {
-                        let form = self.host_form.as_mut().expect("checked above");
-                        let active = form.active;
-                        form.fields[active].push_str(&text);
+                    let form = self.host_form.as_mut().expect("checked above");
+                    let active = form.active;
+                    // The pasted-key field keeps PEM newlines;
+                    // every other field is single-line.
+                    let text = if active == 8 {
+                        paste_raw.clone()
+                    } else {
+                        paste.clone()
+                    };
+                    if let Some(text) = text {
+                        if let Some(field) = form.field_mut(active) {
+                            field.push_str(&text);
+                        }
                     } else if !mods.control
                         && !mods.platform
                         && let Some(ch) = &event.keystroke.key_char
+                        && let Some(field) = form.field_mut(active)
                     {
-                        let form = self.host_form.as_mut().expect("checked above");
-                        let active = form.active;
-                        form.fields[active].push_str(ch);
+                        field.push_str(ch);
                     }
                 }
             }
@@ -1863,6 +2681,12 @@ impl Shell {
             Some(&mut self.host_query)
         } else if self.process_search_focus.is_focused(window) {
             Some(&mut self.process_query)
+        } else if self.docker_search_focus.is_focused(window) {
+            Some(&mut self.docker_query)
+        } else if self.docker_log_search_focus.is_focused(window) {
+            Some(&mut self.docker_log_query)
+        } else if self.docker_pull_focus.is_focused(window) {
+            Some(&mut self.docker_pull_query)
         } else {
             None
         };
@@ -1876,7 +2700,20 @@ impl Shell {
                     window.focus(&self.root_focus, cx);
                 }
                 "enter" => {
-                    if self.palette_focus.is_focused(window) {
+                    if self.docker_pull_focus.is_focused(window) {
+                        let reference = self.docker_pull_query.trim().to_string();
+                        if !reference.is_empty()
+                            && !reference.contains(char::is_whitespace)
+                            && let Some(host_id) = self.docker_host_id()
+                        {
+                            self.docker_pull_query.clear();
+                            self.docker_pull(host_id, reference);
+                        } else if !reference.is_empty() {
+                            self.status_message = Some(
+                                "Image reference must not contain spaces (e.g. nginx:1.27).".into(),
+                            );
+                        }
+                    } else if self.palette_focus.is_focused(window) {
                         let q = self.palette_query.to_lowercase();
                         if let Some(i) = self
                             .hosts()
@@ -1904,6 +2741,29 @@ impl Shell {
             return;
         }
 
+        // Stage F create/prune modals claim keys before confirm.
+        if self.docker_create.is_some() {
+            let text = if let Some(text) = paste.clone() {
+                Some(text)
+            } else if !mods.control && !mods.platform {
+                event.keystroke.key_char.clone()
+            } else {
+                None
+            };
+            self.docker_create_on_key(key, text.as_deref());
+            cx.notify();
+            return;
+        }
+        if self.docker_prune.is_some() {
+            match key {
+                "escape" => self.docker_prune = None,
+                "enter" => self.docker_apply_prune(),
+                _ => {}
+            }
+            cx.notify();
+            return;
+        }
+
         if self.confirm.is_some() {
             match key {
                 "enter" => self.apply_confirm(),
@@ -1925,6 +2785,22 @@ impl Shell {
                 _ => {}
             }
             cx.notify();
+            return;
+        }
+
+        // Files dialogs / conflict prompt claim keys first.
+        if (self.pending_conflict.is_some() || self.files_dialog.is_some())
+            && self.files_dialog_on_key(key, mods.control)
+        {
+            cx.notify();
+            return;
+        }
+
+        // Files tab keyboard navigation (F6/Tab pane switch, arrows,
+        // Enter, Backspace, F5/F7, Delete…). Text inputs above
+        // already claimed typing when focused; the path entry is
+        // handled inside files_on_key.
+        if self.files_on_key(key, mods.control, mods.shift, window, cx) {
             return;
         }
 
@@ -3274,6 +4150,190 @@ impl Shell {
                 ),
                 "Remove container",
             ),
+            Some(Confirm::DockerAction {
+                container_name,
+                action,
+                ..
+            }) => {
+                use veyhost_docker::ContainerAction as Action;
+                let (title, body, label) = match action {
+                    Action::Stop => (
+                        "Stop container",
+                        format!(
+                            "Stop {container_name}? It gets SIGTERM and 10 seconds to shut down, then SIGKILL. It will stop serving until started again."
+                        ),
+                        "Stop container",
+                    ),
+                    Action::Restart => (
+                        "Restart container",
+                        format!(
+                            "Restart {container_name}? Connections to it will drop while it stops (SIGTERM, 10s grace) and starts again."
+                        ),
+                        "Restart container",
+                    ),
+                    Action::Pause => (
+                        "Pause container",
+                        format!(
+                            "Pause {container_name}? Its processes are frozen (SIGSTOP) until unpaused; connections will hang."
+                        ),
+                        "Pause container",
+                    ),
+                    Action::Kill => (
+                        "Kill container",
+                        format!(
+                            "Kill {container_name} with SIGKILL? It stops immediately with no cleanup; in-flight work and unflushed data are lost."
+                        ),
+                        "Kill container",
+                    ),
+                    Action::Remove { force } => (
+                        "Remove container",
+                        if *force {
+                            format!(
+                                "Force-remove {container_name} while it is running? It is killed first, then the container and its writable layer are permanently deleted. Named volumes are kept."
+                            )
+                        } else {
+                            format!(
+                                "Remove {container_name} permanently? Its writable layer is deleted. Named volumes are kept."
+                            )
+                        },
+                        "Remove container",
+                    ),
+                    Action::Start | Action::Unpause => (
+                        "Container action",
+                        format!("{} {container_name}?", action.label()),
+                        "Continue",
+                    ),
+                };
+                (title.to_string(), body, label)
+            }
+            Some(Confirm::DockerRemoveImage {
+                label,
+                in_use_by,
+                other_tags,
+                ..
+            }) => {
+                if !in_use_by.is_empty() {
+                    (
+                        "Image in use".to_string(),
+                        format!(
+                            "{label} is used by container(s): {}. Veyhost does not force-remove images in use — remove those containers first, then remove the image.",
+                            in_use_by.join(", ")
+                        ),
+                        "Close",
+                    )
+                } else if !other_tags.is_empty() {
+                    (
+                        "Remove image tag".to_string(),
+                        format!(
+                            "Remove tag {label}? The image data stays because these tags still reference it: {}. Nothing is deleted from disk yet.",
+                            other_tags.join(", ")
+                        ),
+                        "Remove tag",
+                    )
+                } else {
+                    (
+                        "Remove image".to_string(),
+                        format!(
+                            "Remove {label} permanently? Its layers are deleted from the daemon (shared layers used by other images are kept). Containers using it would block this — none do."
+                        ),
+                        "Remove image",
+                    )
+                }
+            }
+            Some(Confirm::DockerRemoveVolume {
+                name,
+                mountpoint,
+                in_use_by,
+                ..
+            }) => {
+                if !in_use_by.is_empty() {
+                    (
+                        "Volume in use".to_string(),
+                        format!(
+                            "Volume {name} is mounted by container(s): {}. Remove those containers first — Veyhost does not force-remove volumes in use.",
+                            in_use_by.join(", ")
+                        ),
+                        "Close",
+                    )
+                } else {
+                    (
+                        "Remove volume".to_string(),
+                        format!(
+                            "Remove volume {name} and all data in {mountpoint} permanently? This cannot be undone."
+                        ),
+                        "Remove volume",
+                    )
+                }
+            }
+            Some(Confirm::DockerRemoveNetwork {
+                name, in_use_by, ..
+            }) => {
+                if !in_use_by.is_empty() {
+                    (
+                        "Network in use".to_string(),
+                        format!(
+                            "Network {name} has container(s) attached: {}. Disconnect or remove them first.",
+                            in_use_by.join(", ")
+                        ),
+                        "Close",
+                    )
+                } else {
+                    (
+                        "Remove network".to_string(),
+                        format!(
+                            "Remove network {name}? Containers can no longer join it; nothing else is deleted."
+                        ),
+                        "Remove network",
+                    )
+                }
+            }
+            Some(Confirm::DockerCompose {
+                label,
+                containers,
+                action,
+                project_networks,
+                ..
+            }) => {
+                use veyhost_docker::ComposeAction;
+                let names = containers
+                    .iter()
+                    .map(|c| c.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                match action {
+                    ComposeAction::Down => (
+                        "Compose down".to_string(),
+                        format!(
+                            "Down {label}? Containers {names} are stopped and removed{}. Volumes are kept. Veyhost discovers projects from container labels and cannot recreate containers from the compose file via the Engine API — bringing the project back after down needs docker compose up on the server (or Up here before down removes them).",
+                            if project_networks.is_empty() {
+                                String::new()
+                            } else {
+                                format!(
+                                    ", and project network(s) {} are removed",
+                                    project_networks
+                                        .iter()
+                                        .map(|(_, name)| name.as_str())
+                                        .collect::<Vec<_>>()
+                                        .join(", ")
+                                )
+                            }
+                        ),
+                        "Down",
+                    ),
+                    ComposeAction::Restart => (
+                        "Compose restart".to_string(),
+                        format!(
+                            "Restart {label}? Containers {names} restart (stopped ones are started); connections drop briefly."
+                        ),
+                        "Restart",
+                    ),
+                    _ => (
+                        "Compose action".to_string(),
+                        format!("{} {label} ({names})?", action.label()),
+                        "Continue",
+                    ),
+                }
+            }
             Some(Confirm::RestartService(unit)) => (
                 "Restart service".into(),
                 format!("Restart {unit}? Active connections to it will drop."),
@@ -3524,6 +4584,9 @@ impl Render for Shell {
                     return;
                 }
                 this.tab = Tab::Files;
+                if let Some(host_id) = this.files_host_id() {
+                    this.ensure_files(host_id);
+                }
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &TabMonitor, _, cx| {
@@ -3612,7 +4675,10 @@ impl Render for Shell {
             .children(self.host_key_dialog(cx))
             .children(self.confirm_dialog(cx))
             .children(self.host_form_dialog(cx))
+            .children(self.connect_prompt_dialog(cx))
             .children(self.identity_form_dialog(cx))
+            .children(self.files_dialog_view(cx))
+            .children(self.docker_dialogs(cx))
     }
 }
 

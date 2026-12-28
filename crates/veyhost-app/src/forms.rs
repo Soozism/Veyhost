@@ -17,14 +17,53 @@ use crate::components::*;
 use crate::shell::{Confirm, Shell};
 use crate::theme::*;
 
+/// How the host authenticates, chosen in the form's Authentication
+/// section (Termius-style: the credential is typed inline in Host
+/// Details, never "go add an identity under Keys first"). Saving
+/// with an inline password/key creates or updates the vault
+/// identity behind the scenes and attaches it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HostAuthMode {
+    Password,
+    PrivateKey,
+    /// An existing identity from Keys.
+    Identity,
+    /// No stored credential; ask for a password at connect time.
+    None,
+}
+
+/// Where an inline private key comes from.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HostKeySource {
+    ImportFile,
+    Paste,
+    Generate,
+}
+
 /// Host add/edit form state. Fields are exactly as typed; validation lives
 /// in `veyhost-store` so it is tested without a GUI.
+/// Field indices: 0 name, 1 address, 2 port, 3 user, 4 group,
+/// 5 tags, 6 password, 7 key file path, 8 pasted key text,
+/// 9 key passphrase.
 pub(crate) struct HostForm {
     pub editing: Option<Uuid>,
-    /// name, address, port, user, group, tags
     pub fields: [String; 6],
     pub active: usize,
+    pub auth_mode: HostAuthMode,
+    pub key_source: HostKeySource,
+    /// Selected existing identity (Identity mode).
     pub identity_id: Option<Uuid>,
+    /// Identity attached when the form opened (edit): the
+    /// keep/fork/detach baseline for inline credentials.
+    pub original_identity_id: Option<Uuid>,
+    pub password: String,
+    pub show_password: bool,
+    pub key_path: String,
+    pub key_text: String,
+    pub key_passphrase: String,
+    pub show_passphrase: bool,
+    /// Public key of a just-generated inline key, shown after save.
+    pub generated_public: Option<String>,
     pub error: Option<String>,
 }
 
@@ -41,10 +80,65 @@ impl HostForm {
                 String::new(),
             ],
             active: 0,
+            auth_mode: HostAuthMode::Password,
+            key_source: HostKeySource::ImportFile,
             identity_id: None,
+            original_identity_id: None,
+            password: String::new(),
+            show_password: false,
+            key_path: String::new(),
+            key_text: String::new(),
+            key_passphrase: String::new(),
+            show_passphrase: false,
+            generated_public: None,
             error: None,
         }
     }
+
+    /// Field indices visible for the current auth mode, in tab order.
+    pub fn visible_fields(&self) -> Vec<usize> {
+        let mut fields = vec![0, 1, 2, 3, 4, 5];
+        match self.auth_mode {
+            HostAuthMode::Password => fields.push(6),
+            HostAuthMode::PrivateKey => match self.key_source {
+                HostKeySource::ImportFile => fields.extend([7, 9]),
+                HostKeySource::Paste => fields.extend([8, 9]),
+                HostKeySource::Generate => fields.push(9),
+            },
+            HostAuthMode::Identity | HostAuthMode::None => {}
+        }
+        fields
+    }
+
+    pub fn field_mut(&mut self, index: usize) -> Option<&mut String> {
+        match index {
+            0..=5 => Some(&mut self.fields[index]),
+            6 => Some(&mut self.password),
+            7 => Some(&mut self.key_path),
+            8 => Some(&mut self.key_text),
+            9 => Some(&mut self.key_passphrase),
+            _ => None,
+        }
+    }
+}
+
+/// Connect-time password prompt for a host with no stored
+/// credential (or an "ask at connect" identity): type the login
+/// here instead of hitting a dead end, optionally saving it to
+/// the vault as the host's identity.
+pub(crate) struct ConnectPrompt {
+    /// Host being connected to (the prompt may be for a jump hop).
+    pub target_host_id: Uuid,
+    /// Host whose credential is being asked for.
+    pub credential_host_id: Uuid,
+    pub host_name: String,
+    pub username: String,
+    pub password: String,
+    pub show_password: bool,
+    pub save_to_vault: bool,
+    /// 0 username, 1 password, 2 save checkbox.
+    pub active: usize,
+    pub error: Option<String>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -574,6 +668,80 @@ impl Shell {
     pub(crate) fn host_form_dialog(&self, cx: &mut Context<Self>) -> Option<Div> {
         let form = self.host_form.as_ref()?;
         let editing = form.editing.is_some();
+        // After saving with a generated inline key, keep the dialog
+        // open to show/copy the public key (the host is saved).
+        if let Some(public) = &form.generated_public {
+            let body = div()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .child(
+                    div()
+                        .text_size(px(15.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child("Host saved — add this public key to the server"),
+                )
+                .child(
+                    div()
+                        .text_size(px(type_scale::BODY))
+                        .text_color(rgb(text_muted()))
+                        .child(
+                            "The private key is stored in your encrypted vault. The server will accept it once this public key is in the login user's authorized_keys.",
+                        ),
+                )
+                .child(
+                    div()
+                        .px_3()
+                        .py_2()
+                        .rounded(px(radius::CONTROL))
+                        .bg(rgb(inset()))
+                        .border_1()
+                        .border_color(stroke())
+                        .font_family(MONO_FONT)
+                        .text_size(px(11.5))
+                        .child(public.clone()),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .justify_end()
+                        .gap_2()
+                        .child(
+                            action_button(
+                                "host-form-copy-public",
+                                IconName::Copy,
+                                "Copy public key",
+                                ButtonVariant::Secondary,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if let Some(public) = this
+                                    .host_form
+                                    .as_ref()
+                                    .and_then(|f| f.generated_public.clone())
+                                {
+                                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+                                        public,
+                                    ));
+                                    this.status_message = Some("Public key copied".into());
+                                }
+                                cx.notify();
+                            })),
+                        )
+                        .child(
+                            action_button(
+                                "host-form-generated-done",
+                                IconName::Check,
+                                "Done",
+                                ButtonVariant::Primary,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.host_form = None;
+                                cx.notify();
+                            })),
+                        ),
+                );
+            return Some(dialog_shell(560., body));
+        }
         let labels: [(&str, &str); 6] = [
             ("Name", "api-prod-01"),
             ("Address", "203.0.113.10 or host.example.com"),
@@ -641,116 +809,54 @@ impl Shell {
             );
         }
 
-        // Identity choice: none, or one of the keychain identities.
-        let mut identity_chips = div().flex().flex_wrap().gap_1().child(
-            choice_chip(
-                "host-form-identity-none",
-                "No identity".into(),
-                form.identity_id.is_none(),
-            )
-            .on_click(cx.listener(|this, _, _, cx| {
-                if let Some(form) = &mut this.host_form {
-                    form.identity_id = None;
-                }
-                cx.notify();
-            })),
+        body = body.child(self.host_auth_section(cx));
+        body = body.children(error_line(&form.error)).child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .pt_1()
+                .child(
+                    div()
+                        .text_size(px(type_scale::CAPTION))
+                        .text_color(rgb(text_faint()))
+                        .child("Enter moves to the next field. Stored encrypted in your vault."),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .gap_2()
+                        .child(
+                            action_button(
+                                "host-form-cancel",
+                                IconName::X,
+                                "Cancel",
+                                ButtonVariant::Secondary,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.host_form = None;
+                                cx.notify();
+                            })),
+                        )
+                        .child(
+                            action_button(
+                                "host-form-submit",
+                                if editing {
+                                    IconName::Check
+                                } else {
+                                    IconName::Plus
+                                },
+                                if editing { "Save host" } else { "Add host" },
+                                ButtonVariant::Primary,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.submit_host_form();
+                                cx.notify();
+                            })),
+                        ),
+                ),
         );
-        if let Some(vault) = &self.vault {
-            for identity in &vault.data.identities {
-                let id = identity.id;
-                let label = format!("{} ({})", identity.name, identity.username);
-                identity_chips = identity_chips.child(
-                    choice_chip(
-                        SharedString::from(format!("host-form-identity-{id}")),
-                        label,
-                        form.identity_id == Some(id),
-                    )
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if let Some(form) = &mut this.host_form {
-                            form.identity_id = Some(id);
-                        }
-                        cx.notify();
-                    })),
-                );
-            }
-        }
-        body = body
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .child(caption("Identity"))
-                    .child(identity_chips)
-                    .when(
-                        self.vault
-                            .as_ref()
-                            .map(|v| v.data.identities.is_empty())
-                            .unwrap_or(true),
-                        |el| {
-                            el.child(
-                                div()
-                                    .text_size(px(type_scale::META))
-                                    .text_color(rgb(text_muted()))
-                                    .child("No identities yet — add one under Keys."),
-                            )
-                        },
-                    ),
-            )
-            .children(error_line(&form.error))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .pt_1()
-                    .child(
-                        div()
-                            .text_size(px(type_scale::CAPTION))
-                            .text_color(rgb(text_faint()))
-                            .child(
-                                "Enter moves to the next field. Stored encrypted in your vault.",
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .gap_2()
-                            .child(
-                                action_button(
-                                    "host-form-cancel",
-                                    IconName::X,
-                                    "Cancel",
-                                    ButtonVariant::Secondary,
-                                )
-                                .on_click(cx.listener(
-                                    |this, _, _, cx| {
-                                        this.host_form = None;
-                                        cx.notify();
-                                    },
-                                )),
-                            )
-                            .child(
-                                action_button(
-                                    "host-form-submit",
-                                    if editing {
-                                        IconName::Check
-                                    } else {
-                                        IconName::Plus
-                                    },
-                                    if editing { "Save host" } else { "Add host" },
-                                    ButtonVariant::Primary,
-                                )
-                                .on_click(cx.listener(
-                                    |this, _, _, cx| {
-                                        this.submit_host_form();
-                                        cx.notify();
-                                    },
-                                )),
-                            ),
-                    ),
-            );
-        Some(dialog_shell(520., body))
+        Some(dialog_shell(560., body))
     }
 
     fn host_field(
@@ -774,6 +880,602 @@ impl Shell {
             }
             cx.notify();
         }))
+    }
+
+    /// One auth field (indices 6..=9) with the same click-to-focus
+    /// behaviour as the host fields. Secret fields get a show/hide
+    /// eye toggle with its own unique id.
+    fn host_auth_field(
+        &self,
+        cx: &mut Context<Self>,
+        index: usize,
+        label: &'static str,
+        placeholder_text: &'static str,
+    ) -> Div {
+        let form = self.host_form.as_ref().expect("host form open");
+        let (value, masked, toggle): (String, bool, Option<(&'static str, bool)>) = match index {
+            6 => (
+                form.password.clone(),
+                !form.show_password,
+                Some(("host-form-toggle-password", form.show_password)),
+            ),
+            7 => (form.key_path.clone(), false, None),
+            8 => {
+                // Never render pasted key material back; show only
+                // that something is there and how big it is.
+                let display = if form.key_text.trim().is_empty() {
+                    String::new()
+                } else {
+                    format!(
+                        "Private key pasted · {} lines",
+                        form.key_text.lines().count()
+                    )
+                };
+                (display, false, None)
+            }
+            _ => (
+                form.key_passphrase.clone(),
+                !form.show_passphrase,
+                Some(("host-form-toggle-passphrase", form.show_passphrase)),
+            ),
+        };
+        let field = form_field(
+            ("host-field", index),
+            label,
+            &value,
+            placeholder_text,
+            form.active == index,
+            masked,
+        )
+        .on_click(cx.listener(move |this, _, _, cx| {
+            if let Some(form) = &mut this.host_form {
+                form.active = index;
+            }
+            cx.notify();
+        }));
+        let mut row = div()
+            .flex()
+            .items_end()
+            .gap_2()
+            .child(div().flex_1().child(field));
+        if let Some((toggle_id, shown)) = toggle {
+            row = row.child(
+                icon_button(
+                    toggle_id,
+                    if shown {
+                        IconName::EyeOff
+                    } else {
+                        IconName::Eye
+                    },
+                    if shown { "Hide" } else { "Show" },
+                    34.,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if let Some(form) = &mut this.host_form {
+                        if index == 6 {
+                            form.show_password = !form.show_password;
+                        } else {
+                            form.show_passphrase = !form.show_passphrase;
+                        }
+                    }
+                    cx.notify();
+                })),
+            );
+        }
+        row
+    }
+
+    /// The Authentication section: inline password, inline private
+    /// key (import file / paste / generate), an existing identity,
+    /// or none (ask at connect). Certificate/FIDO2/SSH ID passkeys
+    /// are named as issue #3, never fake fields.
+    fn host_auth_section(&self, cx: &mut Context<Self>) -> Div {
+        let form = self.host_form.as_ref().expect("host form open");
+        let vault = self.vault.as_ref();
+        let current = vault.and_then(|v| v.data.identity(form.original_identity_id));
+        let shared_others = match (vault, form.original_identity_id) {
+            (Some(v), Some(id)) => v.data.identity_used_by_others(id, form.editing),
+            _ => 0,
+        };
+
+        let modes = [
+            (HostAuthMode::Password, "Password"),
+            (HostAuthMode::PrivateKey, "Private key"),
+            (HostAuthMode::Identity, "Saved identity"),
+            (HostAuthMode::None, "None"),
+        ];
+        let mut mode_chips = div().flex().flex_wrap().gap_1();
+        for (index, (mode, label)) in modes.into_iter().enumerate() {
+            mode_chips = mode_chips.child(
+                choice_chip(
+                    ("host-auth-mode", index),
+                    label.into(),
+                    form.auth_mode == mode,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if let Some(form) = &mut this.host_form {
+                        form.auth_mode = mode;
+                        form.error = None;
+                        if !form.visible_fields().contains(&form.active) {
+                            form.active = 3;
+                        }
+                    }
+                    cx.notify();
+                })),
+            );
+        }
+
+        let mut section = div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .pt_1()
+            .child(caption("Authentication"))
+            .child(mode_chips);
+        // Current method, named honestly on edit.
+        if let Some(identity) = current {
+            section = section.child(
+                div()
+                    .text_size(px(type_scale::META))
+                    .text_color(rgb(text_muted()))
+                    .child(format!(
+                        "Current: {} · identity “{}” ({}){}",
+                        auth_label(identity),
+                        identity.name,
+                        identity.username,
+                        if shared_others > 0 {
+                            format!(
+                                " · shared with {shared_others} other host{} — changing the credential here forks it for this host only",
+                                if shared_others == 1 { "" } else { "s" }
+                            )
+                        } else {
+                            String::new()
+                        }
+                    )),
+            );
+        }
+
+        section = section.child(match form.auth_mode {
+            HostAuthMode::Password => {
+                let has_stored_password = matches!(
+                    current.map(|i| &i.auth),
+                    Some(veyhost_core::AuthMethod::Password { .. })
+                );
+                let mut body = div().flex().flex_col().gap_2().child(self.host_auth_field(
+                    cx,
+                    6,
+                    "Password",
+                    if has_stored_password {
+                        "Leave empty to keep the stored password"
+                    } else {
+                        "SSH password for the user above"
+                    },
+                ));
+                // Credential reuse hint: same username+password as
+                // an existing identity → offer to share it instead
+                // of storing the secret twice.
+                if let Some(vault) = vault
+                    && let Some(reuse_id) = vault.data.find_reusable_password_identity(
+                        &form.fields[3],
+                        &form.password,
+                        form.original_identity_id,
+                    )
+                    && let Some(reuse) = vault.data.identity(Some(reuse_id))
+                {
+                    let used_by = vault.data.hosts_using_identity(reuse_id);
+                    body = body.child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .px_3()
+                            .py_2()
+                            .rounded(px(radius::CONTROL))
+                            .bg(tint(info(), 0.12))
+                            .border_1()
+                            .border_color(tint(info(), 0.4))
+                            .text_size(px(type_scale::META))
+                            .child(div().child(format!(
+                                "Same login as identity \u{201c}{}\u{201d} (used by {used_by} host{}). Reuse it instead of storing it twice?",
+                                reuse.name,
+                                if used_by == 1 { "" } else { "s" }
+                            )))
+                            .child(
+                                div().flex().justify_end().child(action_button(
+                                    "host-form-reuse-identity",
+                                    IconName::Check,
+                                    "Reuse identity",
+                                    ButtonVariant::Secondary,
+                                )
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if let Some(form) = &mut this.host_form {
+                                        form.auth_mode = HostAuthMode::Identity;
+                                        form.identity_id = Some(reuse_id);
+                                        form.password.clear();
+                                    }
+                                    cx.notify();
+                                }))),
+                            ),
+                    );
+                }
+                body.child(
+                    div()
+                        .text_size(px(type_scale::META))
+                        .text_color(rgb(text_muted()))
+                        .child(
+                            "Stored encrypted in your vault and attached to this host — no need to create an identity under Keys first.",
+                        ),
+                )
+            }
+            HostAuthMode::PrivateKey => {
+                let sources = [
+                    (HostKeySource::ImportFile, "Import key file"),
+                    (HostKeySource::Paste, "Paste key"),
+                    (HostKeySource::Generate, "Generate Ed25519"),
+                ];
+                let mut source_chips = div().flex().flex_wrap().gap_1();
+                for (index, (source, label)) in sources.into_iter().enumerate() {
+                    source_chips = source_chips.child(
+                        choice_chip(
+                            ("host-key-source", index),
+                            label.into(),
+                            form.key_source == source,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if let Some(form) = &mut this.host_form {
+                                form.key_source = source;
+                                form.error = None;
+                                if !form.visible_fields().contains(&form.active) {
+                                    form.active = 3;
+                                }
+                            }
+                            cx.notify();
+                        })),
+                    );
+                }
+                let has_stored_key = matches!(
+                    current.map(|i| &i.auth),
+                    Some(veyhost_core::AuthMethod::PrivateKey { .. })
+                );
+                let mut body = div().flex().flex_col().gap_2().child(source_chips);
+                // Existing key identities, one click away.
+                if let Some(vault) = vault {
+                    let key_identities: Vec<_> = vault
+                        .data
+                        .identities
+                        .iter()
+                        .filter(|i| {
+                            matches!(i.auth, veyhost_core::AuthMethod::PrivateKey { .. })
+                        })
+                        .collect();
+                    if !key_identities.is_empty() {
+                        let mut chips = div().flex().flex_wrap().gap_1();
+                        for identity in key_identities {
+                            let id = identity.id;
+                            chips = chips.child(
+                                choice_chip(
+                                    SharedString::from(format!("host-form-saved-key-{id}")),
+                                    format!("Use saved key: {} ({})", identity.name, identity.username),
+                                    form.identity_id == Some(id),
+                                )
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if let Some(form) = &mut this.host_form {
+                                        form.auth_mode = HostAuthMode::Identity;
+                                        form.identity_id = Some(id);
+                                    }
+                                    cx.notify();
+                                })),
+                            );
+                        }
+                        body = body.child(chips);
+                    }
+                }
+                body = match form.key_source {
+                    HostKeySource::ImportFile => body
+                        .child(self.host_auth_field(
+                            cx,
+                            7,
+                            "Private key file path",
+                            if has_stored_key {
+                                "Leave empty to keep the stored key"
+                            } else {
+                                "~/.ssh/id_ed25519"
+                            },
+                        ))
+                        .child(self.host_auth_field(
+                            cx,
+                            9,
+                            "Key passphrase (if the key has one)",
+                            "Passphrase",
+                        ))
+                        .child(
+                            div()
+                                .text_size(px(type_scale::META))
+                                .text_color(rgb(text_muted()))
+                                .child(
+                                    "The key is imported into the encrypted vault; the file on disk is not referenced afterwards.",
+                                ),
+                        ),
+                    HostKeySource::Paste => body
+                        .child(self.host_auth_field(
+                            cx,
+                            8,
+                            "Private key (paste the whole PEM)",
+                            if has_stored_key {
+                                "Leave empty to keep the stored key"
+                            } else {
+                                "-----BEGIN OPENSSH PRIVATE KEY-----"
+                            },
+                        ))
+                        .child(self.host_auth_field(
+                            cx,
+                            9,
+                            "Key passphrase (if the key has one)",
+                            "Passphrase",
+                        ))
+                        .when(!form.key_text.trim().is_empty(), |el| {
+                            el.child(
+                                action_button(
+                                    "host-form-clear-pasted-key",
+                                    IconName::X,
+                                    "Clear pasted key",
+                                    ButtonVariant::Secondary,
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    if let Some(form) = &mut this.host_form {
+                                        form.key_text.clear();
+                                    }
+                                    cx.notify();
+                                })),
+                            )
+                        }),
+                    HostKeySource::Generate => body
+                        .child(self.host_auth_field(
+                            cx,
+                            9,
+                            "Key passphrase (optional)",
+                            "Leave empty for no passphrase",
+                        ))
+                        .child(
+                            div()
+                                .text_size(px(type_scale::META))
+                                .text_color(rgb(text_muted()))
+                                .child(
+                                    "A new Ed25519 keypair is generated on save. The private key goes into the vault; you copy the public key to the server.",
+                                ),
+                        ),
+                };
+                body
+            }
+            HostAuthMode::Identity => {
+                let mut chips = div().flex().flex_wrap().gap_1();
+                let mut any = false;
+                if let Some(vault) = vault {
+                    for identity in &vault.data.identities {
+                        any = true;
+                        let id = identity.id;
+                        chips = chips.child(
+                            choice_chip(
+                                SharedString::from(format!("host-form-identity-{id}")),
+                                format!(
+                                    "{} · {} ({})",
+                                    identity.name,
+                                    identity.username,
+                                    auth_label(identity)
+                                ),
+                                form.identity_id == Some(id),
+                            )
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Some(form) = &mut this.host_form {
+                                    form.identity_id = Some(id);
+                                    // The identity's username is the
+                                    // login; mirror it into the form.
+                                    if let Some(identity) = this
+                                        .vault
+                                        .as_ref()
+                                        .and_then(|v| v.data.identity(Some(id)))
+                                    {
+                                        form.fields[3] = identity.username.clone();
+                                    }
+                                }
+                                cx.notify();
+                            })),
+                        );
+                    }
+                }
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(chips)
+                    .child(div().text_size(px(type_scale::META)).text_color(rgb(text_muted())).child(
+                        if any {
+                            "The login user comes from the chosen identity."
+                        } else {
+                            "No saved identities yet — use Password or Private key above; saving creates one for you."
+                        },
+                    ))
+            }
+            HostAuthMode::None => div()
+                .text_size(px(type_scale::META))
+                .text_color(rgb(text_muted()))
+                .child(if current.is_some() {
+                    "Saving detaches the current credential from this host (the identity stays under Keys). You will be asked for a password when connecting."
+                } else {
+                    "No credential is stored. You will be asked for a password when connecting, with the option to save it then."
+                }),
+        });
+        section.child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .text_size(px(type_scale::CAPTION))
+                .text_color(rgb(text_faint()))
+                .child(icon(IconName::Info, 12., text_faint()))
+                .child("Certificate, FIDO2 / security-key and SSH ID passkey authentication arrive with issue #3."),
+        )
+    }
+
+    // ---------- connect-time password prompt ----------
+
+    pub(crate) fn connect_prompt_dialog(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let prompt = self.connect_prompt.as_ref()?;
+        let body = div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(
+                div()
+                    .text_size(px(15.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(format!("Password for {}", prompt.host_name)),
+            )
+            .child(
+                div()
+                    .text_size(px(type_scale::BODY))
+                    .text_color(rgb(text_muted()))
+                    .child(
+                        "This host has no stored credential. Enter the SSH login to connect now.",
+                    ),
+            )
+            .child(
+                form_field(
+                    ("connect-prompt-field", 0),
+                    "User",
+                    &prompt.username,
+                    "deploy",
+                    prompt.active == 0,
+                    false,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    if let Some(prompt) = &mut this.connect_prompt {
+                        prompt.active = 0;
+                    }
+                    cx.notify();
+                })),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_end()
+                    .gap_2()
+                    .child(
+                        div().flex_1().child(
+                            form_field(
+                                ("connect-prompt-field", 1),
+                                "Password",
+                                &prompt.password,
+                                "SSH password",
+                                prompt.active == 1,
+                                !prompt.show_password,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if let Some(prompt) = &mut this.connect_prompt {
+                                    prompt.active = 1;
+                                }
+                                cx.notify();
+                            })),
+                        ),
+                    )
+                    .child(
+                        icon_button(
+                            "connect-prompt-toggle-password",
+                            if prompt.show_password {
+                                IconName::EyeOff
+                            } else {
+                                IconName::Eye
+                            },
+                            if prompt.show_password {
+                                "Hide password"
+                            } else {
+                                "Show password"
+                            },
+                            34.,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if let Some(prompt) = &mut this.connect_prompt {
+                                prompt.show_password = !prompt.show_password;
+                            }
+                            cx.notify();
+                        })),
+                    ),
+            )
+            .child(
+                div()
+                    .id("connect-prompt-save")
+                    .role(Role::Button)
+                    .aria_label("Save to vault")
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .cursor_pointer()
+                    .text_size(px(type_scale::BODY))
+                    .when(prompt.active == 2, |el| {
+                        el.border_1().border_color(rgb(focus_ring_color()))
+                    })
+                    .rounded(px(radius::CONTROL))
+                    .px_2()
+                    .py_1()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if let Some(prompt) = &mut this.connect_prompt {
+                            prompt.save_to_vault = !prompt.save_to_vault;
+                            prompt.active = 2;
+                        }
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .size(px(18.))
+                            .rounded(px(5.))
+                            .border_1()
+                            .border_color(stroke_strong())
+                            .when(prompt.save_to_vault, |el| {
+                                el.bg(rgb(accent_deep())).child(icon(
+                                    IconName::Check,
+                                    13.,
+                                    on_accent(),
+                                ))
+                            }),
+                    )
+                    .child("Save to vault (encrypted, attached to this host)"),
+            )
+            .children(error_line(&prompt.error))
+            .child(
+                div()
+                    .flex()
+                    .justify_end()
+                    .gap_2()
+                    .pt_1()
+                    .child(
+                        action_button(
+                            "connect-prompt-cancel",
+                            IconName::X,
+                            "Cancel",
+                            ButtonVariant::Secondary,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.connect_prompt = None;
+                            cx.notify();
+                        })),
+                    )
+                    .child(
+                        action_button(
+                            "connect-prompt-submit",
+                            IconName::SquareTerminal,
+                            "Connect",
+                            ButtonVariant::Primary,
+                        )
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.submit_connect_prompt(window, cx);
+                            cx.notify();
+                        })),
+                    ),
+            );
+        Some(dialog_shell(460., body))
     }
 
     // ---------- identity form ----------

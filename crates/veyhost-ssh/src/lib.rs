@@ -427,6 +427,57 @@ impl SshConnection {
         })
     }
 
+    /// Open a subsystem channel (e.g. `sftp`) on this connection and
+    /// return it as a byte stream. The subsystem protocol itself lives
+    /// in its own crate (`veyhost-sftp`); this layer only negotiates
+    /// the channel, so SFTP rides the same authenticated connection —
+    /// no second login, no extra host-key prompt.
+    pub async fn open_subsystem(&self, name: &str) -> Result<russh::ChannelStream<client::Msg>> {
+        let mut channel = self.handle.channel_open_session().await?;
+        channel.request_subsystem(true, name).await?;
+        let buffered = await_channel_success(&mut channel, "subsystem request").await?;
+        if !buffered.is_empty() {
+            // Subsystem servers speak only after the client (SFTP
+            // waits for INIT); bytes before the success reply cannot
+            // be pushed back into the stream, so fail honestly
+            // instead of silently dropping them.
+            return Err(SshError::Transport(format!(
+                "server sent data before accepting the {name} subsystem"
+            )));
+        }
+        Ok(channel.into_stream())
+    }
+
+    /// Open a `direct-streamlocal@openssh.com` channel to a Unix
+    /// socket on the server and return it as a byte stream. This is
+    /// how the Docker Engine API is reached (`/var/run/docker.sock`
+    /// or a Podman socket) without ever exposing a Docker TCP port:
+    /// the socket bytes ride this authenticated connection, jump
+    /// hosts included, because the channel is opened on the final
+    /// hop's connection. The protocol spoken over the stream lives
+    /// in `veyhost-docker`; this layer only negotiates the channel.
+    ///
+    /// A refusal here is ambiguous by design of the SSH protocol
+    /// (missing socket, socket permission, or
+    /// `AllowStreamLocalForwarding no` all look alike), so callers
+    /// that need to tell those apart probe the socket paths over an
+    /// exec channel first (see `veyhost_docker::DISCOVERY_SCRIPT`).
+    pub async fn open_streamlocal(
+        &self,
+        socket_path: &str,
+    ) -> Result<russh::ChannelStream<client::Msg>> {
+        let channel = self
+            .handle
+            .channel_open_direct_streamlocal(socket_path.to_string())
+            .await
+            .map_err(|e| {
+                SshError::Transport(format!(
+                    "server refused a streamlocal channel to {socket_path}: {e}"
+                ))
+            })?;
+        Ok(channel.into_stream())
+    }
+
     /// Run a command on an exec channel and collect its output.
     /// Used by monitoring collectors and ops actions; interactive shells
     /// use a PTY channel instead.
@@ -455,7 +506,7 @@ impl SshConnection {
         })
     }
 
-    pub async fn disconnect(self) -> Result<()> {
+    pub async fn disconnect(&self) -> Result<()> {
         self.handle
             .disconnect(Disconnect::ByApplication, "", "en")
             .await?;

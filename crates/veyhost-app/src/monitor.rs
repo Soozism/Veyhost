@@ -306,7 +306,10 @@ impl Shell {
             .term_sessions
             .iter()
             .find(|t| {
-                t.host_id == host_id && t.id != session_id && t.state == SessionState::Connected
+                t.host_id == host_id
+                    && t.id != session_id
+                    && t.is_shell()
+                    && t.state == SessionState::Connected
             })
             .map(|t| t.id);
         match handover {
@@ -344,7 +347,7 @@ impl Shell {
         if let Some(session) = self
             .term_sessions
             .iter()
-            .find(|t| t.host_id == host_id && t.state == SessionState::Connected)
+            .find(|t| t.host_id == host_id && t.is_shell() && t.state == SessionState::Connected)
         {
             let session_id = session.id;
             session.start_monitor();
@@ -426,7 +429,7 @@ impl Shell {
         let live_session = host_id.and_then(|id| {
             self.term_sessions
                 .iter()
-                .find(|t| t.host_id == id && t.state == SessionState::Connected)
+                .find(|t| t.host_id == id && t.is_shell() && t.state == SessionState::Connected)
         });
         let connecting = host_id.is_some_and(|id| {
             self.term_sessions

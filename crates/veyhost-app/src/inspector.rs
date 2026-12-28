@@ -1,6 +1,6 @@
 //! Inspector pane and status bar.
 
-use gpui::{Context, Div, FontWeight, div, prelude::*, px, rgb};
+use gpui::{Context, Div, FontWeight, Stateful, div, prelude::*, px, rgb};
 use gpui_kit_assets::IconName;
 
 use crate::charts;
@@ -12,10 +12,14 @@ use crate::theme::*;
 impl Shell {
     // ---------- inspector ----------
 
-    pub(crate) fn inspector(&self, cx: &mut Context<Self>) -> Div {
+    pub(crate) fn inspector(&self, cx: &mut Context<Self>) -> Stateful<gpui::Div> {
         let base = div()
+            .id("inspector-pane")
             .flex()
             .flex_col()
+            .overflow_y_scroll()
+            .min_h(px(0.))
+            .max_h_full()
             .w(px(296.))
             .flex_shrink_0()
             .h_full()
@@ -41,7 +45,17 @@ impl Shell {
 
         // Inspector follows context: container details on the Docker tab,
         // process details on Monitor, host details elsewhere.
+        let docker_title = if self.tab == Tab::Docker && !host.demo {
+            host.id.and_then(|id| self.docker_inspector_title(id))
+        } else {
+            None
+        };
+        let docker_icon = docker_title.as_ref().map(|(_, _, icon)| *icon);
         let (title, subtitle, rows): (String, String, Vec<(&str, String)>) = match self.tab {
+            Tab::Docker if docker_title.is_some() => {
+                let (name, subtitle, _) = docker_title.clone().expect("checked");
+                (name, subtitle, Vec::new())
+            }
             Tab::Docker if host.demo => {
                 let fallback = crate::shell::ContainerInfo {
                     name: "No container".into(),
@@ -219,7 +233,7 @@ impl Shell {
                             .border_color(tint(accent(), 0.35))
                             .child(icon(
                                 match self.tab {
-                                    Tab::Docker if host.demo => IconName::Container,
+                                    Tab::Docker => docker_icon.unwrap_or(IconName::Container),
                                     Tab::Monitor => IconName::Activity,
                                     _ => IconName::Server,
                                 },
@@ -243,7 +257,8 @@ impl Shell {
                     ),
             );
 
-        let mut meta = card().flex().flex_col().py_1();
+        let mut meta = card().flex().flex_col().py_1().flex_shrink_0();
+        let has_rows = !rows.is_empty();
         for (k, v) in rows {
             meta = meta.child(
                 div()
@@ -258,11 +273,21 @@ impl Shell {
                     .child(div().font_weight(FontWeight::MEDIUM).text_right().child(v)),
             );
         }
-        panel = panel.child(meta);
+        if has_rows {
+            panel = panel.child(meta);
+        }
+        if self.tab == Tab::Docker
+            && !host.demo
+            && let Some(host_id) = host.id
+            && let Some(docker_panel) = self.docker_inspector(cx, host_id)
+        {
+            panel = panel.child(docker_panel);
+        }
 
         // Live CPU mini chart for a connected real host, from the
         // collector history; stale data is labelled, never smoothed over.
         if !host.demo
+            && self.tab != Tab::Docker
             && let Some(monitor) = self.monitor_for(host.id)
             && let Some(snapshot) = &monitor.snapshot
         {

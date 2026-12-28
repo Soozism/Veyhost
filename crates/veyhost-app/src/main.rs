@@ -20,7 +20,9 @@
 //! the server and disconnected hosts show no invented numbers.
 //!
 //! Dev affordances for screenshot evaluation: `VEYHOST_TAB=monitor|
-//! terminal|docker|files|services|logs|network`, `VEYHOST_DEMO=1`,
+//! terminal|docker|files|services|logs|network`,
+//! `VEYHOST_DOCKER_VIEW=containers|images|volumes|networks|compose`,
+//! `VEYHOST_DEMO=1`,
 //! `VEYHOST_THEME=dark|light|system`, `VEYHOST_SIZE=1460x900`,
 //! `VEYHOST_REDUCED_MOTION=1`, `VEYHOST_DATA_DIR=<dir>` (vault location),
 //! `VEYHOST_DEV_UNLOCK_PASSWORD=<pw>` (unlock a throwaway vault),
@@ -39,6 +41,9 @@ mod charts;
 mod components;
 mod crash;
 mod demo;
+mod docker;
+mod docker_resources;
+mod files;
 mod forms;
 mod inspector;
 mod monitor;
@@ -120,6 +125,31 @@ gpui_kit_assets::icon_assets!(
         Waypoints,
         Wifi,
         X,
+        ArrowLeft,
+        ArrowRight,
+        CornerUpLeft,
+        EllipsisVertical,
+        ExternalLink,
+        Eye,
+        EyeOff,
+        FileArchive,
+        FileCog,
+        FileDown,
+        FileImage,
+        FileMusic,
+        FileSpreadsheet,
+        FileSymlink,
+        FileTerminal,
+        FileUp,
+        FolderOpen,
+        FolderPlus,
+        FolderSymlink,
+        HardDriveDownload,
+        HardDriveUpload,
+        House,
+        Laptop,
+        ListChecks,
+        PencilLine,
         Zap
     ]
 );

@@ -307,6 +307,16 @@ impl Shell {
                     .hover(|el| el.bg(rgb(surface())))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.tab = tab;
+                        if tab == Tab::Files
+                            && let Some(host_id) = this.files_host_id()
+                        {
+                            this.ensure_files(host_id);
+                        }
+                        if tab == Tab::Docker
+                            && let Some(host_id) = this.docker_host_id()
+                        {
+                            this.ensure_docker(host_id);
+                        }
                         cx.notify();
                     }))
                     .child(icon(ic, 15., if active { accent() } else { text_muted() }))
@@ -324,13 +334,13 @@ impl Shell {
             Tab::Files => (
                 "Files",
                 "Dual-pane SFTP over this host's SSH connection.",
-                "Arrives with issue #6",
+                "Issue #6",
                 IconName::Folder,
             ),
             Tab::Docker => (
                 "Docker",
-                "Containers, images, volumes and Compose over the Docker socket forwarded through SSH.",
-                "Arrives with issue #16",
+                "Containers over the Docker/Podman socket forwarded through SSH (issue #16).",
+                "Issue #16",
                 IconName::Container,
             ),
             Tab::Services => (
@@ -618,10 +628,14 @@ impl Shell {
             &[
                 (Tab::Terminal, "Terminal", IconName::SquareTerminal),
                 (Tab::Monitor, "Monitor", IconName::Activity),
+                (Tab::Files, "Files", IconName::Folder),
+                (Tab::Docker, "Docker", IconName::Container),
             ],
         )));
         match self.tab {
             Tab::Monitor => return page.child(self.real_monitor_view(cx, host)),
+            Tab::Files => return page.child(self.real_files_view(cx, host)),
+            Tab::Docker => return page.child(self.real_docker_view(cx, host)),
             Tab::Terminal => {}
             _ => return page.child(self.real_tab_placeholder(cx)),
         }
@@ -846,7 +860,9 @@ impl Shell {
                     .text_size(px(type_scale::META))
                     .text_color(rgb(warning()))
                     .child(icon(IconName::TriangleAlert, 14., warning()))
-                    .child("No identity attached — add one under Keys, then edit this host."),
+                    .child(
+                        "No credential stored — Connect will ask for a password (with the option to save it), or edit this host to add one inline.",
+                    ),
             );
         }
         page.child(details).child(
@@ -868,7 +884,7 @@ impl Shell {
                         .text_size(px(type_scale::BODY))
                         .text_color(rgb(text_muted()))
                         .child(
-                            "Connect opens a real SSH terminal (issues #4/#5) and starts agentless monitoring on the Monitor tab (issues #11/#12) over the same connection — nothing is installed on the server. Files (#6) and Docker (#16) arrive with their issues; until then nothing here is simulated.",
+                            "Connect opens a real SSH terminal (issues #4/#5) and starts agentless monitoring on the Monitor tab (issues #11/#12) over the same connection — nothing is installed on the server. Files (#6) is a dual-pane SFTP manager and Docker (#16) forwards the daemon socket through SSH; nothing here is simulated.",
                         ),
                 ),
         )
