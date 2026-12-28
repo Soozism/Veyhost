@@ -1,0 +1,17 @@
+[package]
+name = "veyhost-ssh"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Veyhost SSH connection layer on russh: connect, host-key verification, auth, exec channels"
+
+[dependencies]
+veyhost-core = { path = "../veyhost-core" }
+russh = { version = "0.67", default-features = false, features = ["ring", "flate2"] }
+tokio.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+zeroize.workspace = true
+
+[lints]
+workspace = true

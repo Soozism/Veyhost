@@ -1,0 +1,15 @@
+[package]
+name = "veyhost-sync"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Veyhost sync protocol types shared by client and server: encrypted record envelopes, revisions, tombstones, deltas"
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
+chrono.workspace = true
+
+[lints]
+workspace = true

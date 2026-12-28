@@ -1,0 +1,13 @@
+[package]
+name = "veyhost-monitor"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Veyhost agentless monitoring: parsers for Linux /proc and system tool output"
+
+[dependencies]
+serde.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

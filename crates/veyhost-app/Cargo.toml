@@ -1,0 +1,13 @@
+[package]
+name = "veyhost-app"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Veyhost desktop shell (GPUI): rail, host sidebar, workspace tabs, status bar"
+
+[dependencies]
+gpui = "0.3"
+gpui_platform = { version = "0.3", features = ["font-kit", "wayland", "x11"] }
+
+[lints]
+workspace = true

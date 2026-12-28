@@ -1,0 +1,26 @@
+/target
+**/*.rs.bk
+Cargo.lock.orig
+
+# Secrets and local state — never commit
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+id_rsa*
+id_ed25519*
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+vault*.json
+recovery-key*.txt
+
+# Editor / OS
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db

@@ -1,0 +1,262 @@
+[
+  {
+    "title": "GPUI desktop shell with rail, host sidebar, workspace tabs and status bar",
+    "labels": [
+      "ui",
+      "desktop"
+    ],
+    "body": "## Context\nVeyhost's UI follows Argus and RustyFiles: GPUI, dense data, live charts, and a UI thread that never blocks on I/O. Every feature surface hangs off this shell.\n\n## Scope\n- GPUI window with navigation rail (Hosts, Files, Monitor, Docker, Snippets, Keys, Tunnels, Settings)\n- Contextual host sidebar with live status and per-host CPU/memory mini-bars\n- Per-host workspace with Terminal/Files/Monitor/Docker/Services/Logs/Network sub-tabs\n- Inspector panel for the selected host/process/container/file\n- Bottom panel for transfers, tunnels and jobs; live status bar\n- Command palette (Ctrl+K) and configurable keyboard shortcuts\n- Light/dark theme, system accent, Fluent/Mica appearance on Windows\n- Virtualized lists/tables; all I/O on Tokio tasks, UI renders snapshots only\n\n## Acceptance criteria\n- [ ] Shell renders on Windows and Linux with empty states (no invented data)\n- [ ] Rail, tabs and palette navigate without freezing during simulated I/O load\n- [ ] A 10,000-row table scrolls without dropping frames noticeably\n\n## Out of scope\n- Terminal rendering, SFTP, monitoring and Docker content (their own issues)\n\n## Dependencies\n- None"
+  },
+  {
+    "title": "Hosts, groups, tags and vault organization",
+    "labels": [
+      "core",
+      "desktop"
+    ],
+    "body": "## Context\nTermius parity starts with organizing servers: hosts inside nested groups and vaults, searchable and taggable.\n\n## Scope\n- Create/edit/delete hosts with name, hostname, port, identity, group, tags, startup command, environment, keepalive\n- Nested groups and multiple vaults (personal/work)\n- Search, sort and filter by group/tag/status\n- Import hosts from ~/.ssh/config with preview; export back to ssh config\n- Import sessions from PuTTY\n\n## Acceptance criteria\n- [ ] A host can be created, grouped, tagged, found by search and edited\n- [ ] ssh config import maps HostName/User/Port/IdentityFile/ProxyJump correctly on fixture files\n\n## Out of scope\n- Sync of these records (sync issues)\n- Connecting to hosts (SSH engine issue)\n\n## Dependencies\n- GPUI desktop shell with rail, host sidebar, workspace tabs and status bar"
+  },
+  {
+    "title": "Identity keychain and SSH key generation",
+    "labels": [
+      "core",
+      "security"
+    ],
+    "body": "## Context\nIdentities are reusable logins shared by many hosts and hold the most sensitive data in the product.\n\n## Scope\n- Identities with password, private key, certificate, passphrase, agent and interactive auth\n- Generate Ed25519/RSA keys inside the app; import existing keys\n- SSH agent and Pageant support on Windows\n- Secrets exist only inside encrypted vault records; zeroized in memory when locked\n\n## Acceptance criteria\n- [ ] An identity can be created for each auth type and attached to multiple hosts\n- [ ] Generated Ed25519 key authenticates against a test OpenSSH server\n- [ ] No secret appears in logs or on disk outside encrypted records\n\n## Out of scope\n- Team sharing of identities (team vaults issue)\n\n## Dependencies\n- Hosts, groups, tags and vault organization"
+  },
+  {
+    "title": "SSH connection engine with jump hosts, proxies and host-key verification",
+    "labels": [
+      "ssh",
+      "core"
+    ],
+    "body": "## Context\nOne connection per host carries PTY, SFTP, exec, Docker socket and tunnel channels. This engine is the foundation every server feature uses.\n\n## Scope\n- Connect with password/key/certificate/agent auth via russh\n- Multi-hop jump hosts (ProxyJump) and SOCKS5 / HTTP CONNECT proxies\n- Keepalive, automatic reconnect with backoff, startup command, environment\n- Host-key TOFU: fingerprint prompt for unknown keys, loud warning for changed keys, known-hosts store in the vault\n- Agent forwarding only when explicitly enabled per host\n- Connection actor per host multiplexing channels\n\n## Acceptance criteria\n- [ ] Connects to a real OpenSSH server directly and through a jump host\n- [ ] Changed host key blocks connection until the user decides\n- [ ] Dropped connection reconnects and restores channels\n\n## Out of scope\n- Terminal UI, SFTP UI and tunnel UI (their own issues)\n\n## Dependencies\n- Identity keychain and SSH key generation"
+  },
+  {
+    "title": "Terminal with tabs, splits, broadcast input and local terminal",
+    "labels": [
+      "terminal",
+      "desktop"
+    ],
+    "body": "## Context\nThe terminal is the core Termius surface and must render at frame latency via alacritty_terminal cells drawn by GPUI.\n\n## Scope\n- PTY sessions in tabs with horizontal/vertical splits\n- Broadcast input to multiple sessions\n- Themes, fonts, search, selection/copy/paste\n- Session logging and tab restore on launch\n- Local terminal (system shell) in the same tab system\n\n## Acceptance criteria\n- [ ] vim, htop and tmux render and respond correctly over SSH\n- [ ] Split panes resize the remote PTY correctly\n- [ ] Broadcast sends keystrokes to all selected sessions\n\n## Out of scope\n- Shell integration, autocomplete and AI (advanced terminal issue)\n\n## Dependencies\n- SSH connection engine with jump hosts, proxies and host-key verification\n- GPUI desktop shell with rail, host sidebar, workspace tabs and status bar"
+  },
+  {
+    "title": "SFTP dual-pane file manager with transfer queue",
+    "labels": [
+      "files",
+      "desktop"
+    ],
+    "body": "## Context\nRustyFiles-style dual panes (local | remote) over the existing SSH connection.\n\n## Scope\n- Browse local and remote filesystems side by side\n- Drag and drop, multi-select, create/rename/delete, chmod\n- Transfer queue with progress, pause/resume and resume of partial files\n- Edit remote files in a local editor, upload on save\n- File preview for text and images\n\n## Acceptance criteria\n- [ ] Upload and download of a large file shows progress and can pause/resume\n- [ ] Editing a remote file uploads the new version on save\n- [ ] Permissions can be viewed and changed\n\n## Out of scope\n- Remote search, disk usage and archives (remote file tools issue)\n\n## Dependencies\n- SSH connection engine with jump hosts, proxies and host-key verification"
+  },
+  {
+    "title": "Port forwarding manager for local, remote and dynamic tunnels",
+    "labels": [
+      "ssh",
+      "desktop"
+    ],
+    "body": "## Context\nTunnels are saved per host in Termius; Veyhost adds a dedicated UI with live state.\n\n## Scope\n- Local, remote and dynamic (SOCKS5) forwarding rules per host\n- Start/stop rules, auto-start on connect, live status and traffic counters\n- Rules sync inside the vault\n\n## Acceptance criteria\n- [ ] A local forward reaches a service only reachable from the server\n- [ ] A dynamic forward works as a SOCKS5 proxy\n- [ ] Tunnel state in the UI matches reality after reconnect\n\n## Out of scope\n- Firewall changes on the server (network issue)\n\n## Dependencies\n- SSH connection engine with jump hosts, proxies and host-key verification"
+  },
+  {
+    "title": "Snippets with variables and multi-host execution",
+    "labels": [
+      "core",
+      "desktop"
+    ],
+    "body": "## Context\nSaved commands with {{variable}} placeholders, runnable on one or many hosts.\n\n## Scope\n- Snippet library with tags and search\n- Built-in variables (host, hostname, port, user, date, time) and prompted variables\n- Run on multiple hosts concurrently with per-host output, exit code and duration\n- Insert snippet into the active terminal without executing\n\n## Acceptance criteria\n- [ ] A snippet with a prompted variable runs on three hosts and reports each result\n- [ ] Cancelling stops remaining hosts\n\n## Out of scope\n- Scheduled snippet execution (runbooks and jobs issue)\n\n## Dependencies\n- SSH connection engine with jump hosts, proxies and host-key verification"
+  },
+  {
+    "title": "Sync server accounts, devices, sessions and deployment",
+    "labels": [
+      "server",
+      "sync",
+      "security"
+    ],
+    "body": "## Context\nConnection data is shared on a server from the start. The server is zero-knowledge: it stores accounts, devices and opaque encrypted records only.\n\n## Scope\n- Account registration/login with Argon2 password hashing\n- 2FA and passkey support; rotating session tokens\n- Device registration and remote device revocation\n- One Rust binary (Axum) + database, Docker Compose one-command deployment\n- Same protocol for hosted and self-hosted installs; server address configurable in the client\n\n## Acceptance criteria\n- [ ] A fresh self-hosted install comes up with one compose command\n- [ ] A revoked device can no longer sync\n- [ ] Server database contains no plaintext host names, usernames or secrets\n\n## Out of scope\n- Record encryption and sync protocol (personal vault sync issue)\n- Team vaults\n\n## Dependencies\n- None"
+  },
+  {
+    "title": "End-to-end encrypted personal vault sync",
+    "labels": [
+      "sync",
+      "security",
+      "desktop"
+    ],
+    "body": "## Context\nHosts, identities, snippets, tunnels, known hosts, notes and settings follow the user across devices, encrypted before they leave the client.\n\n## Scope\n- Per-vault random key; records encrypted with XChaCha20-Poly1305 including metadata\n- Vault key wrapped by Argon2id-derived KEK from the master password, plus a recovery-key slot\n- Offline-first local encrypted store; delta sync with revisions and tombstones\n- Field-level merge for concurrent edits; conflicts surfaced, never silently dropped\n- Realtime change notification over WebSocket\n- Session logs and monitoring history do not sync unless explicitly enabled\n\n## Acceptance criteria\n- [ ] A host created on one device appears on a second device after sync\n- [ ] Editing the same host on two offline devices merges or reports a conflict\n- [ ] Wrong master password and tampered ciphertext fail decryption\n- [ ] Recovery key unlocks the vault on a new device\n\n## Out of scope\n- Team/shared vaults (team vaults issue)\n\n## Dependencies\n- Sync server accounts, devices, sessions and deployment\n- Hosts, groups, tags and vault organization\n- Identity keychain and SSH key generation"
+  },
+  {
+    "title": "Agentless OS monitoring collector and host dashboard",
+    "labels": [
+      "monitor",
+      "desktop"
+    ],
+    "body": "## Context\nMonitoring the connected operating system with a dedicated UI, without installing anything on the server.\n\n## Scope\n- Collector over an SSH exec channel streaming /proc and /sys data as JSON lines\n- CPU total and per-core, load, frequency and temperature when available, live charts\n- RAM/swap, filesystems, disk I/O, per-interface network rates\n- OS/kernel, uptime, logged-in users, recent and failed logins\n- Pending updates, reboot-required flag, SMART status when tools exist\n- Windows servers via OpenSSH + PowerShell/CIM counters\n\n## Acceptance criteria\n- [ ] Dashboard shows live values matching top/free/df on a real Linux server\n- [ ] Nothing is written or installed on the monitored server\n- [ ] Parsers are fixture-tested against Debian/Ubuntu/RHEL/Alpine output\n\n## Out of scope\n- Process management (process manager issue)\n- Alerts and history (multi-host issue)\n\n## Dependencies\n- SSH connection engine with jump hosts, proxies and host-key verification"
+  },
+  {
+    "title": "Process manager with tree view and controls",
+    "labels": [
+      "monitor",
+      "desktop"
+    ],
+    "body": "## Context\nArgus-style process table for the remote server.\n\n## Scope\n- Searchable, sortable process table and process tree\n- Per-process CPU, memory, disk and network usage\n- Kill, terminate tree, change priority\n- Details: command line, user, open ports of the process\n\n## Acceptance criteria\n- [ ] Killing a process from the UI ends it on the server (with confirmation)\n- [ ] Tree view reflects parent/child relationships correctly\n\n## Out of scope\n- Service management (systemd issue)\n\n## Dependencies\n- Agentless OS monitoring collector and host dashboard"
+  },
+  {
+    "title": "Multi-host dashboard, resource history and threshold alerts",
+    "labels": [
+      "monitor",
+      "desktop"
+    ],
+    "body": "## Context\nOne grid for the whole fleet instead of opening hosts one by one.\n\n## Scope\n- Grid of all hosts with CPU/memory/disk, service and container status\n- Local resource history with charts\n- Threshold alerts (CPU, memory, disk, service down, container restarting) with desktop notifications\n\n## Acceptance criteria\n- [ ] Dashboard updates live for at least five connected hosts\n- [ ] Crossing a configured threshold fires exactly one notification until it clears\n\n## Out of scope\n- Syncing monitoring history between devices\n\n## Dependencies\n- Agentless OS monitoring collector and host dashboard"
+  },
+  {
+    "title": "systemd services, timers and cron schedules",
+    "labels": [
+      "ops",
+      "desktop"
+    ],
+    "body": "## Context\nGeneral server management: services and schedules without memorizing systemctl syntax.\n\n## Scope\n- List units and timers with state; start/stop/restart/enable/disable\n- Per-service status and recent journal output\n- View and edit user and system cron schedules and systemd timers\n\n## Acceptance criteria\n- [ ] Restarting a service from the UI is reflected in systemctl status\n- [ ] A cron entry edited in the UI runs on schedule\n\n## Out of scope\n- Journal browsing (logs issue)\n\n## Dependencies\n- SSH connection engine with jump hosts, proxies and host-key verification"
+  },
+  {
+    "title": "Journal and log viewer with filtering and follow",
+    "labels": [
+      "ops",
+      "desktop"
+    ],
+    "body": "## Context\nLogs are where server problems are diagnosed; they deserve a dedicated UI.\n\n## Scope\n- journalctl browsing filtered by unit, priority and time range\n- Live follow with search highlighting\n- Common log files opened via SFTP\n\n## Acceptance criteria\n- [ ] Following a service log shows new lines in realtime\n- [ ] Priority and unit filters match journalctl output\n\n## Out of scope\n- Container logs (Docker containers issue)\n\n## Dependencies\n- SSH connection engine with jump hosts, proxies and host-key verification"
+  },
+  {
+    "title": "Docker containers management with logs, exec and inspect",
+    "labels": [
+      "docker",
+      "desktop"
+    ],
+    "body": "## Context\nDocker management with a dedicated UI, reached through the SSH connection so the Docker port is never exposed.\n\n## Scope\n- Docker API over the server's Unix socket forwarded through SSH (direct-streamlocal), bollard client\n- Container list with live state and per-container CPU/memory\n- Start/stop/restart/pause/kill/remove with confirmation\n- Logs with follow and search; exec terminal inside a container\n- Inspect: env, mounts, ports, networks, healthcheck\n- Daemon events and summary stats; Podman via the same path\n\n## Acceptance criteria\n- [ ] Containers on a real Docker host list, start, stop and log correctly\n- [ ] Exec opens a working shell inside a container\n- [ ] No Docker TCP port is opened on the server\n\n## Out of scope\n- Images/volumes/networks and Compose (their own issues)\n\n## Dependencies\n- SSH connection engine with jump hosts, proxies and host-key verification\n- Terminal with tabs, splits, broadcast input and local terminal"
+  },
+  {
+    "title": "Docker images, volumes and networks",
+    "labels": [
+      "docker",
+      "desktop"
+    ],
+    "body": "## Context\nThe rest of the Docker object model in the same dedicated UI.\n\n## Scope\n- Image list, pull with progress, remove, prune\n- Volume and network list, inspect, remove with confirmation\n- Dangling/unused resource reporting\n\n## Acceptance criteria\n- [ ] Pulling an image shows progress and completes\n- [ ] Prune reports exactly what it removed\n\n## Out of scope\n- Compose projects (Compose issue)\n\n## Dependencies\n- Docker containers management with logs, exec and inspect"
+  },
+  {
+    "title": "Docker Compose projects",
+    "labels": [
+      "docker",
+      "desktop"
+    ],
+    "body": "## Context\nMost self-hosted servers run Compose stacks; manage them as projects, not loose containers.\n\n## Scope\n- Project and service discovery from container labels\n- Up/down/pull/restart per project or service\n- Aggregated logs per project and per service\n\n## Acceptance criteria\n- [ ] A Compose project can be pulled and restarted from the UI\n- [ ] Aggregated logs interleave services with clear prefixes\n\n## Out of scope\n- Editing compose files (remote file tools issue)\n\n## Dependencies\n- Docker containers management with logs, exec and inspect"
+  },
+  {
+    "title": "Network overview, firewall and server-side network tools",
+    "labels": [
+      "ops",
+      "desktop"
+    ],
+    "body": "## Context\nWhat is listening, who is connected, and whether the firewall agrees.\n\n## Scope\n- Listening ports with owning process; active connections\n- Interfaces, routes and DNS configuration\n- ufw/firewalld rules: read first, then edit with confirmation\n- Ping, dig, traceroute and port tests run from the server\n\n## Acceptance criteria\n- [ ] Listening-port list matches ss output including process names\n- [ ] A firewall rule added in the UI appears in ufw/firewalld status\n\n## Out of scope\n- Tunnel management (port forwarding issue)\n\n## Dependencies\n- SSH connection engine with jump hosts, proxies and host-key verification"
+  },
+  {
+    "title": "Remote file tools: search, disk usage, archives and preview",
+    "labels": [
+      "files",
+      "desktop"
+    ],
+    "body": "## Context\nBeyond SFTP transfer: find and understand files on the server.\n\n## Scope\n- Remote file search by name and content\n- Disk usage per path with tree visualization\n- Create/extract archives on the server\n- Config file versioning with diff before edit\n\n## Acceptance criteria\n- [ ] Searching finds files matching find/grep results on the server\n- [ ] Disk usage tree matches du totals\n\n## Out of scope\n- Basic transfer (SFTP issue)\n\n## Dependencies\n- SFTP dual-pane file manager with transfer queue"
+  },
+  {
+    "title": "Users, authorized_keys and fail2ban",
+    "labels": [
+      "ops",
+      "security",
+      "desktop"
+    ],
+    "body": "## Context\nAccount and access hygiene on the server.\n\n## Scope\n- List users and groups; recent logins\n- View and edit authorized_keys per user\n- fail2ban status, banned addresses, unban\n\n## Acceptance criteria\n- [ ] Adding a key via the UI allows login with that key\n- [ ] Unbanning an address is reflected in fail2ban-client status\n\n## Out of scope\n- Creating/deleting system users\n\n## Dependencies\n- SSH connection engine with jump hosts, proxies and host-key verification"
+  },
+  {
+    "title": "Package updates for apt, dnf and pacman",
+    "labels": [
+      "ops",
+      "desktop"
+    ],
+    "body": "## Context\nSee and apply OS updates with live output and explicit confirmation.\n\n## Scope\n- List available updates per package manager\n- Install/update with streamed output and confirmation\n- Reboot-required detection after updates\n\n## Acceptance criteria\n- [ ] Update list matches the package manager's own output\n- [ ] Applying updates streams output and reports the result honestly\n\n## Out of scope\n- Unattended/automatic updates\n\n## Dependencies\n- SSH connection engine with jump hosts, proxies and host-key verification"
+  },
+  {
+    "title": "TLS certificates, expiry warnings and key rotation",
+    "labels": [
+      "ops",
+      "security",
+      "desktop"
+    ],
+    "body": "## Context\nExpired certificates and stale keys cause avoidable outages.\n\n## Scope\n- Discover TLS certificates (including Let's Encrypt) and expiry dates\n- Expiry warnings in the UI and notifications\n- One-click SSH key rotation for a host identity\n\n## Acceptance criteria\n- [ ] Certificate list shows correct expiry for fixture and real certs\n- [ ] After rotation, login works with the new key and the old key is removed\n\n## Out of scope\n- Issuing new certificates\n\n## Dependencies\n- Users, authorized_keys and fail2ban"
+  },
+  {
+    "title": "Team vaults with roles and key rotation on member removal",
+    "labels": [
+      "sync",
+      "security",
+      "server"
+    ],
+    "body": "## Context\nShared connection data for a team, still zero-knowledge for the server.\n\n## Scope\n- Shared vaults with Owner/Admin/Editor/Viewer roles\n- Per-user X25519 keypair; vault key wrapped for each member\n- Invitations and member removal with vault-key rotation and record re-encryption\n- Read-only members cannot push changes\n\n## Acceptance criteria\n- [ ] A shared host appears for every member and for nobody else\n- [ ] A removed member cannot decrypt records created after removal\n- [ ] Server still stores only ciphertext\n\n## Out of scope\n- Billing and organization management\n\n## Dependencies\n- End-to-end encrypted personal vault sync"
+  },
+  {
+    "title": "Read-only hosts, destructive-action confirmation, vault auto-lock and audit",
+    "labels": [
+      "security",
+      "desktop"
+    ],
+    "body": "## Context\nGuardrails for production servers and for the vault itself.\n\n## Scope\n- Per-host read-only mode refusing destructive operations\n- Confirmation for kill, container/volume removal, service restart, package updates\n- Vault auto-lock; unlock with Windows Hello / Touch ID\n- Local audit history of commands and operations run from the app\n\n## Acceptance criteria\n- [ ] Read-only host refuses a container removal before any server call\n- [ ] Vault locks after the configured idle time and requires re-unlock\n- [ ] Audit history lists operations with host, action and result\n\n## Out of scope\n- Server-side audit for team vaults\n\n## Dependencies\n- End-to-end encrypted personal vault sync"
+  },
+  {
+    "title": "Runbooks, batch jobs and scheduled execution",
+    "labels": [
+      "ops",
+      "desktop"
+    ],
+    "body": "## Context\nRepeatable operations across hosts, run deliberately or on a schedule.\n\n## Scope\n- Per-host runbooks executed step by step with confirmation per step\n- Batch execution across hosts with a job queue, progress and result report\n- Scheduled snippet/runbook execution from the app\n\n## Acceptance criteria\n- [ ] A runbook pauses for confirmation between steps\n- [ ] A batch job reports per-host success/failure and can be cancelled\n\n## Out of scope\n- Server-side scheduling (cron issue covers server schedules)\n\n## Dependencies\n- Snippets with variables and multi-host execution"
+  },
+  {
+    "title": "Health checks, server inventory, config backup and restore",
+    "labels": [
+      "ops",
+      "desktop"
+    ],
+    "body": "## Context\nKnow which servers exist, whether they are up, and recover their configuration.\n\n## Scope\n- Client-side health checks (port/HTTP) with down alerts\n- Inventory metadata: provider, location, renewal date, cost, notes\n- Backup and restore of selected server config/data with UI\n\n## Acceptance criteria\n- [ ] A stopped service triggers a down alert and recovery notice\n- [ ] Backup then restore reproduces the selected files byte-for-byte\n\n## Out of scope\n- Full system imaging\n\n## Dependencies\n- Multi-host dashboard, resource history and threshold alerts"
+  },
+  {
+    "title": "Advanced terminal: shell integration, autocomplete, AI commands and session recording",
+    "labels": [
+      "terminal",
+      "desktop"
+    ],
+    "body": "## Context\nTermius-class extras on top of the core terminal.\n\n## Scope\n- Shell integration (OSC 133): command blocks, jump between commands, copy one command's output\n- Local autocomplete from history and snippets\n- AI command generation with the user's own API key (BYOK), confirmation before execution\n- Session recording and playback\n\n## Acceptance criteria\n- [ ] Command blocks are detected in bash/zsh with shell integration\n- [ ] AI-generated commands never execute without explicit confirmation\n\n## Out of scope\n- Cloud AI service of our own\n\n## Dependencies\n- Terminal with tabs, splits, broadcast input and local terminal"
+  },
+  {
+    "title": "MCP server and companion CLI",
+    "labels": [
+      "integration"
+    ],
+    "body": "## Context\nLet AI agents and scripts use Veyhost under the user's control.\n\n## Scope\n- Built-in MCP server with configurable permission levels (read-only by default)\n- Operations require user approval according to the configured level\n- Companion CLI for quick connect and snippet execution from the system terminal\n\n## Acceptance criteria\n- [ ] An MCP client can list hosts and read monitoring data with read-only permission\n- [ ] A write operation without approval is refused\n\n## Out of scope\n- Unauthenticated remote access to the MCP server\n\n## Dependencies\n- Agentless OS monitoring collector and host dashboard"
+  },
+  {
+    "title": "Kubernetes and web-server modules",
+    "labels": [
+      "ops",
+      "desktop"
+    ],
+    "body": "## Context\nFor servers that run clusters or host websites.\n\n## Scope\n- Kubernetes pods/services/logs/exec for clusters reachable from the host\n- Nginx/Caddy/Apache sites list and status\n\n## Acceptance criteria\n- [ ] Pods and logs list correctly against a test cluster\n- [ ] Web sites list matches the server configuration\n\n## Out of scope\n- Cluster provisioning\n\n## Dependencies\n- Docker containers management with logs, exec and inspect"
+  },
+  {
+    "title": "Mosh, Telnet, serial and X11 forwarding",
+    "labels": [
+      "ssh",
+      "desktop"
+    ],
+    "body": "## Context\nRemaining Termius protocols for completeness.\n\n## Scope\n- Mosh sessions with roaming\n- Telnet and serial console sessions\n- X11 forwarding per host\n\n## Acceptance criteria\n- [ ] Mosh session survives a network change\n- [ ] Serial console connects to a test device/PTY\n\n## Out of scope\n- RDP/VNC graphical sessions\n\n## Dependencies\n- SSH connection engine with jump hosts, proxies and host-key verification"
+  },
+  {
+    "title": "Auto-update, portable mode and mobile app",
+    "labels": [
+      "desktop",
+      "mobile"
+    ],
+    "body": "## Context\nDistribution polish and the same vault on the phone.\n\n## Scope\n- In-app updates with signed releases\n- Portable mode on Windows\n- Mobile app using the same account and encrypted vault\n\n## Acceptance criteria\n- [ ] An update installs and preserves vault data\n- [ ] Hosts created on desktop appear in the mobile app after sync\n\n## Out of scope\n- App-store billing\n\n## Dependencies\n- End-to-end encrypted personal vault sync"
+  }
+]

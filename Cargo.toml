@@ -1,0 +1,41 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/veyhost-core",
+    "crates/veyhost-vault",
+    "crates/veyhost-monitor",
+    "crates/veyhost-sync",
+    "crates/veyhost-server",
+    "crates/veyhost-ssh",
+    "crates/veyhost-app",
+]
+# The GPUI desktop shell is excluded from default builds: it needs platform
+# GUI system libraries and a long compile. Build it explicitly with
+# `cargo run -p veyhost-app`.
+default-members = [
+    "crates/veyhost-core",
+    "crates/veyhost-vault",
+    "crates/veyhost-monitor",
+    "crates/veyhost-sync",
+    "crates/veyhost-server",
+    "crates/veyhost-ssh",
+]
+
+[workspace.package]
+edition = "2024"
+rust-version = "1.89"
+version = "0.1.0"
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+uuid = { version = "1", features = ["v4", "serde"] }
+chrono = { version = "0.4", default-features = false, features = ["serde", "clock"] }
+tokio = { version = "1", features = ["full"] }
+base64 = "0.22"
+rand = "0.9"
+zeroize = { version = "1", features = ["derive"] }
+
+[workspace.lints.clippy]
+all = "warn"
