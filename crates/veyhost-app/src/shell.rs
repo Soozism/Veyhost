@@ -36,7 +36,7 @@ use crate::session::{SessionEvent, SessionState, TermSession, spawn_session};
 use crate::terminal_view::TermGeometry;
 use crate::theme::*;
 use crate::{
-    FocusNext, FocusPrev, FocusSearch, FocusSearchAlt, Quit, TabDocker, TabFiles, TabLogs,
+    FocusNext, FocusPrev, FocusSearch, FocusSearchAlt, NewTab, Quit, TabDocker, TabFiles, TabLogs,
     TabMonitor, TabNetwork, TabServices, TabTerminal, ToggleTheme,
 };
 
@@ -72,6 +72,18 @@ pub(crate) const NAV: [(&str, IconName); 8] = [
     ("Settings", IconName::Settings),
 ];
 
+/// What the main area shows. The host workspace is the default;
+/// the new-tab page (the "+" in the one session tab strip)
+/// replaces it until a host/tab is picked or Escape returns.
+/// There is never a second tab strip (issue 2).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MainView {
+    Workspace,
+    NewTab,
+    /// Hosts grid/list + quick-connect (the Hosts nav landing).
+    Hosts,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ThemePref {
     Dark,
@@ -101,6 +113,9 @@ pub(crate) struct HostInfo {
     pub uptime: String,
     pub latency_ms: u32,
     pub demo: bool,
+    /// Last successful connection (real hosts only), for the
+    /// new-tab page recents. Demo hosts never carry one.
+    pub last_connected_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 impl From<&demo::DemoHost> for HostInfo {
@@ -122,6 +137,7 @@ impl From<&demo::DemoHost> for HostInfo {
             uptime: h.uptime.into(),
             latency_ms: h.latency_ms,
             demo: true,
+            last_connected_at: None,
         }
     }
 }
@@ -242,12 +258,37 @@ pub(crate) struct Shell {
     pub pending_open: Option<String>,
     pub palette_query: String,
     pub host_query: String,
+    /// Main-area view + the view Escape returns to from the
+    /// new-tab page, its search query/selection and focus.
+    pub main_view: MainView,
+    pub prev_view: MainView,
+    pub new_tab_query: String,
+    pub new_tab_selected: usize,
+    pub new_tab_focus: FocusHandle,
+    /// Hosts page: layout preference (persisted in the vault),
+    /// quick-connect field and grid keyboard focus.
+    pub hosts_view: veyhost_store::HostsView,
+    pub quick_query: String,
+    pub quick_error: Option<String>,
+    pub quick_focus: FocusHandle,
+    pub hosts_grid_focus: FocusHandle,
+    pub hosts_grid_focused: bool,
     pub process_query: String,
     pub log_filter: String,
     pub log_unit: Option<String>,
     pub confirm: Option<Confirm>,
     pub notifications_open: bool,
     pub split_terminal: bool,
+    /// Terminal focus mode (issue 2): sidebars, workspace header,
+    /// sub-tabs and status bar collapse so the terminal fills the
+    /// window under one slim session bar. Session-only preference —
+    /// never persisted, always starts off (except the dev screenshot
+    /// affordance `VEYHOST_FOCUS=1`).
+    pub focus_mode: bool,
+    /// Last Escape press inside the captured terminal, for the
+    /// double-Escape exit gesture (a single Escape always reaches
+    /// the remote shell; see `escape_exits_focus`).
+    pub last_escape_at: Option<Instant>,
     /// Crash log left by a previous run, shown as a banner until
     /// dismissed (see `crash.rs`). Path of the log file.
     pub crash_notice: Option<PathBuf>,
@@ -274,6 +315,23 @@ pub(crate) struct Shell {
     pub docker_log_search_focus: FocusHandle,
     /// Stage F sub-view + pull/create/prune UI state.
     pub docker_subview: crate::docker::DockerSubview,
+    /// Issue 3 calm hierarchy: on the real Docker tab the
+    /// inspector and the logs drawer start closed so the table
+    /// is the one focal point; both open from explicit toggles
+    /// (toolbar "Details"/"Logs", the row Logs action, keys
+    /// I/L). Other tabs keep their always-on inspector. The
+    /// dev affordances `VEYHOST_DOCKER_INSPECTOR=1` /
+    /// `VEYHOST_DOCKER_LOGS=1` start them open for screenshots.
+    pub docker_inspector_open: bool,
+    pub docker_logs_open: bool,
+    /// Set when leaving the Docker tab stopped the log stream,
+    /// so returning with the drawer still open resumes it once
+    /// (a stream that ended on its own is never restarted).
+    pub docker_logs_resume: bool,
+    /// Container row under the pointer (real + demo tables):
+    /// row actions render only for the hovered or selected row
+    /// instead of seven icons on every row.
+    pub docker_hover_row: Option<usize>,
     pub docker_pull_query: String,
     pub docker_pull_focus: FocusHandle,
     pub docker_create: Option<crate::docker::DockerCreateDialog>,
@@ -308,6 +366,13 @@ pub(crate) struct Shell {
     pub palette_focus: FocusHandle,
     pub demo_focus: FocusHandle,
     pub theme_focus: FocusHandle,
+    /// Focus-mode toggle/exit, terminal copy and paste buttons.
+    /// One handle each, reused between the normal chrome (workspace
+    /// header / terminal footer) and the slim focus bar — only one
+    /// of those surfaces renders at a time.
+    pub focus_mode_focus: FocusHandle,
+    pub term_copy_focus: FocusHandle,
+    pub term_paste_focus: FocusHandle,
     pub nav_focus: Vec<FocusHandle>,
     pub add_focus: FocusHandle,
     pub host_search_focus: FocusHandle,
@@ -503,6 +568,35 @@ impl Shell {
             containers: demo::CONTAINERS.iter().map(ContainerInfo::from).collect(),
             palette_query: String::new(),
             host_query: String::new(),
+            // Dev/screenshot affordances: VEYHOST_VIEW=new-tab|hosts.
+            // Demo lands on the hosts grid unless a tab/focus view
+            // was requested; a real vault lands there after unlock.
+            main_view: match std::env::var("VEYHOST_VIEW").as_deref() {
+                Ok("new-tab") => MainView::NewTab,
+                Ok("hosts") => MainView::Hosts,
+                _ if demo
+                    && std::env::var("VEYHOST_TAB").is_err()
+                    && std::env::var("VEYHOST_FOCUS").is_err() =>
+                {
+                    MainView::Hosts
+                }
+                _ => MainView::Workspace,
+            },
+            prev_view: MainView::Workspace,
+            new_tab_query: String::new(),
+            new_tab_selected: 0,
+            new_tab_focus: cx.focus_handle().tab_index(22).tab_stop(true),
+            hosts_view: if std::env::var("VEYHOST_HOSTS_VIEW").as_deref() == Ok("list") {
+                veyhost_store::HostsView::List
+            } else {
+                veyhost_store::HostsView::Grid
+            },
+            // Dev/screenshot affordance: prefill the quick field.
+            quick_query: std::env::var("VEYHOST_QUICK").unwrap_or_default(),
+            quick_error: None,
+            quick_focus: cx.focus_handle().tab_index(23).tab_stop(true),
+            hosts_grid_focus: cx.focus_handle().tab_index(24).tab_stop(true),
+            hosts_grid_focused: false,
             process_query: String::new(),
             log_filter: "All".into(),
             log_unit: None,
@@ -525,6 +619,9 @@ impl Shell {
             last_activity: Instant::now(),
             pending_open,
             split_terminal: false,
+            // Dev/screenshot affordance only, like VEYHOST_TAB.
+            focus_mode: std::env::var("VEYHOST_FOCUS").as_deref() == Ok("1"),
+            last_escape_at: None,
             crash_notice,
             transfer_progress: 0.68,
             transfer_paused: false,
@@ -534,6 +631,9 @@ impl Shell {
             palette_focus: cx.focus_handle().tab_index(1).tab_stop(true),
             demo_focus: cx.focus_handle().tab_index(2).tab_stop(true),
             theme_focus: cx.focus_handle().tab_index(3).tab_stop(true),
+            focus_mode_focus: cx.focus_handle().tab_index(4).tab_stop(true),
+            term_copy_focus: cx.focus_handle().tab_index(5).tab_stop(true),
+            term_paste_focus: cx.focus_handle().tab_index(6).tab_stop(true),
             nav_focus: (0..NAV.len())
                 .map(|i| cx.focus_handle().tab_index(10 + i as isize).tab_stop(true))
                 .collect(),
@@ -566,6 +666,10 @@ impl Shell {
                 Ok("compose") => crate::docker::DockerSubview::Compose,
                 _ => crate::docker::DockerSubview::Containers,
             },
+            docker_inspector_open: std::env::var("VEYHOST_DOCKER_INSPECTOR").as_deref() == Ok("1"),
+            docker_logs_open: std::env::var("VEYHOST_DOCKER_LOGS").as_deref() == Ok("1"),
+            docker_logs_resume: false,
+            docker_hover_row: None,
             docker_pull_query: String::new(),
             docker_pull_focus: cx.focus_handle().tab_index(82).tab_stop(true),
             docker_create: None,
@@ -607,7 +711,16 @@ impl Shell {
             this.term_focused = false;
             cx.notify();
         });
-        shell._term_focus_subs = vec![on_focus, on_blur];
+        let grid_handle = shell.hosts_grid_focus.clone();
+        let on_grid_focus = cx.on_focus(&grid_handle, window, |this, _, cx| {
+            this.hosts_grid_focused = true;
+            cx.notify();
+        });
+        let on_grid_blur = cx.on_focus_out(&grid_handle, window, |this, _, _, cx| {
+            this.hosts_grid_focused = false;
+            cx.notify();
+        });
+        shell._term_focus_subs = vec![on_focus, on_blur, on_grid_focus, on_grid_blur];
         // Dev/screenshot affordance only: unlock a throwaway vault without
         // typing. Never set this for a real vault; the password is read
         // from the environment the user themselves launched with.
@@ -714,6 +827,7 @@ impl Shell {
                     .unwrap_or_else(|| "—".into()),
                 latency_ms: 0,
                 demo: false,
+                last_connected_at: h.last_connected_at,
             })
             .collect()
     }
@@ -732,11 +846,57 @@ impl Shell {
         self.hosts().into_iter().nth(self.host)
     }
 
+    /// Focus mode is only meaningful over a terminal surface: the
+    /// Terminal tab with a real session, or the demo terminal.
+    /// Anything else (no session, another tab, locked gate) renders
+    /// the normal shell even if the flag is still set.
+    pub fn focus_active(&self) -> bool {
+        // The new-tab page replaces the terminal even in focus
+        // mode; focus_mode stays armed so Escape returns here.
+        self.main_view != MainView::NewTab
+            && self.focus_mode
+            && !self.gate_visible()
+            && self.nav < 4
+            && self.tab == Tab::Terminal
+            && (self.demo || self.active_session().is_some())
+    }
+
+    /// New-tab page opened from focus mode: the slim bar stays,
+    /// the page takes the terminal's full-width slot.
+    pub fn focus_new_tab(&self) -> bool {
+        self.main_view == MainView::NewTab
+            && self.focus_mode
+            && !self.gate_visible()
+            && self.nav < 4
+            && self.tab == Tab::Terminal
+            && (self.demo || self.active_session().is_some())
+    }
+
+    /// Toggle focus mode and hand keyboard focus back to the
+    /// terminal, so typing (and F11 again) works immediately.
+    /// Keyboard-initiated layout changes never animate.
+    pub fn toggle_focus_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.focus_mode = !self.focus_mode;
+        self.last_escape_at = None;
+        if self.focus_mode {
+            self.notifications_open = false;
+        }
+        let handle = self.term_focus.clone();
+        window.focus(&handle, cx);
+        cx.notify();
+    }
+
     pub fn set_demo(&mut self, on: bool) {
         if on {
             // Demo data never mixes with real sessions.
             self.close_all_sessions();
         }
+        self.focus_mode = false;
+        self.main_view = MainView::Hosts;
+        self.prev_view = MainView::Hosts;
+        self.new_tab_query.clear();
+        self.quick_query.clear();
+        self.quick_error = None;
         self.demo = on;
         self.host = 0;
         self.reset_sessions();
@@ -748,6 +908,15 @@ impl Shell {
     }
 
     pub fn activate_nav(&mut self, i: usize) {
+        // Leaving the host workspace leaves focus mode with it.
+        if i != 0 {
+            self.focus_mode = false;
+        }
+        self.main_view = if i == 0 {
+            MainView::Hosts
+        } else {
+            MainView::Workspace
+        };
         self.nav = i;
         match i {
             1 => self.tab = Tab::Monitor,
@@ -933,6 +1102,9 @@ impl Shell {
         self.gate_recovery_input.zeroize();
         self.gate_error = None;
         self.gate_mode_recovery = false;
+        self.main_view = MainView::Workspace;
+        self.prev_view = MainView::Workspace;
+        self.new_tab_query.clear();
         self.host = 0;
         self.reset_sessions();
     }
@@ -973,6 +1145,19 @@ impl Shell {
         self.last_activity = Instant::now();
         self.host = 0;
         self.reset_sessions();
+        // Persisted preference wins, except the dev affordance.
+        if std::env::var("VEYHOST_HOSTS_VIEW").is_err()
+            && let Some(vault) = &self.vault
+        {
+            self.hosts_view = vault.data.settings.hosts_view;
+        }
+        // Landing after unlock is the hosts grid, unless the
+        // new-tab page was requested or a dev auto-connect is
+        // about to take over the workspace.
+        if self.main_view != MainView::NewTab && std::env::var("VEYHOST_DEV_CONNECT").is_err() {
+            self.main_view = MainView::Hosts;
+            self.prev_view = MainView::Hosts;
+        }
         if let Some(open) = self.pending_open.take() {
             match open.as_str() {
                 "add-host" => self.open_add_host(),
@@ -1523,6 +1708,28 @@ impl Shell {
         self.term_sessions.iter_mut().find(|t| t.id == id)
     }
 
+    /// Quick session switching (Ctrl+Tab / Ctrl+Shift+Tab): cycle
+    /// the title-bar session tabs without leaving the terminal.
+    pub fn cycle_session(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let ids: Vec<u64> = self.term_sessions.iter().map(|t| t.id).collect();
+        let Some(next) = cycle_index(&ids, self.active_session, forward) else {
+            return;
+        };
+        self.active_session = Some(next);
+        self.nav = 0;
+        self.tab = Tab::Terminal;
+        self.main_view = MainView::Workspace;
+        if let Some(session) = self.active_session() {
+            let host_id = session.host_id;
+            if let Some(i) = self.hosts().iter().position(|h| h.id == Some(host_id)) {
+                self.host = i;
+            }
+        }
+        let handle = self.term_focus.clone();
+        window.focus(&handle, cx);
+        cx.notify();
+    }
+
     pub fn sessions_for_host(&self, host_id: Uuid) -> Vec<&TermSession> {
         self.term_sessions
             .iter()
@@ -1541,6 +1748,7 @@ impl Shell {
         self.docker.clear();
         self.selected_pid = None;
         self.active_session = None;
+        self.focus_mode = false;
         // Dropping the reply counts as rejection in the worker.
         self.pending_host_key = None;
         self.term_selecting = false;
@@ -1676,10 +1884,14 @@ impl Shell {
         self.term_sessions.push(session);
         self.active_session = Some(id);
         self.nav = 0;
+        self.main_view = MainView::Workspace;
         // Connecting from the Monitor or Files tab stays there:
-        // live metrics / the remote pane appear in place. Everywhere
-        // else the terminal is the point.
-        if self.tab != Tab::Monitor && self.tab != Tab::Files {
+        // live metrics / the remote pane appear in place. From
+        // the hosts page or new-tab page the terminal is the
+        // point, whatever tab was last open underneath.
+        if self.main_view != MainView::Workspace
+            || (self.tab != Tab::Monitor && self.tab != Tab::Files)
+        {
             self.tab = Tab::Terminal;
         }
         if let Some(i) = self.hosts().iter().position(|h| h.id == Some(host_id)) {
@@ -1809,6 +2021,17 @@ impl Shell {
         self.term_sessions.retain(|t| t.id != id);
         if self.active_session == Some(id) {
             self.active_session = self.term_sessions.last().map(|t| t.id);
+            // Follow the session that took over, so the workspace
+            // (and focus mode) shows the host that is now active.
+            if let Some(session) = self.active_session() {
+                let host_id = session.host_id;
+                if let Some(i) = self.hosts().iter().position(|h| h.id == Some(host_id)) {
+                    self.host = i;
+                }
+            }
+        }
+        if self.term_sessions.is_empty() {
+            self.focus_mode = false;
         }
         if self
             .pending_host_key
@@ -1875,6 +2098,16 @@ impl Shell {
                     if self.dev_send.is_some() {
                         self.dev_send_at = Some(Instant::now() + Duration::from_millis(900));
                     }
+                }
+                // Recent connections: a successful shell connect
+                // stamps the host in the encrypted vault (the
+                // new-tab page reads it back). Exec-only sessions
+                // (monitor/files/docker carriers) do not count.
+                if let Some(host_id) = host_id
+                    && let Some(vault) = &mut self.vault
+                    && vault.data.record_connection(host_id, chrono::Utc::now())
+                {
+                    self.save_vault();
                 }
                 // Agentless monitoring starts with the connection, on
                 // its own exec channel; sidebar mini-bars and the
@@ -2216,7 +2449,11 @@ impl Shell {
     pub fn terminal_capture(&self, window: &Window) -> bool {
         // Keys belong to the remote shell only while the terminal is
         // actually on screen; on the Monitor tab they sort/select.
-        if self.active_session().is_none() || self.demo || self.tab != Tab::Terminal {
+        if self.active_session().is_none()
+            || self.demo
+            || self.tab != Tab::Terminal
+            || self.main_view == MainView::NewTab
+        {
             return false;
         }
         if self.term_focus.is_focused(window) {
@@ -2228,8 +2465,14 @@ impl Shell {
             || self.docker_search_focus.is_focused(window)
             || self.docker_log_search_focus.is_focused(window)
             || self.docker_pull_focus.is_focused(window)
+            || self.new_tab_focus.is_focused(window)
+            || self.quick_focus.is_focused(window)
+            || self.hosts_grid_focus.is_focused(window)
             || self.demo_focus.is_focused(window)
             || self.theme_focus.is_focused(window)
+            || self.focus_mode_focus.is_focused(window)
+            || self.term_copy_focus.is_focused(window)
+            || self.term_paste_focus.is_focused(window)
             || self.add_focus.is_focused(window)
             || self.nav_focus.iter().any(|h| h.is_focused(window))
             || self.tab_focus.iter().any(|h| h.is_focused(window))
@@ -2674,6 +2917,185 @@ impl Shell {
             return;
         }
 
+        // Focus-mode chords work from everywhere on the terminal
+        // surface — inside the captured terminal (where F11 and
+        // Ctrl+Shift+F would otherwise go to the remote shell) and
+        // from the slim focus bar's search field. Modal dialogs
+        // still claim the keyboard first.
+        let modal_open = self.confirm.is_some()
+            || self.pending_host_key.is_some()
+            || self.docker_create.is_some()
+            || self.docker_prune.is_some()
+            || self.pending_conflict.is_some()
+            || self.files_dialog.is_some();
+        let focus_eligible = self.tab == Tab::Terminal
+            && self.nav < 4
+            && (self.demo || self.active_session().is_some());
+        if !modal_open
+            && focus_eligible
+            && ((key == "f11" && !mods.control && !mods.alt && !mods.platform)
+                || (mods.control && mods.shift && key == "f"))
+        {
+            self.toggle_focus_mode(window, cx);
+            return;
+        }
+        // Quick session switching without leaving the terminal.
+        if !modal_open && mods.control && key == "tab" && !self.term_sessions.is_empty() {
+            self.cycle_session(!mods.shift, window, cx);
+            return;
+        }
+        // Escape in the (empty) palette exits focus mode; with text
+        // in the field it clears the query first, as before.
+        if key == "escape"
+            && self.focus_active()
+            && self.palette_focus.is_focused(window)
+            && self.palette_query.is_empty()
+        {
+            self.focus_mode = false;
+            self.last_escape_at = None;
+            let handle = self.term_focus.clone();
+            window.focus(&handle, cx);
+            cx.notify();
+            return;
+        }
+
+        // New-tab page: its search owns the keyboard while
+        // focused. Arrows move the selection, Enter connects /
+        // switches, Escape returns to the previous view (the
+        // fullscreen terminal when opened from focus mode).
+        // Modals above it keep their keys.
+        if self.main_view == MainView::NewTab && !modal_open {
+            if key == "escape" {
+                self.close_new_tab(window, cx);
+                return;
+            }
+            if self.new_tab_focus.is_focused(window) {
+                let rows = self.new_tab_rows();
+                match key {
+                    "down" | "up" => {
+                        let delta = if key == "down" { 1 } else { -1 };
+                        self.new_tab_selected = crate::hosts_page::move_selection(
+                            self.new_tab_selected,
+                            delta,
+                            rows.len(),
+                        );
+                    }
+                    "enter" => {
+                        if let Some(row) =
+                            rows.get(self.new_tab_selected.min(rows.len().saturating_sub(1)))
+                        {
+                            let item = row.item;
+                            self.activate_new_tab_item(item, window, cx);
+                        }
+                    }
+                    "backspace" => {
+                        self.new_tab_query.pop();
+                        self.new_tab_selected = 0;
+                    }
+                    _ => {
+                        if let Some(text) = paste {
+                            self.new_tab_query.push_str(&text);
+                            self.new_tab_selected = 0;
+                        } else if !mods.control
+                            && !mods.platform
+                            && let Some(ch) = &event.keystroke.key_char
+                        {
+                            self.new_tab_query.push_str(ch);
+                            self.new_tab_selected = 0;
+                        }
+                    }
+                }
+                cx.notify();
+                return;
+            }
+        }
+
+        // Hosts page: the quick field filters / quick-connects,
+        // the grid takes arrows + Enter (connect) + Delete
+        // (confirm). Modals above it keep their keys.
+        if self.main_view == MainView::Hosts && !modal_open {
+            if self.quick_focus.is_focused(window) {
+                match key {
+                    "enter" => self.submit_quick_connect(window, cx),
+                    "down" => {
+                        let handle = self.hosts_grid_focus.clone();
+                        window.focus(&handle, cx);
+                    }
+                    "escape" => {
+                        if self.quick_query.is_empty() {
+                            window.focus(&self.root_focus, cx);
+                        } else {
+                            self.quick_query.clear();
+                            self.quick_error = None;
+                        }
+                    }
+                    "backspace" => {
+                        self.quick_query.pop();
+                        self.quick_error = None;
+                    }
+                    _ => {
+                        if let Some(text) = paste {
+                            self.quick_query.push_str(&text);
+                            self.quick_error = None;
+                        } else if !mods.control
+                            && !mods.platform
+                            && let Some(ch) = &event.keystroke.key_char
+                        {
+                            self.quick_query.push_str(ch);
+                            self.quick_error = None;
+                        }
+                    }
+                }
+                cx.notify();
+                return;
+            }
+            if self.hosts_grid_focus.is_focused(window) {
+                let filtered = self.hosts_page_filtered();
+                let position = filtered.iter().position(|(i, _)| *i == self.host);
+                let cols = if self.hosts_view == veyhost_store::HostsView::List {
+                    1
+                } else {
+                    (((self.viewport_w - 264.0 - 40.0) / 276.0).floor() as isize).max(1)
+                };
+                match key {
+                    "left" | "right" | "up" | "down" | "home" | "end" => {
+                        if !filtered.is_empty() {
+                            let current = position.unwrap_or(0) as isize;
+                            let next = match key {
+                                "left" => current - 1,
+                                "right" => current + 1,
+                                "up" => current - cols,
+                                "down" => current + cols,
+                                "home" => 0,
+                                _ => filtered.len() as isize - 1,
+                            }
+                            .clamp(0, filtered.len() as isize - 1)
+                                as usize;
+                            self.host = filtered[next].0;
+                        }
+                    }
+                    "enter" => {
+                        let index = self.host;
+                        self.connect_host_index(index, window, cx);
+                    }
+                    "delete" | "backspace" => {
+                        if let Some(host) = self.host()
+                            && let Some(host_id) = host.id
+                        {
+                            self.confirm = Some(Confirm::DeleteHost(host_id, host.name.clone()));
+                        }
+                    }
+                    "escape" => {
+                        let handle = self.quick_focus.clone();
+                        window.focus(&handle, cx);
+                    }
+                    _ => {}
+                }
+                cx.notify();
+                return;
+            }
+        }
+
         // Text inputs: palette, host filter, process search.
         let input: Option<&mut String> = if self.palette_focus.is_focused(window) {
             Some(&mut self.palette_query)
@@ -2722,7 +3144,33 @@ impl Shell {
                         {
                             self.host = i;
                             self.palette_query.clear();
-                            window.focus(&self.root_focus, cx);
+                            // Quick switching: land on that host's
+                            // latest session if it has one; a host
+                            // without a session leaves focus mode so
+                            // its Connect action is visible.
+                            let host_id = self.hosts().get(i).and_then(|h| h.id);
+                            let session = host_id.and_then(|id| {
+                                self.term_sessions
+                                    .iter()
+                                    .rev()
+                                    .find(|t| t.host_id == id)
+                                    .map(|t| t.id)
+                            });
+                            match session {
+                                Some(id) => {
+                                    self.active_session = Some(id);
+                                    self.nav = 0;
+                                    self.tab = Tab::Terminal;
+                                    self.main_view = MainView::Workspace;
+                                    let handle = self.term_focus.clone();
+                                    window.focus(&handle, cx);
+                                }
+                                None => {
+                                    self.focus_mode = false;
+                                    self.main_view = MainView::Workspace;
+                                    window.focus(&self.root_focus, cx);
+                                }
+                            }
                         }
                     }
                 }
@@ -2844,11 +3292,45 @@ impl Shell {
             }
         }
 
+        // Docker tab (real host): arrow-key selection plus the
+        // selected row's actions (L logs, I details, E exec,
+        // S start/stop, R restart, Delete remove — destructive
+        // ones still confirm). Text inputs above already claimed
+        // typing when focused, so these never eat filter text.
+        if self.tab == Tab::Docker
+            && !self.demo
+            && !mods.control
+            && !mods.alt
+            && !mods.platform
+            && self.docker_on_key(key, window, cx)
+        {
+            cx.notify();
+            return;
+        }
+
         // Terminal capture: while the terminal is focused, keys belong
         // to the remote shell (Ctrl+C, Ctrl+K, Tab completion, …).
         // App chords that still work: Ctrl+Shift+C/V copy/paste,
         // Ctrl+Shift+K search, Ctrl+Shift+L theme (action handlers).
         if self.terminal_capture(window) {
+            // Focus-mode exit gesture: double-Escape. The first
+            // Escape falls through and reaches the remote shell
+            // immediately; a second one inside the window exits
+            // instead of being sent. Any other key resets it.
+            if key == "escape" && !mods.control && !mods.alt && !mods.platform {
+                if self.focus_active() {
+                    let now = Instant::now();
+                    if escape_exits_focus(now, self.last_escape_at) {
+                        self.focus_mode = false;
+                        self.last_escape_at = None;
+                        cx.notify();
+                        return;
+                    }
+                    self.last_escape_at = Some(now);
+                }
+            } else {
+                self.last_escape_at = None;
+            }
             if mods.control && mods.shift {
                 match key {
                     "c" => self.term_copy_selection(cx),
@@ -2895,7 +3377,14 @@ impl Shell {
 
         match key {
             "enter" | "space" => {
-                if self.demo_focus.is_focused(window) {
+                if self.focus_mode_focus.is_focused(window) {
+                    self.toggle_focus_mode(window, cx);
+                    return;
+                } else if self.term_copy_focus.is_focused(window) {
+                    self.term_copy_selection(cx);
+                } else if self.term_paste_focus.is_focused(window) {
+                    self.term_paste_clipboard(window, cx);
+                } else if self.demo_focus.is_focused(window) {
                     let on = !self.demo;
                     self.set_demo(on);
                 } else if self.theme_focus.is_focused(window) {
@@ -2957,6 +3446,14 @@ impl Shell {
                 }
             }
             "escape" => {
+                // Outside the captured terminal a single Escape
+                // exits focus mode (nothing remote needs it here).
+                if self.focus_active() {
+                    self.focus_mode = false;
+                    self.last_escape_at = None;
+                    let handle = self.term_focus.clone();
+                    window.focus(&handle, cx);
+                }
                 self.notifications_open = false;
                 cx.notify();
             }
@@ -2968,52 +3465,24 @@ impl Shell {
 impl Shell {
     // ---------- title / tab bar ----------
 
-    fn title_bar(&self, cx: &mut Context<Self>) -> Div {
+    /// The ONE session tab strip (Argus/RustyFiles title-bar
+    /// pattern). Rendered in the normal title bar or, in focus
+    /// mode, in the slim focus bar — never both, and there is no
+    /// second strip inside the workspace. The "+" opens the
+    /// new-tab page (search + recent connections), which joins
+    /// this same strip as a "New tab" pseudo-tab while open;
+    /// Add host lives in the sidebar, the hosts page and the
+    /// new-tab page itself.
+    fn session_tabs(&self, cx: &mut Context<Self>, focus: bool) -> Option<Div> {
         let hosts = self.hosts();
-        let mut bar = div()
-            .flex()
-            .items_center()
-            .gap_3()
-            .h(px(48.))
-            .px_3()
-            .bg(rgb(sidebar()))
-            .border_b_1()
-            .border_color(stroke())
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .size(px(28.))
-                            .rounded(px(radius::CONTROL))
-                            .bg(gpui::linear_gradient(
-                                135.0,
-                                gpui::linear_color_stop(rgb(accent_deep()), 0.0),
-                                gpui::linear_color_stop(rgb(cpu()), 1.0),
-                            ))
-                            .child(icon(IconName::Server, 16., on_accent())),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(14.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child("Veyhost"),
-                    ),
-            );
-
+        let new_tab_open = self.main_view == MainView::NewTab;
+        let mut sessions = div().flex().items_center().gap_1().ml_2();
         // Session tabs: real SSH sessions, or demo host tabs in demo mode.
-        // Real session tabs: one per SSH session, status dot + close.
         if !self.demo && !self.term_sessions.is_empty() {
-            let mut sessions = div().flex().items_center().gap_1().ml_2();
             for session in &self.term_sessions {
                 let id = session.id;
                 let host_id = session.host_id;
-                let active = self.active_session == Some(id);
+                let active = !new_tab_open && self.active_session == Some(id);
                 let dot_color = match session.state {
                     SessionState::Connected => success(),
                     SessionState::Connecting => warning(),
@@ -3050,6 +3519,7 @@ impl Shell {
                             this.active_session = Some(id);
                             this.nav = 0;
                             this.tab = Tab::Terminal;
+                            this.main_view = MainView::Workspace;
                             if let Some(i) = this.hosts().iter().position(|h| h.id == Some(host_id))
                             {
                                 this.host = i;
@@ -3082,20 +3552,10 @@ impl Shell {
                         ),
                 );
             }
-            sessions = sessions.child(
-                icon_button("title-add-host-real", IconName::Plus, "Add host", 26.).on_click(
-                    cx.listener(|this, _, _, cx| {
-                        this.open_add_host();
-                        cx.notify();
-                    }),
-                ),
-            );
-            bar = bar.child(sessions);
         } else if !hosts.is_empty() {
-            let mut sessions = div().flex().items_center().gap_1().ml_2();
             for &i in &self.sessions {
                 let Some(host) = hosts.get(i) else { continue };
-                let active = i == self.host;
+                let active = !new_tab_open && i == self.host;
                 sessions = sessions.child(
                     div()
                         .id(("session", i))
@@ -3116,6 +3576,7 @@ impl Shell {
                         .hover(|el| el.bg(rgb(surface())))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.host = i;
+                            this.main_view = MainView::Workspace;
                             cx.notify();
                         }))
                         .child(dot(if host.online { success() } else { text_faint() }, 7.))
@@ -3142,15 +3603,185 @@ impl Shell {
                         ),
                 );
             }
+        }
+        // The new-tab page as a pseudo-tab in this same strip.
+        if new_tab_open {
             sessions = sessions.child(
-                icon_button("title-add-host-demo", IconName::Plus, "Add host", 26.).on_click(
-                    cx.listener(|this, _, _, cx| {
-                        this.open_add_host();
+                div()
+                    .id("new-tab-chip")
+                    .role(Role::Tab)
+                    .aria_label("New tab")
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .px(px(10.))
+                    .py(px(5.))
+                    .rounded(px(radius::CONTROL))
+                    .cursor_pointer()
+                    .text_size(px(12.5))
+                    .text_color(rgb(text()))
+                    .bg(rgb(raised()))
+                    .border_1()
+                    .border_color(stroke())
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        let handle = this.new_tab_focus.clone();
+                        window.focus(&handle, cx);
                         cx.notify();
-                    }),
-                ),
+                    }))
+                    .child(icon(IconName::Plus, 13., accent()))
+                    .child("New tab")
+                    .child(
+                        div()
+                            .id("new-tab-chip-close")
+                            .role(Role::Button)
+                            .aria_label("Close new tab")
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .size(px(18.))
+                            .rounded(px(5.))
+                            .hover(|el| el.bg(pressed()))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.close_new_tab(window, cx);
+                            }))
+                            .child(icon(IconName::X, 12., text_faint())),
+                    ),
             );
-            bar = bar.child(sessions);
+        }
+        sessions = sessions.child(
+            icon_button(
+                if focus {
+                    "focus-bar-new-tab"
+                } else {
+                    "title-new-tab"
+                },
+                IconName::Plus,
+                "New tab (Ctrl+T)",
+                26.,
+            )
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.open_new_tab(window, cx);
+            })),
+        );
+        Some(sessions)
+    }
+
+    /// Slim focus-mode top bar: session tabs, quick host search,
+    /// terminal copy/paste and the exit control. Everything else
+    /// (sidebar, inspector, workspace header, sub-tabs, status
+    /// bar) is collapsed so the terminal fills the window.
+    fn focus_bar(&self, cx: &mut Context<Self>) -> Div {
+        let mut bar = div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .h(px(40.))
+            .px_2()
+            .bg(rgb(sidebar()))
+            .border_b_1()
+            .border_color(stroke())
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .size(px(24.))
+                    .rounded(px(7.))
+                    .bg(gpui::linear_gradient(
+                        135.0,
+                        gpui::linear_color_stop(rgb(accent_deep()), 0.0),
+                        gpui::linear_color_stop(rgb(cpu()), 1.0),
+                    ))
+                    .child(icon(IconName::Server, 14., on_accent())),
+            );
+        if let Some(tabs) = self.session_tabs(cx, true) {
+            bar = bar.child(tabs);
+        }
+        bar = bar.child(div().flex_1()).child(search_field(
+            "palette",
+            &self.palette_focus,
+            &self.palette_query,
+            "Search hosts\u{2026}",
+            if self.viewport_w < 1180.0 { 200. } else { 280. },
+            false,
+        ));
+        if !self.demo {
+            bar = bar
+                .child(focus_ring(
+                    icon_button(
+                        "focus-bar-copy",
+                        IconName::Copy,
+                        "Copy selection (Ctrl+Shift+C)",
+                        28.,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.term_copy_selection(cx);
+                        cx.notify();
+                    })),
+                    &self.term_copy_focus,
+                ))
+                .child(focus_ring(
+                    icon_button(
+                        "focus-bar-paste",
+                        IconName::ClipboardPaste,
+                        "Paste (Ctrl+Shift+V)",
+                        28.,
+                    )
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.term_paste_clipboard(window, cx);
+                    })),
+                    &self.term_paste_focus,
+                ));
+        }
+        bar.child(focus_ring(
+            tool_button("focus-bar-exit", IconName::Minimize, "Exit focus (F11)").on_click(
+                cx.listener(|this, _, window, cx| {
+                    this.toggle_focus_mode(window, cx);
+                }),
+            ),
+            &self.focus_mode_focus,
+        ))
+    }
+
+    fn title_bar(&self, cx: &mut Context<Self>) -> Div {
+        let mut bar = div()
+            .flex()
+            .items_center()
+            .gap_3()
+            .h(px(48.))
+            .px_3()
+            .bg(rgb(sidebar()))
+            .border_b_1()
+            .border_color(stroke())
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .size(px(28.))
+                            .rounded(px(radius::CONTROL))
+                            .bg(gpui::linear_gradient(
+                                135.0,
+                                gpui::linear_color_stop(rgb(accent_deep()), 0.0),
+                                gpui::linear_color_stop(rgb(cpu()), 1.0),
+                            ))
+                            .child(icon(IconName::Server, 16., on_accent())),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(14.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("Veyhost"),
+                    ),
+            );
+
+        if let Some(tabs) = self.session_tabs(cx, false) {
+            bar = bar.child(tabs);
         }
 
         bar.child(div().flex_1())
@@ -3444,6 +4075,7 @@ impl Shell {
                     .hover(|el| el.bg(hover()))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.host = i;
+                        this.main_view = MainView::Workspace;
                         if !this.sessions.contains(&i) {
                             this.sessions.push(i);
                         }
@@ -4543,7 +5175,23 @@ impl Render for Shell {
         self.viewport_w = width;
         // Inspector collapses below the width where it would crush the
         // workspace; it also hides when there is nothing to inspect.
-        let show_inspector = width >= 1180.0 && self.host().is_some() && self.nav < 4;
+        // On the real Docker tab it additionally starts closed
+        // (issue 3): the container table is the focal point and
+        // details open from the toolbar "Details" toggle or key I.
+        // Monitor/Files/Terminal/demo keep the always-on inspector.
+        let focus = self.focus_active();
+        // An explicit Docker "Details" open wins over the
+        // narrow auto-collapse (the toggle must never be a
+        // dead control); the default-closed state still gives
+        // the table the full width.
+        let docker_details = !self.demo && self.tab == Tab::Docker && self.docker_inspector_open;
+        let show_inspector = !focus
+            && self.main_view == MainView::Workspace
+            && self.host().is_some()
+            && self.nav < 4
+            && ((width >= 1180.0
+                && (self.demo || self.tab != Tab::Docker || self.docker_inspector_open))
+                || (docker_details && width >= 900.0));
         let gate = self.gate_visible();
 
         div()
@@ -4562,15 +5210,27 @@ impl Render for Shell {
             }))
             .on_action(cx.listener(|this, _: &FocusSearch, window, cx| {
                 // Ctrl+K is kill-line in the terminal; Ctrl+Shift+K is
-                // the search chord that works from inside it.
-                if !this.term_focused {
+                // the search chord that works from inside it. On the
+                // new-tab page Ctrl+K focuses its centered search.
+                if this.main_view == MainView::NewTab {
+                    let handle = this.new_tab_focus.clone();
+                    window.focus(&handle, cx);
+                } else if !this.term_focused {
                     let handle = this.palette_focus.clone();
                     window.focus(&handle, cx);
                 }
             }))
             .on_action(cx.listener(|this, _: &FocusSearchAlt, window, cx| {
-                let handle = this.palette_focus.clone();
-                window.focus(&handle, cx);
+                // From inside the terminal, search hosts/tabs is
+                // the new-tab page (Termius gesture); Escape
+                // returns to the fullscreen terminal.
+                this.open_new_tab(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &NewTab, window, cx| {
+                // Ctrl+T is transpose-chars in the terminal.
+                if !this.term_focused {
+                    this.open_new_tab(window, cx);
+                }
             }))
             .on_action(cx.listener(|this, _: &TabTerminal, _, cx| {
                 if this.term_focused {
@@ -4583,6 +5243,8 @@ impl Render for Shell {
                 if this.term_focused {
                     return;
                 }
+                this.focus_mode = false;
+                this.main_view = MainView::Workspace;
                 this.tab = Tab::Files;
                 if let Some(host_id) = this.files_host_id() {
                     this.ensure_files(host_id);
@@ -4593,6 +5255,8 @@ impl Render for Shell {
                 if this.term_focused {
                     return;
                 }
+                this.focus_mode = false;
+                this.main_view = MainView::Workspace;
                 this.tab = Tab::Monitor;
                 cx.notify();
             }))
@@ -4600,6 +5264,8 @@ impl Render for Shell {
                 if this.term_focused {
                     return;
                 }
+                this.focus_mode = false;
+                this.main_view = MainView::Workspace;
                 this.tab = Tab::Docker;
                 cx.notify();
             }))
@@ -4607,6 +5273,8 @@ impl Render for Shell {
                 if this.term_focused {
                     return;
                 }
+                this.focus_mode = false;
+                this.main_view = MainView::Workspace;
                 this.tab = Tab::Services;
                 cx.notify();
             }))
@@ -4614,6 +5282,8 @@ impl Render for Shell {
                 if this.term_focused {
                     return;
                 }
+                this.focus_mode = false;
+                this.main_view = MainView::Workspace;
                 this.tab = Tab::Logs;
                 cx.notify();
             }))
@@ -4621,6 +5291,8 @@ impl Render for Shell {
                 if this.term_focused {
                     return;
                 }
+                this.focus_mode = false;
+                this.main_view = MainView::Workspace;
                 this.tab = Tab::Network;
                 cx.notify();
             }))
@@ -4652,7 +5324,29 @@ impl Render for Shell {
             .text_color(rgb(text()))
             .font_family(UI_FONT)
             .when(gate, |el| el.child(self.vault_gate(cx)))
-            .when(!gate, |el| {
+            .when(!gate && (focus || self.focus_new_tab()), |el| {
+                // Focus mode: slim session bar + terminal workspace
+                // only. No sidebar, inspector or status bar — the
+                // terminal grid (and PTY size) follows the freed
+                // space through the normal geometry watcher. The
+                // new-tab page opened from the slim bar takes the
+                // same full-width slot; Escape returns here.
+                el.child(self.focus_bar(cx)).child(
+                    div().flex().flex_row().flex_1().min_h(px(0.)).child(
+                        if self.main_view == MainView::NewTab {
+                            div()
+                                .flex()
+                                .flex_col()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .child(self.new_tab_page(cx))
+                        } else {
+                            self.workspace(cx)
+                        },
+                    ),
+                )
+            })
+            .when(!gate && !focus && !self.focus_new_tab(), |el| {
                 el.child(self.title_bar(cx))
                     .child(
                         div()
@@ -4663,6 +5357,20 @@ impl Render for Shell {
                             .child(self.sidebar(cx))
                             .child(if self.nav >= 4 {
                                 self.placeholder_page(cx)
+                            } else if self.main_view == MainView::NewTab {
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .child(self.new_tab_page(cx))
+                            } else if self.main_view == MainView::Hosts {
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .child(self.hosts_page(cx))
                             } else {
                                 self.workspace(cx)
                             })
@@ -4682,6 +5390,35 @@ impl Render for Shell {
     }
 }
 
+/// Window for the double-Escape exit gesture in focus mode.
+pub(crate) const DOUBLE_ESCAPE_WINDOW: Duration = Duration::from_millis(500);
+
+/// Focus-mode Escape rule: a single Escape always belongs to the
+/// remote shell (vim, htop, tmux all need it), so exiting takes a
+/// second Escape inside [`DOUBLE_ESCAPE_WINDOW`]. The first press is
+/// sent to the terminal immediately — no input latency is traded
+/// for the gesture — and the second is swallowed by the exit.
+/// F11 / Ctrl+Shift+F remain the primary, unambiguous toggle.
+pub(crate) fn escape_exits_focus(now: Instant, last_escape: Option<Instant>) -> bool {
+    last_escape.is_some_and(|last| now.duration_since(last) <= DOUBLE_ESCAPE_WINDOW)
+}
+
+/// Next session id when cycling the session tabs, wrapping at both
+/// ends. `None` when there is nothing to switch to.
+pub(crate) fn cycle_index(ids: &[u64], active: Option<u64>, forward: bool) -> Option<u64> {
+    if ids.len() < 2 {
+        return None;
+    }
+    let current = active.and_then(|id| ids.iter().position(|t| *t == id));
+    let next = match (current, forward) {
+        (Some(i), true) => (i + 1) % ids.len(),
+        (Some(i), false) => (i + ids.len() - 1) % ids.len(),
+        (None, true) => 0,
+        (None, false) => ids.len() - 1,
+    };
+    Some(ids[next])
+}
+
 /// Expand a leading `~/` in a user-typed key path.
 fn expand_home(path: &str) -> PathBuf {
     if let Some(rest) = path.strip_prefix("~/")
@@ -4690,4 +5427,45 @@ fn expand_home(path: &str) -> PathBuf {
         return PathBuf::from(home).join(rest);
     }
     PathBuf::from(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{DOUBLE_ESCAPE_WINDOW, cycle_index, escape_exits_focus};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn single_escape_never_exits_focus() {
+        let now = Instant::now();
+        assert!(!escape_exits_focus(now, None));
+        // A slow second Escape is two terminal Escapes, not a gesture.
+        let slow = now + DOUBLE_ESCAPE_WINDOW + Duration::from_millis(1);
+        assert!(!escape_exits_focus(slow, Some(now)));
+    }
+
+    #[test]
+    fn double_escape_within_window_exits_focus() {
+        let first = Instant::now();
+        assert!(escape_exits_focus(
+            first + Duration::from_millis(200),
+            Some(first)
+        ));
+        assert!(escape_exits_focus(
+            first + DOUBLE_ESCAPE_WINDOW,
+            Some(first)
+        ));
+    }
+
+    #[test]
+    fn cycle_session_wraps_both_ways() {
+        let ids = [10, 20, 30];
+        assert_eq!(cycle_index(&ids, Some(10), true), Some(20));
+        assert_eq!(cycle_index(&ids, Some(30), true), Some(10));
+        assert_eq!(cycle_index(&ids, Some(10), false), Some(30));
+        assert_eq!(cycle_index(&ids, Some(30), false), Some(20));
+        assert_eq!(cycle_index(&ids, None, true), Some(10));
+        assert_eq!(cycle_index(&ids, None, false), Some(30));
+        assert_eq!(cycle_index(&[10], Some(10), true), None);
+        assert_eq!(cycle_index(&[], None, true), None);
+    }
 }

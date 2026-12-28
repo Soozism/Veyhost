@@ -1,6 +1,6 @@
 //! Inspector pane and status bar.
 
-use gpui::{Context, Div, FontWeight, Stateful, div, prelude::*, px, rgb};
+use gpui::{Context, Div, FontWeight, SharedString, Stateful, div, prelude::*, px, rgb};
 use gpui_kit_assets::IconName;
 
 use crate::charts;
@@ -13,6 +13,10 @@ impl Shell {
     // ---------- inspector ----------
 
     pub(crate) fn inspector(&self, cx: &mut Context<Self>) -> Stateful<gpui::Div> {
+        // Issue 3: on the real Docker tab the inspector is
+        // narrower and starts closed (shell decides visibility);
+        // other tabs keep the established 296px pane.
+        let docker_real = self.tab == Tab::Docker && !self.demo;
         let base = div()
             .id("inspector-pane")
             .flex()
@@ -20,7 +24,7 @@ impl Shell {
             .overflow_y_scroll()
             .min_h(px(0.))
             .max_h_full()
-            .w(px(296.))
+            .w(px(if docker_real { 272. } else { 296. }))
             .flex_shrink_0()
             .h_full()
             .bg(rgb(sidebar()))
@@ -205,16 +209,81 @@ impl Shell {
             ),
         };
 
-        let mut panel = base
-            .child(
+        let hero_icon = match self.tab {
+            Tab::Docker => docker_icon.unwrap_or(IconName::Container),
+            Tab::Monitor => IconName::Activity,
+            _ => IconName::Server,
+        };
+        let mut panel = base.child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(caption("Inspector"))
+                .when(docker_real, |el| {
+                    el.child(
+                        row_action(
+                            "inspector-close-docker",
+                            IconName::X,
+                            "Hide details (I)",
+                            false,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.docker_inspector_open = false;
+                            cx.notify();
+                        })),
+                    )
+                })
+                .when(!docker_real, |el| {
+                    el.child(icon(IconName::PanelRight, 15., text_muted()))
+                }),
+        );
+        if docker_real {
+            // Compact identity block: the big centered hero was
+            // part of the crowding (issue 3); details start
+            // immediately under one title row.
+            panel = panel.child(
                 div()
                     .flex()
                     .items_center()
-                    .justify_between()
-                    .child(caption("Inspector"))
-                    .child(icon(IconName::PanelRight, 15., text_muted())),
-            )
-            .child(
+                    .gap_3()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .size(px(38.))
+                            .flex_shrink_0()
+                            .rounded(px(10.))
+                            .bg(tint(accent(), 0.16))
+                            .border_1()
+                            .border_color(tint(accent(), 0.35))
+                            .child(icon(hero_icon, 19., accent())),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .text_size(px(14.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .truncate()
+                                    .child(title),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(rgb(text_muted()))
+                                    .truncate()
+                                    .child(subtitle),
+                            ),
+                    ),
+            );
+        } else {
+            panel = panel.child(
                 div()
                     .flex()
                     .flex_col()
@@ -231,15 +300,7 @@ impl Shell {
                             .bg(tint(accent(), 0.16))
                             .border_1()
                             .border_color(tint(accent(), 0.35))
-                            .child(icon(
-                                match self.tab {
-                                    Tab::Docker => docker_icon.unwrap_or(IconName::Container),
-                                    Tab::Monitor => IconName::Activity,
-                                    _ => IconName::Server,
-                                },
-                                27.,
-                                accent(),
-                            )),
+                            .child(icon(hero_icon, 27., accent())),
                     )
                     .child(
                         div()
@@ -256,6 +317,7 @@ impl Shell {
                             .child(subtitle),
                     ),
             );
+        }
 
         let mut meta = card().flex().flex_col().py_1().flex_shrink_0();
         let has_rows = !rows.is_empty();
@@ -461,6 +523,7 @@ impl Shell {
                     .flex()
                     .items_center()
                     .gap_2()
+                    .flex_shrink_0()
                     .child(dot(
                         if host.as_ref().map(|h| h.online).unwrap_or(false) {
                             success()
@@ -506,14 +569,35 @@ impl Shell {
                 "Not signed in · sync issue #10",
             ))
             .when_some(self.status_message.clone(), |el, msg| {
+                // One line, always: the bar is fixed-height, so a
+                // multi-line message (collector stderr) must collapse
+                // and truncate with an ellipsis instead of wrapping
+                // over the bar's other items. The full text stays in
+                // the tooltip and on the surface that owns the error
+                // (e.g. the Monitor error card). This item is the one
+                // that shrinks; its neighbours keep their size.
                 el.child(
                     div()
+                        .id("status-message")
                         .flex()
                         .items_center()
                         .gap_1()
+                        .flex_1()
+                        .min_w(px(0.))
                         .text_color(rgb(text_secondary()))
-                        .child(icon(IconName::Info, 12., accent()))
-                        .child(msg),
+                        .tooltip(tooltip_view(SharedString::from(msg.clone())))
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .child(icon(IconName::Info, 12., accent())),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .truncate()
+                                .child(single_line(&msg)),
+                        ),
                 )
             })
             .when(self.demo && self.transfer_progress < 1.0, |el| {
@@ -530,13 +614,16 @@ impl Shell {
                     ),
                 ))
             })
-            .child(div().flex_1())
+            // Spacer only when no status message is claiming the
+            // flexible space (the message truncates into it).
+            .when(self.status_message.is_none(), |el| el.child(div().flex_1()))
             .when(self.demo, |el| {
                 el.child(
                     div()
                         .flex()
                         .items_center()
                         .gap_3()
+                        .flex_shrink_0()
                         .child(colored_stat("CPU 42%", cpu()))
                         .child(colored_stat("Memory 63%", memory()))
                         .child(colored_stat("Disk 58%", disk()))
@@ -565,6 +652,7 @@ impl Shell {
                             .flex()
                             .items_center()
                             .gap_3()
+                            .flex_shrink_0()
                             .child(colored_stat(
                                 &format!(
                                     "CPU {}",
@@ -603,7 +691,7 @@ impl Shell {
                     )
                 },
             )
-            .child("UTF-8")
+            .child(div().flex_shrink_0().child("UTF-8"))
     }
 }
 
@@ -612,6 +700,7 @@ fn status_item(ic: IconName, label: &str) -> Div {
         .flex()
         .items_center()
         .gap_1()
+        .flex_shrink_0()
         .child(icon(ic, 12., text_muted()))
         .child(label.to_string())
 }

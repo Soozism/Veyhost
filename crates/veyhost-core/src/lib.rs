@@ -228,6 +228,13 @@ pub struct Host {
     /// When true, destructive operations are refused for this host.
     pub read_only: bool,
     pub inventory: HostInventory,
+    /// Last successful SSH connection (shell session), recorded by
+    /// the app for the new-tab page's recent connections. Inside
+    /// the encrypted vault like everything else. `serde(default)`
+    /// so vaults written before this field existed still open —
+    /// their hosts simply have no recents yet.
+    #[serde(default)]
+    pub last_connected_at: Option<DateTime<Utc>>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -265,6 +272,7 @@ impl Host {
             agent_forwarding: false,
             read_only: false,
             inventory: HostInventory::default(),
+            last_connected_at: None,
             created_at: ts,
             updated_at: ts,
         })
@@ -454,6 +462,18 @@ mod tests {
         let json = serde_json::to_string(&host).unwrap();
         let back: Host = serde_json::from_str(&json).unwrap();
         assert_eq!(host, back);
+    }
+
+    #[test]
+    fn host_without_last_connected_field_still_deserializes() {
+        // Vaults written before `last_connected_at` existed must
+        // keep opening: the field defaults to None (no recents).
+        let host = Host::new(Uuid::new_v4(), "web", "example.com", 22).unwrap();
+        let mut value = serde_json::to_value(&host).unwrap();
+        value.as_object_mut().unwrap().remove("last_connected_at");
+        let back: Host = serde_json::from_value(value).unwrap();
+        assert_eq!(back.last_connected_at, None);
+        assert_eq!(back.name, "web");
     }
 
     #[test]

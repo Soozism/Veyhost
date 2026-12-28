@@ -52,6 +52,20 @@ impl TermGeometry {
     }
 }
 
+/// Grid size for a terminal surface of `width`×`height` px with
+/// the given mono cell advance. This is the size the PTY is told
+/// (via the shell's geometry watcher) whenever the surface changes
+/// — window resize, entering focus mode, leaving it — so it is a
+/// pure function with tests pinning that a focus-mode surface
+/// yields strictly more columns and rows than the normal one.
+pub(crate) fn terminal_grid(width: f32, height: f32, cell_w: f32) -> (usize, usize) {
+    let avail_w = width - TERM_PADDING * 2.0;
+    let avail_h = height - TERM_PADDING * 2.0;
+    let cols = ((avail_w / cell_w.max(1.0)).floor() as usize).clamp(2, 1000);
+    let rows = ((avail_h / TERM_LINE_HEIGHT).floor() as usize).clamp(1, 500);
+    (cols, rows)
+}
+
 fn resolve(color: TermColor) -> u32 {
     match color {
         TermColor::Foreground => terminal_text(),
@@ -156,10 +170,11 @@ fn paint_terminal(
     );
     let cell_w = (probe.width.as_f32() / 10.0).max(1.0);
     let cell_h = TERM_LINE_HEIGHT;
-    let avail_w = bounds.size.width.as_f32() - TERM_PADDING * 2.0;
-    let avail_h = bounds.size.height.as_f32() - TERM_PADDING * 2.0;
-    let cols = ((avail_w / cell_w).floor() as usize).clamp(2, 1000);
-    let rows = ((avail_h / cell_h).floor() as usize).clamp(1, 500);
+    let (cols, rows) = terminal_grid(
+        bounds.size.width.as_f32(),
+        bounds.size.height.as_f32(),
+        cell_w,
+    );
     *geometry.borrow_mut() = Some(TermGeometry {
         origin_x: bounds.origin.x.as_f32(),
         origin_y: bounds.origin.y.as_f32(),
@@ -433,7 +448,11 @@ impl Shell {
                 .flex_1()
                 .min_h(px(0.)),
             )
-            .child(self.terminal_footer(cx, session))
+            // Focus mode hides the footer for maximum rows; its
+            // copy/paste actions live in the slim focus bar there.
+            .when(!self.focus_active(), |el| {
+                el.child(self.terminal_footer(cx, session))
+            })
     }
 
     fn terminal_footer(&self, cx: &mut Context<Self>, session: &TermSession) -> Div {
@@ -488,8 +507,73 @@ impl Shell {
                     div()
                         .text_size(px(11.))
                         .text_color(rgb(text_faint()))
-                        .child("Ctrl+Shift+C copy · Ctrl+Shift+V paste · Ctrl+Shift+K search"),
+                        .child("F11 focus · Ctrl+Shift+C copy · Ctrl+Shift+V paste · Ctrl+Shift+K search"),
                 )
             })
+            .child(focus_ring(
+                icon_button(
+                    "terminal-footer-copy",
+                    IconName::Copy,
+                    "Copy selection (Ctrl+Shift+C)",
+                    26.,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.term_copy_selection(cx);
+                    cx.notify();
+                })),
+                &self.term_copy_focus,
+            ))
+            .child(focus_ring(
+                icon_button(
+                    "terminal-footer-paste",
+                    IconName::ClipboardPaste,
+                    "Paste (Ctrl+Shift+V)",
+                    26.,
+                )
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.term_paste_clipboard(window, cx);
+                })),
+                &self.term_paste_focus,
+            ))
+            .child(focus_ring(
+                icon_button(
+                    "terminal-footer-focus-mode",
+                    IconName::Maximize,
+                    "Focus terminal (F11)",
+                    26.,
+                )
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.toggle_focus_mode(window, cx);
+                })),
+                &self.focus_mode_focus,
+            ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::terminal_grid;
+
+    #[test]
+    fn grid_follows_surface_size() {
+        // Normal chrome at 1460×900: sidebar + inspector + header
+        // leave roughly 800×560 for the terminal surface.
+        let (cols, rows) = terminal_grid(810.0, 560.0, 7.8);
+        assert_eq!((cols, rows), (101, 30));
+        // Focus mode at the same window: slim bar only, roughly
+        // 1444×844 — strictly more columns and rows, which is
+        // what the PTY resize must report.
+        let (fcols, frows) = terminal_grid(1444.0, 844.0, 7.8);
+        assert_eq!((fcols, frows), (182, 45));
+        assert!(fcols > cols && frows > rows);
+        // Shrinking back restores the smaller grid exactly.
+        assert_eq!(terminal_grid(810.0, 560.0, 7.8), (cols, rows));
+    }
+
+    #[test]
+    fn grid_clamps_tiny_and_huge_surfaces() {
+        assert_eq!(terminal_grid(10.0, 10.0, 7.8), (2, 1));
+        let (cols, rows) = terminal_grid(100_000.0, 100_000.0, 7.8);
+        assert_eq!((cols, rows), (1000, 500));
     }
 }

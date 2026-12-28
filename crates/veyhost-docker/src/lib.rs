@@ -33,6 +33,7 @@
 //! in [`DISCOVERY_SCRIPT`]: an SSH channel-open refusal alone does
 //! not say which of the three happened.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::pin::Pin;
@@ -190,6 +191,10 @@ pub struct EngineInfo {
 /// Podman, rootless Docker, rootless Podman (via `$XDG_RUNTIME_DIR`,
 /// falling back to `/run/user/<uid>` because non-login SSH sessions
 /// often lack the variable). Nothing is written on the server.
+/// Send [`discovery_script`], not this constant verbatim: a Windows
+/// CRLF checkout embeds `\r` in the multiline literal and the
+/// server's shell chokes on it (same failure as the monitor
+/// collector; see `veyhost_monitor::normalize_script_line_endings`).
 pub const DISCOVERY_SCRIPT: &str = r#"uid=$(id -u 2>/dev/null)
 runtime=${XDG_RUNTIME_DIR:-/run/user/$uid}
 for p in /var/run/docker.sock /run/podman/podman.sock "$runtime/docker.sock" "$runtime/podman/podman.sock"; do
@@ -198,6 +203,17 @@ for p in /var/run/docker.sock /run/podman/podman.sock "$runtime/docker.sock" "$r
   fi
 done
 "#;
+
+/// [`DISCOVERY_SCRIPT`] with carriage returns stripped, ready to
+/// send as the exec command whatever line endings the build
+/// machine's checkout used. Borrows when already LF-only.
+pub fn discovery_script() -> Cow<'static, str> {
+    if DISCOVERY_SCRIPT.contains('\r') {
+        Cow::Owned(DISCOVERY_SCRIPT.replace('\r', ""))
+    } else {
+        Cow::Borrowed(DISCOVERY_SCRIPT)
+    }
+}
 
 /// One socket found by the probe.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1973,6 +1989,14 @@ pub fn parse_inspect(value: &Value) -> ContainerInspect {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn discovery_script_sent_to_server_has_no_cr() {
+        // A CRLF checkout would embed \r in the multiline literal;
+        // what we send must never carry one.
+        assert!(!discovery_script().contains('\r'));
+        assert!(discovery_script().starts_with("uid=$(id -u"));
+    }
 
     #[test]
     fn discovery_parse_ignores_noise_and_dedupes() {

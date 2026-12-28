@@ -88,33 +88,23 @@ impl Shell {
             );
         }
 
+        let focus = self.focus_active();
         div()
             .flex()
             .flex_col()
             .flex_1()
-            .px_5()
-            .pb_5()
+            .px(if focus { px(8.) } else { px(20.) })
+            .pt(if focus { px(8.) } else { px(0.) })
+            .pb(if focus { px(8.) } else { px(20.) })
             .child(
-                // Session strip + split affordances
+                // Terminal toolbar only — no session chips here:
+                // the title-bar tabs are the one session strip
+                // (issue 2). Split/copy stay; focus joins them.
                 div()
                     .flex()
                     .items_center()
                     .gap_2()
                     .pb_2()
-                    .child(chip(format!("{} · bash", host.name), accent()))
-                    .child(chip("logs · journalctl -f", text_muted()))
-                    .child(
-                        icon_button(
-                            "demo-terminal-new-session",
-                            IconName::Plus,
-                            "New terminal session",
-                            24.,
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.status_message = Some("New session opened (demo)".into());
-                            cx.notify();
-                        })),
-                    )
                     .child(div().flex_1())
                     .child(
                         tool_button(
@@ -144,7 +134,18 @@ impl Shell {
                                 cx.notify();
                             }),
                         ),
-                    ),
+                    )
+                    // In focus mode the slim bar carries Exit
+                    // focus; no second copy of the control here.
+                    .when(!focus, |el| {
+                        el.child(focus_ring(
+                            tool_button("demo-terminal-focus-mode", IconName::Maximize, "Focus")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.toggle_focus_mode(window, cx);
+                                })),
+                            &self.focus_mode_focus,
+                        ))
+                    }),
             )
             .child(
                 div()
@@ -220,39 +221,20 @@ impl Shell {
             .iter()
             .filter(|c| c.state == "Running")
             .count();
+        // Same calm hierarchy as the real Docker tab (issue 3):
+        // one slim line instead of summary cards.
         let summary = div()
             .flex()
-            .gap_3()
+            .items_center()
+            .gap_2()
             .px_5()
-            .child(summary_card(
-                IconName::Container,
-                accent(),
-                "Containers",
-                format!("{running} running"),
-            ))
-            .child(summary_card(
-                IconName::Layers,
-                memory(),
-                "Images",
-                "14 · 3.8 GB".into(),
-            ))
-            .child(summary_card(
-                IconName::Database,
-                disk(),
-                "Volumes",
-                "6 · 12.4 GB".into(),
-            ))
-            .child(summary_card(
-                IconName::Network,
-                network(),
-                "Networks",
-                "4".into(),
-            ))
-            .child(summary_card(
-                IconName::Boxes,
-                gpu(),
-                "Compose",
-                "2 projects".into(),
+            .pb_1()
+            .text_size(px(type_scale::META))
+            .text_color(rgb(text_muted()))
+            .child(icon(IconName::Container, 13., text_faint()))
+            .child(format!(
+                "Demo daemon · {running} running · {} containers · 14 images · 6 volumes · 4 networks · 2 Compose projects",
+                self.containers.len()
             ));
 
         let mut table = card()
@@ -324,6 +306,7 @@ impl Shell {
         for (i, c) in self.containers.iter().enumerate() {
             let active = i == self.selected_container;
             let running = c.state == "Running";
+            let show_actions = active || self.docker_hover_row == Some(i);
             table = table.child(
                 div()
                     .id(("container", i))
@@ -336,6 +319,15 @@ impl Shell {
                     .text_size(px(12.5))
                     .when(active, |el| el.bg(selection()))
                     .hover(|el| el.bg(hover()))
+                    .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                        let next = if *hovered { Some(i) } else { None };
+                        if this.docker_hover_row != next
+                            && (*hovered || this.docker_hover_row == Some(i))
+                        {
+                            this.docker_hover_row = next;
+                            cx.notify();
+                        }
+                    }))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.selected_container = i;
                         cx.notify();
@@ -413,96 +405,101 @@ impl Shell {
                     .child(usage_cell(c.mem, memory(), 92.))
                     .child(cell(c.ports.clone(), 148., text_secondary()))
                     .child(cell(c.uptime.clone(), 64., text_muted()))
-                    .child(
-                        div()
-                            .w(px(150.))
-                            .flex()
-                            .gap_1()
-                            .child(
-                                row_action(
-                                    ("demo-container-toggle", i),
-                                    if running {
-                                        IconName::Pause
-                                    } else {
-                                        IconName::Play
-                                    },
-                                    if running {
-                                        "Stop container"
-                                    } else {
-                                        "Start container"
-                                    },
-                                    running,
-                                )
-                                .on_click(cx.listener(
-                                    move |this, _, _, cx| {
+                    .when(show_actions, |el| {
+                        el.child(
+                            div()
+                                .w(px(150.))
+                                .flex()
+                                .gap_1()
+                                .child(
+                                    row_action(
+                                        ("demo-container-toggle", i),
                                         if running {
-                                            this.confirm = Some(Confirm::StopContainer(i));
-                                        } else if let Some(c) = this.containers.get_mut(i) {
-                                            c.state = "Running".into();
-                                            this.status_message =
-                                                Some(format!("Container {} started", c.name));
-                                        }
-                                        cx.notify();
-                                    },
-                                )),
-                            )
-                            .child(
-                                row_action(
-                                    ("demo-container-restart", i),
-                                    IconName::RotateCw,
-                                    "Restart container",
-                                    false,
+                                            IconName::Pause
+                                        } else {
+                                            IconName::Play
+                                        },
+                                        if running {
+                                            "Stop container"
+                                        } else {
+                                            "Start container"
+                                        },
+                                        running,
+                                    )
+                                    .on_click(cx.listener(
+                                        move |this, _, _, cx| {
+                                            if running {
+                                                this.confirm = Some(Confirm::StopContainer(i));
+                                            } else if let Some(c) = this.containers.get_mut(i) {
+                                                c.state = "Running".into();
+                                                this.status_message =
+                                                    Some(format!("Container {} started", c.name));
+                                            }
+                                            cx.notify();
+                                        },
+                                    )),
                                 )
-                                .on_click(cx.listener(
-                                    move |this, _, _, cx| {
-                                        this.confirm = Some(Confirm::RestartContainer(i));
-                                        cx.notify();
-                                    },
-                                )),
-                            )
-                            .child(
-                                row_action(
-                                    ("demo-container-logs", i),
-                                    IconName::ScrollText,
-                                    "Container logs",
-                                    false,
+                                .child(
+                                    row_action(
+                                        ("demo-container-restart", i),
+                                        IconName::RotateCw,
+                                        "Restart container",
+                                        false,
+                                    )
+                                    .on_click(cx.listener(
+                                        move |this, _, _, cx| {
+                                            this.confirm = Some(Confirm::RestartContainer(i));
+                                            cx.notify();
+                                        },
+                                    )),
                                 )
-                                .on_click(cx.listener(
-                                    move |this, _, _, cx| {
-                                        this.tab = Tab::Logs;
-                                        cx.notify();
-                                    },
-                                )),
-                            )
-                            .child(
-                                row_action(
-                                    ("demo-container-exec", i),
-                                    IconName::SquareTerminal,
-                                    "Exec into container",
-                                    false,
+                                .child(
+                                    row_action(
+                                        ("demo-container-logs", i),
+                                        IconName::ScrollText,
+                                        "Container logs",
+                                        false,
+                                    )
+                                    .on_click(cx.listener(
+                                        move |this, _, _, cx| {
+                                            this.tab = Tab::Logs;
+                                            cx.notify();
+                                        },
+                                    )),
                                 )
-                                .on_click(cx.listener(
-                                    move |this, _, _, cx| {
-                                        this.tab = Tab::Terminal;
-                                        cx.notify();
-                                    },
-                                )),
-                            )
-                            .child(
-                                row_action(
-                                    ("demo-container-remove", i),
-                                    IconName::Trash,
-                                    "Remove container",
-                                    true,
+                                .child(
+                                    row_action(
+                                        ("demo-container-exec", i),
+                                        IconName::SquareTerminal,
+                                        "Exec into container",
+                                        false,
+                                    )
+                                    .on_click(cx.listener(
+                                        move |this, _, _, cx| {
+                                            this.tab = Tab::Terminal;
+                                            cx.notify();
+                                        },
+                                    )),
                                 )
-                                .on_click(cx.listener(
-                                    move |this, _, _, cx| {
-                                        this.confirm = Some(Confirm::RemoveContainer(i));
-                                        cx.notify();
-                                    },
-                                )),
-                            ),
-                    ),
+                                .child(
+                                    row_action(
+                                        ("demo-container-remove", i),
+                                        IconName::Trash,
+                                        "Remove container",
+                                        true,
+                                    )
+                                    .on_click(cx.listener(
+                                        move |this, _, _, cx| {
+                                            this.confirm = Some(Confirm::RemoveContainer(i));
+                                            cx.notify();
+                                        },
+                                    )),
+                                ),
+                        )
+                    })
+                    .when(!show_actions, |el| {
+                        el.child(div().w(px(150.)).flex_shrink_0())
+                    }),
             );
         }
 

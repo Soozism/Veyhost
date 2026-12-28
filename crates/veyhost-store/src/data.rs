@@ -11,18 +11,38 @@ use veyhost_core::{AuthMethod, Group, Host, Identity, KnownHost, Tag, Vault, Vau
 
 use crate::{Result, StoreError};
 
+/// How the hosts page lays hosts out (grid cards or list rows).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HostsView {
+    #[default]
+    Grid,
+    List,
+}
+
+fn default_auto_lock_minutes() -> Option<u32> {
+    Some(15)
+}
+
 /// Settings stored inside the encrypted payload, so even preferences do not
-/// leak in plaintext beside the vault file.
+/// leak in plaintext beside the vault file. Every field carries a serde
+/// default so settings written by an older build keep opening (missing
+/// field = the documented default, never a locked-out vault).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VaultSettings {
     /// Lock automatically after this many idle minutes; `None` = never.
+    #[serde(default = "default_auto_lock_minutes")]
     pub auto_lock_minutes: Option<u32>,
+    /// Hosts page layout preference.
+    #[serde(default)]
+    pub hosts_view: HostsView,
 }
 
 impl Default for VaultSettings {
     fn default() -> Self {
         Self {
-            auto_lock_minutes: Some(15),
+            auto_lock_minutes: default_auto_lock_minutes(),
+            hosts_view: HostsView::default(),
         }
     }
 }
@@ -135,6 +155,62 @@ impl VaultData {
         out
     }
 
+    /// Record a successful connection to a host (new-tab page
+    /// recents). Returns false for an unknown host id; the caller
+    /// persists with the usual vault save.
+    pub fn record_connection(&mut self, host_id: Uuid, at: chrono::DateTime<chrono::Utc>) -> bool {
+        match self.hosts.iter_mut().find(|h| h.id == host_id) {
+            Some(host) => {
+                host.last_connected_at = Some(at);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Hosts connected to before, most recent first (ties by
+    /// name), capped at `limit`. Hosts never connected to are
+    /// absent — the new-tab page falls back to all hosts with an
+    /// honest label instead of inventing recents.
+    pub fn recent_hosts(&self, limit: usize) -> Vec<&Host> {
+        let mut out: Vec<&Host> = self
+            .hosts
+            .iter()
+            .filter(|h| h.last_connected_at.is_some())
+            .collect();
+        out.sort_by(|a, b| {
+            b.last_connected_at
+                .cmp(&a.last_connected_at)
+                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+        });
+        out.truncate(limit);
+        out
+    }
+
+    /// Existing host a quick-connect target should reuse instead
+    /// of creating a duplicate: same address and port, and —
+    /// when the target names a user — the same login (host
+    /// override or attached identity). A different user on the
+    /// same server is a different host record.
+    pub fn host_for_quick_connect(&self, target: &QuickConnect) -> Option<Uuid> {
+        self.hosts
+            .iter()
+            .find(|h| {
+                h.hostname.eq_ignore_ascii_case(&target.hostname)
+                    && h.port == target.port
+                    && match &target.username {
+                        None => true,
+                        Some(user) => {
+                            h.username.as_deref() == Some(user.as_str())
+                                || self
+                                    .identity(h.identity_id)
+                                    .is_some_and(|i| i.username == *user)
+                        }
+                    }
+            })
+            .map(|h| h.id)
+    }
+
     // ---------- groups & tags ----------
 
     /// Find a group by name (case-insensitive) or create it. The host form
@@ -215,6 +291,8 @@ impl VaultData {
         updated.agent_forwarding = slot.agent_forwarding;
         updated.read_only = slot.read_only;
         updated.inventory = slot.inventory.clone();
+        // The form does not edit connection history.
+        updated.last_connected_at = slot.last_connected_at;
         updated.created_at = slot.created_at;
         *slot = updated;
         Ok(())
@@ -529,6 +607,190 @@ impl VaultData {
     }
 }
 
+/// A parsed quick-connect target from the hosts page field:
+/// `user@host`, `user@host:port`, `host`, `host:port`,
+/// `ssh user@host`, `ssh -p 2222 user@host`, `ssh://user@host:port`
+/// and bracketed IPv6 (`user@[::1]:2222`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QuickConnect {
+    pub username: Option<String>,
+    pub hostname: String,
+    pub port: u16,
+    /// True when the input unambiguously names a target (ssh
+    /// prefix, `@`, explicit port). A bare word is ambiguous —
+    /// the hosts page treats it as a filter first and only
+    /// quick-connects when nothing matches.
+    pub explicit: bool,
+}
+
+impl QuickConnect {
+    /// `user@host:port` label (user omitted when unknown).
+    pub fn label(&self) -> String {
+        match &self.username {
+            Some(user) => format!("{user}@{}:{}", self.hostname, self.port),
+            None => format!("{}:{}", self.hostname, self.port),
+        }
+    }
+}
+
+/// Parse a quick-connect string. Errors are user-facing and
+/// specific; nothing is guessed silently (an unsupported ssh
+/// option points at the full Add host form instead).
+pub fn parse_quick_connect(input: &str) -> std::result::Result<QuickConnect, String> {
+    let input = input.trim();
+    if input.is_empty() {
+        return Err("Type a host name or ssh user@hostname.".into());
+    }
+    let mut explicit = false;
+    let mut port_override: Option<u16> = None;
+    let mut user_override: Option<String> = None;
+    let target: &str = if let Some(rest) = input.strip_prefix("ssh://") {
+        explicit = true;
+        rest.trim_end_matches('/')
+    } else if input == "ssh" || input.starts_with("ssh ") || input.starts_with("ssh\t") {
+        explicit = true;
+        let mut tokens = input[3..].split_whitespace();
+        let mut found = None;
+        while let Some(token) = tokens.next() {
+            match token {
+                "-p" => {
+                    let value = tokens
+                        .next()
+                        .ok_or("ssh -p needs a port number, e.g. ssh -p 2222 user@host.")?;
+                    port_override = Some(parse_port(value)?);
+                }
+                "-l" => {
+                    let value = tokens
+                        .next()
+                        .ok_or("ssh -l needs a user name, e.g. ssh -l deploy host.")?;
+                    user_override = Some(validate_user(value)?);
+                }
+                other if other.starts_with('-') => {
+                    return Err(format!(
+                        "ssh option {other} is not supported here — use Add host for full options."
+                    ));
+                }
+                other => {
+                    if found.is_some() {
+                        return Err(
+                            "Quick connect takes one target, e.g. ssh user@hostname.".into()
+                        );
+                    }
+                    found = Some(other);
+                }
+            }
+        }
+        found.ok_or("Type a target after ssh, e.g. ssh user@hostname.")?
+    } else {
+        input
+    };
+    if target.contains(char::is_whitespace) {
+        return Err("Quick connect takes one target without spaces, e.g. user@hostname.".into());
+    }
+
+    let (username, host_port) = match target.split_once('@') {
+        Some((user, rest)) => {
+            explicit = true;
+            if rest.contains('@') {
+                return Err("Use one @, e.g. user@hostname.".into());
+            }
+            (Some(validate_user(user)?), rest)
+        }
+        None => (user_override, target),
+    };
+
+    let (hostname, port) = if let Some(rest) = host_port.strip_prefix('[') {
+        // Bracketed IPv6, optionally with :port after the bracket.
+        let (addr, after) = rest
+            .split_once(']')
+            .ok_or("Close the IPv6 bracket, e.g. user@[::1]:2222.")?;
+        if !addr.contains(':')
+            || !addr
+                .chars()
+                .all(|c| c.is_ascii_hexdigit() || matches!(c, ':' | '.'))
+        {
+            return Err(format!("“{addr}” is not a valid IPv6 address."));
+        }
+        let port = match after {
+            "" => port_override.unwrap_or(22),
+            _ => {
+                explicit = true;
+                let value = after
+                    .strip_prefix(':')
+                    .ok_or("After ] only :port may follow, e.g. user@[::1]:2222.")?;
+                parse_port(value)?
+            }
+        };
+        (addr.to_string(), port)
+    } else if host_port.matches(':').count() >= 2 {
+        // Bare IPv6 without a port.
+        if !host_port
+            .chars()
+            .all(|c| c.is_ascii_hexdigit() || matches!(c, ':' | '.'))
+        {
+            return Err(format!("“{host_port}” is not a valid address."));
+        }
+        (host_port.to_string(), port_override.unwrap_or(22))
+    } else {
+        match host_port.split_once(':') {
+            Some((host, value)) => {
+                explicit = true;
+                (validate_host(host)?, parse_port(value)?)
+            }
+            None => (validate_host(host_port)?, port_override.unwrap_or(22)),
+        }
+    };
+    if port_override.is_some() {
+        explicit = true;
+    }
+    Ok(QuickConnect {
+        username,
+        hostname,
+        port,
+        explicit,
+    })
+}
+
+fn parse_port(value: &str) -> std::result::Result<u16, String> {
+    match value.parse::<u16>() {
+        Ok(port) if port != 0 => Ok(port),
+        _ => Err(format!(
+            "Port “{value}” is not valid — use a number from 1 to 65535."
+        )),
+    }
+}
+
+fn validate_user(user: &str) -> std::result::Result<String, String> {
+    if user.is_empty() {
+        return Err("Type the user before @, e.g. deploy@hostname.".into());
+    }
+    if !user
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+    {
+        return Err(format!(
+            "User “{user}” has characters SSH logins do not use (letters, digits, . _ -)."
+        ));
+    }
+    Ok(user.to_string())
+}
+
+fn validate_host(host: &str) -> std::result::Result<String, String> {
+    if host.is_empty() {
+        return Err("Type the hostname after @, e.g. deploy@hostname.".into());
+    }
+    if !host
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+        || host.starts_with(['.', '-'])
+        || host.ends_with(['.', '-'])
+        || host.contains("..")
+    {
+        return Err(format!("“{host}” is not a valid hostname or IP address."));
+    }
+    Ok(host.to_string())
+}
+
 /// Host form input, exactly as typed. Validation happens in
 /// [`VaultData::add_host`] / [`VaultData::update_host`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -668,6 +930,61 @@ mod tests {
         assert_eq!(data.search_hosts("nope").len(), 0);
         // Sorted by group: Data before Production.
         assert_eq!(data.search_hosts("")[0].name, "db-01");
+    }
+
+    #[test]
+    fn recents_are_most_recent_first_and_survive_edits() {
+        let mut data = VaultData::new_personal();
+        let a = data.add_host(&host_draft("api-01")).unwrap();
+        let mut db = host_draft("db-01");
+        db.hostname = "10.0.0.5".into();
+        let b = data.add_host(&db).unwrap();
+        let mut cache = host_draft("cache-01");
+        cache.hostname = "10.0.0.6".into();
+        let c = data.add_host(&cache).unwrap();
+
+        // No connections yet: no recents, never invented.
+        assert!(data.recent_hosts(8).is_empty());
+
+        let t0 = chrono::Utc::now();
+        assert!(data.record_connection(a, t0));
+        assert!(data.record_connection(b, t0 + chrono::Duration::hours(2)));
+        assert!(data.record_connection(c, t0 + chrono::Duration::hours(1)));
+        assert!(!data.record_connection(Uuid::new_v4(), t0));
+        let names: Vec<&str> = data
+            .recent_hosts(8)
+            .iter()
+            .map(|h| h.name.as_str())
+            .collect();
+        assert_eq!(names, vec!["db-01", "cache-01", "api-01"]);
+        assert_eq!(data.recent_hosts(2).len(), 2);
+
+        // Reconnecting moves a host to the front.
+        assert!(data.record_connection(a, t0 + chrono::Duration::hours(3)));
+        assert_eq!(data.recent_hosts(8)[0].name, "api-01");
+
+        // Editing the host through the form keeps its history.
+        data.update_host(a, &host_draft("api-01-renamed")).unwrap();
+        assert_eq!(
+            data.host(a).unwrap().last_connected_at,
+            Some(t0 + chrono::Duration::hours(3))
+        );
+    }
+
+    #[test]
+    fn old_vault_payload_without_last_connected_still_opens() {
+        // A payload written before `last_connected_at` existed:
+        // strip the field from every host and re-read.
+        let mut data = VaultData::new_personal();
+        data.add_host(&host_draft("api-01")).unwrap();
+        let mut value = serde_json::to_value(&data).unwrap();
+        for host in value["hosts"].as_array_mut().unwrap() {
+            host.as_object_mut().unwrap().remove("last_connected_at");
+        }
+        let back: VaultData = serde_json::from_value(value).unwrap();
+        assert_eq!(back.hosts.len(), 1);
+        assert_eq!(back.hosts[0].last_connected_at, None);
+        assert!(back.recent_hosts(8).is_empty());
     }
 
     #[test]
@@ -842,6 +1159,120 @@ mod tests {
             AuthMethod::Password { password } => assert_eq!(password, "only-api-01"),
             _ => panic!("auth type changed"),
         }
+    }
+
+    #[test]
+    fn quick_connect_parsing_table() {
+        let ok = [
+            // (input, user, host, port, explicit)
+            ("example.com", None, "example.com", 22, false),
+            ("192.168.1.13", None, "192.168.1.13", 22, false),
+            (
+                "deploy@example.com",
+                Some("deploy"),
+                "example.com",
+                22,
+                true,
+            ),
+            (
+                "deploy@example.com:2222",
+                Some("deploy"),
+                "example.com",
+                2222,
+                true,
+            ),
+            ("example.com:2200", None, "example.com", 2200, true),
+            (
+                "ssh deploy@example.com",
+                Some("deploy"),
+                "example.com",
+                22,
+                true,
+            ),
+            (
+                "ssh -p 2222 deploy@example.com",
+                Some("deploy"),
+                "example.com",
+                2222,
+                true,
+            ),
+            (
+                "ssh -l deploy example.com",
+                Some("deploy"),
+                "example.com",
+                22,
+                true,
+            ),
+            (
+                "ssh://deploy@example.com:2222",
+                Some("deploy"),
+                "example.com",
+                2222,
+                true,
+            ),
+            ("deploy@[::1]:2222", Some("deploy"), "::1", 2222, true),
+            ("::1", None, "::1", 22, false),
+            (
+                "  root@db-01.internal  ",
+                Some("root"),
+                "db-01.internal",
+                22,
+                true,
+            ),
+        ];
+        for (input, user, host, port, explicit) in ok {
+            let parsed = parse_quick_connect(input)
+                .unwrap_or_else(|e| panic!("{input:?} should parse: {e}"));
+            assert_eq!(parsed.username.as_deref(), user, "{input}");
+            assert_eq!(parsed.hostname, host, "{input}");
+            assert_eq!(parsed.port, port, "{input}");
+            assert_eq!(parsed.explicit, explicit, "{input}");
+        }
+        for input in [
+            "",
+            "ssh",
+            "ssh -p",
+            "ssh -i key deploy@example.com",
+            "ssh deploy@example.com extra",
+            "@example.com",
+            "deploy@",
+            "deploy@example.com:0",
+            "deploy@example.com:99999",
+            "deploy@example.com:ssh",
+            "deploy@@example.com",
+            "two words",
+            "-bad-.example.com",
+            "deploy@[::1",
+            "deploy@[not-an-ip]:22",
+        ] {
+            assert!(parse_quick_connect(input).is_err(), "{input:?} must fail");
+        }
+    }
+
+    #[test]
+    fn quick_connect_reuses_matching_host_only() {
+        let mut data = VaultData::new_personal();
+        let id = data.add_host(&host_draft("api-01")).unwrap();
+        let same = parse_quick_connect("deploy@example.com").unwrap();
+        assert_eq!(data.host_for_quick_connect(&same), Some(id));
+        // No user named: same address+port is enough.
+        let bare = parse_quick_connect("example.com").unwrap();
+        assert_eq!(data.host_for_quick_connect(&bare), Some(id));
+        // Different user or port: a different host record.
+        let other_user = parse_quick_connect("root@example.com").unwrap();
+        assert_eq!(data.host_for_quick_connect(&other_user), None);
+        let other_port = parse_quick_connect("deploy@example.com:2222").unwrap();
+        assert_eq!(data.host_for_quick_connect(&other_port), None);
+    }
+
+    #[test]
+    fn old_settings_without_hosts_view_still_open() {
+        let settings: VaultSettings = serde_json::from_str(r#"{"auto_lock_minutes":30}"#).unwrap();
+        assert_eq!(settings.auto_lock_minutes, Some(30));
+        assert_eq!(settings.hosts_view, HostsView::Grid);
+        let empty: VaultSettings = serde_json::from_str("{}").unwrap();
+        assert_eq!(empty.auto_lock_minutes, Some(15));
+        assert_eq!(empty.hosts_view, HostsView::Grid);
     }
 
     #[test]

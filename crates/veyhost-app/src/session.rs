@@ -34,13 +34,12 @@ use std::time::{Duration, Instant};
 use futures::channel::{mpsc, oneshot};
 use uuid::Uuid;
 use veyhost_docker::{
-    BoxStream, ComposeAction, ContainerAction, ContainerInspect, ContainerSummary,
-    DISCOVERY_SCRIPT, DockerClient, DockerError, EngineInfo, EngineVersion, ImageInspect,
-    ImageSummary, LogOptions, NetworkSummary, PrefixedLogLine, PullProgress, StreamFactory,
-    VolumeSummary, discover, mark_image_usage, mark_network_usage, mark_volume_usage,
-    parse_discovery,
+    BoxStream, ComposeAction, ContainerAction, ContainerInspect, ContainerSummary, DockerClient,
+    DockerError, EngineInfo, EngineVersion, ImageInspect, ImageSummary, LogOptions, NetworkSummary,
+    PrefixedLogLine, PullProgress, StreamFactory, VolumeSummary, discover, discovery_script,
+    mark_image_usage, mark_network_usage, mark_volume_usage, parse_discovery,
 };
-use veyhost_monitor::{COLLECTOR_COMMAND, COLLECTOR_SCRIPT, ParseError, Sample};
+use veyhost_monitor::{COLLECTOR_COMMAND, ParseError, Sample, collector_script_bytes};
 use veyhost_sftp::{
     ConflictDecision, ConflictInfo, ConflictResolver, Direction, FileEntry, SftpClient,
     TransferControl, TransferOutcome, TransferProgress, TransferSpec,
@@ -778,6 +777,20 @@ struct MonitorChannel {
     first_sample_deadline: Instant,
 }
 
+/// Make collector stderr safe to show in the UI: drop carriage
+/// returns and other control characters (a stray `\r` in rendered
+/// text overlaps the line it sits on — exactly what the CRLF
+/// collector failure produced), keep line breaks for the Monitor
+/// error card, and trim blank edges. The status bar additionally
+/// collapses this to one truncated line.
+fn sanitize_collector_stderr(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| *c == '\n' || *c == '\t' || !c.is_control())
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
 async fn start_collector(connection: &SshConnection) -> Result<MonitorChannel, String> {
     let exec = connection.open_exec(COLLECTOR_COMMAND).await.map_err(|e| {
         format!(
@@ -785,7 +798,9 @@ async fn start_collector(connection: &SshConnection) -> Result<MonitorChannel, S
             e.user_message()
         )
     })?;
-    exec.write(COLLECTOR_SCRIPT.as_bytes()).await.map_err(|e| {
+    // Normalized bytes, never the raw embed: a CRLF checkout would
+    // otherwise send \r to the server's sh and kill the collector.
+    exec.write(&collector_script_bytes()).await.map_err(|e| {
         format!(
             "Could not start the monitoring collector: {}",
             e.user_message()
@@ -1010,7 +1025,7 @@ async fn run_session(
                     Some(ExecEvent::Closed) | None => {
                         keep_channel = false;
                         if channel.samples == 0 || channel.exit_status.is_some_and(|c| c != 0) {
-                            let detail = channel.stderr_tail.trim();
+                            let detail = sanitize_collector_stderr(&channel.stderr_tail);
                             let message = if detail.is_empty() {
                                 format!(
                                     "Monitoring collector exited{} before delivering data. Agentless monitoring needs a Linux server with sh, awk and df.",
@@ -1039,7 +1054,7 @@ async fn run_session(
             },
             _ = tokio::time::sleep_until(deadline.into()) => {
                 if let Some(channel) = monitor.take() {
-                    let detail = channel.stderr_tail.trim().to_string();
+                    let detail = sanitize_collector_stderr(&channel.stderr_tail);
                     let _ = channel.exec.close().await;
                     let _ = event_tx.unbounded_send(SessionEvent::MonitorError {
                         id,
@@ -1704,12 +1719,15 @@ async fn ensure_docker(
         return Ok(client);
     }
     let probe_output = async {
-        let mut exec = connection.open_exec(DISCOVERY_SCRIPT).await.map_err(|e| {
-            format!(
-                "Could not probe for a Docker socket on this server: {}",
-                e.user_message()
-            )
-        })?;
+        let mut exec = connection
+            .open_exec(&discovery_script())
+            .await
+            .map_err(|e| {
+                format!(
+                    "Could not probe for a Docker socket on this server: {}",
+                    e.user_message()
+                )
+            })?;
         let _ = exec.eof().await;
         let mut stdout = Vec::new();
         while let Some(event) = exec.next_event().await {
@@ -2367,4 +2385,22 @@ pub fn run_local_files_op(
             let _ = event_tx.unbounded_send(SessionEvent::LocalFilesOpDone { host_id, message });
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::sanitize_collector_stderr;
+
+    #[test]
+    fn sanitize_strips_cr_and_controls_keeps_lines() {
+        // The exact stderr of the CRLF collector failure on dash.
+        let raw =
+            "trap: PIPE\r: bad trap\nsh: 11: Syntax error: newline unexpected (expecting \")\")\n";
+        assert_eq!(
+            sanitize_collector_stderr(raw),
+            "trap: PIPE: bad trap\nsh: 11: Syntax error: newline unexpected (expecting \")\")"
+        );
+        assert_eq!(sanitize_collector_stderr("\u{1b}[31mred\u{7}\n"), "[31mred");
+        assert_eq!(sanitize_collector_stderr("  \r\n "), "");
+    }
 }

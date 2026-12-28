@@ -25,6 +25,7 @@
 //! "procs":[[pid,ppid,uid,user,state,utime,stime,threads,rss_kb,command]]}`
 //! A fatal collector problem is `{"v":1,"error":"…"}` and exit code 3.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
 use std::time::Duration;
 
@@ -32,8 +33,32 @@ use serde::Deserialize;
 
 use crate::{CpuTimes, FilesystemUsage, LoadAvg, MemInfo, NetInterface, ParseError, Result};
 
-/// The collector script, sent verbatim on the exec channel's stdin.
+/// The collector script as embedded at compile time. Do not send
+/// this verbatim: a Windows checkout with `core.autocrlf` embeds
+/// CRLF line endings, and dash on the server chokes on the `\r`
+/// (`trap: PIPE\r: bad trap`, then a syntax error). Send
+/// [`collector_script_bytes`] instead. (`.gitattributes` also pins
+/// `*.sh` to LF; the runtime strip is the half that cannot be
+/// defeated by checkout settings.)
 pub const COLLECTOR_SCRIPT: &str = include_str!("collector.sh");
+
+/// Strip every carriage return from a script about to run under a
+/// POSIX shell on a remote server, so CRLF (or stray CR) line
+/// endings from the build machine's checkout can never reach `sh`.
+/// Borrows when the script is already LF-only, the normal case.
+pub fn normalize_script_line_endings(script: &str) -> Cow<'_, [u8]> {
+    if script.as_bytes().contains(&b'\r') {
+        Cow::Owned(script.bytes().filter(|byte| *byte != b'\r').collect())
+    } else {
+        Cow::Borrowed(script.as_bytes())
+    }
+}
+
+/// The collector script bytes to write to the exec channel's stdin:
+/// [`COLLECTOR_SCRIPT`] with line endings normalized to LF.
+pub fn collector_script_bytes() -> Cow<'static, [u8]> {
+    normalize_script_line_endings(COLLECTOR_SCRIPT)
+}
 
 /// Exec command that runs the collector: the user's shell only has to
 /// parse `exec sh` (works in sh/bash/zsh/fish/csh), then the script
@@ -804,12 +829,50 @@ mod tests {
         assert_eq!(history.len(), 10);
     }
 
+    #[test]
+    fn normalize_strips_cr_and_borrows_when_lf_only() {
+        // LF-only input is borrowed, byte-identical.
+        let lf = "trap 'exit 0' PIPE\necho ok\n";
+        assert!(matches!(
+            normalize_script_line_endings(lf),
+            Cow::Borrowed(bytes) if bytes == lf.as_bytes()
+        ));
+        // CRLF and stray CR both normalize to LF-only.
+        assert_eq!(
+            normalize_script_line_endings("a\r\nb\rc\r\n").as_ref(),
+            b"a\nbc\n"
+        );
+        // The embedded collector as shipped is already LF-only, so
+        // the bytes we send never carry a carriage return.
+        assert!(!collector_script_bytes().contains(&b'\r'));
+    }
+
     /// Run the real collector script locally (Linux only) and parse
     /// its output: proves the sh/awk program and the wire format agree
     /// on this machine, the same check the live SSH test does remotely.
     #[cfg(target_os = "linux")]
     #[test]
     fn collector_script_runs_and_parses_locally() {
+        run_collector_and_parse(&collector_script_bytes());
+    }
+
+    /// Regression (Windows autocrlf checkout): the collector embedded
+    /// with CRLF endings made dash on the server die with
+    /// `trap: PIPE\r: bad trap` + a syntax error. The CRLF form must
+    /// normalize back to the exact LF script and run.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn crlf_collector_script_normalizes_and_runs_locally() {
+        let crlf = COLLECTOR_SCRIPT.replace('\n', "\r\n");
+        assert!(crlf.contains("\r\n"));
+        let normalized = normalize_script_line_endings(&crlf);
+        assert!(!normalized.contains(&b'\r'));
+        assert_eq!(normalized.as_ref(), collector_script_bytes().as_ref());
+        run_collector_and_parse(&normalized);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn run_collector_and_parse(script: &[u8]) {
         use std::io::{BufRead, BufReader, Write};
         use std::process::{Command, Stdio};
 
@@ -819,12 +882,7 @@ mod tests {
             .stderr(Stdio::piped())
             .spawn()
             .expect("spawn sh");
-        child
-            .stdin
-            .as_mut()
-            .unwrap()
-            .write_all(COLLECTOR_SCRIPT.as_bytes())
-            .unwrap();
+        child.stdin.as_mut().unwrap().write_all(script).unwrap();
         drop(child.stdin.take());
         let stdout = child.stdout.take().unwrap();
         let mut lines = BufReader::new(stdout).lines();

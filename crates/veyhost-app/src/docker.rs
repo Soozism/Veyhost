@@ -361,6 +361,12 @@ impl Shell {
                 .get(&host_id)
                 .map(|d| (d.loading, d.snapshot.is_some()));
             self.ensure_docker(host_id);
+            // Drawer left open across a tab switch: resume the
+            // stream we stopped on the way out, once.
+            if self.docker_logs_open && self.docker_logs_resume {
+                self.docker_logs_resume = false;
+                self.docker_restart_logs(host_id);
+            }
             let after = self
                 .docker
                 .get(&host_id)
@@ -371,6 +377,9 @@ impl Shell {
             for (host_id, docker) in self.docker.iter_mut() {
                 if docker.logs.streaming {
                     docker.logs.streaming = false;
+                    if self.docker_logs_open {
+                        self.docker_logs_resume = true;
+                    }
                     if let Some(owner) = docker.owner_session
                         && let Some(session) = self.term_sessions.iter().find(|s| s.id == owner)
                     {
@@ -381,6 +390,160 @@ impl Shell {
             }
         }
         false
+    }
+
+    /// Open the logs drawer and (re)start the stream for the
+    /// current selection. Logs only stream while the drawer is
+    /// open (issue 3) — selection alone no longer holds a log
+    /// channel per host.
+    pub(crate) fn docker_open_logs(&mut self, host_id: Uuid) {
+        self.docker_logs_open = true;
+        self.docker_logs_resume = false;
+        self.docker_restart_logs(host_id);
+    }
+
+    /// Close the logs drawer and stop the stream; the buffered
+    /// lines stay for the next open to replace with a fresh tail.
+    pub(crate) fn docker_close_logs(&mut self, host_id: Uuid) {
+        self.docker_logs_open = false;
+        self.docker_logs_resume = false;
+        if let Some(docker) = self.docker.get_mut(&host_id) {
+            docker.logs.streaming = false;
+            if let Some(owner) = docker.owner_session
+                && let Some(session) = self.term_sessions.iter().find(|s| s.id == owner)
+            {
+                session.docker_logs_stop();
+            }
+        }
+    }
+
+    pub(crate) fn docker_toggle_logs(&mut self, host_id: Uuid) {
+        if self.docker_logs_open {
+            self.docker_close_logs(host_id);
+        } else {
+            self.docker_open_logs(host_id);
+        }
+    }
+
+    /// Keyboard path for the Docker tab (issue 3): row actions
+    /// render only on the hovered/selected row, so keyboard
+    /// users move the selection with the arrows — the actions
+    /// follow it — and act on the selected container directly.
+    /// Destructive keys (stop/restart/remove) open the same
+    /// confirmation as the row buttons. Returns true when the
+    /// key was claimed. Containers sub-view only, except the
+    /// drawer/inspector toggles which work on every sub-view.
+    pub(crate) fn docker_on_key(
+        &mut self,
+        key: &str,
+        window: &mut gpui::Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(host_id) = self.docker_host_id() else {
+            return false;
+        };
+        match key {
+            "l" => {
+                self.docker_toggle_logs(host_id);
+                return true;
+            }
+            "i" => {
+                self.docker_inspector_open = !self.docker_inspector_open;
+                return true;
+            }
+            _ => {}
+        }
+        if self.docker_subview != DockerSubview::Containers {
+            return false;
+        }
+        // Filtered list, in render order, so arrows walk what
+        // the user sees.
+        let query = self.docker_query.to_lowercase();
+        let visible: Vec<(String, String, ContainerState)> = self
+            .docker
+            .get(&host_id)
+            .and_then(|d| d.snapshot.as_ref())
+            .map(|snapshot| {
+                snapshot
+                    .containers
+                    .iter()
+                    .filter(|c| {
+                        query.is_empty()
+                            || c.name.to_lowercase().contains(&query)
+                            || c.image.to_lowercase().contains(&query)
+                            || c.state.label().contains(&query)
+                    })
+                    .map(|c| (c.id.clone(), c.name.clone(), c.state))
+                    .collect()
+            })
+            .unwrap_or_default();
+        if visible.is_empty() {
+            return false;
+        }
+        let selected_id = self
+            .docker
+            .get(&host_id)
+            .and_then(|d| d.selected_id.clone());
+        let current = selected_id
+            .as_deref()
+            .and_then(|id| visible.iter().position(|(cid, _, _)| cid == id));
+        match key {
+            "down" | "up" => {
+                let next = match (current, key) {
+                    (Some(i), "down") => (i + 1).min(visible.len() - 1),
+                    (Some(i), _) => i.saturating_sub(1),
+                    (None, "down") => 0,
+                    (None, _) => visible.len() - 1,
+                };
+                self.docker_select(host_id, visible[next].0.clone());
+                true
+            }
+            "e" | "s" | "r" | "delete" => {
+                let Some((id, name, state)) = current.map(|i| visible[i].clone()) else {
+                    return false;
+                };
+                match key {
+                    "e" if matches!(state, ContainerState::Running | ContainerState::Paused) => {
+                        self.docker_open_exec(host_id, id, name, window, cx);
+                    }
+                    "s" => match state {
+                        ContainerState::Created | ContainerState::Exited => {
+                            self.docker_run_action(host_id, id, name, ContainerAction::Start);
+                        }
+                        ContainerState::Running | ContainerState::Paused => {
+                            self.confirm = Some(Confirm::DockerAction {
+                                host_id,
+                                container_id: id,
+                                container_name: name,
+                                action: ContainerAction::Stop,
+                            });
+                        }
+                        _ => return false,
+                    },
+                    "r" if matches!(state, ContainerState::Running | ContainerState::Paused) => {
+                        self.confirm = Some(Confirm::DockerAction {
+                            host_id,
+                            container_id: id,
+                            container_name: name,
+                            action: ContainerAction::Restart,
+                        });
+                    }
+                    "delete" => {
+                        self.confirm = Some(Confirm::DockerAction {
+                            host_id,
+                            container_id: id,
+                            container_name: name,
+                            action: ContainerAction::Remove {
+                                force: state.is_running(),
+                            },
+                        });
+                    }
+                    _ => return false,
+                }
+                true
+            }
+            _ => false,
+        }
     }
 
     pub(crate) fn release_docker(&mut self, session_id: u64) {
@@ -584,7 +747,8 @@ impl Shell {
         };
         let inspect_op = self.next_docker_op();
         let logs_op = self.next_docker_op();
-        let (name, options) = {
+        let logs_open = self.docker_logs_open;
+        let options = {
             let docker = self.docker.entry(host_id).or_default();
             let changed = docker.selected_id.as_deref() != Some(&container_id);
             docker.selected_id = Some(container_id.clone());
@@ -601,22 +765,24 @@ impl Shell {
                 .map(|c| c.name.clone())
                 .unwrap_or_default();
             docker.logs.targets = vec![(container_id.clone(), String::new())];
-            docker.logs.title = name.clone();
+            docker.logs.title = name;
             docker.logs.op = logs_op;
-            docker.logs.streaming = true;
-            (
-                name,
-                LogOptions {
-                    follow: docker.logs.follow,
-                    tail: docker.logs.tail,
-                    timestamps: docker.logs.timestamps,
-                },
-            )
+            // The drawer owns the stream: a closed drawer means
+            // selection loads inspect only, no log channel.
+            docker.logs.streaming = logs_open;
+            LogOptions {
+                follow: docker.logs.follow,
+                tail: docker.logs.tail,
+                timestamps: docker.logs.timestamps,
+            }
         };
-        let _ = name;
         if let Some(session) = self.term_sessions.iter().find(|s| s.id == owner) {
             session.docker_inspect(inspect_op, container_id.clone());
-            session.docker_logs(logs_op, vec![(container_id, String::new())], options);
+            if logs_open {
+                session.docker_logs(logs_op, vec![(container_id, String::new())], options);
+            } else {
+                session.docker_logs_stop();
+            }
         }
     }
 
@@ -1109,6 +1275,7 @@ impl Shell {
             return;
         };
         let logs_op = self.next_docker_op();
+        let logs_open = self.docker_logs_open;
         let options = {
             let docker = self.docker.entry(host_id).or_default();
             if docker.logs.title != title {
@@ -1118,7 +1285,7 @@ impl Shell {
             docker.logs.targets = targets.clone();
             docker.logs.title = title;
             docker.logs.op = logs_op;
-            docker.logs.streaming = true;
+            docker.logs.streaming = logs_open;
             LogOptions {
                 follow: docker.logs.follow,
                 tail: docker.logs.tail,
@@ -1126,7 +1293,11 @@ impl Shell {
             }
         };
         if let Some(session) = self.term_sessions.iter().find(|s| s.id == owner) {
-            session.docker_logs(logs_op, targets, options);
+            if logs_open {
+                session.docker_logs(logs_op, targets, options);
+            } else {
+                session.docker_logs_stop();
+            }
         }
     }
 
@@ -1366,8 +1537,19 @@ pub(crate) fn health_chip(health: Health) -> Option<Div> {
 }
 
 pub(crate) fn fmt_percent(value: Option<f64>) -> String {
+    // Below 1% keep two decimals: on a real daemon most
+    // containers idle under 0.05%, and one decimal rendered
+    // every one of them as a flat "0.0%" that looked like
+    // broken stats (issue 3). The value was real — the
+    // rounding hid it. Two decimals show it moving.
     value
-        .map(|v| format!("{v:.1}%"))
+        .map(|v| {
+            if v.abs() < 1.0 {
+                format!("{v:.2}%")
+            } else {
+                format!("{v:.1}%")
+            }
+        })
         .unwrap_or_else(|| "collecting…".into())
 }
 
@@ -1479,8 +1661,6 @@ impl Shell {
         }
 
         let snapshot = docker.snapshot.as_ref().expect("checked above");
-        let engine = &snapshot.engine;
-        let daemon = &snapshot.info;
         let query = self.docker_query.to_lowercase();
         let containers: Vec<(usize, &ContainerSummary)> = snapshot
             .containers
@@ -1496,55 +1676,14 @@ impl Shell {
         let wide = self.viewport_w >= 1560.0;
         let medium = self.viewport_w >= 1320.0;
 
-        // Summary strip: real daemon values only.
-        let summary = div()
-            .flex()
-            .gap_3()
-            .px_5()
-            .pb_3()
-            .child(summary_card(
-                IconName::Container,
-                accent(),
-                &format!("{} {}", engine.kind.label(), engine.version),
-                format!("{} running · {} total", daemon.running, daemon.containers),
-            ))
-            .child(summary_card(
-                IconName::Image,
-                info(),
-                "Images",
-                match &docker.resources {
-                    Some(resources) => {
-                        let dangling = resources.images.iter().filter(|i| i.dangling()).count();
-                        if dangling > 0 {
-                            format!("{} · {dangling} dangling", resources.images.len())
-                        } else {
-                            format!("{}", resources.images.len())
-                        }
-                    }
-                    None => format!("{}", daemon.images),
-                },
-            ))
-            .child(summary_card(
-                IconName::Database,
-                success(),
-                "Volumes · Networks",
-                match &docker.resources {
-                    Some(resources) => {
-                        format!("{} · {}", resources.volumes.len(), resources.networks.len())
-                    }
-                    None => format!("{} CPU · {}", daemon.ncpu, fmt_bytes(daemon.mem_total)),
-                },
-            ))
-            .child(summary_card(
-                IconName::Waypoints,
-                warning(),
-                "Socket via SSH",
-                snapshot.socket_path.clone(),
-            ));
-
+        // Issue 3 calm hierarchy: no summary cards. Counts live
+        // on the sub-view pills; daemon version/running/socket
+        // are one muted line at the end of the switcher row
+        // (full detail in its tooltip). The table below is the
+        // one focal point.
         let switcher = self.docker_subview_switcher(cx, host_id, docker);
         if self.docker_subview != DockerSubview::Containers {
-            return self.docker_resources_view(cx, host_id, docker, summary, switcher);
+            return self.docker_resources_view(cx, host_id, docker, switcher);
         }
 
         let mut toolbar = div()
@@ -1580,6 +1719,9 @@ impl Shell {
         if let Some(error) = &docker.error {
             toolbar = toolbar.child(chip(format!("⚠ {error}"), danger()));
         }
+        toolbar = toolbar
+            .child(self.docker_logs_toggle(cx, host_id))
+            .child(self.docker_details_toggle(cx));
 
         // Table.
         let mut cols: Vec<(&str, f32)> = vec![("Container", 0.), ("State", 150.)];
@@ -1588,7 +1730,7 @@ impl Shell {
             cols.push(("Memory", 140.));
         }
         if wide {
-            cols.push(("Ports", 170.));
+            cols.push(("Ports", 150.));
         }
         cols.push(("Uptime", 100.));
         cols.push(("Actions", 230.));
@@ -1627,17 +1769,62 @@ impl Shell {
         }
         table = table.child(rows);
 
-        div()
+        let mut view = div()
             .flex()
             .flex_col()
             .flex_1()
             .min_h(px(0.))
-            .child(summary)
             .child(switcher)
             .child(toolbar)
             .child(self.docker_banners(cx, host_id, docker))
-            .child(table)
-            .child(self.docker_logs_pane(cx, host_id, docker))
+            .child(table);
+        // Logs are a drawer, closed by default: it only takes
+        // height after an explicit Logs action (issue 3).
+        if self.docker_logs_open {
+            view = view.child(self.docker_logs_pane(cx, host_id, docker));
+        } else {
+            view = view.child(div().h(px(16.)));
+        }
+        view
+    }
+
+    /// Toolbar toggle for the logs drawer (containers + Compose).
+    pub(crate) fn docker_logs_toggle(
+        &self,
+        cx: &mut Context<Self>,
+        host_id: Uuid,
+    ) -> Stateful<Div> {
+        tool_button(
+            "docker-logs-toggle",
+            IconName::ScrollText,
+            if self.docker_logs_open {
+                "Hide logs (L)"
+            } else {
+                "Logs (L)"
+            },
+        )
+        .on_click(cx.listener(move |this, _, _, cx| {
+            this.docker_toggle_logs(host_id);
+            cx.notify();
+        }))
+    }
+
+    /// Toolbar toggle for the Docker inspector, which starts
+    /// closed so the table gets the width (issue 3).
+    pub(crate) fn docker_details_toggle(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+        tool_button(
+            "docker-details-toggle",
+            IconName::PanelRight,
+            if self.docker_inspector_open {
+                "Hide details (I)"
+            } else {
+                "Details (I)"
+            },
+        )
+        .on_click(cx.listener(move |this, _, _, cx| {
+            this.docker_inspector_open = !this.docker_inspector_open;
+            cx.notify();
+        }))
     }
 
     /// Segmented sub-view switcher with live counts (Stage F).
@@ -1710,6 +1897,59 @@ impl Shell {
         if let Some(busy) = &docker.resource_busy {
             row = row.child(chip(format!("◐ {busy}"), info()));
         }
+        // Slim daemon line (issue 3): what the four summary
+        // cards said, in one muted line — engine + version,
+        // running count (totals are on the pills), socket via
+        // SSH. Everything else (API version, OS/arch, host
+        // CPU/memory, dangling images) is in the tooltip.
+        if let Some(snapshot) = &docker.snapshot {
+            let engine = &snapshot.engine;
+            let daemon = &snapshot.info;
+            let dangling = docker
+                .resources
+                .as_ref()
+                .map(|r| r.images.iter().filter(|i| i.dangling()).count())
+                .unwrap_or(0);
+            let mut detail = format!(
+                "{} {} · API {}\n{} running · {} containers · {} images{}\n{} CPU · {} memory\nSocket {} via SSH",
+                engine.kind.label(),
+                engine.version,
+                engine.api_version,
+                daemon.running,
+                daemon.containers,
+                daemon.images,
+                if dangling > 0 {
+                    format!(" ({dangling} dangling)")
+                } else {
+                    String::new()
+                },
+                daemon.ncpu,
+                fmt_bytes(daemon.mem_total),
+                snapshot.socket_path,
+            );
+            if !engine.os.is_empty() || !engine.arch.is_empty() {
+                detail.push_str(&format!("\n{} {}", engine.os, engine.arch));
+            }
+            row = row.child(div().flex_1()).child(
+                div()
+                    .id("docker-daemon-line")
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .min_w(px(0.))
+                    .text_size(px(type_scale::META))
+                    .text_color(rgb(text_muted()))
+                    .tooltip(tooltip_view(SharedString::from(detail)))
+                    .child(icon(IconName::Container, 13., text_faint()))
+                    .child(div().truncate().child(format!(
+                        "{} {} · {} running · {} via SSH",
+                        engine.kind.label(),
+                        engine.version,
+                        daemon.running,
+                        snapshot.socket_path,
+                    ))),
+            );
+        }
         row
     }
 
@@ -1738,7 +1978,6 @@ impl Shell {
             )))
             .flex()
             .items_center()
-            .gap_2()
             .px_4()
             .py(px(7.))
             .border_b_1()
@@ -1747,6 +1986,18 @@ impl Shell {
             .text_size(px(12.5))
             .when(selected, |el| el.bg(tint(accent(), 0.10)))
             .hover(|el| el.bg(rgb(surface())))
+            // Actions render only on the hovered/selected row
+            // (issue 3); hover is shell state, not opacity, so
+            // no invisible button can be clicked.
+            .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                let next = if *hovered { Some(index) } else { None };
+                if this.docker_hover_row != next
+                    && (*hovered || this.docker_hover_row == Some(index))
+                {
+                    this.docker_hover_row = next;
+                    cx.notify();
+                }
+            }))
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.docker_select(host_id, container_id.clone());
                 cx.notify();
@@ -1820,10 +2071,32 @@ impl Shell {
                 ));
         }
         if wide {
-            row = row.child(cell(container.ports_label(), 170., text_muted()));
+            // Ports truncate gracefully; the full list is in
+            // the tooltip and the inspector (issue 3).
+            let ports = container.ports_label();
+            row = row.child(
+                div()
+                    .id(("docker-ports", index))
+                    .w(px(150.))
+                    .flex_shrink_0()
+                    .pr_2()
+                    .text_color(rgb(text_muted()))
+                    .truncate()
+                    .tooltip(tooltip_view(SharedString::from(ports.clone())))
+                    .child(ports),
+            );
         }
         row = row.child(cell(container.uptime_label(), 100., text_muted()));
-        row.child(self.docker_row_actions(cx, host_id, index, container, name))
+        // Reserved width, empty until hover/selection: calm at
+        // rest, no layout shift when the actions appear. The
+        // selected row always shows them, which is also the
+        // keyboard path (arrows move the selection, L/I/E/S/R/
+        // Delete act on it).
+        if selected || self.docker_hover_row == Some(index) {
+            row.child(self.docker_row_actions(cx, host_id, index, container, name))
+        } else {
+            row.child(div().w(px(230.)).flex_shrink_0())
+        }
     }
 
     fn docker_row_actions(
@@ -1854,13 +2127,13 @@ impl Shell {
                 buttons.push((
                     ContainerAction::Restart,
                     IconName::RotateCw,
-                    format!("Restart {name}"),
+                    format!("Restart {name} (R)"),
                     true,
                 ));
                 buttons.push((
                     ContainerAction::Stop,
                     IconName::Square,
-                    format!("Stop {name}"),
+                    format!("Stop {name} (S)"),
                     true,
                 ));
                 buttons.push((
@@ -1880,7 +2153,7 @@ impl Shell {
                 buttons.push((
                     ContainerAction::Stop,
                     IconName::Square,
-                    format!("Stop {name}"),
+                    format!("Stop {name} (S)"),
                     true,
                 ));
                 buttons.push((
@@ -1894,7 +2167,7 @@ impl Shell {
                 buttons.push((
                     ContainerAction::Start,
                     IconName::Play,
-                    format!("Start {name}"),
+                    format!("Start {name} (S)"),
                     false,
                 ));
             }
@@ -1911,7 +2184,7 @@ impl Shell {
                 row_action(
                     ("docker-exec", index),
                     IconName::SquareTerminal,
-                    &format!("Open shell in {name}"),
+                    &format!("Open shell in {name} (E)"),
                     false,
                 )
                 .on_click(cx.listener(move |this, _, window, cx| {
@@ -1925,10 +2198,12 @@ impl Shell {
             row_action(
                 ("docker-logs", index),
                 IconName::ScrollText,
-                &format!("Logs of {name}"),
+                &format!("Logs of {name} (L)"),
                 false,
             )
             .on_click(cx.listener(move |this, _, _, cx| {
+                // Explicit Logs action: select + open drawer.
+                this.docker_logs_open = true;
                 this.docker_select(host_id, logs_id.clone());
                 cx.notify();
             })),
@@ -1970,7 +2245,7 @@ impl Shell {
             row_action(
                 ("docker-remove", index),
                 IconName::Trash,
-                &format!("Remove {name}"),
+                &format!("Remove {name} (Delete)"),
                 true,
             )
             .on_click(cx.listener(move |this, _, _, cx| {
@@ -1999,7 +2274,10 @@ impl Shell {
             .mx_5()
             .mt_3()
             .mb_4()
-            .h(px(210.))
+            // Fixed drawer height: the table keeps the rest
+            // (issue 3); close with the X, the toolbar toggle
+            // or key L.
+            .h(px(240.))
             .flex_shrink_0()
             .overflow_hidden()
             .child(
@@ -2091,6 +2369,13 @@ impl Shell {
                             this.docker_restart_logs(host_id);
                             cx.notify();
                         })),
+                    )
+                    .child(
+                        row_action("docker-log-close", IconName::X, "Close logs (L)", false)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.docker_close_logs(host_id);
+                                cx.notify();
+                            })),
                     ),
             );
         let mut lines = div()
@@ -2116,7 +2401,7 @@ impl Shell {
         if visible.is_empty() {
             lines = lines.child(div().text_color(rgb(text_muted())).child(
                 if logs.targets.is_empty() {
-                    "Select a container or Compose project to stream logs.".to_string()
+                    "Select a container or Compose project, then open Logs.".to_string()
                 } else if !query.is_empty() {
                     format!("No log lines match “{}”.", self.docker_log_query)
                 } else if logs.streaming {
@@ -2446,17 +2731,26 @@ impl Shell {
                     .text_size(px(12.))
                     .child(
                         div()
+                            .flex_shrink_0()
                             .text_color(rgb(text_muted()))
                             .truncate()
                             .child(env.key.clone()),
                     )
                     .child(
-                        div().flex().items_center().gap_1().child(
-                            div()
-                                .font_weight(FontWeight::MEDIUM)
-                                .truncate()
-                                .child(env.display_value(revealed).to_string()),
-                        ),
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .flex()
+                            .items_center()
+                            .justify_end()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .min_w(px(0.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .truncate()
+                                    .child(env.display_value(revealed).to_string()),
+                            ),
                     );
                 if env.masked {
                     row = row.child(
@@ -2519,4 +2813,21 @@ pub(crate) fn inspector_section(title: &str, rows: Vec<(String, String)>) -> Div
         section = section.child(inspector_row(&key, value));
     }
     section
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fmt_percent;
+
+    #[test]
+    fn percent_keeps_idle_values_visible() {
+        // Issue 3: idle containers under 0.05% must not all
+        // render as a flat "0.0%" that looks like broken stats.
+        assert_eq!(fmt_percent(Some(0.0)), "0.00%");
+        assert_eq!(fmt_percent(Some(0.03)), "0.03%");
+        assert_eq!(fmt_percent(Some(0.42)), "0.42%");
+        assert_eq!(fmt_percent(Some(1.25)), "1.2%");
+        assert_eq!(fmt_percent(Some(80.0)), "80.0%");
+        assert_eq!(fmt_percent(None), "collecting…");
+    }
 }

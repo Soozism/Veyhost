@@ -42,6 +42,7 @@ fn main() {
         })
         .expect("password identity");
 
+    let mut seeded_ids = Vec::new();
     for (name, hostname, port, user, group, tags, identity) in [
         (
             "api-prod-01",
@@ -89,7 +90,7 @@ fn main() {
             Some(key_identity),
         ),
     ] {
-        vault
+        let id = vault
             .data
             .add_host(&HostDraft {
                 name: name.into(),
@@ -101,6 +102,16 @@ fn main() {
                 identity_id: identity,
             })
             .expect("seed host");
+        seeded_ids.push(id);
+    }
+    // Staggered connection history so the new-tab page's Recent
+    // connections list screenshot-verifies with real ordering
+    // (most recent first); the last host stays never-connected.
+    let now = chrono::Utc::now();
+    for (id, hours_ago) in seeded_ids.iter().zip([2, 26, 5, 74]) {
+        vault
+            .data
+            .record_connection(*id, now - chrono::Duration::hours(hours_ago));
     }
     vault.save().expect("save vault");
     println!("seeded {} (recovery key: {recovery})", path.display());

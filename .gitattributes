@@ -1,0 +1,8 @@
+# Shell scripts are executed by POSIX sh on remote Linux servers:
+# collector.sh is embedded with include_str! and sent over SSH, and
+# scripts/*.sh run under bash. A CRLF checkout (Windows autocrlf)
+# breaks dash ("trap: PIPE\r: bad trap", syntax errors), so never
+# let git convert these files, whatever core.autocrlf says.
+# (The app also strips \r at runtime before sending; this is the
+# checkout-side half of the defense.)
+*.sh text eol=lf

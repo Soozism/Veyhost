@@ -30,7 +30,14 @@
 //! `VEYHOST_OPEN=add-host|add-identity`,
 //! `VEYHOST_DEV_CONNECT=<host name>` (auto-connect after unlock),
 //! `VEYHOST_DEV_TRUST_HOST_KEY=1` (auto-trust + pin the host key),
-//! `VEYHOST_DEV_SEND=<text>` (send after connect; `\n` = Enter).
+//! `VEYHOST_DEV_SEND=<text>` (send after connect; `\n` = Enter),
+//! `VEYHOST_FOCUS=1` (start in terminal focus mode),
+//! `VEYHOST_VIEW=new-tab|hosts` (start on that page),
+//! `VEYHOST_HOSTS_VIEW=grid|list`, `VEYHOST_QUICK=<text>` (prefill
+//! the hosts quick-connect field),
+//! `VEYHOST_DOCKER_INSPECTOR=1` / `VEYHOST_DOCKER_LOGS=1` (start
+//! the Docker details pane / logs drawer open; both start
+//! closed for a calm table, issue 3).
 //! A panic writes `crash.log` next to the vault file (message,
 //! location, backtrace); the next launch shows a banner naming it
 //! until dismissed. The DEV_* affordances are for screenshot
@@ -45,6 +52,7 @@ mod docker;
 mod docker_resources;
 mod files;
 mod forms;
+mod hosts_page;
 mod inspector;
 mod monitor;
 mod session;
@@ -71,6 +79,7 @@ gpui_kit_assets::icon_assets!(
         ChevronDown,
         ChevronRight,
         CircleAlert,
+        ClipboardPaste,
         Clock,
         Columns2,
         Command,
@@ -94,6 +103,8 @@ gpui_kit_assets::icon_assets!(
         List,
         Lock,
         LockOpen,
+        Maximize,
+        Minimize,
         MemoryStick,
         Minus,
         Moon,
@@ -161,6 +172,7 @@ actions!(
         FocusPrev,
         FocusSearch,
         FocusSearchAlt,
+        NewTab,
         TabTerminal,
         TabFiles,
         TabMonitor,
@@ -202,6 +214,11 @@ fn main() {
             // Search chord that also works from inside the terminal,
             // where Ctrl+K belongs to the remote shell.
             KeyBinding::new("ctrl-shift-k", FocusSearchAlt, None),
+            // New-tab page (search + recent connections). Ctrl+T
+            // is transpose-chars inside the terminal, so the
+            // handler ignores it there; Ctrl+Shift+K opens the
+            // page from inside the terminal instead.
+            KeyBinding::new("ctrl-t", NewTab, None),
             KeyBinding::new("ctrl-1", TabTerminal, None),
             KeyBinding::new("ctrl-2", TabFiles, None),
             KeyBinding::new("ctrl-3", TabMonitor, None),

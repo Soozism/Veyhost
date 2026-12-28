@@ -15,7 +15,7 @@ pub mod collector;
 pub use collector::{
     COLLECTOR_COMMAND, COLLECTOR_SCRIPT, DiskCounters, DiskRate, FsKb, History, HistoryPoint,
     HostFacts, MemKb, Metric, NetRate, ProcSample, ProcessInfo, SAMPLE_INTERVAL, Sample, Snapshot,
-    TempReading, derive, parse_sample_line,
+    TempReading, collector_script_bytes, derive, normalize_script_line_endings, parse_sample_line,
 };
 
 #[derive(Debug, thiserror::Error)]

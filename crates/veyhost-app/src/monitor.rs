@@ -178,6 +178,25 @@ pub(crate) fn sorted_processes<'a>(
     rows
 }
 
+/// Render a possibly multi-line message as one wrapping block per
+/// line. Collector stderr arrives with real line breaks; giving each
+/// line its own full-width div guarantees the lines stack and wrap
+/// inside their card/banner instead of overlapping each other (the
+/// CRLF-failure screenshot) or clipping at the surface edge.
+fn message_lines(message: &str, centered: bool) -> Div {
+    let mut column = div().flex().flex_col().w_full().min_w(px(0.)).gap(px(2.));
+    for line in message.lines() {
+        column = column.child(
+            div()
+                .w_full()
+                .min_w(px(0.))
+                .when(centered, |el| el.text_center())
+                .child(line.to_string()),
+        );
+    }
+    column
+}
+
 // ---------- formatting (tabular, honest units) ----------
 
 pub(crate) fn fmt_bytes(bytes: u64) -> String {
@@ -495,7 +514,7 @@ impl Shell {
             let mut banner = div()
                 .flex()
                 .flex_shrink_0()
-                .items_center()
+                .items_start()
                 .gap_2()
                 .px_4()
                 .py_2()
@@ -505,8 +524,20 @@ impl Shell {
                 .border_color(tint(color, 0.4))
                 .text_size(px(type_scale::BODY))
                 .text_color(rgb(text()))
-                .child(icon(IconName::TriangleAlert, 15., color))
-                .child(div().flex_1().child(message));
+                .child(div().flex_shrink_0().pt(px(1.)).child(icon(
+                    IconName::TriangleAlert,
+                    15.,
+                    color,
+                )))
+                // Full message, wrapped: collector stderr is
+                // multi-line and must never overlap or clip here —
+                // the status bar shows the one-line summary.
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .child(message_lines(&message, false)),
+                );
             if can_retry
                 && live_session.is_some()
                 && let Some(host_id) = host_id
@@ -521,6 +552,7 @@ impl Shell {
                             "Restart collector"
                         },
                     )
+                    .flex_shrink_0()
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.retry_monitor(host_id);
                         cx.notify();
@@ -630,12 +662,16 @@ impl Shell {
                     .child(title),
             )
             .child(
+                // Full-width up to the reading measure so long and
+                // multi-line bodies (collector stderr) wrap inside
+                // the card instead of overflowing or overlapping.
                 div()
+                    .w_full()
                     .max_w(px(520.))
+                    .min_w(px(0.))
                     .text_size(px(type_scale::BODY))
                     .text_color(rgb(text_muted()))
-                    .text_center()
-                    .child(body),
+                    .child(message_lines(&body, true)),
             );
         if let Some(host_id) = host.id {
             if has_live_session {

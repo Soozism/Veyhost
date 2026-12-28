@@ -26,7 +26,7 @@ pub(crate) fn focus_ring(el: Stateful<Div>, handle: &FocusHandle) -> Stateful<Di
         .focus_visible(|style| style.border_2().border_color(rgb(focus_ring_color())))
 }
 
-fn tooltip_view(label: SharedString) -> impl Fn(&mut Window, &mut App) -> AnyView {
+pub(crate) fn tooltip_view(label: SharedString) -> impl Fn(&mut Window, &mut App) -> AnyView {
     move |_, cx| {
         let label = label.clone();
         cx.new(|_| TooltipView { label }).into()
@@ -39,6 +39,16 @@ struct TooltipView {
 
 impl Render for TooltipView {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        // One div per line, capped width: a multi-line label (the
+        // full status-bar error) wraps instead of overflowing or
+        // overlapping, and stray control characters never render.
+        let mut body = div().flex().flex_col().max_w(px(480.));
+        for line in self.label.lines() {
+            body = body.child(div().child(line.to_string()));
+        }
+        if self.label.is_empty() {
+            body = body.child(div().child(String::new()));
+        }
         div()
             .px(px(8.))
             .py(px(4.))
@@ -48,8 +58,17 @@ impl Render for TooltipView {
             .border_color(stroke_strong())
             .text_size(px(type_scale::META))
             .text_color(rgb(text()))
-            .child(self.label.clone())
+            .child(body)
     }
+}
+
+/// Collapse a possibly multi-line message to one line for
+/// fixed-height chrome (the status bar): every whitespace run —
+/// newlines and carriage returns included — becomes one space.
+/// Pair with `truncate()` so overflow ends in an ellipsis, and keep
+/// the full text reachable (tooltip / the surface that owns it).
+pub(crate) fn single_line(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// Text button with icon. Callers attach `on_click` and a focus handle.
@@ -365,4 +384,21 @@ pub(crate) fn usage_cell(fraction: f32, color: u32, w: f32) -> Div {
                 .child(format!("{:.0}%", fraction * 100.0)),
         )
         .child(meter(fraction, color, px(w - 24.)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::single_line;
+
+    #[test]
+    fn single_line_collapses_newlines_and_cr() {
+        assert_eq!(
+            single_line(
+                "Monitoring collector failed: trap: PIPE\r: bad trap\nsh: 11: Syntax error"
+            ),
+            "Monitoring collector failed: trap: PIPE : bad trap sh: 11: Syntax error"
+        );
+        assert_eq!(single_line("  one   two\tthree "), "one two three");
+        assert_eq!(single_line(""), "");
+    }
 }

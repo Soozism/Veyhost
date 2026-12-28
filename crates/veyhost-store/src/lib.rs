@@ -29,7 +29,10 @@
 mod data;
 mod keys;
 
-pub use data::{HostDraft, IdentityAuthDraft, IdentityDraft, VaultData, VaultSettings};
+pub use data::{
+    HostDraft, HostsView, IdentityAuthDraft, IdentityDraft, QuickConnect, VaultData, VaultSettings,
+    parse_quick_connect,
+};
 pub use keys::{
     GeneratedKey, auth_label, generate_ed25519, identity_public_key, import_private_key_file,
     validate_private_key_pem,

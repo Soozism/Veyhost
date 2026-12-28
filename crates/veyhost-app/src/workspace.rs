@@ -1,6 +1,6 @@
 //! Workspace header, overview band and Monitor view.
 
-use gpui::{AnyElement, Context, Div, FontWeight, Role, SharedString, div, prelude::*, px, rgb};
+use gpui::{AnyElement, Context, Div, FontWeight, Role, div, prelude::*, px, rgb};
 use gpui_kit_assets::IconName;
 
 use crate::charts;
@@ -255,7 +255,9 @@ impl Shell {
             .min_w(px(0.))
             .h_full()
             .bg(rgb(canvas()))
-            .child(header)
+            // Focus mode collapses the host header + sub-tabs too;
+            // the slim focus bar above carries session switching.
+            .when(!self.focus_active(), |el| el.child(header))
             .child(content)
     }
 
@@ -425,6 +427,57 @@ impl Shell {
             )
     }
 
+    /// Failure/disconnect banner (when present) above the
+    /// preserved terminal. `focus` tightens the padding so the
+    /// terminal surface is almost fullscreen.
+    fn terminal_with_banner(
+        &self,
+        cx: &mut Context<Self>,
+        session: &crate::session::TermSession,
+        focus: bool,
+    ) -> Div {
+        let mut wrap = div().flex().flex_col().flex_1().min_h(px(0.));
+        let banner = match &session.state {
+            crate::session::SessionState::Failed(message) => Some((message.clone(), danger())),
+            crate::session::SessionState::Disconnected(Some(reason)) => {
+                Some((reason.clone(), warning()))
+            }
+            _ => None,
+        };
+        if let Some((message, color)) = banner {
+            wrap = wrap.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .mx(if focus { px(8.) } else { px(20.) })
+                    .mt(if focus { px(8.) } else { px(0.) })
+                    .mb_2()
+                    .px_4()
+                    .py_2()
+                    .rounded(px(radius::CONTROL))
+                    .bg(tint(color, 0.12))
+                    .border_1()
+                    .border_color(tint(color, 0.4))
+                    .text_size(px(type_scale::BODY))
+                    .text_color(rgb(text()))
+                    .child(icon(IconName::TriangleAlert, 15., color))
+                    .child(message),
+            );
+        }
+        wrap.child(
+            div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_h(px(0.))
+                .px(if focus { px(8.) } else { px(20.) })
+                .pt(if focus { px(8.) } else { px(0.) })
+                .pb(if focus { px(8.) } else { px(20.) })
+                .child(self.terminal_pane(cx, session)),
+        )
+    }
+
     /// Real host page: Terminal and Monitor tabs over the same SSH
     /// connection. Without a session the terminal tab shows stored
     /// connection details and the pinned host key, and the monitor
@@ -448,6 +501,22 @@ impl Shell {
             }
             None => chip("○ Not connected", text_muted()),
         };
+
+        // Focus mode: no host header, no sub-tabs, minimal
+        // padding — the slim focus bar (session tabs + search +
+        // exit) is the only chrome above the terminal.
+        if self.focus_active()
+            && let Some(session) = active
+        {
+            return div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_w(px(0.))
+                .h_full()
+                .bg(rgb(canvas()))
+                .child(self.terminal_with_banner(cx, session, true));
+        }
 
         let mut header_actions = div().flex().items_center().gap_2();
         if let Some(session) = active {
@@ -479,6 +548,23 @@ impl Shell {
                     })),
                 );
             }
+            if self.tab == Tab::Terminal {
+                // Enlarge the terminal: collapse every other region
+                // (focus mode, F11 / Ctrl+Shift+F). The slim focus
+                // bar carries the matching exit control.
+                header_actions = header_actions.child(focus_ring(
+                    icon_button(
+                        "real-header-focus-mode",
+                        IconName::Maximize,
+                        "Focus terminal (F11)",
+                        34.,
+                    )
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.toggle_focus_mode(window, cx);
+                    })),
+                    &self.focus_mode_focus,
+                ));
+            }
             if let Some(host_id) = host_id {
                 header_actions = header_actions.child(
                     action_button(
@@ -507,8 +593,11 @@ impl Shell {
                 })),
             );
         }
+        // Edit/Delete also live in the inspector; in the header
+        // they only appear when the window is wide enough that
+        // they cannot clip against it (seen at 1460px, issue 2).
         if let Some(host_id) = host_id
-            && self.viewport_w >= 1180.0
+            && self.viewport_w >= 1680.0
         {
             header_actions = header_actions
                 .child(
@@ -640,113 +729,11 @@ impl Shell {
             _ => return page.child(self.real_tab_placeholder(cx)),
         }
 
-        // Session strip when this host has sessions.
-        if !sessions.is_empty() {
-            let mut strip = div().flex().items_center().gap_2().px_5().pb_2();
-            for session in &sessions {
-                let session_id = session.id;
-                let is_active = active.map(|s| s.id) == Some(session_id);
-                let dot_color = match session.state {
-                    crate::session::SessionState::Connected => success(),
-                    crate::session::SessionState::Connecting => warning(),
-                    crate::session::SessionState::Failed(_) => danger(),
-                    crate::session::SessionState::Disconnected(_) => text_faint(),
-                };
-                strip = strip.child(
-                    div()
-                        .id(("host-session", session_id as usize))
-                        .role(Role::Tab)
-                        .aria_label(SharedString::from(format!(
-                            "Terminal session ({})",
-                            session.state.label()
-                        )))
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .px(px(10.))
-                        .py(px(5.))
-                        .rounded(px(radius::CONTROL))
-                        .cursor_pointer()
-                        .text_size(px(12.5))
-                        .text_color(rgb(if is_active { text() } else { text_muted() }))
-                        .when(is_active, |el| {
-                            el.bg(rgb(raised())).border_1().border_color(stroke())
-                        })
-                        .hover(|el| el.bg(rgb(surface())))
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.active_session = Some(session_id);
-                            let handle = this.term_focus.clone();
-                            window.focus(&handle, cx);
-                            cx.notify();
-                        }))
-                        .child(dot(dot_color, 7.))
-                        .child(
-                            session
-                                .title
-                                .clone()
-                                .unwrap_or_else(|| "Terminal".to_string()),
-                        )
-                        .child(
-                            div()
-                                .id(("host-session-close", session_id as usize))
-                                .role(Role::Button)
-                                .aria_label("Close session")
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .size(px(18.))
-                                .rounded(px(5.))
-                                .hover(|el| el.bg(pressed()))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.close_session(session_id);
-                                    cx.notify();
-                                }))
-                                .child(icon(IconName::X, 12., text_faint())),
-                        ),
-                );
-            }
-            page = page.child(strip);
-        }
-
+        // No in-workspace session strip: the title-bar tabs are
+        // the one session switcher (issue 2 — the duplicate row
+        // that used to sit here is gone).
         if let Some(session) = active {
-            // Failure/disconnect banner above the preserved terminal.
-            let banner = match &session.state {
-                crate::session::SessionState::Failed(message) => Some((message.clone(), danger())),
-                crate::session::SessionState::Disconnected(Some(reason)) => {
-                    Some((reason.clone(), warning()))
-                }
-                _ => None,
-            };
-            if let Some((message, color)) = banner {
-                page = page.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .mx_5()
-                        .mb_2()
-                        .px_4()
-                        .py_2()
-                        .rounded(px(radius::CONTROL))
-                        .bg(tint(color, 0.12))
-                        .border_1()
-                        .border_color(tint(color, 0.4))
-                        .text_size(px(type_scale::BODY))
-                        .text_color(rgb(text()))
-                        .child(icon(IconName::TriangleAlert, 15., color))
-                        .child(message),
-                );
-            }
-            return page.child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .flex_1()
-                    .min_h(px(0.))
-                    .px_5()
-                    .pb_5()
-                    .child(self.terminal_pane(cx, session)),
-            );
+            return page.child(self.terminal_with_banner(cx, session, false));
         }
 
         // No session: connection details + pinned key + honest roadmap.

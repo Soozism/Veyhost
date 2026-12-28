@@ -266,15 +266,14 @@ impl Shell {
         if has_banner { banners } else { div() }
     }
 
-    /// Images/Volumes/Networks/Compose body. `summary` and
-    /// `switcher` are built by the containers view so every
-    /// sub-view shares the same header.
+    /// Images/Volumes/Networks/Compose body. The `switcher`
+    /// (pills + slim daemon line) is built by the containers
+    /// view so every sub-view shares the same header.
     pub(crate) fn docker_resources_view(
         &self,
         cx: &mut Context<Self>,
         host_id: Uuid,
         docker: &HostDocker,
-        summary: Div,
         switcher: Div,
     ) -> Div {
         let subview = self.docker_subview;
@@ -431,6 +430,10 @@ impl Shell {
         if let Some(event) = &docker.last_event {
             toolbar = toolbar.child(chip(format!("Last event: {event}"), info()));
         }
+        if subview == DockerSubview::Compose {
+            toolbar = toolbar.child(self.docker_logs_toggle(cx, host_id));
+        }
+        toolbar = toolbar.child(self.docker_details_toggle(cx));
 
         let body = match subview {
             DockerSubview::Images => self.docker_images_body(cx, host_id, docker),
@@ -445,12 +448,13 @@ impl Shell {
             .flex_col()
             .flex_1()
             .min_h(px(0.))
-            .child(summary)
             .child(switcher)
             .child(toolbar)
             .child(self.docker_banners(cx, host_id, docker))
             .child(body);
-        if subview == DockerSubview::Compose {
+        // Same logs drawer as containers: closed by default,
+        // Compose only (issue 3).
+        if subview == DockerSubview::Compose && self.docker_logs_open {
             view = view.child(self.docker_logs_pane(cx, host_id, docker));
         } else {
             view = view.child(div().h(px(16.)));
@@ -572,7 +576,6 @@ impl Shell {
             )))
             .flex()
             .items_center()
-            .gap_2()
             .px_4()
             .py(px(7.))
             .border_b_1()
@@ -741,7 +744,6 @@ impl Shell {
                 .aria_label(SharedString::from(format!("Volume {}", volume.name)))
                 .flex()
                 .items_center()
-                .gap_2()
                 .px_4()
                 .py(px(7.))
                 .border_b_1()
@@ -906,7 +908,6 @@ impl Shell {
                 .aria_label(SharedString::from(format!("Network {}", network.name)))
                 .flex()
                 .items_center()
-                .gap_2()
                 .px_4()
                 .py(px(7.))
                 .border_b_1()
@@ -1271,6 +1272,7 @@ impl Shell {
                         .on_click({
                             let project_name = project.name.clone();
                             cx.listener(move |this, _, _, cx| {
+                                this.docker_logs_open = true;
                                 this.docker_select_project(host_id, project_name.clone());
                                 cx.notify();
                             })
@@ -1397,6 +1399,7 @@ impl Shell {
                     let project_name = project.name.clone();
                     let service_name = service.name.clone();
                     cx.listener(move |this, _, _, cx| {
+                        this.docker_logs_open = true;
                         this.docker_select_service(
                             host_id,
                             project_name.clone(),
@@ -2020,13 +2023,17 @@ impl Shell {
                     .text_size(px(12.))
                     .child(
                         div()
+                            .flex_shrink_0()
                             .text_color(rgb(text_muted()))
                             .truncate()
                             .child(env.key.clone()),
                     )
                     .child(
                         div()
+                            .flex_1()
+                            .min_w(px(0.))
                             .font_weight(FontWeight::MEDIUM)
+                            .text_right()
                             .truncate()
                             .child(env.display_value(revealed).to_string()),
                     );
