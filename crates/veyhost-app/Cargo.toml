@@ -14,6 +14,7 @@ veyhost-sftp = { path = "../veyhost-sftp" }
 veyhost-docker = { path = "../veyhost-docker" }
 chrono.workspace = true
 veyhost-monitor = { path = "../veyhost-monitor" }
+veyhost-ops = { path = "../veyhost-ops" }
 # Session workers run on a dedicated Tokio runtime; futures channels
 # carry events back to the GPUI executor.
 tokio.workspace = true

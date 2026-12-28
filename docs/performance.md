@@ -14,6 +14,11 @@ Environment for the table: Linux VM, 1.5 shared CPUs, Xvfb
 1920×1200, window 1460×900, release build. Windows numbers are
 sooz's to confirm (Mica, real GPU, Segoe UI Variable).
 
+Note (2026-12-28): the "demo" rows below are historical — demo mode
+was removed entirely, so those workloads no longer exist; the
+ticker/repaint rules they motivated still apply to the real
+monitor chart flow.
+
 ## Baseline → after (2026-12-28)
 
 | Metric | Baseline | After | Notes |

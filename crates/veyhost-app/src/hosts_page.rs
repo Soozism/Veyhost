@@ -27,12 +27,8 @@ use crate::theme::*;
 pub(crate) enum NewTabItem {
     /// An open real SSH session tab.
     Session(u64),
-    /// An open demo host tab (index into the demo hosts).
-    DemoSession(usize),
     /// A real vault host: Enter/click connects.
     Host(Uuid),
-    /// A demo host: Enter/click opens its demo workspace.
-    DemoHost(usize),
 }
 
 /// A rendered row: the item plus everything the row shows, so
@@ -116,14 +112,10 @@ impl Shell {
     }
 
     fn vault_label(&self) -> String {
-        if self.demo {
-            "Demo data".into()
-        } else {
-            self.vault
-                .as_ref()
-                .map(|v| v.data.vault.name.clone())
-                .unwrap_or_else(|| "Vault".into())
-        }
+        self.vault
+            .as_ref()
+            .map(|v| v.data.vault.name.clone())
+            .unwrap_or_else(|| "Vault".into())
     }
 
     /// Rows for the current query. Empty query: recent
@@ -138,56 +130,33 @@ impl Shell {
         let mut rows = Vec::new();
 
         if !query.is_empty() {
-            if self.demo {
-                for &i in &self.sessions {
-                    if let Some(host) = hosts.get(i)
-                        && (host.name.to_lowercase().contains(&query)
-                            || host.address.to_lowercase().contains(&query))
-                    {
-                        rows.push(NewTabRow {
-                            item: NewTabItem::DemoSession(i),
-                            section: "Open tabs",
-                            name: host.name.clone(),
-                            detail: host.address.clone(),
-                            origin: format!("Demo data · {}", host.group),
-                            meta: Some("Open tab".into()),
-                            connected: host.online,
-                        });
-                    }
-                }
-            } else {
-                for session in &self.term_sessions {
-                    let title = session.title.clone().unwrap_or_default();
-                    if session.host_name.to_lowercase().contains(&query)
-                        || title.to_lowercase().contains(&query)
-                        || session.address_label.to_lowercase().contains(&query)
-                    {
-                        rows.push(NewTabRow {
-                            item: NewTabItem::Session(session.id),
-                            section: "Open tabs",
-                            name: session.host_name.clone(),
-                            detail: session.address_label.clone(),
-                            origin: self.vault_label(),
-                            meta: Some(format!("Open tab · {}", session.state.label())),
-                            connected: session.state == SessionState::Connected,
-                        });
-                    }
+            for session in &self.term_sessions {
+                let title = session.title.clone().unwrap_or_default();
+                if session.host_name.to_lowercase().contains(&query)
+                    || title.to_lowercase().contains(&query)
+                    || session.address_label.to_lowercase().contains(&query)
+                {
+                    rows.push(NewTabRow {
+                        item: NewTabItem::Session(session.id),
+                        section: "Open tabs",
+                        name: session.host_name.clone(),
+                        detail: session.address_label.clone(),
+                        origin: self.vault_label(),
+                        meta: Some(format!("Open tab · {}", session.state.label())),
+                        connected: session.state == SessionState::Connected,
+                    });
                 }
             }
         }
 
         let host_row = |host: &crate::shell::HostInfo, section: &'static str| NewTabRow {
-            item: match host.id {
-                Some(id) => NewTabItem::Host(id),
-                None => NewTabItem::DemoHost(
-                    hosts.iter().position(|h| h.name == host.name).unwrap_or(0),
-                ),
-            },
+            // Hosts only ever come from the vault, so the id is
+            // always present; the fallback keeps the row inert
+            // rather than inventing a target.
+            item: NewTabItem::Host(host.id.unwrap_or_default()),
             section,
             name: host.name.clone(),
-            detail: if host.demo {
-                host.address.clone()
-            } else if host.username.is_empty() {
+            detail: if host.username.is_empty() {
                 format!("ssh {}:{}", host.address, host.port)
             } else {
                 format!("ssh {}@{}:{}", host.username, host.address, host.port)
@@ -198,11 +167,7 @@ impl Shell {
         };
 
         if query.is_empty() {
-            if self.demo {
-                for host in &hosts {
-                    rows.push(host_row(host, "Demo hosts"));
-                }
-            } else if let Some(vault) = &self.vault {
+            if let Some(vault) = &self.vault {
                 let recents = vault.data.recent_hosts(8);
                 if recents.is_empty() {
                     // Honest fallback: no connection history yet,
@@ -232,8 +197,8 @@ impl Shell {
         rows
     }
 
-    /// Activate the selected (or clicked) row: connect a host,
-    /// switch to an open tab, open a demo workspace.
+    /// Activate the selected (or clicked) row: connect a host or
+    /// switch to an open tab.
     pub(crate) fn activate_new_tab_item(
         &mut self,
         item: NewTabItem,
@@ -260,17 +225,6 @@ impl Shell {
                 }
                 let handle = self.term_focus.clone();
                 window.focus(&handle, cx);
-            }
-            NewTabItem::DemoSession(i) | NewTabItem::DemoHost(i) => {
-                self.host = i.min(self.hosts().len().saturating_sub(1));
-                if !self.sessions.contains(&self.host) {
-                    self.sessions.push(self.host);
-                }
-                self.nav = 0;
-                self.tab = Tab::Terminal;
-                self.main_view = MainView::Workspace;
-                self.status_message = Some("Demo host — sample data, no real connection".into());
-                window.focus(&self.root_focus, cx);
             }
         }
         cx.notify();
@@ -407,11 +361,7 @@ impl Shell {
                 let is_selected = i == selected;
                 let row_id = match item {
                     NewTabItem::Session(id) => SharedString::from(format!("new-tab-session-{id}")),
-                    NewTabItem::DemoSession(i) => {
-                        SharedString::from(format!("new-tab-demo-session-{i}"))
-                    }
                     NewTabItem::Host(id) => SharedString::from(format!("new-tab-host-{id}")),
-                    NewTabItem::DemoHost(i) => SharedString::from(format!("new-tab-demo-host-{i}")),
                 };
                 list = list.child(
                     div()
@@ -612,7 +562,7 @@ impl Shell {
     }
 
     /// Grid/list toggle: persisted inside the encrypted vault
-    /// settings for real hosts; demo keeps it session-only.
+    /// settings.
     pub(crate) fn set_hosts_view(&mut self, view: veyhost_store::HostsView) {
         self.hosts_view = view;
         if let Some(vault) = &mut self.vault {
@@ -621,8 +571,8 @@ impl Shell {
         }
     }
 
-    /// Connect the host at `index` in `hosts()` (real connect,
-    /// or open the demo workspace — never a fake connection).
+    /// Connect the host at `index` in `hosts()` — a real SSH
+    /// connect, never a fake connection.
     pub(crate) fn connect_host_index(
         &mut self,
         index: usize,
@@ -633,17 +583,8 @@ impl Shell {
             return;
         };
         self.host = index;
-        match host.id {
-            Some(host_id) => self.connect_host(host_id, window, cx),
-            None => {
-                if !self.sessions.contains(&index) {
-                    self.sessions.push(index);
-                }
-                self.nav = 0;
-                self.tab = Tab::Terminal;
-                self.main_view = MainView::Workspace;
-                self.status_message = Some("Demo host — sample data, no real connection".into());
-            }
+        if let Some(host_id) = host.id {
+            self.connect_host(host_id, window, cx);
         }
         cx.notify();
     }
@@ -688,13 +629,6 @@ impl Shell {
             self.quick_query.clear();
             self.quick_error = None;
             self.connect_host_index(index, window, cx);
-            return;
-        }
-        if self.demo {
-            self.quick_error = Some(
-                "Demo data is on — turn it off and unlock your vault to quick-connect.".into(),
-            );
-            cx.notify();
             return;
         }
         let Some(vault) = &mut self.vault else {
@@ -812,15 +746,13 @@ impl Shell {
         let now = chrono::Utc::now();
         let card_id = match host.id {
             Some(id) => SharedString::from(format!("hosts-card-{id}")),
-            None => SharedString::from(format!("hosts-card-demo-{index}")),
+            None => SharedString::from(format!("hosts-card-{index}")),
         };
         let connect_id = match host.id {
             Some(id) => SharedString::from(format!("hosts-card-connect-{id}")),
-            None => SharedString::from(format!("hosts-card-connect-demo-{index}")),
+            None => SharedString::from(format!("hosts-card-connect-{index}")),
         };
-        let detail = if host.demo {
-            format!("ssh {}", host.address)
-        } else if host.username.is_empty() {
+        let detail = if host.username.is_empty() {
             format!("ssh {}:{}", host.address, host.port)
         } else {
             format!("ssh {}@{}:{}", host.username, host.address, host.port)
@@ -912,7 +844,6 @@ impl Shell {
                         .text_color(rgb(text_faint()))
                         .child(match host.last_connected_at {
                             Some(at) => format!("Last connected {}", relative_time(at, now)),
-                            None if host.demo => "Sample host".to_string(),
                             None => "Never connected".to_string(),
                         }),
                 )
@@ -1012,20 +943,15 @@ impl Shell {
                             .min_w(px(0.))
                             .gap(px(1.))
                             .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w(px(0.))
-                                            .text_size(px(type_scale::BODY_STRONG))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .truncate()
-                                            .child(host.name.clone()),
-                                    )
-                                    .when(host.demo, |el| el.child(chip("Demo", warning()))),
+                                div().flex().items_center().gap_2().child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(0.))
+                                        .text_size(px(type_scale::BODY_STRONG))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .truncate()
+                                        .child(host.name.clone()),
+                                ),
                             )
                             .child(
                                 div()
@@ -1041,7 +967,6 @@ impl Shell {
                                     .truncate()
                                     .child(match distro_label(host.distro.as_ref()) {
                                         Some(label) => label,
-                                        None if host.demo => "Sample host".to_string(),
                                         None => "OS not detected yet".to_string(),
                                     }),
                             ),
@@ -1069,7 +994,6 @@ impl Shell {
                 .child(icon(IconName::Clock, 12., text_faint()))
                 .child(match host.last_connected_at {
                     Some(at) => format!("Last connected {}", relative_time(at, now)),
-                    None if host.demo => "Sample host".to_string(),
                     None => "Never connected".to_string(),
                 }),
         );
@@ -1147,8 +1071,6 @@ impl Shell {
                         .is_some_and(|v| v.data.host_for_quick_connect(&target).is_some());
                     if reuse {
                         format!("Enter connects to saved host {}", target.label())
-                    } else if self.demo {
-                        "Demo data is on — quick-connect needs your real vault".to_string()
                     } else {
                         format!("Enter saves {} to your vault and connects", target.label())
                     }
@@ -1193,10 +1115,7 @@ impl Shell {
                                                     .font_weight(FontWeight::SEMIBOLD)
                                                     .child("Hosts"),
                                             )
-                                            .child(chip(format!("{total}"), info()))
-                                            .when(self.demo, |el| {
-                                                el.child(chip("Demo data", warning()))
-                                            }),
+                                            .child(chip(format!("{total}"), info())),
                                     )
                                     .child(
                                         div()

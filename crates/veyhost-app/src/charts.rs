@@ -113,22 +113,3 @@ fn paint_series(
         gpui::BorderStyle::Solid,
     ));
 }
-
-/// Deterministic demo signal: layered sines plus a hash wobble, so the
-/// shell can be evaluated with flowing charts before real collectors land.
-/// Only ever shown behind the visible Demo-data badge.
-pub fn demo_value(seed: f32, tick: f64, base: f32, swing: f32) -> f32 {
-    let t = tick as f32;
-    let v = base
-        + swing * (0.55 * (t * 0.11 + seed).sin() + 0.30 * (t * 0.031 + seed * 2.7).sin())
-        + swing * 0.15 * ((t * 12.9898 + seed * 78.233).sin() * 43758.547).fract();
-    v.clamp(0.03, 0.97)
-}
-
-/// Series ending at fractional `phase`: the newest sample interpolates
-/// between data ticks, so the curve flows (Argus) instead of jumping.
-pub fn demo_series(seed: f32, phase: f64, base: f32, swing: f32, len: usize) -> Vec<Option<f32>> {
-    (0..len)
-        .map(|i| Some(demo_value(seed, phase - (len - 1 - i) as f64, base, swing)))
-        .collect()
-}

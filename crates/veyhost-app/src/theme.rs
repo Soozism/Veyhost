@@ -611,10 +611,6 @@ pub fn scrim() -> Rgba {
     rgba(current().scrim)
 }
 
-pub fn terminal_accent() -> u32 {
-    current_terminal().accent
-}
-
 /// ANSI palette color by index 0..=15.
 pub fn terminal_ansi(index: u8) -> u32 {
     current_terminal().ansi[(index % 16) as usize]

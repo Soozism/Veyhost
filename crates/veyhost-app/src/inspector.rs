@@ -5,7 +5,6 @@ use gpui_kit_assets::IconName;
 
 use crate::charts;
 use crate::components::*;
-use crate::demo;
 use crate::distro::{distro_label, distro_tile};
 use crate::shell::{Confirm, Shell, Tab};
 use crate::theme::*;
@@ -17,7 +16,7 @@ impl Shell {
         // Issue 3: on the real Docker tab the inspector is
         // narrower and starts closed (shell decides visibility);
         // other tabs keep the established 296px pane.
-        let docker_real = self.tab == Tab::Docker && !self.demo;
+        let docker_real = self.tab == Tab::Docker;
         let base = div()
             .id("inspector-pane")
             .flex()
@@ -50,7 +49,7 @@ impl Shell {
 
         // Inspector follows context: container details on the Docker tab,
         // process details on Monitor, host details elsewhere.
-        let docker_title = if self.tab == Tab::Docker && !host.demo {
+        let docker_title = if self.tab == Tab::Docker {
             host.id.and_then(|id| self.docker_inspector_title(id))
         } else {
             None
@@ -61,37 +60,7 @@ impl Shell {
                 let (name, subtitle, _) = docker_title.clone().expect("checked");
                 (name, subtitle, Vec::new())
             }
-            Tab::Docker if host.demo => {
-                let fallback = crate::shell::ContainerInfo {
-                    name: "No container".into(),
-                    image: String::new(),
-                    state: "—".into(),
-                    health: "—".into(),
-                    cpu: 0.0,
-                    mem: 0.0,
-                    ports: "—".into(),
-                    uptime: "—".into(),
-                };
-                let c = self
-                    .containers
-                    .get(self.selected_container)
-                    .unwrap_or(&fallback);
-                (
-                    c.name.clone(),
-                    c.image.clone(),
-                    vec![
-                        ("State", c.state.clone()),
-                        ("Health", c.health.clone()),
-                        ("Ports", c.ports.clone()),
-                        ("Uptime", c.uptime.clone()),
-                        ("CPU", format!("{:.0}%", c.cpu * 100.0)),
-                        ("Memory", format!("{:.0}%", c.mem * 100.0)),
-                        ("Restart policy", "unless-stopped".into()),
-                        ("Network", "app_default".into()),
-                    ],
-                )
-            }
-            Tab::Monitor if !host.demo && self.selected_real_process().is_some() => {
+            Tab::Monitor if self.selected_real_process().is_some() => {
                 let p = self.selected_real_process().expect("checked above");
                 let monitor = self.monitor_for(host.id);
                 let age = monitor
@@ -133,22 +102,7 @@ impl Shell {
                     ],
                 )
             }
-            Tab::Monitor if host.demo => {
-                let p = &demo::PROCESSES[self.selected_process];
-                (
-                    p.name.into(),
-                    format!("PID {} · {}", p.pid, p.user),
-                    vec![
-                        ("State", p.state.into()),
-                        ("CPU", format!("{:.1}%", p.cpu)),
-                        ("Memory", format!("{} MB", p.mem_mb)),
-                        ("Threads", format!("{}", p.threads)),
-                        ("User", p.user.into()),
-                        ("Host", host.name.clone()),
-                    ],
-                )
-            }
-            _ if !host.demo => (
+            _ => (
                 host.name.clone(),
                 format!("{}:{}", host.address, host.port),
                 vec![
@@ -197,20 +151,6 @@ impl Shell {
                             .map(|k| format!("Pinned · {}", k.key_type))
                             .unwrap_or_else(|| "Not pinned yet".into()),
                     ),
-                ],
-            ),
-            _ => (
-                host.name.clone(),
-                host.address.clone(),
-                vec![
-                    ("OS", host.os.clone()),
-                    ("Kernel", host.kernel.clone()),
-                    ("Uptime", host.uptime.clone()),
-                    ("Latency", format!("{} ms", host.latency_ms)),
-                    ("Group", host.group.clone()),
-                    ("Auth", "Ed25519 key".into()),
-                    ("Jump host", "—".into()),
-                    ("Last backup", "Dec 27, 03:00".into()),
                 ],
             ),
         };
@@ -349,7 +289,6 @@ impl Shell {
             panel = panel.child(meta);
         }
         if self.tab == Tab::Docker
-            && !host.demo
             && let Some(host_id) = host.id
             && let Some(docker_panel) = self.docker_inspector(cx, host_id)
         {
@@ -358,8 +297,7 @@ impl Shell {
 
         // Live CPU mini chart for a connected real host, from the
         // collector history; stale data is labelled, never smoothed over.
-        if !host.demo
-            && self.tab != Tab::Docker
+        if self.tab != Tab::Docker
             && let Some(monitor) = self.monitor_for(host.id)
             && let Some(snapshot) = &monitor.snapshot
         {
@@ -411,42 +349,6 @@ impl Shell {
                     )),
             );
         }
-        // Demo hosts keep their labelled sample chart.
-        if self.tab != Tab::Docker && host.demo {
-            let series = charts::demo_series(1.3, self.phase, host.cpu, 0.22, 72);
-            panel = panel.child(
-                card()
-                    .flex()
-                    .flex_col()
-                    .overflow_hidden()
-                    .child(
-                        div()
-                            .flex()
-                            .items_baseline()
-                            .gap_2()
-                            .px_3()
-                            .pt_3()
-                            .child(
-                                div()
-                                    .text_size(px(12.5))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child("CPU"),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(18.))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(cpu()))
-                                    .child(format!(
-                                        "{:.0}%",
-                                        series.last().copied().flatten().unwrap_or(0.0) * 100.0
-                                    )),
-                            ),
-                    )
-                    .child(charts::flow_chart(series, cpu(), 56.)),
-            );
-        }
-
         // Actions sit directly under the content they act on.
         if let Some(host_id) = host.id {
             return panel.child(
@@ -482,35 +384,7 @@ impl Shell {
                     ),
             );
         }
-        panel.child(
-            div()
-                .flex()
-                .gap_2()
-                .child(
-                    action_button(
-                        "inspector-open-terminal",
-                        IconName::SquareTerminal,
-                        "Open terminal",
-                        ButtonVariant::Secondary,
-                    )
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.open_tab(Tab::Terminal);
-                        cx.notify();
-                    })),
-                )
-                .child(
-                    action_button(
-                        "inspector-files",
-                        IconName::Folder,
-                        "Files",
-                        ButtonVariant::Secondary,
-                    )
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.open_tab(Tab::Files);
-                        cx.notify();
-                    })),
-                ),
-        )
+        panel
     }
 
     // ---------- status bar ----------
@@ -543,11 +417,7 @@ impl Shell {
                         7.,
                     ))
                     .child(match host {
-                        Some(h) if h.online && h.demo => {
-                            format!("Connected · {} · {} ms", h.name, h.latency_ms)
-                        }
                         Some(h) if h.online => format!("Connected · {}", h.name),
-                        Some(h) if h.demo => format!("{} offline", h.name),
                         Some(h) => match self
                             .term_sessions
                             .iter()
@@ -610,51 +480,20 @@ impl Shell {
                         ),
                 )
             })
-            .when(self.demo && self.transfer_progress < 1.0, |el| {
-                el.child(status_item(
-                    IconName::Download,
-                    &format!(
-                        "1 transfer · {:.0}%{}",
-                        self.transfer_progress * 100.0,
-                        if self.transfer_paused {
-                            " · paused"
-                        } else {
-                            ""
-                        }
-                    ),
-                ))
-            })
             // Spacer only when no status message is claiming the
             // flexible space (the message truncates into it).
             .when(self.status_message.is_none(), |el| el.child(div().flex_1()))
-            .when(self.demo, |el| {
-                el.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_3()
-                        .flex_shrink_0()
-                        .child(colored_stat("CPU 42%", cpu()))
-                        .child(colored_stat("Memory 63%", memory()))
-                        .child(colored_stat("Disk 58%", disk()))
-                        .child(colored_stat("Network 182 Mb/s", network())),
-                )
-            })
             .when_some(
                 // Live stats for the selected real host; absent (not
                 // zeroed) until a collector snapshot exists.
-                if self.demo {
-                    None
-                } else {
-                    self.host()
-                        .and_then(|h| h.id)
-                        .and_then(|id| self.monitors.get(&id))
-                        .and_then(|m| {
-                            m.snapshot
-                                .as_ref()
-                                .map(|snap| (snap.clone(), m.is_stale(std::time::Instant::now())))
-                        })
-                },
+                self.host()
+                    .and_then(|h| h.id)
+                    .and_then(|id| self.monitors.get(&id))
+                    .and_then(|m| {
+                        m.snapshot
+                            .as_ref()
+                            .map(|snap| (snap.clone(), m.is_stale(std::time::Instant::now())))
+                    }),
                 |el, (snap, stale)| {
                     let color = |c: u32| if stale { text_faint() } else { c };
                     el.child(

@@ -7,13 +7,13 @@
 //! tables, a rich inspector pane, and a slim status bar. All I/O will live
 //! on Tokio tasks outside the UI thread; the UI renders snapshots.
 //!
-//! Sample hosts/metrics are opt-in: first run shows true empty states with
-//! a "Preview with demo data" action, and while demo data is on a visible
-//! badge says so. Nothing in `demo.rs` is a real server.
+//! There is no demo/sample mode: first run shows true empty states, and
+//! every host and metric on screen comes from the user's own vault and
+//! servers.
 //!
 //! Real hosts, groups, tags and identities persist in an encrypted local
-//! vault (`veyhost-store`): create/unlock gate on launch, auto-lock, and
-//! demo data kept strictly separate and labelled. Connected hosts get
+//! vault (`veyhost-store`): create/unlock gate on launch, auto-lock.
+//! Connected hosts get
 //! live agentless monitoring (overview band, per-core/filesystem/
 //! network details, real process table) from a collector on a separate
 //! exec channel over the same SSH connection; nothing is installed on
@@ -22,20 +22,24 @@
 //! Dev affordances for screenshot evaluation: `VEYHOST_TAB=monitor|
 //! terminal|docker|files|services|logs|network`,
 //! `VEYHOST_DOCKER_VIEW=containers|images|volumes|networks|compose`,
-//! `VEYHOST_DEMO=1`,
 //! `VEYHOST_THEME=dark|light|system`,
 //! `VEYHOST_PRESET=fluent|midnight|sepia|contrast`,
 //! `VEYHOST_TERMINAL_SCHEME=one-dark|solarized-dark|gruvbox-dark|tokyo-night`,
 //! `VEYHOST_GLASS=1|0`, `VEYHOST_SIZE=1460x900`,
 //! `VEYHOST_REDUCED_MOTION=1`, `VEYHOST_DATA_DIR=<dir>` (vault location),
 //! `VEYHOST_DEV_UNLOCK_PASSWORD=<pw>` (unlock a throwaway vault),
-//! `VEYHOST_NAV=keys|settings|snippets|tunnels`,
+//! `VEYHOST_NAV=keys|settings|snippets|tunnels` (snippets opens the
+//! top-bar Snippets panel; it is not a sidebar page),
+//! `VEYHOST_SIDEBAR=collapsed|expanded` (override the persisted
+//! left-sidebar state),
 //! `VEYHOST_OPEN=add-host|add-identity`,
 //! `VEYHOST_DEV_CONNECT=<host name>` (auto-connect after unlock),
 //! `VEYHOST_DEV_TRUST_HOST_KEY=1` (auto-trust + pin the host key),
 //! `VEYHOST_DEV_SEND=<text>` (send after connect; `\n` = Enter),
-//! `VEYHOST_FOCUS=1` (start in terminal focus mode),
-//! `VEYHOST_VIEW=new-tab|hosts` (start on that page),
+//! `VEYHOST_FOCUS=1` (start in focus mode; combine with
+//! `VEYHOST_TAB=terminal|monitor|files|docker` to pick the
+//! focus view, default terminal),
+//! `VEYHOST_VIEW=new-tab|hosts|workspace` (start on that page),
 //! `VEYHOST_HOSTS_VIEW=grid|list`, `VEYHOST_QUICK=<text>` (prefill
 //! the hosts quick-connect field),
 //! `VEYHOST_DOCKER_INSPECTOR=1` / `VEYHOST_DOCKER_LOGS=1` (start
@@ -50,7 +54,6 @@
 mod charts;
 mod components;
 mod crash;
-mod demo;
 mod distro;
 mod docker;
 mod docker_resources;
@@ -59,12 +62,13 @@ mod forms;
 mod hosts_page;
 mod inspector;
 mod monitor;
+mod ops;
 mod session;
 mod settings;
 mod shell;
+mod snippets;
 mod terminal_view;
 mod theme;
-mod views;
 mod workspace;
 
 use gpui::{App, Bounds, KeyBinding, WindowBounds, WindowOptions, actions, prelude::*, px, size};
@@ -114,6 +118,7 @@ gpui_kit_assets::icon_assets!(
         Minus,
         Moon,
         Network,
+        PanelLeft,
         PanelRight,
         Pencil,
         Pause,

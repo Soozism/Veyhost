@@ -10,7 +10,6 @@ use gpui::{
 };
 use gpui_kit_assets::IconName;
 
-use crate::charts;
 use crate::theme::*;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -296,94 +295,6 @@ pub(crate) fn cell(text_value: String, w: f32, color: u32) -> Div {
         .text_color(rgb(color))
         .truncate()
         .child(text_value)
-}
-
-pub(crate) fn chart_card(title: &str, sub: &str, color: u32, series: Vec<Option<f32>>) -> Div {
-    card()
-        .flex()
-        .flex_col()
-        .flex_1()
-        .min_w(px(0.))
-        .overflow_hidden()
-        .child(
-            div()
-                .flex()
-                .items_baseline()
-                .gap_2()
-                .px_4()
-                .pt_3()
-                .child(
-                    div()
-                        .text_size(px(type_scale::BODY_STRONG))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child(title.to_string()),
-                )
-                .child(
-                    div()
-                        .text_size(px(11.5))
-                        .text_color(rgb(text_muted()))
-                        .child(sub.to_string()),
-                )
-                .child(div().flex_1())
-                .child(dot(color, 8.)),
-        )
-        .child(charts::flow_chart(series, color, 118.))
-}
-
-pub(crate) fn summary_card(ic: IconName, color: u32, label: &str, value: String) -> Div {
-    card()
-        .flex()
-        .items_center()
-        .gap_3()
-        .flex_1()
-        .min_w(px(0.))
-        .px_4()
-        .py_3()
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .justify_center()
-                .size(px(36.))
-                .rounded(px(radius::CARD))
-                .bg(tint(color, 0.15))
-                .child(icon(ic, 18., color)),
-        )
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .min_w(px(0.))
-                .child(
-                    div()
-                        .text_size(px(11.5))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(text_muted()))
-                        .child(label.to_string()),
-                )
-                .child(
-                    div()
-                        .text_size(px(type_scale::BODY_STRONG))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .truncate()
-                        .child(value),
-                ),
-        )
-}
-
-pub(crate) fn usage_cell(fraction: f32, color: u32, w: f32) -> Div {
-    div()
-        .w(px(w))
-        .flex()
-        .flex_col()
-        .gap_1()
-        .child(
-            div()
-                .text_size(px(type_scale::META))
-                .text_color(rgb(text_secondary()))
-                .child(format!("{:.0}%", fraction * 100.0)),
-        )
-        .child(meter(fraction, color, px(w - 24.)))
 }
 
 #[cfg(test)]

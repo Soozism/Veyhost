@@ -27,7 +27,6 @@ use veyhost_store::{
 use zeroize::Zeroize;
 
 use crate::components::*;
-use crate::demo;
 use crate::forms::{
     ConnectPrompt, HostAuthMode, HostForm, HostKeySource, IdentityForm, IdentityKind,
 };
@@ -52,6 +51,20 @@ pub(crate) enum Tab {
     Network,
 }
 
+/// The four workspace views that support focus (fullscreen)
+/// mode, in focus-bar switcher order. Services/Logs/Network
+/// are placeholders for later issues and stay in normal chrome.
+pub(crate) const FOCUS_TABS: [(Tab, &str, IconName); 4] = [
+    (Tab::Terminal, "Terminal", IconName::SquareTerminal),
+    (Tab::Monitor, "Monitor", IconName::Activity),
+    (Tab::Files, "Files", IconName::Folder),
+    (Tab::Docker, "Docker", IconName::Container),
+];
+
+pub(crate) fn is_focus_tab(tab: Tab) -> bool {
+    FOCUS_TABS.iter().any(|(t, _, _)| *t == tab)
+}
+
 pub(crate) const TABS: [(Tab, &str, IconName); 7] = [
     (Tab::Terminal, "Terminal", IconName::SquareTerminal),
     (Tab::Files, "Files", IconName::Folder),
@@ -65,10 +78,12 @@ pub(crate) const TABS: [(Tab, &str, IconName); 7] = [
 /// Left sidebar navigation. Monitor/Docker/Files are workspace
 /// sections, not top-level destinations: they live in the
 /// workspace sub-tabs and the right sidebar rail (sooz,
-/// 2026-12-28), so they are deliberately absent here.
-pub(crate) const NAV: [(&str, IconName); 5] = [
+/// 2026-12-28), so they are deliberately absent here. Snippets
+/// is not a sidebar page either: it opens as a panel from the
+/// top-bar Zap button next to the theme toggle (sooz,
+/// 2026-12-28).
+pub(crate) const NAV: [(&str, IconName); 4] = [
     ("Hosts", IconName::Server),
-    ("Snippets", IconName::Zap),
     ("Keys", IconName::KeyRound),
     ("Tunnels", IconName::Waypoints),
     ("Settings", IconName::Settings),
@@ -86,12 +101,11 @@ pub(crate) enum MainView {
     Hosts,
 }
 
-/// Owned host record shown in the sidebar. Demo hosts are converted into
-/// this shape; hosts the user adds through the dialog live here too, so the
-/// empty state is a working surface, not a dead end.
+/// Owned host record shown in the sidebar, converted from a
+/// vault record. There is no other source of hosts.
 #[derive(Clone)]
 pub(crate) struct HostInfo {
-    /// Vault record id for real hosts; `None` for demo hosts.
+    /// Vault record id.
     pub id: Option<Uuid>,
     pub name: String,
     pub address: String,
@@ -101,46 +115,13 @@ pub(crate) struct HostInfo {
     pub tags: Vec<String>,
     pub identity_name: Option<String>,
     pub online: bool,
-    pub cpu: f32,
-    pub mem: f32,
-    pub os: String,
-    pub kernel: String,
-    pub uptime: String,
-    pub latency_ms: u32,
-    pub demo: bool,
-    /// Last successful connection (real hosts only), for the
-    /// new-tab page recents. Demo hosts never carry one.
+    /// Last successful connection, for the new-tab page recents.
     pub last_connected_at: Option<chrono::DateTime<chrono::Utc>>,
     /// OS detected from `/etc/os-release` (issue #35): live from
     /// the collector snapshot when connected, else the value
     /// recorded in the vault at the last detection. `None` =
     /// never detected; surfaces show the default tile.
     pub distro: Option<veyhost_core::DistroInfo>,
-}
-
-impl From<&demo::DemoHost> for HostInfo {
-    fn from(h: &demo::DemoHost) -> Self {
-        Self {
-            id: None,
-            name: h.name.into(),
-            address: h.address.into(),
-            port: 22,
-            username: "deploy".into(),
-            group: h.group.into(),
-            tags: Vec::new(),
-            identity_name: None,
-            online: h.online,
-            cpu: h.cpu,
-            mem: h.mem,
-            os: h.os.into(),
-            kernel: h.kernel.into(),
-            uptime: h.uptime.into(),
-            latency_ms: h.latency_ms,
-            demo: true,
-            last_connected_at: None,
-            distro: Some(h.distro()),
-        }
-    }
 }
 
 /// Distro detection from one collector sample's host facts
@@ -166,33 +147,6 @@ pub(crate) fn distro_from_facts(facts: &veyhost_monitor::HostFacts) -> veyhost_c
     }
 }
 
-#[derive(Clone)]
-pub(crate) struct ContainerInfo {
-    pub name: String,
-    pub image: String,
-    pub state: String,
-    pub health: String,
-    pub cpu: f32,
-    pub mem: f32,
-    pub ports: String,
-    pub uptime: String,
-}
-
-impl From<&demo::DemoContainer> for ContainerInfo {
-    fn from(c: &demo::DemoContainer) -> Self {
-        Self {
-            name: c.name.into(),
-            image: c.image.into(),
-            state: c.state.into(),
-            health: c.health.into(),
-            cpu: c.cpu,
-            mem: c.mem,
-            ports: c.ports.into(),
-            uptime: c.uptime.into(),
-        }
-    }
-}
-
 /// Destructive or disruptive actions always pass through a confirmation
 /// dialog that names exactly what will happen.
 #[derive(Clone)]
@@ -201,10 +155,6 @@ pub(crate) enum Confirm {
     DeleteHost(Uuid, String),
     DeleteIdentity(Uuid, String),
     DeleteGroup(Uuid, String),
-    PowerHost,
-    StopContainer(usize),
-    RestartContainer(usize),
-    RemoveContainer(usize),
     /// Real container lifecycle action (Stage E). The dialog
     /// names the consequence per action.
     DockerAction {
@@ -242,14 +192,29 @@ pub(crate) enum Confirm {
         action: veyhost_docker::ComposeAction,
         project_networks: Vec<(String, String)>,
     },
-    RestartService(String),
+    /// systemd service action (issue #14). Every action confirms
+    /// with its consequence named, start included.
+    ServiceAction {
+        host_id: Uuid,
+        unit: String,
+        action: veyhost_ops::services::ServiceAction,
+    },
+    /// Delete a saved snippet from the vault (issue #8).
+    DeleteSnippet(Uuid, String),
 }
 
 pub(crate) struct Shell {
     pub tab: Tab,
     pub nav: usize,
     pub host: usize,
-    pub demo: bool,
+    /// Left sidebar collapsed to an icon rail (Ctrl+B or the
+    /// sidebar toggle). Persisted in the encrypted vault
+    /// settings (`sidebar_collapsed`); loaded on unlock.
+    pub sidebar_collapsed: bool,
+    /// Snippets panel open (top-bar Zap button). Session-only
+    /// shell state; the panel content arrives with the snippets
+    /// integration.
+    pub snippets_open: bool,
     pub theme_pref: ThemePref,
     /// Applied appearance (issues #36/#37), persisted next to the
     /// vault. `preview_*` hold the not-yet-applied Settings choice:
@@ -265,13 +230,7 @@ pub(crate) struct Shell {
     pub glass_applied: Option<bool>,
     pub appearance_path: PathBuf,
     pub reduced_motion: bool,
-    /// Fractional sample phase; charts interpolate between samples so the
-    /// curve flows instead of jumping every 480 ms.
-    pub phase: f64,
-    pub selected_process: usize,
-    pub selected_container: usize,
     pub sessions: Vec<usize>,
-    pub containers: Vec<ContainerInfo>,
     /// The unlocked encrypted vault; `None` while locked. Dropping it
     /// zeroizes the vault key (see veyhost-store).
     pub vault: Option<Box<UnlockedVault>>,
@@ -318,16 +277,16 @@ pub(crate) struct Shell {
     pub hosts_grid_focus: FocusHandle,
     pub hosts_grid_focused: bool,
     pub process_query: String,
-    pub log_filter: String,
-    pub log_unit: Option<String>,
     pub confirm: Option<Confirm>,
     pub notifications_open: bool,
-    pub split_terminal: bool,
-    /// Terminal focus mode (issue 2): sidebars, workspace header,
-    /// sub-tabs and status bar collapse so the terminal fills the
-    /// window under one slim session bar. Session-only preference —
-    /// never persisted, always starts off (except the dev screenshot
-    /// affordance `VEYHOST_FOCUS=1`).
+    /// Focus mode (issue 2, extended to all four workspace
+    /// views): sidebars, inspector, workspace header, sub-tabs
+    /// and status bar collapse so the current Terminal / Monitor
+    /// / Files / Docker view fills the window under one slim bar
+    /// (session tabs, view switcher, host search, exit).
+    /// Session-only preference — never persisted, always starts
+    /// off (except the dev screenshot affordance
+    /// `VEYHOST_FOCUS=1`, with `VEYHOST_TAB=` picking the view).
     pub focus_mode: bool,
     /// Last Escape press inside the captured terminal, for the
     /// double-Escape exit gesture (a single Escape always reaches
@@ -336,17 +295,15 @@ pub(crate) struct Shell {
     /// Crash log left by a previous run, shown as a banner until
     /// dismissed (see `crash.rs`). Path of the log file.
     pub crash_notice: Option<PathBuf>,
-    pub transfer_progress: f32,
-    pub transfer_paused: bool,
     pub status_message: Option<String>,
     pub viewport_w: f32,
-    /// Real SSH terminal sessions (never demo). Operation ids are
+    pub viewport_h: f32,
+    /// Real SSH terminal sessions. Operation ids are
     /// monotonic; events for removed sessions are ignored.
     pub term_sessions: Vec<TermSession>,
     pub active_session: Option<u64>,
     /// Live monitoring per real host (Stage C). One collector per
-    /// host, carried by one session's connection; demo hosts never
-    /// appear here.
+    /// host, carried by one session's connection.
     pub monitors: HashMap<Uuid, HostMonitor>,
     /// Dual-pane SFTP state per real host (Stage D, issue #6).
     pub files: HashMap<Uuid, crate::files::HostFiles>,
@@ -372,12 +329,16 @@ pub(crate) struct Shell {
     /// (which keeps its own default-closed state above). Toggled
     /// from the right sidebar rail; starts open.
     pub inspector_open: bool,
+    /// Inspector on the ops tabs (Services/Logs/Network) also
+    /// starts closed: their tables are the focal point and need
+    /// the width. The right rail toggles it there.
+    pub ops_inspector_open: bool,
     pub docker_logs_open: bool,
     /// Set when leaving the Docker tab stopped the log stream,
     /// so returning with the drawer still open resumes it once
     /// (a stream that ended on its own is never restarted).
     pub docker_logs_resume: bool,
-    /// Container row under the pointer (real + demo tables):
+    /// Container row under the pointer (real Docker table):
     /// row actions render only for the hovered or selected row
     /// instead of seven icons on every row.
     pub docker_hover_row: Option<usize>,
@@ -385,6 +346,12 @@ pub(crate) struct Shell {
     pub docker_pull_focus: FocusHandle,
     pub docker_create: Option<crate::docker::DockerCreateDialog>,
     pub docker_prune: Option<crate::docker::DockerPruneDialog>,
+    /// Ops pages state per real host (Services/Logs/Network).
+    pub ops: HashMap<Uuid, crate::ops::HostOps>,
+    pub next_ops_op: u64,
+    pub ops_ui: crate::ops::OpsUi,
+    /// Snippets panel/dialog state (issue #8).
+    pub snippets_ui: crate::snippets::SnippetsUi,
     pub transfer_jobs: Vec<crate::files::TransferJob>,
     pub pending_conflict: Option<crate::files::PendingConflict>,
     pub files_dialog: Option<crate::files::FilesDialog>,
@@ -418,7 +385,8 @@ pub(crate) struct Shell {
     pub root_focus: FocusHandle,
     pub palette_focus_title: FocusHandle,
     pub palette_focus_focusbar: FocusHandle,
-    pub demo_focus: FocusHandle,
+    pub snippets_focus: FocusHandle,
+    pub snippets_close_focus: FocusHandle,
     pub theme_focus: FocusHandle,
     /// Focus-mode toggle/exit, terminal copy and paste buttons.
     /// EVERY rendered instance owns its own handle (issue #33):
@@ -432,13 +400,24 @@ pub(crate) struct Shell {
     /// enforces one render site per handle.
     pub focus_mode_focus_workspace: FocusHandle,
     pub focus_mode_focus_terminal: FocusHandle,
-    pub focus_mode_focus_views: FocusHandle,
     pub focus_mode_focus_focusbar: FocusHandle,
+    /// Focus-bar view switcher (Terminal/Monitor/Files/Docker):
+    /// one handle per switcher button from this pool, indexed by
+    /// the button's position in `FOCUS_TABS` (issue #33 rule).
+    pub focus_view_focus: Vec<FocusHandle>,
     pub term_copy_focus_terminal: FocusHandle,
     pub term_copy_focus_focusbar: FocusHandle,
     pub term_paste_focus_terminal: FocusHandle,
     pub term_paste_focus_focusbar: FocusHandle,
     pub nav_focus: Vec<FocusHandle>,
+    /// Collapsed-rail counterparts of the nav/host/add handles.
+    /// Only one sidebar form renders at a time, but each rendered
+    /// instance still owns its handle (issue #33 rule, enforced
+    /// by scripts/check-focus-handles.sh).
+    pub nav_rail_focus: Vec<FocusHandle>,
+    pub host_rail_focus: Vec<FocusHandle>,
+    pub add_rail_focus: FocusHandle,
+    pub sidebar_toggle_focus: FocusHandle,
     /// Right sidebar rail buttons: one handle per workspace
     /// section, plus the inspector toggle's own handle
     /// (issue #33 rule: one render site per handle).
@@ -448,8 +427,12 @@ pub(crate) struct Shell {
     pub host_search_focus: FocusHandle,
     pub host_focus: Vec<FocusHandle>,
     pub tab_focus: Vec<FocusHandle>,
+    pub logs_unit_focus: FocusHandle,
+    pub logs_search_focus: FocusHandle,
+    pub network_search_focus: FocusHandle,
+    pub services_search_focus: FocusHandle,
+    pub snippets_search_focus: FocusHandle,
     pub process_search_focus_monitor: FocusHandle,
-    pub process_search_focus_demo: FocusHandle,
     pub proc_sort_focus: Vec<FocusHandle>,
     /// False while the window is inactive/minimized: the ticker
     /// stops repainting and chart flow pauses (issue #38).
@@ -470,19 +453,22 @@ impl Shell {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let tab = match std::env::var("VEYHOST_TAB").as_deref() {
             Ok("terminal") => Tab::Terminal,
+            Ok("monitor") => Tab::Monitor,
             Ok("docker") => Tab::Docker,
             Ok("files") => Tab::Files,
             Ok("services") => Tab::Services,
             Ok("logs") => Tab::Logs,
             Ok("network") => Tab::Network,
+            // `VEYHOST_FOCUS=1` alone keeps its original meaning
+            // (terminal focus); with `VEYHOST_TAB=monitor|files|
+            // docker` it starts in that view's focus mode instead.
+            _ if std::env::var("VEYHOST_FOCUS").as_deref() == Ok("1") => Tab::Terminal,
             _ => Tab::Monitor,
         };
-        // Sample data is opt-in. First run is a true empty state.
-        let demo = std::env::var("VEYHOST_DEMO").as_deref() == Ok("1");
         let reduced_motion = std::env::var("VEYHOST_REDUCED_MOTION").as_deref() == Ok("1");
 
         // Adaptive ticker (issue #38): frame rate only while
-        // something actually animates (demo/monitor chart flow, a
+        // something actually animates (monitor chart flow, a
         // pending terminal resize); otherwise it sleeps — 100 ms
         // with a live terminal, 250 ms on Docker/Files, 1 s for
         // data-age text, up to 5 s fully idle, and 1 s with no
@@ -495,12 +481,10 @@ impl Shell {
                     Ok(delay) => delay,
                     Err(_) => return,
                 };
-                let step = delay as f64 / motion::CHART_SAMPLE_MS as f64;
                 cx.background_executor()
                     .timer(Duration::from_millis(delay))
                     .await;
                 let alive = this.update_in(cx, |this, _, cx| {
-                    this.phase += step;
                     // Auto-lock: idle means no keyboard or mouse-click
                     // activity for the configured span.
                     if let Some(vault) = &this.vault
@@ -509,12 +493,6 @@ impl Shell {
                     {
                         this.lock_vault();
                         this.status_message = Some("Vault locked after inactivity".into());
-                    }
-                    if this.demo && !this.transfer_paused && this.transfer_progress < 1.0 {
-                        // 0.004 per 33 ms frame, scaled to the
-                        // actual ticker delay (issue #38).
-                        this.transfer_progress =
-                            (this.transfer_progress + 0.004 * step as f32).min(1.0);
                     }
                     // Files tab: make sure the shown host's panes are
                     // loading (covers host switches and reconnects
@@ -543,12 +521,12 @@ impl Shell {
                         }
                     }
                     let docker_changed = this.docker_tick();
+                    let ops_changed = this.ops_tick();
                     let resized = this.sync_terminal_size();
                     // Live chart flow (monitor tab) interpolates between
                     // 2 s samples; reduced motion steps. Data-age text
                     // refreshes once a second whenever monitoring exists.
                     let monitor_flow = !this.reduced_motion
-                        && !this.demo
                         && this.tab == Tab::Monitor
                         && this
                             .monitor_for(this.host().and_then(|h| h.id))
@@ -569,12 +547,12 @@ impl Shell {
                             session.send_input(text.into_bytes());
                         }
                     }
-                    // Repaint for chart flow (demo) or a terminal resize;
+                    // Repaint for chart flow or a terminal resize;
                     // an idle live terminal does not re-render at 30fps,
                     // and nothing repaints while the window is inactive
                     // (activation itself notifies, issue #38).
                     if this.window_active
-                        && (this.demo || resized || monitor_flow || age_tick || docker_changed)
+                        && (resized || monitor_flow || age_tick || docker_changed || ops_changed)
                     {
                         cx.notify();
                     }
@@ -640,12 +618,21 @@ impl Shell {
             Ok("0") => appearance.glass = false,
             _ => {}
         }
+        // Snippets is not a nav page: VEYHOST_NAV=snippets opens
+        // the top-bar panel over the hosts landing instead.
+        let snippets_open = std::env::var("VEYHOST_NAV").as_deref() == Ok("snippets");
         let nav = match std::env::var("VEYHOST_NAV").as_deref() {
-            Ok("snippets") => 1,
-            Ok("keys") => 2,
-            Ok("tunnels") => 3,
-            Ok("settings") => 4,
+            Ok("keys") => 1,
+            Ok("tunnels") => 2,
+            Ok("settings") => 3,
             _ => 0,
+        };
+        // Dev/screenshot affordance: override the persisted
+        // sidebar state without touching the vault setting.
+        let sidebar_collapsed_env = match std::env::var("VEYHOST_SIDEBAR").as_deref() {
+            Ok("collapsed") => Some(true),
+            Ok("expanded") => Some(false),
+            _ => None,
         };
         let pending_open = std::env::var("VEYHOST_OPEN").ok();
         let crash_notice = vault_path
@@ -655,7 +642,8 @@ impl Shell {
             tab,
             nav,
             host: 0,
-            demo,
+            sidebar_collapsed: sidebar_collapsed_env.unwrap_or(false),
+            snippets_open,
             theme_pref: appearance.theme_pref,
             preset: appearance.preset,
             terminal_scheme: appearance.terminal_scheme,
@@ -665,25 +653,16 @@ impl Shell {
             glass_applied: None,
             appearance_path,
             reduced_motion,
-            phase: 90.0,
-            selected_process: 1,
-            selected_container: 0,
-            sessions: vec![0, 1, 2],
-            containers: demo::CONTAINERS.iter().map(ContainerInfo::from).collect(),
+            sessions: Vec::new(),
             palette_query: String::new(),
             host_query: String::new(),
-            // Dev/screenshot affordances: VEYHOST_VIEW=new-tab|hosts.
-            // Demo lands on the hosts grid unless a tab/focus view
-            // was requested; a real vault lands there after unlock.
+            // Dev/screenshot affordances:
+            // VEYHOST_VIEW=new-tab|hosts|workspace. A real vault
+            // lands on the hosts grid after unlock unless a view
+            // was requested here.
             main_view: match std::env::var("VEYHOST_VIEW").as_deref() {
                 Ok("new-tab") => MainView::NewTab,
                 Ok("hosts") => MainView::Hosts,
-                _ if demo
-                    && std::env::var("VEYHOST_TAB").is_err()
-                    && std::env::var("VEYHOST_FOCUS").is_err() =>
-                {
-                    MainView::Hosts
-                }
                 _ => MainView::Workspace,
             },
             prev_view: MainView::Workspace,
@@ -702,8 +681,6 @@ impl Shell {
             hosts_grid_focus: cx.focus_handle().tab_index(24).tab_stop(true),
             hosts_grid_focused: false,
             process_query: String::new(),
-            log_filter: "All".into(),
-            log_unit: None,
             confirm: None,
             notifications_open: false,
             vault: None,
@@ -725,31 +702,42 @@ impl Shell {
             identity_form: None,
             last_activity: Instant::now(),
             pending_open,
-            split_terminal: false,
             // Dev/screenshot affordance only, like VEYHOST_TAB.
             focus_mode: std::env::var("VEYHOST_FOCUS").as_deref() == Ok("1"),
             last_escape_at: None,
             crash_notice,
-            transfer_progress: 0.68,
-            transfer_paused: false,
             status_message: None,
             viewport_w: 1460.0,
+            viewport_h: 900.0,
             root_focus,
             palette_focus_title: cx.focus_handle().tab_index(1).tab_stop(true),
             palette_focus_focusbar: cx.focus_handle().tab_index(1).tab_stop(true),
-            demo_focus: cx.focus_handle().tab_index(2).tab_stop(true),
+            snippets_focus: cx.focus_handle().tab_index(2).tab_stop(true),
+            snippets_close_focus: cx.focus_handle().tab_index(98).tab_stop(true),
             theme_focus: cx.focus_handle().tab_index(3).tab_stop(true),
             focus_mode_focus_workspace: cx.focus_handle().tab_index(4).tab_stop(true),
             term_copy_focus_terminal: cx.focus_handle().tab_index(5).tab_stop(true),
             term_paste_focus_terminal: cx.focus_handle().tab_index(6).tab_stop(true),
             focus_mode_focus_terminal: cx.focus_handle().tab_index(7).tab_stop(true),
-            focus_mode_focus_views: cx.focus_handle().tab_index(8).tab_stop(true),
             term_copy_focus_focusbar: cx.focus_handle().tab_index(5).tab_stop(true),
             term_paste_focus_focusbar: cx.focus_handle().tab_index(6).tab_stop(true),
             focus_mode_focus_focusbar: cx.focus_handle().tab_index(7).tab_stop(true),
+            focus_view_focus: (0..FOCUS_TABS.len())
+                .map(|i| cx.focus_handle().tab_index(12 + i as isize).tab_stop(true))
+                .collect(),
             nav_focus: (0..NAV.len())
                 .map(|i| cx.focus_handle().tab_index(10 + i as isize).tab_stop(true))
                 .collect(),
+            // Collapsed rail: same tab order as the expanded
+            // sidebar (only one form renders at a time).
+            nav_rail_focus: (0..NAV.len())
+                .map(|i| cx.focus_handle().tab_index(10 + i as isize).tab_stop(true))
+                .collect(),
+            host_rail_focus: (0..64)
+                .map(|i| cx.focus_handle().tab_index(30 + i as isize).tab_stop(true))
+                .collect(),
+            add_rail_focus: cx.focus_handle().tab_index(20).tab_stop(true),
+            sidebar_toggle_focus: cx.focus_handle().tab_index(25).tab_stop(true),
             rail_focus: (0..TABS.len())
                 .map(|i| cx.focus_handle().tab_index(90 + i as isize).tab_stop(true))
                 .collect(),
@@ -765,8 +753,12 @@ impl Shell {
             tab_focus: (0..TABS.len())
                 .map(|i| cx.focus_handle().tab_index(50 + i as isize).tab_stop(true))
                 .collect(),
+            logs_unit_focus: cx.focus_handle().tab_index(83).tab_stop(true),
+            logs_search_focus: cx.focus_handle().tab_index(84).tab_stop(true),
+            network_search_focus: cx.focus_handle().tab_index(85).tab_stop(true),
+            services_search_focus: cx.focus_handle().tab_index(86).tab_stop(true),
+            snippets_search_focus: cx.focus_handle().tab_index(87).tab_stop(true),
             process_search_focus_monitor: cx.focus_handle().tab_index(60).tab_stop(true),
-            process_search_focus_demo: cx.focus_handle().tab_index(66).tab_stop(true),
             proc_sort_focus: (0..5)
                 .map(|i| cx.focus_handle().tab_index(61 + i as isize).tab_stop(true))
                 .collect(),
@@ -775,6 +767,10 @@ impl Shell {
             monitors: HashMap::new(),
             files: HashMap::new(),
             docker: HashMap::new(),
+            ops: HashMap::new(),
+            next_ops_op: 1,
+            ops_ui: crate::ops::OpsUi::default(),
+            snippets_ui: crate::snippets::SnippetsUi::default(),
             next_docker_op: 1,
             docker_query: String::new(),
             docker_log_query: String::new(),
@@ -790,6 +786,7 @@ impl Shell {
             },
             docker_inspector_open: std::env::var("VEYHOST_DOCKER_INSPECTOR").as_deref() == Ok("1"),
             inspector_open: std::env::var("VEYHOST_INSPECTOR").as_deref() != Ok("0"),
+            ops_inspector_open: std::env::var("VEYHOST_OPS_INSPECTOR").as_deref() == Ok("1"),
             docker_logs_open: std::env::var("VEYHOST_DOCKER_LOGS").as_deref() == Ok("1"),
             docker_logs_resume: false,
             docker_hover_row: None,
@@ -862,8 +859,7 @@ impl Shell {
         // Dev/screenshot affordance only: unlock a throwaway vault without
         // typing. Never set this for a real vault; the password is read
         // from the environment the user themselves launched with.
-        if !demo
-            && shell.vault_exists
+        if shell.vault_exists
             && let Ok(password) = std::env::var("VEYHOST_DEV_UNLOCK_PASSWORD")
             && !password.is_empty()
         {
@@ -908,13 +904,9 @@ impl Shell {
         }
     }
 
-    /// All hosts currently visible. Demo mode shows only the labelled
-    /// sample hosts; otherwise only real records from the unlocked vault.
-    /// The two never mix, so sample data can never be mistaken for real.
+    /// All hosts currently visible: only real records from the
+    /// unlocked vault (empty while locked).
     pub fn hosts(&self) -> Vec<HostInfo> {
-        if self.demo {
-            return demo::HOSTS.iter().map(HostInfo::from).collect();
-        }
         let Some(vault) = &self.vault else {
             return Vec::new();
         };
@@ -948,47 +940,6 @@ impl Shell {
                     .term_sessions
                     .iter()
                     .any(|t| t.host_id == h.id && t.state == SessionState::Connected),
-                // Live values only when a real collector snapshot
-                // exists; otherwise zeros that no surface renders as
-                // metrics for a disconnected host.
-                cpu: self
-                    .monitors
-                    .get(&h.id)
-                    .and_then(|m| m.snapshot.as_ref())
-                    .and_then(|snap| snap.cpu_percent)
-                    .map(|p| (p / 100.0) as f32)
-                    .unwrap_or(0.0),
-                mem: self
-                    .monitors
-                    .get(&h.id)
-                    .and_then(|m| m.snapshot.as_ref())
-                    .map(|snap| (snap.mem.used_percent() / 100.0) as f32)
-                    .unwrap_or(0.0),
-                os: match self.monitors.get(&h.id).and_then(|m| m.snapshot.as_ref()) {
-                    Some(snap) if !snap.host.os.is_empty() => snap.host.os.clone(),
-                    _ if self
-                        .term_sessions
-                        .iter()
-                        .any(|t| t.host_id == h.id && t.state == SessionState::Connected) =>
-                    {
-                        "Connected".into()
-                    }
-                    _ => "Not connected".into(),
-                },
-                kernel: self
-                    .monitors
-                    .get(&h.id)
-                    .and_then(|m| m.snapshot.as_ref())
-                    .map(|snap| snap.host.kernel.clone())
-                    .unwrap_or_else(|| "—".into()),
-                uptime: self
-                    .monitors
-                    .get(&h.id)
-                    .and_then(|m| m.snapshot.as_ref())
-                    .map(|snap| crate::monitor::fmt_uptime(snap.uptime_s))
-                    .unwrap_or_else(|| "—".into()),
-                latency_ms: 0,
-                demo: false,
                 last_connected_at: h.last_connected_at,
                 distro: self
                     .monitors
@@ -1005,83 +956,154 @@ impl Shell {
         self.vault.is_some()
     }
 
-    /// The gate replaces the whole shell while locked (demo off), so no
+    /// The gate replaces the whole shell while locked, so no
     /// real host name can render on a locked screen.
     pub fn gate_visible(&self) -> bool {
-        !self.demo && (self.vault.is_none() || self.recovery_to_show.is_some())
+        self.vault.is_none() || self.recovery_to_show.is_some()
     }
 
     pub fn host(&self) -> Option<HostInfo> {
         self.hosts().into_iter().nth(self.host)
     }
 
-    /// Focus mode is only meaningful over a terminal surface: the
-    /// Terminal tab with a real session, or the demo terminal.
-    /// Anything else (no session, another tab, locked gate) renders
-    /// the normal shell even if the flag is still set.
+    /// Focus mode covers the four workspace views (Terminal,
+    /// Monitor, Files, Docker) of a selected host. Anything else
+    /// (no host, Services/Logs/Network, locked gate, another nav
+    /// section) renders the normal shell even if the flag is
+    /// still set. A session is NOT required: Monitor/Files/Docker
+    /// show their honest not-connected states full-area, and the
+    /// Terminal view shows the host details + Connect.
     pub fn focus_active(&self) -> bool {
-        // The new-tab page replaces the terminal even in focus
-        // mode; focus_mode stays armed so Escape returns here.
-        self.main_view != MainView::NewTab
+        // The new-tab page replaces the view even in focus mode;
+        // focus_mode stays armed so Escape returns here.
+        self.main_view == MainView::Workspace
             && self.focus_mode
             && !self.gate_visible()
             && self.nav == 0
-            && self.tab == Tab::Terminal
-            && (self.demo || self.active_session().is_some())
+            && is_focus_tab(self.tab)
+            && self.host().is_some()
     }
 
     /// New-tab page opened from focus mode: the slim bar stays,
-    /// the page takes the terminal's full-width slot.
+    /// the page takes the view's full-width slot.
     pub fn focus_new_tab(&self) -> bool {
         self.main_view == MainView::NewTab
             && self.focus_mode
             && !self.gate_visible()
             && self.nav == 0
-            && self.tab == Tab::Terminal
-            && (self.demo || self.active_session().is_some())
+            && is_focus_tab(self.tab)
+            && self.host().is_some()
     }
 
-    /// Toggle focus mode and hand keyboard focus back to the
-    /// terminal, so typing (and F11 again) works immediately.
-    /// Keyboard-initiated layout changes never animate.
+    /// Whether F11 / Ctrl+Shift+F / Maximize may toggle focus
+    /// from here: a focus view of a selected host in the
+    /// workspace, or the new-tab page opened over focus mode
+    /// (toggling there disarms focus under the page).
+    pub fn focus_eligible(&self) -> bool {
+        !self.gate_visible()
+            && self.nav == 0
+            && is_focus_tab(self.tab)
+            && self.host().is_some()
+            && (self.main_view == MainView::Workspace || self.focus_new_tab())
+    }
+
+    /// Keyboard focus after entering/leaving focus mode or
+    /// switching its view: the terminal captures typing on the
+    /// Terminal view; other views start from the root so their
+    /// own keys (sort, arrows, F11, Escape) work immediately
+    /// instead of landing in a collapsed control.
+    fn focus_view_keyboard(&self, window: &mut Window, cx: &mut Context<Self>) {
+        // Only a rendered terminal pane may take keyboard focus;
+        // Terminal details (no session) keep the root.
+        if self.tab == Tab::Terminal && self.active_session().is_some() {
+            let handle = self.term_focus.clone();
+            window.focus(&handle, cx);
+        } else {
+            window.focus(&self.root_focus, cx);
+        }
+    }
+
+    /// Toggle focus mode. Keyboard-initiated layout changes
+    /// never animate. The PTY grid follows through the geometry
+    /// watcher when the Terminal view (re)paints at its new size.
     pub fn toggle_focus_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.focus_mode && !self.focus_eligible() {
+            return;
+        }
         self.focus_mode = !self.focus_mode;
         self.last_escape_at = None;
         if self.focus_mode {
             self.notifications_open = false;
+            // The Snippets panel never renders in focus mode;
+            // close it so Escape there exits focus instead of
+            // closing an invisible panel.
+            self.snippets_open = false;
         }
-        let handle = self.term_focus.clone();
-        window.focus(&handle, cx);
+        self.focus_view_keyboard(window, cx);
         cx.notify();
     }
 
-    pub fn set_demo(&mut self, on: bool) {
-        self.reset_gate_visibility();
-        if on {
-            // Demo data never mixes with real sessions.
-            self.close_all_sessions();
-        }
+    /// Leave focus mode (Escape paths). Same keyboard hand-off
+    /// as the toggle, so the view underneath keeps working.
+    pub fn exit_focus_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.focus_mode = false;
-        self.main_view = MainView::Hosts;
-        self.prev_view = MainView::Hosts;
-        self.new_tab_query.clear();
-        self.quick_query.clear();
-        self.quick_error = None;
-        self.demo = on;
-        self.host = 0;
-        self.reset_sessions();
-        self.status_message = Some(if on {
-            "Demo data on — sample hosts and metrics".into()
-        } else {
-            "Demo data off".into()
-        });
+        self.last_escape_at = None;
+        self.focus_view_keyboard(window, cx);
+        cx.notify();
+    }
+
+    /// Switch the workspace view from the focus bar (or its
+    /// keyboard equivalent) WITHOUT leaving focus mode. Files
+    /// and Docker start loading for the shown host exactly as
+    /// the segmented sub-tabs do; returning to Terminal
+    /// repaints it at the focus size and the geometry watcher
+    /// resizes the PTY to match.
+    pub fn switch_focus_view(&mut self, tab: Tab, window: &mut Window, cx: &mut Context<Self>) {
+        if !is_focus_tab(tab) {
+            return;
+        }
+        self.tab = tab;
+        self.last_escape_at = None;
+        if tab == Tab::Files
+            && let Some(host_id) = self.files_host_id()
+        {
+            self.ensure_files(host_id);
+        }
+        if tab == Tab::Docker
+            && let Some(host_id) = self.docker_host_id()
+        {
+            self.ensure_docker(host_id);
+        }
+        self.focus_view_keyboard(window, cx);
+        cx.notify();
+    }
+
+    /// Collapse/expand the left sidebar (toggle button or
+    /// Ctrl+B). The choice persists in the encrypted vault
+    /// settings; without an unlocked vault it is session-only
+    /// (the gate covers the shell then anyway).
+    pub fn toggle_sidebar(&mut self) {
+        self.sidebar_collapsed = !self.sidebar_collapsed;
+        if let Some(vault) = &mut self.vault {
+            vault.data.settings.sidebar_collapsed = self.sidebar_collapsed;
+            self.save_vault();
+        }
+    }
+
+    /// Open/close the Snippets panel (top-bar Zap button,
+    /// Escape closes). Panel content arrives with the snippets
+    /// integration; this is the shell state + panel shell.
+    pub fn toggle_snippets(&mut self) {
+        self.snippets_open = !self.snippets_open;
+        if self.snippets_open {
+            self.notifications_open = false;
+        }
     }
 
     pub fn activate_nav(&mut self, i: usize) {
-        // Leaving the host workspace leaves focus mode with it.
-        if i != 0 {
-            self.focus_mode = false;
-        }
+        // Leaving the host workspace (Hosts page included)
+        // leaves focus mode with it — never armed underneath.
+        self.focus_mode = false;
         self.main_view = if i == 0 {
             MainView::Hosts
         } else {
@@ -1092,16 +1114,31 @@ impl Shell {
 
     /// Open a workspace section from the right sidebar rail or a
     /// keyboard chord: always lands in the host workspace,
-    /// whatever page was showing, so no route is dead.
+    /// whatever page was showing, so no route is dead. Switching
+    /// between the four focus views (Ctrl+1..4) stays in focus
+    /// mode; opening a non-focus section leaves it.
     pub fn open_tab(&mut self, tab: Tab) {
-        self.focus_mode = false;
+        if !is_focus_tab(tab) {
+            self.focus_mode = false;
+        }
         self.nav = 0;
         self.main_view = MainView::Workspace;
         self.tab = tab;
+        self.last_escape_at = None;
         if tab == Tab::Files
             && let Some(host_id) = self.files_host_id()
         {
             self.ensure_files(host_id);
+        }
+        if tab == Tab::Docker
+            && let Some(host_id) = self.docker_host_id()
+        {
+            self.ensure_docker(host_id);
+        }
+        if matches!(tab, Tab::Services | Tab::Logs | Tab::Network)
+            && let Some(host_id) = self.ops_host_id()
+        {
+            self.ensure_ops(host_id);
         }
     }
 
@@ -1119,6 +1156,7 @@ impl Shell {
             }
             Some(Confirm::DeleteHost(id, name)) => {
                 self.monitors.remove(&id);
+                self.ops.remove(&id);
                 if let Some(vault) = &mut self.vault {
                     match vault.data.delete_host(id) {
                         Ok(()) => {
@@ -1151,37 +1189,6 @@ impl Shell {
                     self.status_message =
                         Some(format!("Group {name} deleted; its hosts are ungrouped"));
                 }
-            }
-            Some(Confirm::PowerHost) => {
-                if let Some(h) = self.host() {
-                    self.status_message = Some(format!("Power action sent to {} (demo)", h.name));
-                }
-            }
-            Some(Confirm::StopContainer(i)) => {
-                if let Some(c) = self.containers.get_mut(i) {
-                    c.state = "Exited".into();
-                    c.health = "—".into();
-                    self.status_message = Some(format!("Container {} stopped", c.name));
-                }
-            }
-            Some(Confirm::RestartContainer(i)) => {
-                if let Some(c) = self.containers.get_mut(i) {
-                    c.state = "Running".into();
-                    c.uptime = "0m".into();
-                    self.status_message = Some(format!("Container {} restarted", c.name));
-                }
-            }
-            Some(Confirm::RemoveContainer(i)) => {
-                if i < self.containers.len() {
-                    let c = self.containers.remove(i);
-                    self.selected_container = self
-                        .selected_container
-                        .min(self.containers.len().saturating_sub(1));
-                    self.status_message = Some(format!("Container {} removed", c.name));
-                }
-            }
-            Some(Confirm::RestartService(unit)) => {
-                self.status_message = Some(format!("Service {unit} restarted (demo)"));
             }
             Some(Confirm::DockerAction {
                 host_id,
@@ -1252,6 +1259,16 @@ impl Shell {
                     },
                 );
             }
+            Some(Confirm::ServiceAction {
+                host_id,
+                unit,
+                action,
+            }) => {
+                self.service_run_action(host_id, unit, action);
+            }
+            Some(Confirm::DeleteSnippet(id, name)) => {
+                self.delete_snippet(id, &name);
+            }
             None => {}
         }
     }
@@ -1267,6 +1284,8 @@ impl Shell {
     }
 
     pub fn lock_vault(&mut self) {
+        self.snippets_open = false;
+        self.notifications_open = false;
         self.close_all_sessions();
         self.vault = None;
         self.host_form = None;
@@ -1275,6 +1294,9 @@ impl Shell {
         self.confirm = None;
         self.files.clear();
         self.docker.clear();
+        self.ops.clear();
+        self.ops_ui = crate::ops::OpsUi::default();
+        self.snippets_ui = crate::snippets::SnippetsUi::default();
         self.docker_query.clear();
         self.docker_log_query.clear();
         self.docker_pull_query.clear();
@@ -1309,9 +1331,7 @@ impl Shell {
 
     fn reset_sessions(&mut self) {
         let len = self.hosts().len();
-        self.sessions = if self.demo {
-            (0..len.min(3)).collect()
-        } else if len > 0 {
+        self.sessions = if len > 0 {
             vec![self.host.min(len - 1)]
         } else {
             Vec::new()
@@ -1332,16 +1352,22 @@ impl Shell {
         self.last_activity = Instant::now();
         self.host = 0;
         self.reset_sessions();
-        // Persisted preference wins, except the dev affordance.
-        if std::env::var("VEYHOST_HOSTS_VIEW").is_err()
-            && let Some(vault) = &self.vault
-        {
-            self.hosts_view = vault.data.settings.hosts_view;
+        // Persisted preferences win, except the dev affordances.
+        if let Some(vault) = &self.vault {
+            if std::env::var("VEYHOST_HOSTS_VIEW").is_err() {
+                self.hosts_view = vault.data.settings.hosts_view;
+            }
+            if std::env::var("VEYHOST_SIDEBAR").is_err() {
+                self.sidebar_collapsed = vault.data.settings.sidebar_collapsed;
+            }
         }
-        // Landing after unlock is the hosts grid, unless the
-        // new-tab page was requested or a dev auto-connect is
+        // Landing after unlock is the hosts grid, unless a view
+        // was requested (VEYHOST_VIEW) or a dev auto-connect is
         // about to take over the workspace.
-        if self.main_view != MainView::NewTab && std::env::var("VEYHOST_DEV_CONNECT").is_err() {
+        if self.main_view != MainView::NewTab
+            && std::env::var("VEYHOST_VIEW").is_err()
+            && std::env::var("VEYHOST_DEV_CONNECT").is_err()
+        {
             self.main_view = MainView::Hosts;
             self.prev_view = MainView::Hosts;
         }
@@ -1449,12 +1475,6 @@ impl Shell {
     // ---------- host / identity forms ----------
 
     pub fn open_add_host(&mut self) {
-        if self.demo {
-            self.status_message = Some(
-                "Demo data is on — turn it off and unlock your vault to add a real host".into(),
-            );
-            return;
-        }
         if self.vault.is_none() {
             self.status_message = Some("Unlock your vault first".into());
             return;
@@ -1728,12 +1748,6 @@ impl Shell {
     }
 
     pub fn open_add_identity(&mut self) {
-        if self.demo {
-            self.status_message = Some(
-                "Demo data is on — turn it off and unlock your vault to add a real identity".into(),
-            );
-            return;
-        }
         if self.vault.is_none() {
             self.status_message = Some("Unlock your vault first".into());
             return;
@@ -1916,7 +1930,12 @@ impl Shell {
         };
         self.active_session = Some(next);
         self.nav = 0;
-        self.tab = Tab::Terminal;
+        // In focus mode Ctrl+Tab changes the host underneath the
+        // current view (Monitor/Files/Docker follow the session);
+        // outside it, cycling lands on the terminal as before.
+        if !self.focus_active() {
+            self.tab = Tab::Terminal;
+        }
         self.main_view = MainView::Workspace;
         if let Some(session) = self.active_session() {
             let host_id = session.host_id;
@@ -1924,8 +1943,22 @@ impl Shell {
                 self.host = i;
             }
         }
-        let handle = self.term_focus.clone();
-        window.focus(&handle, cx);
+        if self.tab == Tab::Files
+            && let Some(host_id) = self.files_host_id()
+        {
+            self.ensure_files(host_id);
+        }
+        if self.tab == Tab::Docker
+            && let Some(host_id) = self.docker_host_id()
+        {
+            self.ensure_docker(host_id);
+        }
+        if matches!(self.tab, Tab::Services | Tab::Logs | Tab::Network)
+            && let Some(host_id) = self.ops_host_id()
+        {
+            self.ensure_ops(host_id);
+        }
+        self.focus_view_keyboard(window, cx);
         cx.notify();
     }
 
@@ -1941,7 +1974,7 @@ impl Shell {
             session.request_close();
         }
         self.term_sessions.clear();
-        // Vault lock / demo switch: collectors die with their
+        // Vault lock: collectors die with their
         // connections and no stale metrics survive the lock.
         self.monitors.clear();
         self.docker.clear();
@@ -1969,11 +2002,6 @@ impl Shell {
         cx: &mut Context<Self>,
         transient: Option<(Uuid, veyhost_core::Identity)>,
     ) {
-        if self.demo {
-            self.status_message =
-                Some("Demo data is on — turn it off to connect to a real host".into());
-            return;
-        }
         let Some(vault) = &self.vault else {
             self.status_message = Some("Unlock your vault first".into());
             return;
@@ -2083,14 +2111,14 @@ impl Shell {
         self.term_sessions.push(session);
         self.active_session = Some(id);
         self.nav = 0;
+        let was_workspace = self.main_view == MainView::Workspace;
         self.main_view = MainView::Workspace;
-        // Connecting from the Monitor or Files tab stays there:
-        // live metrics / the remote pane appear in place. From
-        // the hosts page or new-tab page the terminal is the
-        // point, whatever tab was last open underneath.
-        if self.main_view != MainView::Workspace
-            || (self.tab != Tab::Monitor && self.tab != Tab::Files)
-        {
+        // Connecting from the Monitor, Files or Docker view
+        // (focus or normal) stays there: live metrics / the
+        // remote pane / the daemon appear in place. From the
+        // hosts page or new-tab page the terminal is the point,
+        // whatever tab was last open underneath.
+        if !was_workspace {
             self.tab = Tab::Terminal;
         }
         if let Some(i) = self.hosts().iter().position(|h| h.id == Some(host_id)) {
@@ -2211,6 +2239,8 @@ impl Shell {
         self.release_monitor(id);
         self.release_files(id);
         self.release_docker(id);
+        self.release_ops(id);
+        self.release_snippet_runs(id);
     }
 
     pub fn close_session(&mut self, id: u64) {
@@ -2220,6 +2250,8 @@ impl Shell {
         self.release_monitor(id);
         self.release_files(id);
         self.release_docker(id);
+        self.release_ops(id);
+        self.release_snippet_runs(id);
         self.term_sessions.retain(|t| t.id != id);
         if self.active_session == Some(id) {
             self.active_session = self.term_sessions.last().map(|t| t.id);
@@ -2232,7 +2264,10 @@ impl Shell {
                 }
             }
         }
-        if self.term_sessions.is_empty() {
+        // Terminal focus dies with its last session; Monitor/
+        // Files/Docker focus stays up on the host's honest
+        // not-connected state (the view switcher still works).
+        if self.term_sessions.is_empty() && self.tab == Tab::Terminal {
             self.focus_mode = false;
         }
         if self
@@ -2325,6 +2360,11 @@ impl Shell {
                     }
                     if self.tab == Tab::Docker && self.docker_host_id() == Some(host_id) {
                         self.ensure_docker(host_id);
+                    }
+                    if matches!(self.tab, Tab::Services | Tab::Logs | Tab::Network)
+                        && self.ops_host_id() == Some(host_id)
+                    {
+                        self.ensure_ops(host_id);
                     }
                 }
             }
@@ -2424,6 +2464,8 @@ impl Shell {
                 self.release_monitor(id);
                 self.release_files(id);
                 self.release_docker(id);
+                self.release_ops(id);
+                self.release_snippet_runs(id);
             }
             SessionEvent::Failed { id, message } => {
                 if let Some(session) = self.term_sessions.iter_mut().find(|t| t.id == id) {
@@ -2433,6 +2475,8 @@ impl Shell {
                 self.release_monitor(id);
                 self.release_files(id);
                 self.release_docker(id);
+                self.release_ops(id);
+                self.release_snippet_runs(id);
             }
             SessionEvent::FilesList {
                 id,
@@ -2596,6 +2640,65 @@ impl Shell {
             } => {
                 self.on_docker_pull_done(id, host_id, op, message);
             }
+            SessionEvent::OpsLogs {
+                id,
+                host_id,
+                op,
+                result,
+            } => {
+                self.on_ops_logs(id, host_id, op, result);
+            }
+            SessionEvent::OpsLogEntry {
+                id,
+                host_id,
+                op,
+                entry,
+            } => {
+                self.on_ops_log_entry(id, host_id, op, entry);
+            }
+            SessionEvent::OpsLogStreamEnded {
+                id,
+                host_id,
+                op,
+                failure,
+                error,
+            } => {
+                self.on_ops_log_stream_ended(id, host_id, op, failure, error);
+            }
+            SessionEvent::OpsNetwork {
+                id,
+                host_id,
+                op,
+                result,
+            } => {
+                self.on_ops_network(id, host_id, op, result);
+            }
+            SessionEvent::OpsServices {
+                id,
+                host_id,
+                op,
+                result,
+            } => {
+                self.on_ops_services(id, host_id, op, result);
+            }
+            SessionEvent::ServiceActionDone {
+                id,
+                host_id,
+                op,
+                unit,
+                action,
+                message,
+            } => {
+                self.on_service_action_done(id, host_id, op, unit, action, message);
+            }
+            SessionEvent::SnippetRunDone {
+                id,
+                host_id,
+                op,
+                result,
+            } => {
+                self.on_snippet_run_done(id, host_id, op, result);
+            }
         }
     }
 
@@ -2641,23 +2744,23 @@ impl Shell {
         if !self.window_active {
             return 1_000;
         }
-        let geometry_pending = match *self.term_geometry.borrow() {
-            Some(geometry) => self.active_session().is_some_and(|session| {
-                session.term.cols() != geometry.cols || session.term.rows() != geometry.rows
-            }),
-            None => false,
-        };
+        // Geometry is only meaningful while the terminal is
+        // painted; on another focus view it is stale and must
+        // not resize the PTY (returning repaints + resyncs).
+        let geometry_pending = self.terminal_visible()
+            && match *self.term_geometry.borrow() {
+                Some(geometry) => self.active_session().is_some_and(|session| {
+                    session.term.cols() != geometry.cols || session.term.rows() != geometry.rows
+                }),
+                None => false,
+            };
         let monitor_flow = !self.reduced_motion
-            && !self.demo
             && self.tab == Tab::Monitor
             && self
                 .monitor_for(self.host().and_then(|h| h.id))
                 .is_some_and(|m| m.state == MonitorState::Live);
-        if geometry_pending || monitor_flow || (self.demo && !self.reduced_motion) {
+        if geometry_pending || monitor_flow {
             return motion::CHART_FRAME_MS;
-        }
-        if self.demo {
-            return motion::CHART_SAMPLE_MS;
         }
         if self.term_sessions.iter().any(|t| t.is_live()) {
             return 100;
@@ -2671,9 +2774,25 @@ impl Shell {
         5_000
     }
 
+    /// The terminal surface is actually painted right now
+    /// (not covered by another focus view or the new-tab page).
+    fn terminal_visible(&self) -> bool {
+        self.tab == Tab::Terminal
+            && self.main_view == MainView::Workspace
+            && self.nav == 0
+            && !self.gate_visible()
+    }
+
     /// Resize watcher: when the painted geometry disagrees with the
     /// active session's grid, resize the emulator and tell the PTY.
+    /// Entering/leaving focus mode and switching back to the
+    /// Terminal view all repaint at the new size, so this one
+    /// path reports every grid change; while another view covers
+    /// the terminal the stale geometry is ignored.
     fn sync_terminal_size(&mut self) -> bool {
+        if !self.terminal_visible() {
+            return false;
+        }
         let Some(geometry) = *self.term_geometry.borrow() else {
             return false;
         };
@@ -2707,7 +2826,6 @@ impl Shell {
     pub fn focus_mode_focused(&self, window: &Window) -> bool {
         self.focus_mode_focus_workspace.is_focused(window)
             || self.focus_mode_focus_terminal.is_focused(window)
-            || self.focus_mode_focus_views.is_focused(window)
             || self.focus_mode_focus_focusbar.is_focused(window)
     }
 
@@ -2723,7 +2841,6 @@ impl Shell {
 
     pub fn process_search_focused(&self, window: &Window) -> bool {
         self.process_search_focus_monitor.is_focused(window)
-            || self.process_search_focus_demo.is_focused(window)
     }
 
     pub fn docker_search_focused(&self, window: &Window) -> bool {
@@ -2735,7 +2852,6 @@ impl Shell {
         // Keys belong to the remote shell only while the terminal is
         // actually on screen; on the Monitor tab they sort/select.
         if self.active_session().is_none()
-            || self.demo
             || self.tab != Tab::Terminal
             || self.main_view == MainView::NewTab
         {
@@ -2753,16 +2869,27 @@ impl Shell {
             || self.new_tab_focus.is_focused(window)
             || self.quick_focus.is_focused(window)
             || self.hosts_grid_focus.is_focused(window)
-            || self.demo_focus.is_focused(window)
+            || self.snippets_focus.is_focused(window)
+            || self.snippets_close_focus.is_focused(window)
+            || self.snippets_search_focus.is_focused(window)
+            || self.logs_unit_focus.is_focused(window)
+            || self.logs_search_focus.is_focused(window)
+            || self.network_search_focus.is_focused(window)
+            || self.services_search_focus.is_focused(window)
+            || self.sidebar_toggle_focus.is_focused(window)
             || self.theme_focus.is_focused(window)
             || self.focus_mode_focused(window)
+            || self.focus_view_focus.iter().any(|h| h.is_focused(window))
             || self.term_copy_focused(window)
             || self.term_paste_focused(window)
             || self.add_focus.is_focused(window)
+            || self.add_rail_focus.is_focused(window)
             || self.nav_focus.iter().any(|h| h.is_focused(window))
+            || self.nav_rail_focus.iter().any(|h| h.is_focused(window))
             || self.tab_focus.iter().any(|h| h.is_focused(window))
             || self.proc_sort_focus.iter().any(|h| h.is_focused(window))
-            || self.host_focus.iter().any(|h| h.is_focused(window));
+            || self.host_focus.iter().any(|h| h.is_focused(window))
+            || self.host_rail_focus.iter().any(|h| h.is_focused(window));
         !other_focused && self.nav == 0
     }
 
@@ -3202,29 +3329,66 @@ impl Shell {
             return;
         }
 
-        // Focus-mode chords work from everywhere on the terminal
-        // surface — inside the captured terminal (where F11 and
-        // Ctrl+Shift+F would otherwise go to the remote shell) and
-        // from the slim focus bar's search field. Modal dialogs
-        // still claim the keyboard first.
+        // Snippet form / run dialogs claim the keyboard.
+        if self.snippets_ui.form.is_some() || self.snippets_ui.run.is_some() {
+            let text = if let Some(text) = paste.clone() {
+                Some(text)
+            } else if !mods.control && !mods.platform {
+                event.keystroke.key_char.clone()
+            } else {
+                None
+            };
+            if self.snippet_dialog_on_key(key, text.as_deref()) {
+                cx.notify();
+                return;
+            }
+        }
+
+        // Focus-mode chords work from every focus view — inside
+        // the captured terminal (where F11 and Ctrl+Shift+F
+        // would otherwise go to the remote shell), on Monitor /
+        // Files / Docker, and from the slim focus bar's search
+        // field. Modal dialogs still claim the keyboard first.
         let modal_open = self.confirm.is_some()
+            || self.snippets_ui.form.is_some()
+            || self.snippets_ui.run.is_some()
             || self.pending_host_key.is_some()
             || self.docker_create.is_some()
             || self.docker_prune.is_some()
             || self.pending_conflict.is_some()
             || self.files_dialog.is_some();
-        let focus_eligible = self.tab == Tab::Terminal
-            && self.nav == 0
-            && (self.demo || self.active_session().is_some());
+        // Ctrl+B collapses/expands the left sidebar — except
+        // inside the captured terminal, where Ctrl+B belongs to
+        // the remote shell (tmux prefix); the toggle button
+        // still works there. Escape closes the Snippets panel
+        // before anything underneath it, with the same terminal
+        // exception (Escape is the remote shell's there).
         if !modal_open
-            && focus_eligible
+            && mods.control
+            && !mods.alt
+            && !mods.platform
+            && key == "b"
+            && !self.terminal_capture(window)
+        {
+            self.toggle_sidebar();
+            cx.notify();
+            return;
+        }
+        if !modal_open && key == "escape" && self.snippets_open && !self.terminal_capture(window) {
+            self.snippets_open = false;
+            cx.notify();
+            return;
+        }
+        if !modal_open
+            && self.focus_eligible()
             && ((key == "f11" && !mods.control && !mods.alt && !mods.platform)
                 || (mods.control && mods.shift && key == "f"))
         {
             self.toggle_focus_mode(window, cx);
             return;
         }
-        // Quick session switching without leaving the terminal.
+        // Quick session switching; in focus mode the current
+        // view stays up and follows the session's host.
         if !modal_open && mods.control && key == "tab" && !self.term_sessions.is_empty() {
             self.cycle_session(!mods.shift, window, cx);
             return;
@@ -3236,12 +3400,14 @@ impl Shell {
             && self.palette_focus_focusbar.is_focused(window)
             && self.palette_query.is_empty()
         {
-            self.focus_mode = false;
-            self.last_escape_at = None;
-            let handle = self.term_focus.clone();
-            window.focus(&handle, cx);
-            cx.notify();
+            self.exit_focus_mode(window, cx);
             return;
+        }
+        // Any non-Escape key breaks a pending double-Escape on
+        // the non-terminal focus views (the captured terminal
+        // resets its own below, after sending keys remotely).
+        if key != "escape" && self.focus_active() && self.tab != Tab::Terminal {
+            self.last_escape_at = None;
         }
 
         // New-tab page: its search owns the keyboard while
@@ -3394,6 +3560,16 @@ impl Shell {
             Some(&mut self.docker_log_query)
         } else if self.docker_pull_focus.is_focused(window) {
             Some(&mut self.docker_pull_query)
+        } else if self.logs_unit_focus.is_focused(window) {
+            Some(&mut self.ops_ui.logs_unit)
+        } else if self.logs_search_focus.is_focused(window) {
+            Some(&mut self.ops_ui.logs_search)
+        } else if self.network_search_focus.is_focused(window) {
+            Some(&mut self.ops_ui.network_search)
+        } else if self.services_search_focus.is_focused(window) {
+            Some(&mut self.ops_ui.services_search)
+        } else if self.snippets_search_focus.is_focused(window) {
+            Some(&mut self.snippets_ui.query)
         } else {
             None
         };
@@ -3407,7 +3583,11 @@ impl Shell {
                     window.focus(&self.root_focus, cx);
                 }
                 "enter" => {
-                    if self.docker_pull_focus.is_focused(window) {
+                    if self.logs_unit_focus.is_focused(window) {
+                        if let Some(host_id) = self.ops_host_id() {
+                            self.ops_fetch_logs(host_id);
+                        }
+                    } else if self.docker_pull_focus.is_focused(window) {
                         let reference = self.docker_pull_query.trim().to_string();
                         if !reference.is_empty()
                             && !reference.contains(char::is_whitespace)
@@ -3430,9 +3610,13 @@ impl Shell {
                             self.host = i;
                             self.palette_query.clear();
                             // Quick switching: land on that host's
-                            // latest session if it has one; a host
-                            // without a session leaves focus mode so
-                            // its Connect action is visible.
+                            // latest session if it has one. In
+                            // focus mode the current view stays up
+                            // and follows the host — even without a
+                            // session, Monitor/Files/Docker show
+                            // their not-connected state and Terminal
+                            // shows details + Connect. Outside
+                            // focus, a session lands on Terminal.
                             let host_id = self.hosts().get(i).and_then(|h| h.id);
                             let session = host_id.and_then(|id| {
                                 self.term_sessions
@@ -3441,21 +3625,25 @@ impl Shell {
                                     .find(|t| t.host_id == id)
                                     .map(|t| t.id)
                             });
-                            match session {
-                                Some(id) => {
-                                    self.active_session = Some(id);
-                                    self.nav = 0;
-                                    self.tab = Tab::Terminal;
-                                    self.main_view = MainView::Workspace;
-                                    let handle = self.term_focus.clone();
-                                    window.focus(&handle, cx);
-                                }
-                                None => {
-                                    self.focus_mode = false;
-                                    self.main_view = MainView::Workspace;
-                                    window.focus(&self.root_focus, cx);
-                                }
+                            if let Some(id) = session {
+                                self.active_session = Some(id);
                             }
+                            self.nav = 0;
+                            self.main_view = MainView::Workspace;
+                            if !self.focus_active() && session.is_some() {
+                                self.tab = Tab::Terminal;
+                            }
+                            if self.tab == Tab::Files
+                                && let Some(host_id) = self.files_host_id()
+                            {
+                                self.ensure_files(host_id);
+                            }
+                            if self.tab == Tab::Docker
+                                && let Some(host_id) = self.docker_host_id()
+                            {
+                                self.ensure_docker(host_id);
+                            }
+                            self.focus_view_keyboard(window, cx);
                         }
                     }
                 }
@@ -3529,6 +3717,78 @@ impl Shell {
             return;
         }
 
+        // Focus-bar / Maximize keyboard activation claims Enter,
+        // Space and switcher arrows before the view handlers:
+        // Files would open the cursor entry on Enter, Docker and
+        // Monitor would eat the letters, and the focused button
+        // would be dead. (Text inputs above already returned.)
+        if !mods.control && !mods.alt && !mods.platform {
+            let switcher = self
+                .focus_view_focus
+                .iter()
+                .position(|h| h.is_focused(window));
+            if (key == "enter" || key == "space")
+                && (switcher.is_some()
+                    || self.focus_mode_focused(window)
+                    || self.term_copy_focused(window)
+                    || self.term_paste_focused(window))
+            {
+                if let Some(i) = switcher {
+                    self.switch_focus_view(FOCUS_TABS[i].0, window, cx);
+                } else if self.focus_mode_focused(window) {
+                    self.toggle_focus_mode(window, cx);
+                } else if self.term_copy_focused(window) {
+                    self.term_copy_selection(cx);
+                    cx.notify();
+                } else {
+                    self.term_paste_clipboard(window, cx);
+                }
+                return;
+            }
+            if let Some(i) = switcher
+                && (key == "left" || key == "right")
+            {
+                let delta: isize = if key == "right" { 1 } else { -1 };
+                let next = (i as isize + delta).clamp(0, FOCUS_TABS.len() as isize - 1) as usize;
+                self.switch_focus_view(FOCUS_TABS[next].0, window, cx);
+                let handle = self.focus_view_focus[next].clone();
+                window.focus(&handle, cx);
+                return;
+            }
+        }
+
+        // Escape on a non-terminal focus view: a single Escape
+        // exits (nothing remote needs it), except where the view
+        // itself owns Escape — Files path editing cancels, Files
+        // selection clears — and there a quick second Escape
+        // (Esc-Esc) exits instead of being eaten twice.
+        if key == "escape"
+            && !mods.control
+            && !mods.alt
+            && !mods.platform
+            && self.focus_active()
+            && self.tab != Tab::Terminal
+        {
+            let now = Instant::now();
+            if escape_exits_focus(now, self.last_escape_at) {
+                self.exit_focus_mode(window, cx);
+                return;
+            }
+            let files_owns_escape = self.tab == Tab::Files
+                && self.files_host_id().is_some_and(|host_id| {
+                    self.files.get(&host_id).is_some_and(|f| {
+                        f.editing_path.is_some() || !f.pane(f.active).selected.is_empty()
+                    })
+                });
+            if files_owns_escape {
+                self.last_escape_at = Some(now);
+                // Fall through: files_on_key cancels/clears.
+            } else {
+                self.exit_focus_mode(window, cx);
+                return;
+            }
+        }
+
         // Files tab keyboard navigation (F6/Tab pane switch, arrows,
         // Enter, Backspace, F5/F7, Delete…). Text inputs above
         // already claimed typing when focused; the path entry is
@@ -3539,7 +3799,7 @@ impl Shell {
 
         // Monitor tab (real host): sort + process selection keys.
         // Text inputs above already claimed typing when focused.
-        if self.tab == Tab::Monitor && !self.demo && !mods.control && !mods.alt && !mods.platform {
+        if self.tab == Tab::Monitor && !mods.control && !mods.alt && !mods.platform {
             let sort = match key {
                 "c" => Some(ProcSort::Cpu),
                 "m" => Some(ProcSort::Memory),
@@ -3583,7 +3843,6 @@ impl Shell {
         // ones still confirm). Text inputs above already claimed
         // typing when focused, so these never eat filter text.
         if self.tab == Tab::Docker
-            && !self.demo
             && !mods.control
             && !mods.alt
             && !mods.platform
@@ -3606,9 +3865,7 @@ impl Shell {
                 if self.focus_active() {
                     let now = Instant::now();
                     if escape_exits_focus(now, self.last_escape_at) {
-                        self.focus_mode = false;
-                        self.last_escape_at = None;
-                        cx.notify();
+                        self.exit_focus_mode(window, cx);
                         return;
                     }
                     self.last_escape_at = Some(now);
@@ -3653,7 +3910,6 @@ impl Shell {
         }
 
         if mods.control && key == "l" {
-            self.set_demo(false);
             self.lock_vault();
             self.status_message = Some("Vault locked".into());
             cx.notify();
@@ -3662,22 +3918,34 @@ impl Shell {
 
         match key {
             "enter" | "space" => {
-                if self.focus_mode_focused(window) {
+                if let Some(i) = self
+                    .focus_view_focus
+                    .iter()
+                    .position(|h| h.is_focused(window))
+                {
+                    self.switch_focus_view(FOCUS_TABS[i].0, window, cx);
+                    return;
+                } else if self.focus_mode_focused(window) {
                     self.toggle_focus_mode(window, cx);
                     return;
                 } else if self.term_copy_focused(window) {
                     self.term_copy_selection(cx);
                 } else if self.term_paste_focused(window) {
                     self.term_paste_clipboard(window, cx);
-                } else if self.demo_focus.is_focused(window) {
-                    let on = !self.demo;
-                    self.set_demo(on);
+                } else if self.snippets_focus.is_focused(window) {
+                    self.toggle_snippets();
+                } else if self.snippets_close_focus.is_focused(window) {
+                    self.snippets_open = false;
+                } else if self.sidebar_toggle_focus.is_focused(window) {
+                    self.toggle_sidebar();
                 } else if self.theme_focus.is_focused(window) {
                     self.theme_pref = match self.theme_pref {
                         ThemePref::Dark => ThemePref::Light,
                         _ => ThemePref::Dark,
                     };
-                } else if self.add_focus.is_focused(window) {
+                } else if self.add_focus.is_focused(window)
+                    || self.add_rail_focus.is_focused(window)
+                {
                     self.open_add_host();
                 } else if let Some(i) = self
                     .proc_sort_focus
@@ -3692,37 +3960,77 @@ impl Shell {
                         ProcSort::Threads,
                     ][i];
                     self.set_proc_sort(sort);
-                } else if let Some(i) = self.nav_focus.iter().position(|h| h.is_focused(window)) {
-                    self.activate_nav(i);
+                } else if let Some(i) = self
+                    .nav_focus
+                    .iter()
+                    .chain(self.nav_rail_focus.iter())
+                    .position(|h| h.is_focused(window))
+                {
+                    // Position in the chained pools: the rail pool
+                    // repeats the same nav indices.
+                    self.activate_nav(i % NAV.len());
                 } else if let Some(i) = self.tab_focus.iter().position(|h| h.is_focused(window)) {
                     self.tab = TABS[i].0;
-                } else if let Some(i) = self.host_focus.iter().position(|h| h.is_focused(window))
-                    && i < self.hosts().len()
+                } else if let Some(i) = self
+                    .host_focus
+                    .iter()
+                    .chain(self.host_rail_focus.iter())
+                    .position(|h| h.is_focused(window))
+                    && i % 64 < self.hosts().len()
                 {
-                    self.host = i;
+                    self.host = i % 64;
                 }
                 cx.notify();
             }
             "down" | "up" => {
                 let delta: isize = if key == "down" { 1 } else { -1 };
-                if self.host_focus.iter().any(|h| h.is_focused(window)) {
+                let host_pool = if self.host_rail_focus.iter().any(|h| h.is_focused(window)) {
+                    Some(&self.host_rail_focus)
+                } else if self.host_focus.iter().any(|h| h.is_focused(window)) {
+                    Some(&self.host_focus)
+                } else {
+                    None
+                };
+                if let Some(pool) = host_pool {
                     let len = self.hosts().len();
                     if len > 0 {
                         self.host =
                             (self.host as isize + delta).clamp(0, len as isize - 1) as usize;
-                        if let Some(handle) = self.host_focus.get(self.host).cloned() {
+                        if let Some(handle) = pool.get(self.host).cloned() {
                             window.focus(&handle, cx);
                         }
                     }
-                } else if let Some(i) = self.nav_focus.iter().position(|h| h.is_focused(window)) {
+                } else if let Some((pool, i)) = self
+                    .nav_rail_focus
+                    .iter()
+                    .position(|h| h.is_focused(window))
+                    .map(|i| (&self.nav_rail_focus, i))
+                    .or_else(|| {
+                        self.nav_focus
+                            .iter()
+                            .position(|h| h.is_focused(window))
+                            .map(|i| (&self.nav_focus, i))
+                    })
+                {
                     let next = (i as isize + delta).clamp(0, NAV.len() as isize - 1) as usize;
-                    let handle = self.nav_focus[next].clone();
+                    let handle = pool[next].clone();
                     window.focus(&handle, cx);
                 }
                 cx.notify();
             }
             "left" | "right" => {
-                if let Some(i) = self.tab_focus.iter().position(|h| h.is_focused(window)) {
+                if let Some(i) = self
+                    .focus_view_focus
+                    .iter()
+                    .position(|h| h.is_focused(window))
+                {
+                    let delta: isize = if key == "right" { 1 } else { -1 };
+                    let next =
+                        (i as isize + delta).clamp(0, FOCUS_TABS.len() as isize - 1) as usize;
+                    self.switch_focus_view(FOCUS_TABS[next].0, window, cx);
+                    let handle = self.focus_view_focus[next].clone();
+                    window.focus(&handle, cx);
+                } else if let Some(i) = self.tab_focus.iter().position(|h| h.is_focused(window)) {
                     let delta: isize = if key == "right" { 1 } else { -1 };
                     let next = (i as isize + delta).clamp(0, TABS.len() as isize - 1) as usize;
                     self.tab = TABS[next].0;
@@ -3735,10 +4043,7 @@ impl Shell {
                 // Outside the captured terminal a single Escape
                 // exits focus mode (nothing remote needs it here).
                 if self.focus_active() {
-                    self.focus_mode = false;
-                    self.last_escape_at = None;
-                    let handle = self.term_focus.clone();
-                    window.focus(&handle, cx);
+                    self.exit_focus_mode(window, cx);
                 }
                 self.notifications_open = false;
                 cx.notify();
@@ -3763,8 +4068,9 @@ impl Shell {
         let hosts = self.hosts();
         let new_tab_open = self.main_view == MainView::NewTab;
         let mut sessions = div().flex().items_center().gap_1().ml_2();
-        // Session tabs: real SSH sessions, or demo host tabs in demo mode.
-        if !self.demo && !self.term_sessions.is_empty() {
+        // Session tabs: real SSH sessions; before any session
+        // exists, the selected host shows as a tab chip.
+        if !self.term_sessions.is_empty() {
             for session in &self.term_sessions {
                 let id = session.id;
                 let host_id = session.host_id;
@@ -3804,14 +4110,29 @@ impl Shell {
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.active_session = Some(id);
                             this.nav = 0;
-                            this.tab = Tab::Terminal;
+                            // From the focus bar the current view
+                            // stays up and follows the session's
+                            // host; from the title bar a session
+                            // click lands on its terminal.
+                            if !focus {
+                                this.tab = Tab::Terminal;
+                            }
                             this.main_view = MainView::Workspace;
                             if let Some(i) = this.hosts().iter().position(|h| h.id == Some(host_id))
                             {
                                 this.host = i;
                             }
-                            let handle = this.term_focus.clone();
-                            window.focus(&handle, cx);
+                            if this.tab == Tab::Files
+                                && let Some(host_id) = this.files_host_id()
+                            {
+                                this.ensure_files(host_id);
+                            }
+                            if this.tab == Tab::Docker
+                                && let Some(host_id) = this.docker_host_id()
+                            {
+                                this.ensure_docker(host_id);
+                            }
+                            this.focus_view_keyboard(window, cx);
                             cx.notify();
                         }))
                         .child(dot(dot_color, 7.))
@@ -3952,10 +4273,13 @@ impl Shell {
         Some(sessions)
     }
 
-    /// Slim focus-mode top bar: session tabs, quick host search,
-    /// terminal copy/paste and the exit control. Everything else
-    /// (sidebar, inspector, workspace header, sub-tabs, status
-    /// bar) is collapsed so the terminal fills the window.
+    /// Slim focus-mode top bar: session tabs + "+", the
+    /// Terminal/Monitor/Files/Docker view switcher, quick host
+    /// search, terminal copy/paste (Terminal view only) and the
+    /// exit control. Everything else (sidebars, inspector,
+    /// workspace header, sub-tabs, status bar) is collapsed so
+    /// the current view fills the window. Switching views here
+    /// stays in focus mode.
     fn focus_bar(&self, cx: &mut Context<Self>) -> Div {
         let mut bar = div()
             .flex()
@@ -3983,15 +4307,67 @@ impl Shell {
         if let Some(tabs) = self.session_tabs(cx, true) {
             bar = bar.child(tabs);
         }
+        // View switcher: segmented pill group mirroring the
+        // workspace sub-tabs it replaces, with its own element
+        // ids and one focus handle per button (issue #33).
+        let mut switcher = div()
+            .flex()
+            .items_center()
+            .gap_1()
+            .p_1()
+            .rounded(px(10.))
+            .bg(rgb(inset()))
+            .border_1()
+            .border_color(stroke());
+        for (i, (tab, label, ic)) in FOCUS_TABS.iter().enumerate() {
+            let (tab, label, ic) = (*tab, *label, *ic);
+            let active = tab == self.tab && self.main_view == MainView::Workspace;
+            switcher = switcher.child(focus_ring(
+                div()
+                    .id(("focus-view", i))
+                    .role(Role::Tab)
+                    .aria_label(SharedString::from(format!("{label} view")))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .px(px(10.))
+                    .py(px(4.))
+                    .rounded(px(7.))
+                    .cursor_pointer()
+                    .text_size(px(12.5))
+                    .font_weight(if active {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::NORMAL
+                    })
+                    .text_color(rgb(if active { text() } else { text_muted() }))
+                    .when(active, |el| {
+                        el.bg(rgb(raised()))
+                            .border_1()
+                            .border_color(stroke_strong())
+                    })
+                    .hover(|el| el.bg(rgb(surface())))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.main_view = MainView::Workspace;
+                        this.switch_focus_view(tab, window, cx);
+                    }))
+                    .child(icon(ic, 15., if active { accent() } else { text_muted() }))
+                    .child(label),
+                &self.focus_view_focus[i],
+            ));
+        }
+        bar = bar.child(switcher);
         bar = bar.child(div().flex_1()).child(search_field(
             "palette-focus-bar",
             &self.palette_focus_focusbar,
             &self.palette_query,
             "Search hosts\u{2026}",
-            if self.viewport_w < 1180.0 { 200. } else { 280. },
+            if self.viewport_w < 1180.0 { 160. } else { 240. },
             false,
         ));
-        if !self.demo {
+        // Copy/Paste act on the terminal selection/clipboard:
+        // only relevant (and only rendered) on the Terminal view.
+        if self.tab == Tab::Terminal {
             bar = bar
                 .child(focus_ring(
                     icon_button(
@@ -4080,38 +4456,50 @@ impl Shell {
                 self.viewport_w >= 1180.0,
             ))
             .child(div().flex_1())
-            // Demo badge / toggle — sample data is never silent.
+            // Snippets panel toggle (sooz, 2026-12-28): Zap icon
+            // next to the day/night theme toggle; Snippets is no
+            // longer a left-sidebar page.
             .child(focus_ring(
                 div()
-                    .id("demo-toggle")
-                    .role(Role::Switch)
-                    .aria_label("Demo data")
+                    .id("title-snippets")
+                    .role(Role::Button)
+                    .aria_label("Snippets")
+                    .tooltip(tooltip_view(SharedString::from("Snippets")))
+                    .relative()
                     .flex()
                     .items_center()
-                    .gap_2()
-                    .px(px(10.))
-                    .py(px(5.))
-                    .rounded_full()
+                    .justify_center()
+                    .size(px(30.))
+                    .rounded(px(radius::CONTROL))
                     .cursor_pointer()
-                    .border_1()
-                    .text_size(px(11.5))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .when(self.demo, |el| {
-                        el.bg(tint(warning(), 0.16))
-                            .border_color(tint(warning(), 0.45))
-                            .text_color(rgb(warning()))
-                    })
-                    .when(!self.demo, |el| {
-                        el.border_color(stroke()).text_color(rgb(text_muted()))
-                    })
+                    .when(self.snippets_open, |el| el.bg(selection()))
+                    .hover(|el| el.bg(rgb(surface())))
+                    .active(|el| el.bg(pressed()))
                     .on_click(cx.listener(|this, _, _, cx| {
-                        let on = !this.demo;
-                        this.set_demo(on);
+                        this.toggle_snippets();
                         cx.notify();
                     }))
-                    .child(dot(if self.demo { warning() } else { text_faint() }, 7.))
-                    .child(if self.demo { "Demo data" } else { "Demo off" }),
-                &self.demo_focus,
+                    .when(self.snippets_open, |el| {
+                        el.child(
+                            div()
+                                .absolute()
+                                .bottom(px(1.))
+                                .w(px(14.))
+                                .h(px(2.))
+                                .rounded_full()
+                                .bg(rgb(accent())),
+                        )
+                    })
+                    .child(icon(
+                        IconName::Zap,
+                        16.,
+                        if self.snippets_open {
+                            accent()
+                        } else {
+                            text_secondary()
+                        },
+                    )),
+                &self.snippets_focus,
             ))
             .child(focus_ring(
                 icon_button(
@@ -4143,7 +4531,6 @@ impl Shell {
             .child(
                 icon_button("title-lock", IconName::Lock, "Lock vault (Ctrl+L)", 30.).on_click(
                     cx.listener(|this, _, _, cx| {
-                        this.set_demo(false);
                         this.lock_vault();
                         this.status_message = Some("Vault locked".into());
                         cx.notify();
@@ -4154,7 +4541,232 @@ impl Shell {
 
     // ---------- merged sidebar ----------
 
+    /// Left sidebar: expanded (nav labels + grouped host list)
+    /// or collapsed to an icon rail (Ctrl+B / toggle button,
+    /// persisted in the vault settings). Both forms carry the
+    /// same destinations and hosts; only the presentation and
+    /// the focus handles differ.
     fn sidebar(&self, cx: &mut Context<Self>) -> Div {
+        if self.sidebar_collapsed {
+            self.sidebar_rail(cx)
+        } else {
+            self.sidebar_expanded(cx)
+        }
+    }
+
+    /// Hosts matching the sidebar filter, with their index in
+    /// `hosts()` (the selection identity both sidebar forms use).
+    fn sidebar_visible_hosts<'a>(&self, hosts: &'a [HostInfo]) -> Vec<(usize, &'a HostInfo)> {
+        let query = self.host_query.to_lowercase();
+        hosts
+            .iter()
+            .enumerate()
+            .filter(|(_, h)| {
+                query.is_empty()
+                    || h.name.to_lowercase().contains(&query)
+                    || h.address.to_lowercase().contains(&query)
+                    || h.group.to_lowercase().contains(&query)
+                    || h.username.to_lowercase().contains(&query)
+                    || h.tags.iter().any(|t| t.to_lowercase().contains(&query))
+            })
+            .collect()
+    }
+
+    /// Collapse/expand toggle pinned at the sidebar's bottom in
+    /// both forms. One render site for its focus handle: this
+    /// builder is called by whichever form is showing.
+    fn sidebar_toggle(&self, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
+        let collapsed = self.sidebar_collapsed;
+        let label = if collapsed {
+            "Expand sidebar (Ctrl+B)"
+        } else {
+            "Collapse sidebar (Ctrl+B)"
+        };
+        focus_ring(
+            div()
+                .id("sidebar-toggle")
+                .role(Role::Button)
+                .aria_label(label)
+                .tooltip(tooltip_view(SharedString::from(label)))
+                .flex()
+                .items_center()
+                .gap_3()
+                .px_3()
+                .py(px(7.))
+                .rounded(px(radius::CONTROL))
+                .cursor_pointer()
+                .text_size(px(type_scale::BODY))
+                .text_color(rgb(text_secondary()))
+                .when(collapsed, |el| el.justify_center().px(px(0.)).size(px(38.)))
+                .hover(|el| el.bg(hover()))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.toggle_sidebar();
+                    cx.notify();
+                }))
+                .child(icon(IconName::PanelLeft, 17., text_muted()))
+                .when(!collapsed, |el| el.child("Collapse")),
+            &self.sidebar_toggle_focus,
+        )
+    }
+
+    /// Collapsed left sidebar: nav icons, add-host, and host
+    /// distro tiles with the online dot, all with tooltips.
+    /// Groups/filter text collapse away; the filter itself
+    /// still applies so collapsing never changes which hosts
+    /// are shown.
+    fn sidebar_rail(&self, cx: &mut Context<Self>) -> Div {
+        let mut rail = div()
+            .flex()
+            .flex_col()
+            .items_center()
+            .w(px(52.))
+            .flex_shrink_0()
+            .h_full()
+            .bg(sidebar_bg())
+            .border_r_1()
+            .border_color(stroke())
+            .py_2()
+            .gap_1();
+
+        for (i, (label, ic)) in NAV.iter().enumerate() {
+            let active = i == self.nav;
+            rail = rail.child(focus_ring(
+                div()
+                    .id(("nav-rail", i))
+                    .role(Role::Button)
+                    .aria_label(*label)
+                    .tooltip(tooltip_view(SharedString::from(*label)))
+                    .relative()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .size(px(38.))
+                    .rounded(px(radius::CONTROL))
+                    .cursor_pointer()
+                    .when(active, |el| el.bg(selection()))
+                    .hover(|el| el.bg(hover()))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.activate_nav(i);
+                        cx.notify();
+                    }))
+                    .when(active, |el| {
+                        el.child(
+                            div()
+                                .absolute()
+                                .left(px(0.))
+                                .top(px(10.))
+                                .w(px(3.))
+                                .h(px(18.))
+                                .rounded_full()
+                                .bg(rgb(accent())),
+                        )
+                    })
+                    .child(icon(*ic, 18., if active { accent() } else { text_muted() })),
+                &self.nav_rail_focus[i],
+            ));
+        }
+
+        rail = rail.child(div().w(px(28.)).h(px(1.)).my_2().bg(stroke()));
+
+        rail = rail.child(focus_ring(
+            div()
+                .id("add-host-rail")
+                .role(Role::Button)
+                .aria_label("Add host")
+                .tooltip(tooltip_view(SharedString::from("Add host")))
+                .flex()
+                .items_center()
+                .justify_center()
+                .size(px(38.))
+                .rounded(px(radius::CONTROL))
+                .cursor_pointer()
+                .bg(tint(accent(), 0.16))
+                .hover(|el| el.bg(tint(accent(), 0.24)))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.open_add_host();
+                    cx.notify();
+                }))
+                .child(icon(IconName::Plus, 16., accent())),
+            &self.add_rail_focus,
+        ));
+
+        let hosts = self.hosts();
+        let visible = self.sidebar_visible_hosts(&hosts);
+        let mut list = div()
+            .id("host-rail-list")
+            .role(Role::List)
+            .aria_label("Hosts")
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap_1()
+            .w_full()
+            .flex_1()
+            .min_h(px(0.))
+            .overflow_y_scroll();
+        for (i, host) in visible {
+            let active = i == self.host;
+            let label = format!(
+                "{} ({})",
+                host.name,
+                if host.online { "online" } else { "offline" }
+            );
+            let row =
+                div()
+                    .id(("host-rail", i))
+                    .role(Role::ListItem)
+                    .aria_label(SharedString::from(label.clone()))
+                    .tooltip(tooltip_view(SharedString::from(label)))
+                    .relative()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .size(px(38.))
+                    .flex_shrink_0()
+                    .rounded(px(radius::CONTROL))
+                    .cursor_pointer()
+                    .when(active, |el| el.bg(selection()))
+                    .hover(|el| el.bg(hover()))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.host = i;
+                        this.main_view = MainView::Workspace;
+                        if !this.sessions.contains(&i) {
+                            this.sessions.push(i);
+                        }
+                        cx.notify();
+                    }))
+                    .when(active, |el| {
+                        el.child(
+                            div()
+                                .absolute()
+                                .left(px(0.))
+                                .top(px(10.))
+                                .w(px(3.))
+                                .h(px(18.))
+                                .rounded_full()
+                                .bg(rgb(accent())),
+                        )
+                    })
+                    .child(
+                        div()
+                            .relative()
+                            .flex_shrink_0()
+                            .child(crate::distro::distro_tile(host.distro.as_ref(), 24.))
+                            .child(div().absolute().right(px(-2.)).bottom(px(-2.)).child(dot(
+                                if host.online { success() } else { text_faint() },
+                                7.,
+                            ))),
+                    );
+            list = list.child(match self.host_rail_focus.get(i) {
+                Some(handle) => focus_ring(row, handle),
+                None => row,
+            });
+        }
+
+        rail.child(list).child(self.sidebar_toggle(cx))
+    }
+
+    fn sidebar_expanded(&self, cx: &mut Context<Self>) -> Div {
         let mut side = div()
             .flex()
             .flex_col()
@@ -4254,33 +4866,24 @@ impl Shell {
         )));
 
         let hosts = self.hosts();
-        let query = self.host_query.to_lowercase();
-        let visible: Vec<(usize, &HostInfo)> = hosts
-            .iter()
-            .enumerate()
-            .filter(|(_, h)| {
-                query.is_empty()
-                    || h.name.to_lowercase().contains(&query)
-                    || h.address.to_lowercase().contains(&query)
-                    || h.group.to_lowercase().contains(&query)
-                    || h.username.to_lowercase().contains(&query)
-                    || h.tags.iter().any(|t| t.to_lowercase().contains(&query))
-            })
-            .collect();
+        let visible = self.sidebar_visible_hosts(&hosts);
 
         if visible.is_empty() {
-            return side.child(
-                div()
-                    .px_3()
-                    .py_4()
-                    .text_size(px(type_scale::META))
-                    .text_color(rgb(text_muted()))
-                    .child(if hosts.is_empty() {
-                        "No hosts yet. Add one to get started."
-                    } else {
-                        "No hosts match the filter."
-                    }),
-            );
+            return side
+                .child(
+                    div()
+                        .px_3()
+                        .py_4()
+                        .text_size(px(type_scale::META))
+                        .text_color(rgb(text_muted()))
+                        .child(if hosts.is_empty() {
+                            "No hosts yet. Add one to get started."
+                        } else {
+                            "No hosts match the filter."
+                        }),
+                )
+                .child(div().flex_1())
+                .child(self.sidebar_toggle(cx));
         }
 
         let mut list = div()
@@ -4290,22 +4893,20 @@ impl Shell {
             .flex()
             .flex_col()
             .gap_1()
+            .flex_1()
+            .min_h(px(0.))
             .overflow_y_scroll();
         let mut last_group = String::new();
         for (i, host) in visible {
             if host.group != last_group {
                 last_group = host.group.clone();
-                let group_id = if self.demo {
-                    None
-                } else {
-                    self.vault.as_ref().and_then(|v| {
-                        v.data
-                            .groups
-                            .iter()
-                            .find(|g| g.name == host.group)
-                            .map(|g| g.id)
-                    })
-                };
+                let group_id = self.vault.as_ref().and_then(|v| {
+                    v.data
+                        .groups
+                        .iter()
+                        .find(|g| g.name == host.group)
+                        .map(|g| g.id)
+                });
                 let group_name = host.group.clone();
                 list = list.child(
                     div()
@@ -4403,11 +5004,7 @@ impl Shell {
                                 .flex_1()
                                 .text_size(px(type_scale::BODY_STRONG))
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(if host.online || !host.demo {
-                                    text()
-                                } else {
-                                    text_muted()
-                                }))
+                                .text_color(rgb(text()))
                                 .child(host.name.clone()),
                         )
                         .when_some(host.id, |el, host_id| {
@@ -4425,14 +5022,6 @@ impl Shell {
                                     },
                                 )),
                             )
-                        })
-                        .when(host.online && host.demo, |el| {
-                            el.child(
-                                div()
-                                    .text_size(px(type_scale::CAPTION))
-                                    .text_color(rgb(text_faint()))
-                                    .child(format!("{} ms", host.latency_ms)),
-                            )
                         }),
                 )
                 .child(
@@ -4441,9 +5030,7 @@ impl Shell {
                         .text_size(px(11.5))
                         .text_color(rgb(text_muted()))
                         .truncate()
-                        .child(if host.demo {
-                            host.address.clone()
-                        } else if host.username.is_empty() {
+                        .child(if host.username.is_empty() {
                             format!("{}:{}", host.address, host.port)
                         } else {
                             format!("{}@{}:{}", host.username, host.address, host.port)
@@ -4459,32 +5046,10 @@ impl Shell {
                             .children(host.tags.iter().map(|tag| chip(tag.clone(), info()))),
                     )
                 })
-                .when(host.online && host.demo, |el| {
-                    el.child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .pl(px(16.))
-                            .pt(px(2.))
-                            .child(meter(host.cpu, cpu(), px(64.)))
-                            .child(meter(host.mem, memory(), px(64.)))
-                            .child(
-                                div()
-                                    .text_size(px(10.5))
-                                    .text_color(rgb(text_faint()))
-                                    .child(format!(
-                                        "{:.0}% · {:.0}%",
-                                        host.cpu * 100.0,
-                                        host.mem * 100.0
-                                    )),
-                            ),
-                    )
-                })
                 .when_some(
                     // Live mini-bars for a connected real host,
                     // from the agentless collector snapshot.
-                    if host.online && !host.demo {
+                    if host.online {
                         host.id.and_then(|id| self.monitors.get(&id)).and_then(|m| {
                             m.snapshot.as_ref().map(|snap| {
                                 (
@@ -4541,7 +5106,7 @@ impl Shell {
                 None => row,
             });
         }
-        side.child(list)
+        side.child(list).child(self.sidebar_toggle(cx))
     }
 
     // ---------- right sidebar rail ----------
@@ -4631,9 +5196,16 @@ impl Shell {
                 .when(inspector_visible, |el| el.bg(selection()))
                 .hover(|el| el.bg(hover()))
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    if this.tab == Tab::Docker && !this.demo && this.nav == 0 {
+                    if this.tab == Tab::Docker && this.nav == 0 {
                         this.docker_inspector_open = !this.docker_inspector_open;
                         if this.docker_inspector_open {
+                            this.main_view = MainView::Workspace;
+                        }
+                    } else if matches!(this.tab, Tab::Services | Tab::Logs | Tab::Network)
+                        && this.nav == 0
+                    {
+                        this.ops_inspector_open = !this.ops_inspector_open;
+                        if this.ops_inspector_open {
                             this.main_view = MainView::Workspace;
                         }
                     } else {
@@ -4672,27 +5244,20 @@ impl Shell {
         ))
     }
 
-    // ---------- placeholder pages (Snippets / Keys / Tunnels / Settings) ----------
+    // ---------- placeholder pages (Keys / Tunnels / Settings) ----------
 
     pub fn placeholder_page(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
-        if self.nav == 4 {
+        if self.nav == 3 {
             return self.settings_page(cx).into_any_element();
         }
-        if self.nav == 2 {
+        if self.nav == 1 {
             return self.keys_page(cx).into_any_element();
         }
-        let (title, body, issue) = match self.nav {
-            1 => (
-                "Snippets",
-                "Saved commands with variables, runnable on one host or many.",
-                "Arrives with issue #8",
-            ),
-            _ => (
-                "Tunnels",
-                "Local, remote and dynamic port forwarding with live state.",
-                "Arrives with issue #7",
-            ),
-        };
+        let (title, body, issue) = (
+            "Tunnels",
+            "Local, remote and dynamic port forwarding with live state.",
+            "Arrives with issue #7",
+        );
         div()
             .flex_1()
             .flex()
@@ -4998,7 +5563,7 @@ impl Shell {
         // One simple Appearance box (sooz, 2026-12-28): mode,
         // preset, terminal scheme, glass and motion grouped in a
         // single card with label-left / control-right rows and one
-        // preview footer. Vault/demo stay separate cards below.
+        // preview footer. The Vault card stays separate below.
         let row = |label: &'static str, hint: &'static str| {
             div()
                 .flex()
@@ -5139,33 +5704,6 @@ impl Shell {
                     ),
             )
             .child(self.vault_settings_card(cx))
-            .child(
-                card()
-                    .flex()
-                    .flex_col()
-                    .gap_3()
-                    .p_4()
-                    .max_w(px(820.))
-                    .child(caption("Demo data"))
-                    .child(switch(
-                        "settings-demo-data",
-                        "Preview with demo data",
-                        self.demo,
-                        |s| {
-                            let on = !s.demo;
-                            s.set_demo(on);
-                        },
-                        cx,
-                    ))
-                    .child(
-                        div()
-                            .text_size(px(type_scale::META))
-                            .text_color(rgb(text_muted()))
-                            .child(
-                                "Sample hosts and metrics for design evaluation. Off by default.",
-                            ),
-                    ),
-            )
     }
 
     fn vault_settings_card(&self, cx: &mut Context<Self>) -> Div {
@@ -5180,11 +5718,7 @@ impl Shell {
                 div()
                     .text_size(px(type_scale::META))
                     .text_color(rgb(text_muted()))
-                    .child(if self.demo {
-                        "Demo data is on. Turn it off and unlock your vault to change vault settings."
-                    } else {
-                        "Vault is locked."
-                    }),
+                    .child("Vault is locked."),
             );
         };
         let current = vault.data.settings.auto_lock_minutes;
@@ -5256,7 +5790,6 @@ impl Shell {
                 div().flex().child(
                     action_button("settings-lock-vault", IconName::Lock, "Lock vault now", ButtonVariant::Secondary)
                         .on_click(cx.listener(|this, _, _, cx| {
-                            this.set_demo(false);
                             this.lock_vault();
                             this.status_message = Some("Vault locked".into());
                             cx.notify();
@@ -5475,47 +6008,6 @@ impl Shell {
                 format!("Delete group {name}? Its hosts are kept and become ungrouped."),
                 "Delete group",
             ),
-            Some(Confirm::PowerHost) => (
-                "Power action".to_string(),
-                format!(
-                    "Send a power action to {}? Running sessions will be interrupted.",
-                    self.host().map(|h| h.name).unwrap_or_default()
-                ),
-                "Send power action",
-            ),
-            Some(Confirm::StopContainer(i)) => (
-                "Stop container".into(),
-                format!(
-                    "Stop {}? It will stop serving traffic until started again.",
-                    self.containers
-                        .get(*i)
-                        .map(|c| c.name.as_str())
-                        .unwrap_or("")
-                ),
-                "Stop container",
-            ),
-            Some(Confirm::RestartContainer(i)) => (
-                "Restart container".into(),
-                format!(
-                    "Restart {}? Connections to it will drop briefly.",
-                    self.containers
-                        .get(*i)
-                        .map(|c| c.name.as_str())
-                        .unwrap_or("")
-                ),
-                "Restart container",
-            ),
-            Some(Confirm::RemoveContainer(i)) => (
-                "Remove container".into(),
-                format!(
-                    "Remove {} permanently? Its writable layer will be lost.",
-                    self.containers
-                        .get(*i)
-                        .map(|c| c.name.as_str())
-                        .unwrap_or("")
-                ),
-                "Remove container",
-            ),
             Some(Confirm::DockerAction {
                 container_name,
                 action,
@@ -5700,10 +6192,51 @@ impl Shell {
                     ),
                 }
             }
-            Some(Confirm::RestartService(unit)) => (
-                "Restart service".into(),
-                format!("Restart {unit}? Active connections to it will drop."),
-                "Restart service",
+            Some(Confirm::ServiceAction { unit, action, .. }) => {
+                use veyhost_ops::services::ServiceAction as Action;
+                let (title, body, label) = match action {
+                    Action::Start => (
+                        "Start service",
+                        format!("Start {unit}? The service will start now on this host."),
+                        "Start service",
+                    ),
+                    Action::Stop => (
+                        "Stop service",
+                        format!(
+                            "Stop {unit}? The service will stop immediately and stop serving until it is started again. Anything depending on it may fail."
+                        ),
+                        "Stop service",
+                    ),
+                    Action::Restart => (
+                        "Restart service",
+                        format!(
+                            "Restart {unit}? The service stops and starts again; connections to it will drop briefly."
+                        ),
+                        "Restart service",
+                    ),
+                    Action::Enable => (
+                        "Enable service at boot",
+                        format!(
+                            "Enable {unit} at boot? It will start automatically when the host boots. Its current running state does not change."
+                        ),
+                        "Enable at boot",
+                    ),
+                    Action::Disable => (
+                        "Disable service at boot",
+                        format!(
+                            "Disable {unit} at boot? It will no longer start automatically when the host boots. If it is running now, it keeps running."
+                        ),
+                        "Disable at boot",
+                    ),
+                };
+                (title.to_string(), body, label)
+            }
+            Some(Confirm::DeleteSnippet(_, name)) => (
+                "Delete snippet".to_string(),
+                format!(
+                    "Delete snippet \u{201c}{name}\u{201d} from your vault? This cannot be undone."
+                ),
+                "Delete snippet",
             ),
             None => return None,
         };
@@ -5871,7 +6404,6 @@ impl Shell {
                 ),
         )
     }
-
     fn notifications_popover(&self) -> Option<Div> {
         if !self.notifications_open {
             return None;
@@ -5916,26 +6448,30 @@ impl Render for Shell {
         self.term_focused = self.terminal_capture(window);
         let width = window.viewport_size().width.as_f32();
         self.viewport_w = width;
+        self.viewport_h = window.viewport_size().height.as_f32();
         // Inspector collapses below the width where it would crush the
         // workspace; it also hides when there is nothing to inspect.
         // On the real Docker tab it additionally starts closed
         // (issue 3): the container table is the focal point and
         // details open from the toolbar "Details" toggle or key I.
-        // Monitor/Files/Terminal/demo keep the always-on inspector.
+        // Monitor/Files/Terminal keep the always-on inspector.
         let focus = self.focus_active();
         // An explicit Docker "Details" open wins over the
         // narrow auto-collapse (the toggle must never be a
         // dead control); the default-closed state still gives
         // the table the full width.
-        let docker_details = !self.demo && self.tab == Tab::Docker && self.docker_inspector_open;
+        let docker_details = self.tab == Tab::Docker && self.docker_inspector_open;
+        let ops_tab = matches!(self.tab, Tab::Services | Tab::Logs | Tab::Network);
+        let ops_details = ops_tab && self.ops_inspector_open;
         let show_inspector = !focus
             && self.main_view == MainView::Workspace
             && self.host().is_some()
             && self.nav == 0
             && ((width >= 1180.0
-                && (self.inspector_open || docker_details)
-                && (self.demo || self.tab != Tab::Docker || self.docker_inspector_open))
-                || (docker_details && width >= 900.0));
+                && (self.inspector_open || docker_details || ops_details)
+                && (self.tab != Tab::Docker || self.docker_inspector_open)
+                && (!ops_tab || self.ops_inspector_open))
+                || ((docker_details || ops_details) && width >= 900.0));
         let gate = self.gate_visible();
 
         div()
@@ -6066,9 +6602,10 @@ impl Render for Shell {
             .font_family(UI_FONT)
             .when(gate, |el| el.child(self.vault_gate(cx)))
             .when(!gate && (focus || self.focus_new_tab()), |el| {
-                // Focus mode: slim session bar + terminal workspace
-                // only. No sidebar, inspector or status bar — the
-                // terminal grid (and PTY size) follows the freed
+                // Focus mode: slim bar + the current workspace
+                // view only. No sidebars, inspector, header,
+                // sub-tabs or status bar — the view (and, on
+                // Terminal, the grid/PTY size) follows the freed
                 // space through the normal geometry watcher. The
                 // new-tab page opened from the slim bar takes the
                 // same full-width slot; Escape returns here.
@@ -6123,6 +6660,7 @@ impl Render for Shell {
                     .child(self.status_bar())
             })
             .children(self.crash_banner(cx))
+            .children(self.snippets_panel(cx))
             .children(self.notifications_popover())
             .children(self.host_key_dialog(cx))
             .children(self.confirm_dialog(cx))
@@ -6131,6 +6669,8 @@ impl Render for Shell {
             .children(self.identity_form_dialog(cx))
             .children(self.files_dialog_view(cx))
             .children(self.docker_dialogs(cx))
+            .children(self.snippet_form_dialog(cx))
+            .children(self.snippet_run_dialog(cx))
     }
 }
 
@@ -6175,8 +6715,24 @@ fn expand_home(path: &str) -> PathBuf {
 
 #[cfg(test)]
 mod tests {
-    use super::{DOUBLE_ESCAPE_WINDOW, cycle_index, escape_exits_focus};
+    use super::{
+        DOUBLE_ESCAPE_WINDOW, FOCUS_TABS, Tab, cycle_index, escape_exits_focus, is_focus_tab,
+    };
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn focus_views_are_the_four_workspace_views() {
+        // Switcher order is the documented Terminal / Monitor /
+        // Files / Docker; placeholder sections never focus.
+        let labels: Vec<&str> = FOCUS_TABS.iter().map(|(_, label, _)| *label).collect();
+        assert_eq!(labels, ["Terminal", "Monitor", "Files", "Docker"]);
+        for tab in [Tab::Terminal, Tab::Monitor, Tab::Files, Tab::Docker] {
+            assert!(is_focus_tab(tab));
+        }
+        for tab in [Tab::Services, Tab::Logs, Tab::Network] {
+            assert!(!is_focus_tab(tab));
+        }
+    }
 
     #[test]
     fn single_escape_never_exits_focus() {

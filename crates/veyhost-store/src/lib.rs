@@ -30,13 +30,16 @@ mod data;
 mod keys;
 
 pub use data::{
-    HostDraft, HostsView, IdentityAuthDraft, IdentityDraft, QuickConnect, VaultData, VaultSettings,
-    parse_quick_connect,
+    HostDraft, HostsView, IdentityAuthDraft, IdentityDraft, QuickConnect, SnippetDraft, VaultData,
+    VaultSettings, parse_quick_connect,
 };
 pub use keys::{
     GeneratedKey, auth_label, generate_ed25519, identity_public_key, import_private_key_file,
     validate_private_key_pem,
 };
+/// The snippet record stored in [`VaultData::snippets`]; expansion
+/// lives in `veyhost-ops::snippets`.
+pub use veyhost_core::Snippet;
 
 use std::fs;
 use std::io::Write;

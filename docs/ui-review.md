@@ -7,6 +7,12 @@ Reviewed with sooz's design skills: `gpui_ui_design`, `rust_ui_design`,
 Screenshots: `docs/screenshots/shell-*-{dark,light}.png`,
 `shell-narrow-dark.png` (960×640), `shell-large-dark.png` (1920×1080).
 
+> Superseded in part (2026-12-28): demo mode was removed entirely
+> (rows 2/5/8/11/12 describe the then-current opt-in demo), the left
+> sidebar became collapsible (Ctrl+B), and Snippets moved from the
+> left sidebar to a top-bar panel. See the closing section of
+> `docs/design.md`. The table below is the historical record.
+
 ## Findings and fixes
 
 | # | Severity | Finding (rule / skill) | Fix | Status |

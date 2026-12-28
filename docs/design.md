@@ -81,13 +81,14 @@ Termius علاوه بر کلاینت دسکتاپ، سینک ابری، Vault ت
   gpui ‏=0.3.0 سازگار است ولی تم shadcn آن با زبان Fluent می‌جنگد، پس کامپوننت‌ها را
   خودمان با همین توکن‌ها می‌سازیم و فقط باندل آیکون را می‌گیریم.
 
-داده نمونه فقط پشت نشان قابل‌مشاهده **Demo data** در Title bar است و با یک کلیک خاموش
-می‌شود تا حالت‌های خالی واقعی دیده شوند؛ هیچ هاست یا متریک نمونه‌ای واقعی جا زده نمی‌شود.
+هیچ حالت Demo/نمونه‌ای وجود ندارد (حذف کامل، 2026-12-28 — بخش پایانی سند):
+هر هاست و متریکی که دیده می‌شود از Vault و سرورهای خود کاربر است و حالت‌های
+خالی صادقانه همین را می‌گویند.
 
 ### چیدمان اصلی
 
 ```text
-┌ Title bar: لوگو │ تب‌های Session │ جستجو Ctrl K │ Demo │ Vault/Sync ┐
+┌ Title bar: لوگو │ تب‌های Session │ جستجو Ctrl K │ Snippets ⚡ │ تم │ Vault ┐
 │ Sidebar واحد        │ Workspace هاست              │ Inspector      │
 │ ناوبری آیکون‌دار    │ هدر هاست + تب‌های Segmented │ جزئیات انتخاب  │
 │ ───────────────     │ Terminal | Files | Monitor  │ متادیتا +      │
@@ -1124,3 +1125,165 @@ LTS» در گرید، و بعد از بستن و بازکردن اپ همان ک
 Windows از این مسیر تشخیص داده نمی‌شود (Collector لینوکسی است)؛
 خانواده Windows در جدول هست ولی تا مسیر PowerShell/CIM نیاید
 تشخیصش ادعا نمی‌شود.
+
+## حذف Demo، سایدبار تاشو و انتقال Snippets (2026-12-28)
+
+به دستور sooz حالت Demo به‌طور کامل حذف شد؛ بخش‌های تاریخی بالا که از آن
+حرف می‌زنند سابقه‌اند و این بخش جای آن‌ها را می‌گیرد:
+
+- **Demo حذف شد**: `demo.rs` و نمای‌های نمونهٔ `views.rs` (ترمینال/Docker/
+  Files/Services/Logs/Network نمونه)، نشان و سوییچ Title bar، دکمه‌های
+  «Preview with demo data» در Gate/حالت خالی/Settings، متغیر `VEYHOST_DEMO`،
+  سیگنال مصنوعی چارت‌ها (`demo_value`/`demo_series`) و همهٔ شاخه‌های دادهٔ
+  نمونه در Shell/Workspace/Inspector/صفحهٔ Hosts و New Tab پاک شدند.
+  مسیرهای واقعی دست‌نخورده ماندند؛ حالت خالی همان «Connect your first
+  server» و «No hosts yet» صادقانه است و هیچ عدد ساختگی در Status bar یا
+  Inspector نیست.
+- **سایدبار چپ تاشو**: دکمهٔ Toggle پایین سایدبار و میان‌بر `Ctrl+B`
+  (داخل ترمینال Captureشده `Ctrl+B` مال Shell ریموت است — Prefix tmux —
+  و دکمه همچنان کار می‌کند). حالت جمع‌شده Rail آیکونی است: آیکون‌های
+  ناوبری، Add host و کاشی Distro هاست‌ها با نقطهٔ Online، همه با Tooltip؛
+  فیلتر سایدبار همچنان اعمال می‌شود تا جمع‌کردن مجموعهٔ هاست‌های دیده‌شده
+  را عوض نکند. انتخاب در تنظیمات داخل Vault رمزنگاری‌شده ذخیره می‌شود
+  (`sidebar_collapsed` با `serde(default)`؛ Vaultهای قدیمی بدون آن باز
+  می‌شوند) و هنگام Unlock خوانده می‌شود. برای اسکرین‌شات:
+  `VEYHOST_SIDEBAR=collapsed|expanded` (فقط Dev، بدون دست‌کاری Vault).
+- **Snippets از سایدبار چپ رفت**: ناوبری چپ حالا Hosts/Keys/Tunnels/
+  Settings است. دکمهٔ Zap در Top bar کنار سوییچ روز/شب پنل Snippets را
+  باز/بسته می‌کند (`snippets_open`؛ بستن با دکمهٔ ×، خود دکمهٔ Zap یا
+  `Esc` — داخل ترمینال Captureشده Esc مال ریموت می‌ماند). فعلاً فقط پوستهٔ
+  پنل است (هدر «Snippets» + حالت خالی صادقانهٔ Issue #8)؛ UI کامل در
+  یکپارچه‌سازی Snippets می‌آید. `VEYHOST_NAV=snippets` پنل را باز می‌کند،
+  نه یک صفحهٔ سایدبار را. در Rail راست هم Snippets نیست.
+- اسکرین‌شات‌ها: `docs/screenshots/no-demo-empty-{dark,light}.png`،
+  `sidebar-collapsed-{dark,light}.png` و
+  `snippets-panel-{dark,light}.png` (Vault دورانداختنی Seedشده روی Xvfb،
+  بازبینی‌شده).
+
+## حالت فوکوس هر چهار نما — Terminal/Monitor/Files/Docker (2026-12-28)
+
+دستور sooz: فوکوس فقط برای ترمینال نیست؛ هر چهار نمای Workspace
+باید تمام‌صفحه شوند.
+
+- **ورود/خروج از هر چهار نما**: دکمه Maximize هدر Workspace حالا روی
+  هر چهار تب Terminal/Monitor/Files/Docker هست (با Session یا بدون
+  آن)، و `F11` / `Ctrl+Shift+F` از هر چهار نما کار می‌کند — داخل
+  ترمینال Captureشده هم. سایدبار چپ و راست، Inspector، هدر هاست،
+  ساب‌تب‌ها و Status bar جمع می‌شوند و نمای جاری تمام ناحیه را
+  می‌گیرد: چارت‌های Monitor، هر دو پنل Files و جدول Docker با
+  همان پدینگ داخلی خودشان، ترمینال با پدینگ ۸px برای بیشترین سطر.
+  Services/Logs/Network فوکوس ندارند و بازکردنشان از
+  فوکوس خارج می‌شود.
+- **نوار باریک فوکوس**: تب‌های Session، دکمه «+» (صفحه New Tab؛
+  Escape به همان نمای فوکوس برمی‌گردد)، سوئیچر نما
+  Terminal/Monitor/Files/Docker با آیکن و برچسب و حالت فعال،
+  جستجوی سریع هاست و «Exit focus (F11)». Copy/Paste فقط روی نمای
+  Terminal رندر می‌شود. تعویض نما داخل فوکوس می‌ماند (کلیک سوئیچر،
+  جهت‌نما/Enter روی سوئیچر، یا `Ctrl+1..4` بیرون از ترمینال
+  Captureشده) و Files/Docker برای هاست نمایش‌داده‌شده مثل ساب‌تب‌ها
+  شروع به بارگذاری می‌کنند. تعویض Session با کلیک تب، `Ctrl+Tab` /
+  `Ctrl+Shift+Tab` یا Enter جستجوی هاست، نمای جاری را نگه می‌دارد و
+  هاست زیر آن عوض می‌شود؛ هاست بدون Session هم در فوکوس می‌ماند
+  (Monitor/Files/Docker حالت صادقانه Not connected و Terminal
+  جزئیات هاست + دکمه Connect را تمام‌صفحه نشان می‌دهد).
+- **Escape**: داخل ترمینال یک Escape بی‌درنگ به Shell راه دور
+  می‌رسد و خروج با Escape-Escape سریع است (مثل قبل). روی نماهای
+  دیگر یک Escape خارج می‌شود، مگر جایی که خود نما Escape را دارد
+  (ویرایش مسیر یا انتخاب در Files): اولی کار محلی را می‌کند و دومی
+  سریع (Esc-Esc) خارج می‌شود تا Escape در Files گیر نکند.
+- **Resize ‏PTY**: ورود/خروج فوکوس و برگشت به نمای Terminal هر سه
+  ترمینال را در اندازه جدید Paint می‌کنند و Watcher موجود Geometry
+  همان Grid را به PTY می‌فرستد؛ وقتی نمای دیگری ترمینال را
+  پوشانده Geometry کهنه نادیده گرفته می‌شود تا PTY با اندازه
+  اشتباه Resize نشود.
+- **دسترس‌پذیری**: هر دکمه سوئیچر Handle فوکوس و شناسه المان خودش
+  را دارد (`focus_view_focus` Pool با ایندکس هویتی و
+  `("focus-view", i)`)؛ `scripts/check-focus-handles.sh` و
+  `check-element-ids.sh` سبزند. Enter/Space روی کنترل‌های نوار
+  فوکوس قبل از Handlerهای نما گرفته می‌شود تا در Files به‌جای
+  فعال‌کردن دکمه، فایل باز نشود.
+- اسکرین‌شات‌ها (تیره، 1460×900، بازبینی‌شده):
+  `docs/screenshots/focus-{terminal,monitor,files,docker}-dark.png`.
+  برای بازتولید: `VEYHOST_FOCUS=1` با
+  `VEYHOST_TAB=terminal|monitor|files|docker` (فقط Dev؛ بدون
+  `VEYHOST_TAB` همان ترمینال قبلی است؛ با حذف Demo برای بازتولید
+  Vault دورانداختنی Seedشده با یک هاست لازم است). تأیید نهایی روی
+  Windows/سرور واقعی sooz هنوز باز است.
+
+
+## Ops UI: Services / Logs / Network / Snippets (2026-12-28)
+
+- **معماری**: هر چهار بخش Agentless روی همان اتصال SSH موجود کار
+  می‌کنند؛ کانال exec جدا، بدون Agent و بدون نصب چیزی روی سرور.
+  لایه Session فرمان‌های `OpsFetch { Logs(query)/Network/Services }`،
+  توقف Follow لاگ، `ServiceAction` و `SnippetRun` را با op id اجرا
+  می‌کند؛ خروجی روی Worker خوانده و Parse می‌شود (نه روی UI Thread)
+  و نتیجه کهنه (op یا Session نامطابق) نادیده گرفته می‌شود. سقف‌ها
+  صریح‌اند: Fetch ‏۲۰ ثانیه، اکشن سرویس ۳۰ ثانیه، Snippet ‏۶۰ ثانیه؛
+  خروجی بیش از سقف Drain و دور ریخته می‌شود تا کد خروج واقعی بماند
+  و بریدگی (Truncation) در UI گفته می‌شود، نه سکوت.
+- **ExecEvent::Eof جدا از Closed**: EOF یعنی خروجی تمام شده ولی
+  Exit Status و بستن کانال هنوز می‌آیند؛ یکی‌کردن این دو کد خروج
+  فرمان‌های سریع را گم می‌کرد (در تست زنده Stop سرویس «failed»
+  گزارش شد درحالی‌که سرویس واقعاً متوقف شده بود) و اصلاح شد.
+- **Logs**: فیلتر Unit، اولویت All و ≤0 تا ≤7، Since
+  (۱/۶/۲۴ ساعت، ۷ روز، همه)، تعداد خط، جستجوی سمت کلاینت، Refresh،
+  Follow جریانی با Pause نمایشی (ورودی‌ها Buffer می‌شوند و تعدادشان
+  روی چیپ می‌آید؛ Resume اعمالشان می‌کند). سقف نگهداری ۲۰۰۰ ورودی
+  با یادداشت حذف قدیمی‌ترین‌ها؛ نمایش حداکثر ۴۰۰ مورد جدیدترِ مطابق
+  فیلتر. حالت‌های صادقانه: وصل نیست، در حال بارگذاری، systemd نیست،
+  دسترسی نیست (گروه systemd-journal یا root؛ هرگز sudo بی‌صدا)،
+  ورودی‌ای نیست، خطای journalctl با متن خودش. ترک تب یا تعویض هاست
+  جریان Follow هاست‌های دیگر را متوقف می‌کند و برگشت، اگر تاگل روشن
+  مانده باشد، دوباره شروعش می‌کند.
+- **Network**: پورت‌های Listening، اتصال‌ها (بدون Listeningها)،
+  Interfaceها (وضعیت/آدرس با Prefix/MAC/MTU) و کارت‌های Firewall
+  برای ufw/firewalld/nftables/iptables با حالت‌های صادقانه
+  NoneDetected/NoPermission/Unknown و متن واقعی خطا؛ Process نامرئی
+  برای این لاگین «—» می‌گیرد، ساخته نمی‌شود. جستجو هر سه بخش را
+  فیلتر می‌کند؛ سقف نمایش ۳۰۰ سوکت در هر بخش با یادداشت.
+- **Services**: جستجو، فیلتر All/Running/Failed/Enabled، جدول
+  نام/وضعیت/Enabled/توضیح، اکشن‌های Start/Stop/Restart/Enable/
+  Disable هر پنج تا با تأیید پیامد‌نام‌بر (مثلاً Stop بلافاصله سرویس
+  را می‌خواباند و وابسته‌ها ممکن است Fail شوند)، بخش Timers، و
+  Refresh بعد از هر اکشن برای خواندن حقیقت از سرور. واحد Loadنشده
+  «not loaded» است نه جداکننده خالی. حالت‌های غیر-systemd و
+  بی‌دسترسی صادقانه‌اند و sudo بی‌صدا وجود ندارد.
+- **Snippets**: پنل Zap حالا واقعی است: جستجو، لیست از Vault،
+  New/Edit/Delete با تأیید حذف، فرم نام/فرمان/توضیح/تگ با راهنمای
+  متغیر (`{{name}}` پرسیده می‌شود، `{{name=default}}` پیش‌پر است،
+  Built-inهای `{{host}}`/`{{hostname}}`/`{{port}}`/`{{user}}`/
+  `{{date}}`/`{{time}}` برای هر هاست مقصد حل می‌شوند و پرسیده
+  نمی‌شوند)، دیالوگ اجرا با پیش‌نمایش فرمان گسترش‌یافته و سه مقصد:
+  ترمینال جاری (ارسال به ورودی Session فعال)، exec روی هاست جاری با
+  پنل خروجی، یا چند هاست با چک‌باکس و نتیجه جداگانه هر هاست
+  (کد خروج، stdout/stderr جمع‌شونده). هاست بدون Session زنده صریحاً
+  «Not connected» گزارش می‌شود؛ هرگز بی‌صدا رد یا خودکار وصل نمی‌شود.
+  مقدار خالی متغیر پرسیده‌شده خطاست، نه جایگذاری خالی بی‌صدا.
+  ذخیره از مسیر Vault save موجود است.
+- **چرخه عمر تب‌ها**: بازکردن تب Ops، تعویض هاست، اتصال و اتصال
+  مجدد Fetch را شروع می‌کند (`ensure_ops` + تیکر)؛ قطع اتصال آخرین
+  Snapshot را با برچسب Disconnected نگه می‌دارد؛ قفل Vault حالت Ops
+  و نتایج Snippet را پاک می‌کند. Inspector روی تب‌های Ops پیش‌فرض
+  بسته است تا جدول‌های متراکم پهنا بگیرند (مثل Docker) و از ریل
+  راست باز می‌شود. در پهنای ≥1320px هر هفت بخش در ردیف Segmented
+  هستند؛ باریک‌تر، Ops روی ریل راست و Ctrl+5..7 می‌ماند. فوکوس
+  همچنان فقط Terminal/Monitor/Files/Docker است.
+- **تأیید زنده (2026-12-28، OpenSSH محلی 127.0.0.1:2222 + systemd
+  همین VM، Xvfb + xdotool)**: هر پنج اکشن سرویس روی واحد بی‌ضرر
+  `veyhost-test.service` از UI اجرا و با `systemctl` بیرون از اپ
+  راستی‌آزمایی شد؛ Follow لاگ با ورودی تازه journal و Pause/Resume
+  با شمارش Buffer دیده شد؛ Network پورت sshd، اتصال جاری،
+  Interfaceها و NoPermission صادقانه Firewall (Netlink در این VM
+  حتی برای root بسته است) را نشان داد؛ Snippetها در هر سه مقصد اجرا
+  شدند (exec با Exit 0 و stdout واقعی، ترمینال با خروجی در Shell،
+  چند‌هاستی با Not connected صریح برای هاست بدون Session و
+  stderr/کد خروج جدا برای فرمان خطادار) و ساخت/ویرایش/حذف با تأیید
+  انجام شد. محدودیت: systemctl غیر-root در این VM به System Bus
+  نمی‌رسد، پس اکشن‌های سرویس با لاگین SSH روت تأیید شدند؛
+  Firewall فقط با ابزارهای موجود VM (nft/iptables) دیده شد؛
+  پذیرش روی Windows/سرور واقعی sooz هنوز باز است.
+- اسکرین‌شات‌ها: `docs/screenshots/ops-{services,logs,network,
+  snippets}-{dark,light}.png`، `ops-glass-dark.png`،
+  `ops-snippet-{run,results}-dark.png` و بازتولید
+  `focus-switcher-dark.png` و `sidebar-collapsed-dark.png`.

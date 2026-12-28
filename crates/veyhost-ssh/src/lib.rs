@@ -567,7 +567,11 @@ fn exec_event(msg: ChannelMsg) -> Option<ExecEvent> {
             }
         }
         ChannelMsg::ExitStatus { exit_status } => Some(ExecEvent::ExitStatus(exit_status)),
-        ChannelMsg::Eof | ChannelMsg::Close => Some(ExecEvent::Closed),
+        // EOF only means no more output; the exit status and the
+        // channel close still follow, and collapsing EOF into
+        // Closed would drop the exit code of fast commands.
+        ChannelMsg::Eof => Some(ExecEvent::Eof),
+        ChannelMsg::Close => Some(ExecEvent::Closed),
         _ => None,
     }
 }
@@ -787,7 +791,10 @@ pub enum ExecEvent {
     Data(Vec<u8>),
     Stderr(Vec<u8>),
     ExitStatus(u32),
-    /// Remote sent EOF/close; no more output will arrive.
+    /// Remote sent EOF; no more output, but the exit status and
+    /// channel close may still follow.
+    Eof,
+    /// Channel closed; nothing more will arrive.
     Closed,
 }
 

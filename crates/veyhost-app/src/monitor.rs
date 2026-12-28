@@ -5,8 +5,7 @@
 //! shell owns exactly one collector per host, attached to one live
 //! session: when that session ends, monitoring hands over to another
 //! live session for the host or becomes honestly disconnected with
-//! the last snapshot kept and its age shown. Demo hosts never touch
-//! this code — their labelled sample monitor stays in `workspace.rs`.
+//! the last snapshot kept and its age shown.
 
 use std::time::{Duration, Instant};
 
@@ -466,7 +465,7 @@ impl Shell {
         });
 
         let Some(monitor) = monitor.filter(|m| m.snapshot.is_some()) else {
-            // No data yet: honest states only, never demo numbers.
+            // No data yet: honest states only, never invented numbers.
             return self.monitor_empty_state(cx, host, monitor, live_session.is_some(), connecting);
         };
         let snapshot = monitor.snapshot.as_ref().expect("filtered above");
@@ -1372,7 +1371,7 @@ impl Shell {
 
     /// Selected real process for the inspector, if still present.
     pub(crate) fn selected_real_process(&self) -> Option<ProcessInfo> {
-        if self.tab != Tab::Monitor || self.demo {
+        if self.tab != Tab::Monitor {
             return None;
         }
         let pid = self.selected_pid?;

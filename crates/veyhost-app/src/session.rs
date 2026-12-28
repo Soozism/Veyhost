@@ -5,7 +5,7 @@
 //! on Tokio worker threads; the UI thread only renders snapshots and
 //! applies events. Every session has an operation id; events for a
 //! closed/superseded session are ignored by the shell. Dropping a
-//! session (tab close, vault lock, demo switch) closes its command
+//! session (tab close, vault lock) closes its command
 //! channel, which cancels the worker and tears the connection down.
 //!
 //! Docker (Stage E containers issue #16; Stage F images/volumes/
@@ -17,6 +17,13 @@
 //! tab whose input/output is forwarded to the owner session's
 //! worker. Pull progress and aggregated Compose logs stream back
 //! as events; nothing blocks the UI thread.
+//!
+//! Ops pages (Services #14, Logs #15, Network #19) and snippet runs
+//! (#8) also ride the same connection: one exec channel per fetch /
+//! action / run, scripts on stdin via `exec sh` exactly like the
+//! collector, parsing on the worker task. Log follow is a streaming
+//! exec channel the shell can stop; nothing here installs or writes
+//! anything on the server.
 //!
 //! Monitoring (Stage C, issues #11/#12) rides the same connection:
 //! the shell asks one live session per host to start the agentless
@@ -40,6 +47,9 @@ use veyhost_docker::{
     mark_image_usage, mark_network_usage, mark_volume_usage, parse_discovery,
 };
 use veyhost_monitor::{COLLECTOR_COMMAND, ParseError, Sample, collector_script_bytes};
+use veyhost_ops::logs::{LogEntry, LogFailure, LogQuery};
+use veyhost_ops::network::NetworkSnapshot;
+use veyhost_ops::services::{ServiceAction, ServicesSnapshot};
 use veyhost_sftp::{
     ConflictDecision, ConflictInfo, ConflictResolver, Direction, FileEntry, SftpClient,
     TransferControl, TransferOutcome, TransferProgress, TransferSpec,
@@ -174,7 +184,61 @@ pub enum SessionCmd {
     DockerExecClose {
         exec_session: u64,
     },
+    /// Fetch one ops page (Logs/Network/Services) over an exec
+    /// channel. A `follow: true` log query replaces any current
+    /// log stream on this connection and streams entries as
+    /// events; the others are one-shot captures parsed on the
+    /// worker. `op` is the ops operation id; stale results are
+    /// ignored by the shell.
+    OpsFetch {
+        op: u64,
+        kind: OpsFetchKind,
+    },
+    /// Stop the log follow stream on this connection, if any.
+    OpsLogsStop,
+    /// One systemctl action (the shell confirmed it already,
+    /// with the consequence named).
+    ServiceAction {
+        op: u64,
+        action: ServiceAction,
+        unit: String,
+    },
+    /// Run one expanded snippet command, capturing stdout,
+    /// stderr and the exit code (bounded, with a timeout).
+    SnippetRun {
+        op: u64,
+        command: String,
+    },
     Close,
+}
+
+/// Which ops page an [`SessionCmd::OpsFetch`] loads.
+pub enum OpsFetchKind {
+    Logs(LogQuery),
+    Network,
+    Services,
+}
+
+/// One finished (non-follow) journal query: the entries plus the
+/// classified failure when there were none worth showing
+/// (`NoEntries` is an empty success, not an error).
+pub struct LogsOutcome {
+    pub entries: Vec<LogEntry>,
+    pub failure: Option<LogFailure>,
+    /// journalctl stderr worth showing beside partial entries
+    /// (e.g. "not seeing messages from other users").
+    pub hint: Option<String>,
+}
+
+/// One finished snippet run. Output is capped; `truncated` says
+/// the cap cut it, `timed_out` that the timeout killed the wait
+/// (partial output is still shown, labelled).
+pub struct SnippetOutput {
+    pub stdout: String,
+    pub stderr: String,
+    pub exit_code: Option<i32>,
+    pub timed_out: bool,
+    pub truncated: bool,
 }
 
 /// One daemon snapshot for the Docker tab.
@@ -438,6 +502,58 @@ pub enum SessionEvent {
         host_id: Uuid,
         label: String,
     },
+    /// One finished (non-follow) journal query.
+    OpsLogs {
+        id: u64,
+        host_id: Uuid,
+        op: u64,
+        result: Result<Box<LogsOutcome>, String>,
+    },
+    /// One entry from a following journal stream (backlog first,
+    /// then live entries as journalctl emits them).
+    OpsLogEntry {
+        id: u64,
+        host_id: Uuid,
+        op: u64,
+        entry: LogEntry,
+    },
+    /// The follow stream ended (server closed it, journalctl
+    /// exited, or it failed to start). `failure` classifies an
+    /// empty/failed start; a user stop aborts the task and
+    /// produces no event.
+    OpsLogStreamEnded {
+        id: u64,
+        host_id: Uuid,
+        op: u64,
+        failure: Option<LogFailure>,
+        error: Option<String>,
+    },
+    OpsNetwork {
+        id: u64,
+        host_id: Uuid,
+        op: u64,
+        result: Result<Box<NetworkSnapshot>, String>,
+    },
+    OpsServices {
+        id: u64,
+        host_id: Uuid,
+        op: u64,
+        result: Result<Box<ServicesSnapshot>, String>,
+    },
+    ServiceActionDone {
+        id: u64,
+        host_id: Uuid,
+        op: u64,
+        unit: String,
+        action: ServiceAction,
+        message: Result<String, String>,
+    },
+    SnippetRunDone {
+        id: u64,
+        host_id: Uuid,
+        op: u64,
+        result: Result<Box<SnippetOutput>, String>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -607,6 +723,28 @@ impl TermSession {
 
     pub fn docker_logs_stop(&self) {
         let _ = self.cmd_tx.unbounded_send(SessionCmd::DockerLogsStop);
+    }
+
+    pub fn ops_fetch(&self, op: u64, kind: OpsFetchKind) {
+        let _ = self
+            .cmd_tx
+            .unbounded_send(SessionCmd::OpsFetch { op, kind });
+    }
+
+    pub fn ops_logs_stop(&self) {
+        let _ = self.cmd_tx.unbounded_send(SessionCmd::OpsLogsStop);
+    }
+
+    pub fn service_action(&self, op: u64, action: ServiceAction, unit: String) {
+        let _ = self
+            .cmd_tx
+            .unbounded_send(SessionCmd::ServiceAction { op, action, unit });
+    }
+
+    pub fn snippet_run(&self, op: u64, command: String) {
+        let _ = self
+            .cmd_tx
+            .unbounded_send(SessionCmd::SnippetRun { op, command });
     }
 
     pub fn request_close(&self) {
@@ -909,6 +1047,10 @@ async fn run_session(
         Arc::new(std::sync::Mutex::new(None));
     let mut docker_tasks: Vec<tokio::task::JoinHandle<()>> = Vec::new();
     let mut docker_logs_task: Option<tokio::task::JoinHandle<()>> = None;
+    // Ops fetches/actions/snippet runs, plus the one log-follow
+    // stream this connection may carry.
+    let mut ops_tasks: Vec<tokio::task::JoinHandle<()>> = Vec::new();
+    let mut ops_logs_task: Option<tokio::task::JoinHandle<()>> = None;
     let mut docker_events_task: Option<tokio::task::JoinHandle<()>> = None;
     let mut exec_inputs: std::collections::HashMap<u64, mpsc::UnboundedSender<ExecInput>> =
         std::collections::HashMap::new();
@@ -1022,6 +1164,7 @@ async fn run_session(
                     Some(ExecEvent::ExitStatus(code)) => {
                         channel.exit_status = Some(code);
                     }
+                    Some(ExecEvent::Eof) => {}
                     Some(ExecEvent::Closed) | None => {
                         keep_channel = false;
                         if channel.samples == 0 || channel.exit_status.is_some_and(|c| c != 0) {
@@ -1606,6 +1749,73 @@ async fn run_session(
                         let _ = tx.unbounded_send(ExecInput::Close);
                     }
                 }
+                Some(SessionCmd::OpsFetch { op, kind }) => {
+                    ops_tasks.retain(|task| !task.is_finished());
+                    match kind {
+                        OpsFetchKind::Logs(query) if query.follow => {
+                            if let Some(old) = ops_logs_task.take() {
+                                old.abort();
+                            }
+                            let connection = connection.clone();
+                            let event_tx = event_tx.clone();
+                            ops_logs_task = Some(tokio::spawn(async move {
+                                run_log_follow(id, host_id, op, connection, query, event_tx)
+                                    .await;
+                            }));
+                        }
+                        kind => {
+                            // A one-shot fetch supersedes a follow
+                            // stream only for logs; network/services
+                            // fetches leave the stream running.
+                            if matches!(kind, OpsFetchKind::Logs(_))
+                                && let Some(old) = ops_logs_task.take()
+                            {
+                                old.abort();
+                            }
+                            let connection = connection.clone();
+                            let event_tx = event_tx.clone();
+                            ops_tasks.push(tokio::spawn(async move {
+                                run_ops_fetch(id, host_id, op, kind, connection, event_tx)
+                                    .await;
+                            }));
+                        }
+                    }
+                }
+                Some(SessionCmd::OpsLogsStop) => {
+                    if let Some(old) = ops_logs_task.take() {
+                        old.abort();
+                    }
+                }
+                Some(SessionCmd::ServiceAction { op, action, unit }) => {
+                    ops_tasks.retain(|task| !task.is_finished());
+                    let connection = connection.clone();
+                    let event_tx = event_tx.clone();
+                    ops_tasks.push(tokio::spawn(async move {
+                        let message = run_service_action(&connection, action, &unit).await;
+                        let _ = event_tx.unbounded_send(SessionEvent::ServiceActionDone {
+                            id,
+                            host_id,
+                            op,
+                            unit,
+                            action,
+                            message,
+                        });
+                    }));
+                }
+                Some(SessionCmd::SnippetRun { op, command }) => {
+                    ops_tasks.retain(|task| !task.is_finished());
+                    let connection = connection.clone();
+                    let event_tx = event_tx.clone();
+                    ops_tasks.push(tokio::spawn(async move {
+                        let result = run_snippet(&connection, &command).await;
+                        let _ = event_tx.unbounded_send(SessionEvent::SnippetRunDone {
+                            id,
+                            host_id,
+                            op,
+                            result,
+                        });
+                    }));
+                }
                 Some(SessionCmd::Close) | None => {
                     // Tab closed / vault locked / user disconnect:
                     // tear down promptly and say so. Closing the exec
@@ -1641,6 +1851,12 @@ async fn run_session(
     if let Some(task) = docker_events_task {
         task.abort();
     }
+    for task in ops_tasks {
+        task.abort();
+    }
+    if let Some(task) = ops_logs_task {
+        task.abort();
+    }
     // Exec tabs die with the owner connection; their Closed event
     // comes from the exec task being aborted, so tell the shell
     // directly for any that were still open.
@@ -1655,6 +1871,392 @@ async fn run_session(
         id,
         reason: close_reason,
     });
+}
+
+// ---------- ops (Services / Logs / Network / snippets) ----------
+
+/// Bounds for ops exec captures: a page fetch may not hang the
+/// tab forever, and output caps keep a hostile/broken server from
+/// flooding memory. Truncation is reported, never silent.
+const OPS_FETCH_TIMEOUT: Duration = Duration::from_secs(20);
+const OPS_ACTION_TIMEOUT: Duration = Duration::from_secs(30);
+const SNIPPET_TIMEOUT: Duration = Duration::from_secs(60);
+const OPS_CAPTURE_CAP: usize = 8 * 1024 * 1024;
+const SNIPPET_CAPTURE_CAP: usize = 256 * 1024;
+
+struct Captured {
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+    exit_code: Option<i32>,
+    truncated: bool,
+    timed_out: bool,
+}
+
+/// Run one exec command to completion (or timeout), feeding
+/// `stdin` then EOF when given — the script-delivery pattern the
+/// collector uses. Output past `cap` per stream is drained and
+/// discarded so the remote process still finishes and its exit
+/// code stays real; `truncated` records the cut.
+async fn run_exec_capture(
+    connection: &SshConnection,
+    command: &str,
+    stdin: Option<&[u8]>,
+    timeout: Duration,
+    cap: usize,
+) -> Result<Captured, String> {
+    let mut exec = connection
+        .open_exec(command)
+        .await
+        .map_err(|e| format!("Could not open an exec channel: {}", e.user_message()))?;
+    if let Some(bytes) = stdin {
+        exec.write(bytes)
+            .await
+            .map_err(|e| format!("Could not send the script: {}", e.user_message()))?;
+    }
+    let _ = exec.eof().await;
+    let mut captured = Captured {
+        stdout: Vec::new(),
+        stderr: Vec::new(),
+        exit_code: None,
+        truncated: false,
+        timed_out: false,
+    };
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        tokio::select! {
+            event = exec.next_event() => match event {
+                Some(ExecEvent::Data(bytes)) => {
+                    push_capped(&mut captured.stdout, &bytes, cap, &mut captured.truncated);
+                }
+                Some(ExecEvent::Stderr(bytes)) => {
+                    push_capped(&mut captured.stderr, &bytes, cap, &mut captured.truncated);
+                }
+                Some(ExecEvent::ExitStatus(code)) => {
+                    captured.exit_code = Some(code as i32);
+                }
+                // EOF precedes the exit status on fast commands;
+                // only the channel close ends the capture.
+                Some(ExecEvent::Eof) => {}
+                Some(ExecEvent::Closed) | None => break,
+            },
+            _ = tokio::time::sleep_until(deadline) => {
+                captured.timed_out = true;
+                let _ = exec.close().await;
+                break;
+            }
+        }
+    }
+    Ok(captured)
+}
+
+fn push_capped(buffer: &mut Vec<u8>, bytes: &[u8], cap: usize, truncated: &mut bool) {
+    let room = cap.saturating_sub(buffer.len());
+    if bytes.len() > room {
+        *truncated = true;
+    }
+    buffer.extend_from_slice(&bytes[..bytes.len().min(room)]);
+}
+
+fn captured_text(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+/// One ops page fetch: build the command/script, capture, parse
+/// here on the worker, send the typed result. A timeout or a
+/// refused channel is an `Err` the page shows as-is.
+async fn run_ops_fetch(
+    id: u64,
+    host_id: Uuid,
+    op: u64,
+    kind: OpsFetchKind,
+    connection: Arc<SshConnection>,
+    event_tx: mpsc::UnboundedSender<SessionEvent>,
+) {
+    match kind {
+        OpsFetchKind::Logs(query) => {
+            let result = async {
+                let command =
+                    veyhost_ops::logs::build_log_command(&query).map_err(|e| e.to_string())?;
+                let captured = run_exec_capture(
+                    &connection,
+                    &command,
+                    None,
+                    OPS_FETCH_TIMEOUT,
+                    OPS_CAPTURE_CAP,
+                )
+                .await?;
+                if captured.timed_out {
+                    return Err(format!(
+                        "journalctl did not finish within {} seconds.",
+                        OPS_FETCH_TIMEOUT.as_secs()
+                    ));
+                }
+                let stdout = captured_text(&captured.stdout);
+                let stderr = captured_text(&captured.stderr);
+                let entries = veyhost_ops::logs::parse_log_lines(&stdout).entries;
+                let failure =
+                    veyhost_ops::logs::classify_log_result(&stdout, &stderr, captured.exit_code);
+                let mut hint = if entries.is_empty() {
+                    None
+                } else {
+                    let detail = sanitize_collector_stderr(&stderr);
+                    (!detail.is_empty()).then_some(detail)
+                };
+                if captured.truncated {
+                    let note = "Output was truncated at 8 MiB; narrow the filters.";
+                    hint = Some(match hint {
+                        Some(existing) => format!("{existing}\n{note}"),
+                        None => note.to_string(),
+                    });
+                }
+                Ok::<_, String>(Box::new(LogsOutcome {
+                    entries,
+                    failure,
+                    hint,
+                }))
+            }
+            .await;
+            let _ = event_tx.unbounded_send(SessionEvent::OpsLogs {
+                id,
+                host_id,
+                op,
+                result,
+            });
+        }
+        OpsFetchKind::Network => {
+            let result = async {
+                let captured = run_exec_capture(
+                    &connection,
+                    veyhost_ops::SH_EXEC_COMMAND,
+                    Some(&veyhost_ops::network::network_script_bytes()),
+                    OPS_FETCH_TIMEOUT,
+                    OPS_CAPTURE_CAP,
+                )
+                .await?;
+                if captured.timed_out {
+                    return Err(format!(
+                        "The network snapshot did not finish within {} seconds.",
+                        OPS_FETCH_TIMEOUT.as_secs()
+                    ));
+                }
+                Ok::<_, String>(Box::new(veyhost_ops::network::parse_network_output(
+                    &captured_text(&captured.stdout),
+                )))
+            }
+            .await;
+            let _ = event_tx.unbounded_send(SessionEvent::OpsNetwork {
+                id,
+                host_id,
+                op,
+                result,
+            });
+        }
+        OpsFetchKind::Services => {
+            let result = async {
+                let captured = run_exec_capture(
+                    &connection,
+                    veyhost_ops::SH_EXEC_COMMAND,
+                    Some(&veyhost_ops::services::services_script_bytes()),
+                    OPS_FETCH_TIMEOUT,
+                    OPS_CAPTURE_CAP,
+                )
+                .await?;
+                if captured.timed_out {
+                    return Err(format!(
+                        "The services snapshot did not finish within {} seconds.",
+                        OPS_FETCH_TIMEOUT.as_secs()
+                    ));
+                }
+                Ok::<_, String>(Box::new(veyhost_ops::services::parse_services_output(
+                    &captured_text(&captured.stdout),
+                )))
+            }
+            .await;
+            let _ = event_tx.unbounded_send(SessionEvent::OpsServices {
+                id,
+                host_id,
+                op,
+                result,
+            });
+        }
+    }
+}
+
+/// Streaming journal follow: backlog lines first, then live
+/// entries as journalctl emits them, parsed line by line here.
+/// Aborting the task (stop / tab switch / disconnect) drops the
+/// exec channel, which ends journalctl on the server.
+async fn run_log_follow(
+    id: u64,
+    host_id: Uuid,
+    op: u64,
+    connection: Arc<SshConnection>,
+    query: LogQuery,
+    event_tx: mpsc::UnboundedSender<SessionEvent>,
+) {
+    let mut failure: Option<LogFailure> = None;
+    let mut error: Option<String> = None;
+    let command = match veyhost_ops::logs::build_log_command(&query) {
+        Ok(command) => command,
+        Err(e) => {
+            let _ = event_tx.unbounded_send(SessionEvent::OpsLogStreamEnded {
+                id,
+                host_id,
+                op,
+                failure: None,
+                error: Some(e.to_string()),
+            });
+            return;
+        }
+    };
+    let mut exec = match connection.open_exec(&command).await {
+        Ok(exec) => exec,
+        Err(e) => {
+            let _ = event_tx.unbounded_send(SessionEvent::OpsLogStreamEnded {
+                id,
+                host_id,
+                op,
+                failure: None,
+                error: Some(format!(
+                    "Could not open the journal stream: {}",
+                    e.user_message()
+                )),
+            });
+            return;
+        }
+    };
+    let _ = exec.eof().await;
+    let mut buffer: Vec<u8> = Vec::new();
+    let mut stderr_tail = String::new();
+    let mut exit_code: Option<i32> = None;
+    let mut sent: u64 = 0;
+    loop {
+        match exec.next_event().await {
+            Some(ExecEvent::Data(bytes)) => {
+                buffer.extend_from_slice(&bytes);
+                if buffer.len() > COLLECTOR_MAX_LINE_BYTES && !buffer.contains(&b'\n') {
+                    error = Some("journalctl sent an oversized line; stream stopped.".into());
+                    let _ = exec.close().await;
+                    break;
+                }
+                while let Some(pos) = buffer.iter().position(|b| *b == b'\n') {
+                    let line: Vec<u8> = buffer.drain(..=pos).collect();
+                    let text = String::from_utf8_lossy(&line);
+                    if let Some(entry) = veyhost_ops::logs::parse_log_line(&text) {
+                        sent += 1;
+                        if event_tx
+                            .unbounded_send(SessionEvent::OpsLogEntry {
+                                id,
+                                host_id,
+                                op,
+                                entry,
+                            })
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
+                }
+            }
+            Some(ExecEvent::Stderr(bytes)) => {
+                stderr_tail.push_str(&String::from_utf8_lossy(&bytes));
+                if stderr_tail.len() > 2000 {
+                    let cut = stderr_tail.len() - 2000;
+                    stderr_tail.drain(..cut);
+                }
+            }
+            Some(ExecEvent::ExitStatus(code)) => exit_code = Some(code as i32),
+            Some(ExecEvent::Eof) => {}
+            Some(ExecEvent::Closed) | None => break,
+        }
+    }
+    if sent == 0 && error.is_none() {
+        failure = veyhost_ops::logs::classify_log_result("", &stderr_tail, exit_code);
+    } else if error.is_none() && exit_code.is_some_and(|code| code != 0) {
+        let detail = sanitize_collector_stderr(&stderr_tail);
+        error = Some(if detail.is_empty() {
+            format!(
+                "journalctl follow ended with status {}.",
+                exit_code.unwrap_or_default()
+            )
+        } else {
+            format!("journalctl follow ended: {detail}")
+        });
+    }
+    let _ = event_tx.unbounded_send(SessionEvent::OpsLogStreamEnded {
+        id,
+        host_id,
+        op,
+        failure,
+        error,
+    });
+}
+
+/// One systemctl action. Exit 0 is reported as accepted, not as
+/// proof of the final state — the shell refreshes the snapshot
+/// right after, which is where the truth is read back.
+async fn run_service_action(
+    connection: &SshConnection,
+    action: ServiceAction,
+    unit: &str,
+) -> Result<String, String> {
+    let command = veyhost_ops::services::build_service_action_command(action, unit)
+        .map_err(|e| e.to_string())?;
+    let captured =
+        run_exec_capture(connection, &command, None, OPS_ACTION_TIMEOUT, 64 * 1024).await?;
+    if captured.timed_out {
+        return Err(format!(
+            "did not finish within {} seconds; check the service state before retrying",
+            OPS_ACTION_TIMEOUT.as_secs()
+        ));
+    }
+    let stderr = captured_text(&captured.stderr);
+    match veyhost_ops::services::classify_service_result(&stderr, captured.exit_code) {
+        None => Ok(format!(
+            "{} {unit}",
+            match action {
+                ServiceAction::Start => "Started",
+                ServiceAction::Stop => "Stopped",
+                ServiceAction::Restart => "Restarted",
+                ServiceAction::Enable => "Enabled",
+                ServiceAction::Disable => "Disabled",
+            }
+        )),
+        Some(veyhost_ops::services::ServiceFailure::NotSystemd) => {
+            Err("systemd is not running on this host".into())
+        }
+        Some(veyhost_ops::services::ServiceFailure::NoPermission) => Err(
+            "this login lacks permission (polkit refused); Veyhost never silently uses sudo".into(),
+        ),
+        Some(veyhost_ops::services::ServiceFailure::UnitNotFound(_)) => {
+            Err("unit not found on this host".into())
+        }
+        Some(veyhost_ops::services::ServiceFailure::Unknown(message)) => Err(message),
+    }
+}
+
+/// One snippet run: the user's own expanded command on an exec
+/// channel, stdout/stderr/exit captured with bounds. A timeout
+/// keeps the partial output and says so.
+async fn run_snippet(
+    connection: &SshConnection,
+    command: &str,
+) -> Result<Box<SnippetOutput>, String> {
+    let captured = run_exec_capture(
+        connection,
+        command,
+        None,
+        SNIPPET_TIMEOUT,
+        SNIPPET_CAPTURE_CAP,
+    )
+    .await?;
+    Ok(Box::new(SnippetOutput {
+        stdout: captured_text(&captured.stdout),
+        stderr: captured_text(&captured.stderr),
+        exit_code: captured.exit_code,
+        timed_out: captured.timed_out,
+        truncated: captured.truncated,
+    }))
 }
 
 /// Open the SFTP subsystem on first use. A server without SFTP

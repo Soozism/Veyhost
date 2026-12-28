@@ -7,7 +7,10 @@
 
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
-use veyhost_core::{AuthMethod, Group, Host, Identity, KnownHost, Tag, Vault, VaultKind};
+use veyhost_core::{
+    AuthMethod, Group, Host, Identity, KnownHost, Snippet, Tag, Vault, VaultKind,
+    normalize_snippet_tags,
+};
 
 use crate::{Result, StoreError};
 
@@ -36,6 +39,10 @@ pub struct VaultSettings {
     /// Hosts page layout preference.
     #[serde(default)]
     pub hosts_view: HostsView,
+    /// Left sidebar collapsed to its icon rail. Serde-defaulted so
+    /// settings written before it existed open expanded.
+    #[serde(default)]
+    pub sidebar_collapsed: bool,
 }
 
 impl Default for VaultSettings {
@@ -43,6 +50,7 @@ impl Default for VaultSettings {
         Self {
             auto_lock_minutes: default_auto_lock_minutes(),
             hosts_view: HostsView::default(),
+            sidebar_collapsed: false,
         }
     }
 }
@@ -62,6 +70,11 @@ pub struct VaultData {
     /// never sits in a plaintext `known_hosts` file beside the vault.
     #[serde(default)]
     pub known_hosts: Vec<KnownHost>,
+    /// Saved commands with `{{variable}}` placeholders (see
+    /// `veyhost-ops::snippets` for expansion). Serde-defaulted so
+    /// vaults written before snippets existed keep opening.
+    #[serde(default)]
+    pub snippets: Vec<Snippet>,
     #[serde(default)]
     pub settings: VaultSettings,
 }
@@ -77,6 +90,7 @@ impl VaultData {
             identities: Vec::new(),
             hosts: Vec::new(),
             known_hosts: Vec::new(),
+            snippets: Vec::new(),
             settings: VaultSettings::default(),
         }
     }
@@ -518,6 +532,81 @@ impl VaultData {
         Ok((id, forked))
     }
 
+    // ---------- snippets ----------
+
+    pub fn snippet(&self, id: Uuid) -> Option<&Snippet> {
+        self.snippets.iter().find(|s| s.id == id)
+    }
+
+    pub fn add_snippet(&mut self, draft: &SnippetDraft) -> Result<Uuid> {
+        let snippet = self.snippet_from_draft(None, draft)?;
+        let id = snippet.id;
+        self.snippets.push(snippet);
+        Ok(id)
+    }
+
+    pub fn update_snippet(&mut self, id: Uuid, draft: &SnippetDraft) -> Result<()> {
+        let updated = self.snippet_from_draft(Some(id), draft)?;
+        let slot = self
+            .snippets
+            .iter_mut()
+            .find(|s| s.id == id)
+            .ok_or(StoreError::NotFound("snippet"))?;
+        // Preserve fields the form does not edit (legacy vault tag ids).
+        let mut updated = updated;
+        updated.tag_ids = slot.tag_ids.clone();
+        *slot = updated;
+        Ok(())
+    }
+
+    pub fn delete_snippet(&mut self, id: Uuid) -> Result<()> {
+        let before = self.snippets.len();
+        self.snippets.retain(|s| s.id != id);
+        if self.snippets.len() == before {
+            return Err(StoreError::NotFound("snippet"));
+        }
+        Ok(())
+    }
+
+    /// Snippets matching a free-text query over name, command,
+    /// description and tags, sorted by name.
+    pub fn search_snippets(&self, query: &str) -> Vec<&Snippet> {
+        let q = query.trim().to_lowercase();
+        let mut out: Vec<&Snippet> = self
+            .snippets
+            .iter()
+            .filter(|s| {
+                q.is_empty()
+                    || s.name.to_lowercase().contains(&q)
+                    || s.command.to_lowercase().contains(&q)
+                    || s.description.to_lowercase().contains(&q)
+                    || s.tags.iter().any(|t| t.to_lowercase().contains(&q))
+            })
+            .collect();
+        out.sort_by_key(|a| a.name.to_lowercase());
+        out
+    }
+
+    fn snippet_from_draft(&self, existing: Option<Uuid>, draft: &SnippetDraft) -> Result<Snippet> {
+        // Snippet::new validates name/command and the placeholder
+        // grammar, so a malformed {{variable}} is rejected at save
+        // time, not when the user tries to run it.
+        let mut snippet = Snippet::new(self.vault.id, draft.name.trim(), draft.command.trim())
+            .map_err(|e| StoreError::Validation(e.to_string()))?;
+        if let Some(id) = existing {
+            snippet.id = id;
+        }
+        snippet.description = draft.description.trim().to_string();
+        snippet.tags = normalize_snippet_tags(
+            draft
+                .tags
+                .split(',')
+                .map(str::to_string)
+                .collect::<Vec<_>>(),
+        );
+        Ok(snippet)
+    }
+
     // ---------- known hosts (TOFU pins) ----------
 
     /// The pinned host key for an address, if the user has trusted one.
@@ -859,6 +948,30 @@ pub struct IdentityDraft {
     pub name: String,
     pub username: String,
     pub auth: IdentityAuthDraft,
+}
+
+/// Snippet form input, exactly as typed. Validation happens in
+/// [`VaultData::add_snippet`] / [`VaultData::update_snippet`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SnippetDraft {
+    pub name: String,
+    /// Command text, may contain `{{name}}` / `{{name=default}}`
+    /// placeholders.
+    pub command: String,
+    pub description: String,
+    /// Comma-separated tag names.
+    pub tags: String,
+}
+
+impl SnippetDraft {
+    pub fn from_snippet(snippet: &Snippet) -> Self {
+        Self {
+            name: snippet.name.clone(),
+            command: snippet.command.clone(),
+            description: snippet.description.clone(),
+            tags: snippet.tags.join(", "),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1312,9 +1425,104 @@ mod tests {
         let settings: VaultSettings = serde_json::from_str(r#"{"auto_lock_minutes":30}"#).unwrap();
         assert_eq!(settings.auto_lock_minutes, Some(30));
         assert_eq!(settings.hosts_view, HostsView::Grid);
+        assert!(!settings.sidebar_collapsed);
         let empty: VaultSettings = serde_json::from_str("{}").unwrap();
         assert_eq!(empty.auto_lock_minutes, Some(15));
         assert_eq!(empty.hosts_view, HostsView::Grid);
+        assert!(!empty.sidebar_collapsed);
+        let collapsed: VaultSettings =
+            serde_json::from_str(r#"{"sidebar_collapsed":true}"#).unwrap();
+        assert!(collapsed.sidebar_collapsed);
+    }
+
+    fn snippet_draft(name: &str) -> SnippetDraft {
+        SnippetDraft {
+            name: name.into(),
+            command: "journalctl -u {{service}} -n {{lines=100}}".into(),
+            description: "tail one unit".into(),
+            tags: "systemd, logs".into(),
+        }
+    }
+
+    #[test]
+    fn snippet_crud_search_and_validation() {
+        let mut data = VaultData::new_personal();
+        let id = data.add_snippet(&snippet_draft("unit logs")).unwrap();
+        let snippet = data.snippet(id).unwrap();
+        assert_eq!(snippet.description, "tail one unit");
+        assert_eq!(snippet.tags, vec!["systemd", "logs"]);
+        assert_eq!(snippet.variable_names(), vec!["service", "lines"]);
+        assert_eq!(SnippetDraft::from_snippet(snippet).tags, "systemd, logs");
+
+        let mut disk = snippet_draft("disk space");
+        disk.command = "df -h".into();
+        disk.description = "free space".into();
+        disk.tags = "disk".into();
+        data.add_snippet(&disk).unwrap();
+
+        // Search covers name, command, description and tags; sorted.
+        assert_eq!(data.search_snippets("").len(), 2);
+        assert_eq!(data.search_snippets("")[0].name, "disk space");
+        assert_eq!(data.search_snippets("journalctl").len(), 1);
+        assert_eq!(data.search_snippets("free").len(), 1);
+        assert_eq!(data.search_snippets("LOGS").len(), 1);
+        assert_eq!(data.search_snippets("nope").len(), 0);
+
+        // Edit keeps the id; tags are trimmed/de-duplicated.
+        let mut edited = snippet_draft("unit logs v2");
+        edited.tags = " Logs , logs, , ops ".into();
+        data.update_snippet(id, &edited).unwrap();
+        let snippet = data.snippet(id).unwrap();
+        assert_eq!(snippet.name, "unit logs v2");
+        assert_eq!(snippet.tags, vec!["Logs", "ops"]);
+        assert!(data.update_snippet(Uuid::new_v4(), &edited).is_err());
+
+        data.delete_snippet(id).unwrap();
+        assert!(data.snippet(id).is_none());
+        assert!(data.delete_snippet(id).is_err());
+
+        // Invalid drafts create nothing: empty name/command and
+        // malformed placeholders are rejected at save time.
+        for mutate in [
+            |d: &mut SnippetDraft| d.name = " ".into(),
+            |d: &mut SnippetDraft| d.command = String::new(),
+            |d: &mut SnippetDraft| d.command = "echo {{}}".into(),
+            |d: &mut SnippetDraft| d.command = "echo {{unclosed}".into(),
+            |d: &mut SnippetDraft| d.command = "echo {{x=1}} {{x=2}}".into(),
+        ] {
+            let mut draft = snippet_draft("bad");
+            mutate(&mut draft);
+            assert!(data.add_snippet(&draft).is_err());
+        }
+        assert_eq!(data.snippets.len(), 1);
+    }
+
+    #[test]
+    fn old_vault_payload_without_snippets_still_opens() {
+        // A payload written before snippets/sidebar_collapsed existed:
+        // strip both fields and re-read.
+        let mut data = VaultData::new_personal();
+        data.add_host(&host_draft("api-01")).unwrap();
+        data.add_snippet(&snippet_draft("unit logs")).unwrap();
+        data.settings.sidebar_collapsed = true;
+        let mut value = serde_json::to_value(&data).unwrap();
+        let obj = value.as_object_mut().unwrap();
+        obj.remove("snippets");
+        obj["settings"]
+            .as_object_mut()
+            .unwrap()
+            .remove("sidebar_collapsed");
+        let back: VaultData = serde_json::from_value(value).unwrap();
+        assert_eq!(back.hosts.len(), 1);
+        assert!(back.snippets.is_empty());
+        assert!(!back.settings.sidebar_collapsed);
+
+        // And the current shape round-trips snippets + the setting.
+        let json = serde_json::to_string(&data).unwrap();
+        let back: VaultData = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.snippets.len(), 1);
+        assert_eq!(back.snippets[0].name, "unit logs");
+        assert!(back.settings.sidebar_collapsed);
     }
 
     #[test]

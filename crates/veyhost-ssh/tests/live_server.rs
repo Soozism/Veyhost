@@ -627,7 +627,7 @@ async fn read_exec_until(exec: &mut veyhost_ssh::ExecSession, needle: &str) -> S
                     return buf;
                 }
                 Some(ExecEvent::Closed) | None => return buf,
-                Some(ExecEvent::Stderr(_)) => {}
+                Some(ExecEvent::Stderr(_)) | Some(ExecEvent::Eof) => {}
             },
             _ = &mut deadline => panic!("timed out waiting for {needle:?}; got {buf:?}"),
         }

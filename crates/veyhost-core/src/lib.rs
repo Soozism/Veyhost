@@ -35,6 +35,10 @@ pub enum ValidationError {
     EmptyUsername,
     #[error("snippet command must not be empty")]
     EmptyCommand,
+    #[error("invalid snippet placeholder: {0}")]
+    InvalidPlaceholder(String),
+    #[error("snippet variable {0} has conflicting defaults")]
+    ConflictingDefault(String),
     #[error("tunnel destination host must not be empty")]
     EmptyDestination,
 }
@@ -443,47 +447,151 @@ impl Host {
     }
 }
 
-/// A saved command. `{{name}}` placeholders are filled from built-ins
-/// (`host`, `hostname`, `port`, `user`, `date`, `time`) or prompted.
+/// A saved command. `{{name}}` / `{{name=default}}` placeholders are
+/// filled from built-ins (`host`, `hostname`, `port`, `user`, `date`,
+/// `time`) or prompted; expansion itself lives in `veyhost-ops`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Snippet {
     pub id: Id,
     pub vault_id: Id,
     pub name: String,
     pub command: String,
+    /// Free-text explanation shown beside the snippet. Serde-defaulted
+    /// so vaults written before it existed keep opening.
+    #[serde(default)]
+    pub description: String,
+    /// Free-form labels for search/grouping (plain strings, not vault
+    /// [`Tag`] records: snippet tags never need colours or renaming
+    /// across hosts). Serde-defaulted for old vaults.
+    #[serde(default)]
+    pub tags: Vec<String>,
+    /// Vault [`Tag`] ids, kept for vaults/sync records written before
+    /// `tags` existed; new code uses `tags`.
+    #[serde(default)]
     pub tag_ids: Vec<Id>,
+}
+
+/// One `{{name}}` / `{{name=default}}` placeholder in a snippet command.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SnippetVariable {
+    pub name: String,
+    /// Value used when the caller supplies none; `None` = must prompt.
+    pub default: Option<String>,
+}
+
+/// Extract placeholders from a snippet command, in order of first
+/// appearance, de-duplicated by name. Grammar: `{{ name }}` or
+/// `{{ name = default }}` (whitespace around name/`=` ignored, the
+/// default is trimmed and may itself contain `=` and spaces). A name is
+/// `[A-Za-z_][A-Za-z0-9_-]*`. There is no brace escaping: every `{{`
+/// starts a placeholder, so an unclosed or malformed one is an error,
+/// never silently passed through to the shell. Repeating a variable is
+/// fine; giving it two different defaults is not.
+pub fn extract_snippet_variables(command: &str) -> Result<Vec<SnippetVariable>> {
+    let mut vars: Vec<SnippetVariable> = Vec::new();
+    let mut rest = command;
+    while let Some(start) = rest.find("{{") {
+        let after = &rest[start + 2..];
+        let Some(end) = after.find("}}") else {
+            return Err(ValidationError::InvalidPlaceholder(format!(
+                "unclosed placeholder in {command:?}"
+            )));
+        };
+        let inner = after[..end].trim();
+        let (name, default) = match inner.split_once('=') {
+            Some((name, default)) => (name.trim(), Some(default.trim().to_string())),
+            None => (inner, None),
+        };
+        let valid_name = !name.is_empty()
+            && name
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+            && name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
+        if !valid_name {
+            return Err(ValidationError::InvalidPlaceholder(format!(
+                "{{{{{inner}}}}} is not a valid variable (use letters, digits, _ or -, \
+                 starting with a letter or _)"
+            )));
+        }
+        if let Some(existing) = vars.iter_mut().find(|v| v.name == name) {
+            match (&existing.default, &default) {
+                (Some(a), Some(b)) if a != b => {
+                    return Err(ValidationError::ConflictingDefault(name.to_string()));
+                }
+                (None, Some(_)) => existing.default = default,
+                _ => {}
+            }
+        } else {
+            vars.push(SnippetVariable {
+                name: name.to_string(),
+                default,
+            });
+        }
+        rest = &after[end + 2..];
+    }
+    Ok(vars)
 }
 
 impl Snippet {
     pub fn new(vault_id: Id, name: impl Into<String>, command: impl Into<String>) -> Result<Self> {
-        let name = name.into();
-        let command = command.into();
-        require_non_empty(&name, ValidationError::EmptyName)?;
-        require_non_empty(&command, ValidationError::EmptyCommand)?;
-        Ok(Self {
+        let snippet = Self {
             id: new_id(),
             vault_id,
-            name,
-            command,
+            name: name.into(),
+            command: command.into(),
+            description: String::new(),
+            tags: Vec::new(),
             tag_ids: Vec::new(),
-        })
+        };
+        snippet.validate()?;
+        Ok(snippet)
     }
 
-    /// Placeholder names used in the command, in order of first appearance.
-    pub fn variables(&self) -> Vec<String> {
-        let mut vars = Vec::new();
-        let mut rest = self.command.as_str();
-        while let Some(start) = rest.find("{{") {
-            let after = &rest[start + 2..];
-            let Some(end) = after.find("}}") else { break };
-            let name = after[..end].trim().to_string();
-            if !name.is_empty() && !vars.contains(&name) {
-                vars.push(name);
-            }
-            rest = &after[end + 2..];
-        }
-        vars
+    pub fn with_description(mut self, description: impl Into<String>) -> Self {
+        self.description = description.into();
+        self
     }
+
+    /// Replace tags, trimming blanks and de-duplicating
+    /// case-insensitively (first spelling wins).
+    pub fn with_tags(mut self, tags: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        self.tags = normalize_snippet_tags(tags.into_iter().map(Into::into));
+        self
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        require_non_empty(&self.name, ValidationError::EmptyName)?;
+        require_non_empty(&self.command, ValidationError::EmptyCommand)?;
+        extract_snippet_variables(&self.command)?;
+        Ok(())
+    }
+
+    /// Placeholders used in the command, in order of first appearance.
+    /// Empty when the command's placeholders are malformed — call
+    /// [`Snippet::validate`] (or `extract_snippet_variables`) to see why.
+    pub fn variables(&self) -> Vec<SnippetVariable> {
+        extract_snippet_variables(&self.command).unwrap_or_default()
+    }
+
+    /// Placeholder names only, in order of first appearance.
+    pub fn variable_names(&self) -> Vec<String> {
+        self.variables().into_iter().map(|v| v.name).collect()
+    }
+}
+
+/// Trim, drop blanks, de-duplicate case-insensitively.
+pub fn normalize_snippet_tags(tags: impl IntoIterator<Item = String>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for tag in tags {
+        let tag = tag.trim().to_string();
+        if !tag.is_empty() && !out.iter().any(|t| t.eq_ignore_ascii_case(&tag)) {
+            out.push(tag);
+        }
+    }
+    out
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -705,10 +813,54 @@ mod tests {
         let snippet = Snippet::new(
             Uuid::new_v4(),
             "restart",
-            "systemctl restart {{service}} && journalctl -u {{ service }} -n {{lines}}",
+            "systemctl restart {{service}} && journalctl -u {{ service }} -n {{lines=100}}",
         )
         .unwrap();
-        assert_eq!(snippet.variables(), vec!["service", "lines"]);
+        assert_eq!(snippet.variable_names(), vec!["service", "lines"]);
+        assert_eq!(snippet.variables()[0].default, None);
+        assert_eq!(snippet.variables()[1].default.as_deref(), Some("100"));
+    }
+
+    #[test]
+    fn snippet_placeholder_grammar_and_validation() {
+        // Default may contain '=' and spaces; later bare repeat keeps it,
+        // a later default fills in an earlier bare use.
+        let vars = extract_snippet_variables("echo {{msg=hello = world}} {{port}} {{ port = 22 }}")
+            .unwrap();
+        assert_eq!(vars[0].default.as_deref(), Some("hello = world"));
+        assert_eq!(vars[1].default.as_deref(), Some("22"));
+        for bad in [
+            "echo {{}}",
+            "echo {{1port}}",
+            "echo {{port}",
+            "echo {{po rt}}",
+            "echo {{port;rm}}",
+            "echo {{port=22}} {{port=23}}",
+        ] {
+            assert!(extract_snippet_variables(bad).is_err(), "{bad:?}");
+            assert!(Snippet::new(Uuid::new_v4(), "x", bad).is_err(), "{bad:?}");
+        }
+        assert!(Snippet::new(Uuid::new_v4(), " ", "ls").is_err());
+        assert!(Snippet::new(Uuid::new_v4(), "x", " ").is_err());
+    }
+
+    #[test]
+    fn snippet_without_description_or_tags_still_deserializes() {
+        // Vault/sync records written before description/tags existed.
+        let snippet = Snippet::new(Uuid::new_v4(), "disk", "df -h")
+            .unwrap()
+            .with_description("space left")
+            .with_tags([" Disk ", "disk", "", "ops"]);
+        assert_eq!(snippet.tags, vec!["Disk", "ops"]);
+        let mut value = serde_json::to_value(&snippet).unwrap();
+        let obj = value.as_object_mut().unwrap();
+        obj.remove("description");
+        obj.remove("tags");
+        obj.remove("tag_ids");
+        let back: Snippet = serde_json::from_value(value).unwrap();
+        assert_eq!(back.description, "");
+        assert!(back.tags.is_empty());
+        assert!(back.tag_ids.is_empty());
     }
 
     #[test]

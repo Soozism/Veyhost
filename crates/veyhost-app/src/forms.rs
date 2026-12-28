@@ -209,14 +209,16 @@ fn dialog_shell(width: f32, body: Div) -> Div {
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn form_field(
     id: (&'static str, usize),
-    label: &'static str,
+    label: &str,
     value: &str,
-    placeholder_text: &'static str,
+    placeholder_text: &str,
     active: bool,
     masked: bool,
 ) -> gpui::Stateful<Div> {
     let display = if value.is_empty() {
-        div().text_color(rgb(placeholder())).child(placeholder_text)
+        div()
+            .text_color(rgb(placeholder()))
+            .child(placeholder_text.to_string())
     } else if masked {
         div().child("•".repeat(value.chars().count().min(40)))
     } else {
@@ -225,7 +227,7 @@ pub(crate) fn form_field(
     div()
         .id(id)
         .role(Role::TextInput)
-        .aria_label(label)
+        .aria_label(SharedString::from(label.to_string()))
         .flex()
         .flex_col()
         .gap_1()
@@ -337,8 +339,8 @@ fn choice_chip(id: impl Into<ElementId>, label: String, active: bool) -> gpui::S
 impl Shell {
     // ---------- vault gate ----------
 
-    /// Full-window gate shown whenever the vault is locked and demo data is
-    /// off. The shell behind it is not rendered, so no host name or metric
+    /// Full-window gate shown whenever the vault is locked. The
+    /// shell behind it is not rendered, so no host name or metric
     /// can leak onto a locked screen.
     pub(crate) fn vault_gate(&self, cx: &mut Context<Self>) -> Div {
         let creating = !self.vault_exists;
@@ -507,29 +509,21 @@ impl Shell {
                 ))
                 .children(error_line(&self.gate_error))
                 .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .pt_1()
-                        .child(self.demo_preview_link(cx))
-                        .child(
-                            action_button(
-                                "gate-create-vault",
-                                IconName::ShieldCheck,
-                                if self.gate_busy {
-                                    "Creating vault…"
-                                } else {
-                                    "Create vault"
-                                },
-                                ButtonVariant::Primary,
-                            )
-                            .on_click(cx.listener(
-                                |this, _, window, cx| {
-                                    this.submit_gate(window, cx);
-                                },
-                            )),
-                        ),
+                    div().flex().items_center().justify_end().pt_1().child(
+                        action_button(
+                            "gate-create-vault",
+                            IconName::ShieldCheck,
+                            if self.gate_busy {
+                                "Creating vault…"
+                            } else {
+                                "Create vault"
+                            },
+                            ButtonVariant::Primary,
+                        )
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.submit_gate(window, cx);
+                        })),
+                    ),
                 );
         } else if self.gate_mode_recovery {
             card = card.child(secret_field_row(
@@ -663,12 +657,6 @@ impl Shell {
                                 },
                             )),
                         ),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .justify_center()
-                        .child(self.demo_preview_link(cx)),
                 );
         }
 
@@ -713,29 +701,6 @@ impl Shell {
                     .text_color(rgb(text_faint()))
                     .child(format!("Vault file: {}", self.vault_path.display())),
             )
-    }
-
-    fn demo_preview_link(&self, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
-        div()
-            .id("gate-demo")
-            .role(Role::Button)
-            .aria_label("Preview with demo data")
-            .flex()
-            .items_center()
-            .gap_1()
-            .px(px(8.))
-            .py(px(5.))
-            .rounded(px(7.))
-            .cursor_pointer()
-            .text_size(px(12.))
-            .text_color(rgb(text_muted()))
-            .hover(|el| el.bg(hover()))
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.set_demo(true);
-                cx.notify();
-            }))
-            .child(icon(IconName::Gauge, 13., text_muted()))
-            .child("Preview with demo data")
     }
 
     // ---------- host form ----------

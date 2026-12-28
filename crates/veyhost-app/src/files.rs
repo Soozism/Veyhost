@@ -302,9 +302,6 @@ impl Shell {
 
     /// The host the Files tab is showing, if it is a real host.
     pub(crate) fn files_host_id(&self) -> Option<Uuid> {
-        if self.demo {
-            return None;
-        }
         self.host().and_then(|h| h.id)
     }
 
@@ -988,7 +985,7 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if self.tab != Tab::Files || self.demo {
+        if self.tab != Tab::Files {
             return false;
         }
         let Some(host_id) = self.files_host_id() else {
@@ -1361,7 +1358,7 @@ fn breadcrumbs(side: PaneSide, path: &str) -> Vec<(String, String)> {
 
 impl Shell {
     /// The real Files tab: dual panes + transfer queue. Rendered
-    /// inside the real host workspace (never demo data).
+    /// inside the real host workspace.
     pub(crate) fn real_files_view(
         &self,
         cx: &mut Context<Self>,

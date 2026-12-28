@@ -483,7 +483,11 @@ impl Shell {
                 .min_h(px(0.)),
             )
             // Focus mode hides the footer for maximum rows; its
-            // copy/paste actions live in the slim focus bar there.
+            // copy/paste actions live in the slim focus bar there
+            // (Terminal view only — other focus views omit them).
+            // Returning from another focus view repaints this
+            // surface at the focus size, and the shell geometry
+            // watcher resizes the PTY to the new grid.
             .when(!self.focus_active(), |el| {
                 el.child(self.terminal_footer(cx, session))
             })
@@ -573,7 +577,7 @@ impl Shell {
                 icon_button(
                     "terminal-footer-focus-mode",
                     IconName::Maximize,
-                    "Focus terminal (F11)",
+                    "Focus (F11)",
                     26.,
                 )
                 .on_click(cx.listener(|this, _, window, cx| {

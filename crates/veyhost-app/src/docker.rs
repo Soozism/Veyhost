@@ -9,8 +9,6 @@
 //! are distinct honest states. One connected shell session per
 //! host owns the docker channels (like monitor/files); container
 //! exec opens a terminal tab forwarded through that owner.
-//!
-//! Demo containers live in `views.rs` and never mix with these.
 
 use std::collections::{HashSet, VecDeque};
 use std::time::{Duration, Instant};
@@ -280,9 +278,6 @@ impl HostDocker {
 
 impl Shell {
     pub(crate) fn docker_host_id(&self) -> Option<Uuid> {
-        if self.demo {
-            return None;
-        }
         self.host().and_then(|h| h.id)
     }
 
