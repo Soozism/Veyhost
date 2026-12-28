@@ -47,3 +47,11 @@ zeroize = { version = "1", features = ["derive"] }
 
 [workspace.lints.clippy]
 all = "warn"
+
+# Release profile (issue #38): strip symbols and thin-LTO for a
+# smaller, faster binary. panic stays unwind: the crash log hook
+# and GPUI expect it; codegen-units stays default to keep release
+# build times sane on user machines.
+[profile.release]
+strip = true
+lto = "thin"

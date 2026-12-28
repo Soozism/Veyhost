@@ -152,6 +152,15 @@ pub(crate) fn sorted_processes<'a>(
                 || p.pid.to_string().contains(&query)
         })
         .collect();
+    if sort == ProcSort::Name {
+        // Cached lowercase keys instead of allocating per
+        // comparison on every chart-flow frame (issue #38).
+        rows.sort_by_cached_key(|p| (p.command.to_lowercase(), p.pid));
+        if descending {
+            rows.reverse();
+        }
+        return rows;
+    }
     rows.sort_by(|a, b| {
         let ordering = match sort {
             ProcSort::Cpu => b
@@ -162,7 +171,7 @@ pub(crate) fn sorted_processes<'a>(
             ProcSort::Memory => b.rss_bytes.cmp(&a.rss_bytes),
             ProcSort::Pid => a.pid.cmp(&b.pid),
             ProcSort::Threads => b.threads.cmp(&a.threads),
-            ProcSort::Name => a.command.to_lowercase().cmp(&b.command.to_lowercase()),
+            ProcSort::Name => std::cmp::Ordering::Equal, // handled above
         };
         let ordering = if descending && sort != ProcSort::Pid && sort != ProcSort::Name {
             ordering

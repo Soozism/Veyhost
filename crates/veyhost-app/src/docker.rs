@@ -148,6 +148,9 @@ pub(crate) struct DockerPruneDialog {
 pub(crate) struct HostDocker {
     pub owner_session: Option<u64>,
     pub snapshot: Option<DockerSnapshot>,
+    /// Compose grouping of the current snapshot, computed once
+    /// on arrival instead of every render (issue #38).
+    pub projects: Vec<ComposeProject>,
     pub error: Option<String>,
     pub loading: bool,
     pub last_refresh: Option<Instant>,
@@ -196,6 +199,7 @@ impl Default for HostDocker {
         Self {
             owner_session: None,
             snapshot: None,
+            projects: Vec::new(),
             error: None,
             loading: false,
             last_refresh: None,
@@ -236,11 +240,8 @@ impl Default for HostDocker {
 }
 
 impl HostDocker {
-    pub(crate) fn projects(&self) -> Vec<ComposeProject> {
-        self.snapshot
-            .as_ref()
-            .map(|snapshot| group_compose_projects(&snapshot.containers))
-            .unwrap_or_default()
+    pub(crate) fn projects(&self) -> &[ComposeProject] {
+        &self.projects
     }
 
     pub(crate) fn selected_image_summary(&self) -> Option<&ImageSummary> {
@@ -608,6 +609,7 @@ impl Shell {
                     docker.inspect = None;
                     docker.revealed_env.clear();
                 }
+                docker.projects = group_compose_projects(&snapshot.containers);
                 docker.snapshot = Some(*snapshot);
             }
             Err(message) => {
@@ -625,9 +627,9 @@ impl Shell {
                     && let Some(project) = self
                         .docker
                         .get(&host_id)
-                        .and_then(|d| d.projects().into_iter().next())
+                        .and_then(|d| d.projects().first().map(|p| p.name.clone()))
                 {
-                    self.docker_select_project(host_id, project.name);
+                    self.docker_select_project(host_id, project);
                 }
             } else if let Some(selected) = self
                 .docker
@@ -1209,10 +1211,12 @@ impl Shell {
     /// Start aggregated logs for a Compose project (all services,
     /// prefixed by service name).
     pub(crate) fn docker_select_project(&mut self, host_id: Uuid, project_name: String) {
-        let project = self
-            .docker
-            .get(&host_id)
-            .and_then(|d| d.projects().into_iter().find(|p| p.name == project_name));
+        let project = self.docker.get(&host_id).and_then(|d| {
+            d.projects()
+                .iter()
+                .find(|p| p.name == project_name)
+                .cloned()
+        });
         let Some(project) = project else {
             return;
         };
@@ -1242,9 +1246,9 @@ impl Shell {
     ) {
         let service = self.docker.get(&host_id).and_then(|d| {
             d.projects()
-                .into_iter()
+                .iter()
                 .find(|p| p.name == project_name)
-                .and_then(|p| p.services.into_iter().find(|s| s.name == service_name))
+                .and_then(|p| p.services.iter().find(|s| s.name == service_name).cloned())
         });
         let Some(service) = service else {
             return;
@@ -1351,7 +1355,7 @@ impl Shell {
                         .clone()
                         .map(|(p, s)| (p, Some(s)))
                         .or_else(|| d.selected_project.clone().map(|p| (p, None)))
-                        .or_else(|| d.projects().into_iter().next().map(|p| (p.name, None)))
+                        .or_else(|| d.projects().first().map(|p| (p.name.clone(), None)))
                 });
                 if let Some((project, service)) = selection {
                     match service {

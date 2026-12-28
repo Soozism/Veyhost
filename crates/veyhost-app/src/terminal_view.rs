@@ -196,16 +196,25 @@ fn paint_terminal(
         )
     };
 
+    // Resolve every cell's colors once per frame (issue #38:
+    // the span/run grouping below used to recompute them per
+    // comparison).
+    let colors: Vec<Vec<(u32, u32)>> = snapshot
+        .rows
+        .iter()
+        .map(|row| row.iter().map(cell_colors).collect())
+        .collect();
+
     // Backgrounds + selection.
     for (row_index, row) in snapshot.rows.iter().enumerate() {
         let mut col = 0;
         while col < row.len() {
             let cell = &row[col];
-            let (_, bg) = cell_colors(cell);
+            let bg = colors[row_index][col].1;
             let mut span = 1;
             while col + span < row.len() {
                 let next = &row[col + span];
-                if cell_colors(next).1 == bg && next.selected == cell.selected {
+                if colors[row_index][col + span].1 == bg && next.selected == cell.selected {
                     span += 1;
                 } else {
                     break;
@@ -263,7 +272,7 @@ fn paint_terminal(
                 continue;
             }
             let style = (
-                cell_colors(cell).0,
+                colors[row_index][col].0,
                 cell.bold,
                 cell.italic,
                 cell.underline,
@@ -277,11 +286,20 @@ fn paint_terminal(
                     col += 1;
                     continue;
                 }
-                let s = (cell_colors(c).0, c.bold, c.italic, c.underline, c.strikeout);
+                let s = (
+                    colors[row_index][col].0,
+                    c.bold,
+                    c.italic,
+                    c.underline,
+                    c.strikeout,
+                );
                 if s != style {
                     break;
                 }
-                text.push_str(&c.text);
+                text.push(c.ch);
+                if let Some(zerowidth) = &c.zerowidth {
+                    text.push_str(zerowidth);
+                }
                 col += 1;
             }
             if text.trim().is_empty() {
@@ -327,10 +345,13 @@ fn paint_terminal(
     if focused
         && let Some((col, row, CursorKind::Block)) = snapshot.cursor
         && let Some(cell) = snapshot.rows.get(row).and_then(|r| r.get(col))
-        && cell.text.trim() != ""
+        && cell.ch != ' '
     {
+        let glyph: String = std::iter::once(cell.ch)
+            .chain(cell.zerowidth.as_deref().unwrap_or("").chars())
+            .collect();
         let run = TextRun {
-            len: cell.text.len(),
+            len: glyph.len(),
             font: term_font(cell.bold, cell.italic),
             color: Hsla::from(rgb(terminal())),
             background_color: None,
@@ -338,7 +359,7 @@ fn paint_terminal(
             strikethrough: None,
         };
         let line = window.text_system().shape_line(
-            SharedString::from(cell.text.clone()),
+            SharedString::from(glyph),
             px(TERM_FONT_SIZE),
             &[run],
             None,
@@ -389,7 +410,20 @@ impl Shell {
         cx: &mut Context<Self>,
         session: &TermSession,
     ) -> Stateful<Div> {
-        let snapshot = session.term.snapshot();
+        let snapshot = {
+            let mut cache = self.term_snapshot.borrow_mut();
+            let mut rc = cache.take().unwrap_or_default();
+            match Rc::get_mut(&mut rc) {
+                Some(buffer) => session.term.snapshot_into(buffer),
+                None => {
+                    let mut fresh = Snapshot::default();
+                    session.term.snapshot_into(&mut fresh);
+                    rc = Rc::new(fresh);
+                }
+            }
+            *cache = Some(rc.clone());
+            rc
+        };
         let geometry = self.term_geometry.clone();
         let focused = self.term_focused;
         div()

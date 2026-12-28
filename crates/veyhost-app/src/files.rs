@@ -20,7 +20,9 @@
 //! worker (`session.rs`), local work a blocking worker; operation
 //! ids make stale listings ignorable.
 
+use std::cell::RefCell;
 use std::collections::HashSet;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -62,6 +64,9 @@ impl PaneSide {
     }
 }
 
+/// (list_op, entries len, show_hidden, sort, sort_desc) + view.
+type VisibleCache = ((u64, usize, bool, SortKey, bool), Rc<Vec<FileEntry>>);
+
 /// One pane's browsing state.
 pub(crate) struct PaneState {
     pub path: String,
@@ -80,6 +85,11 @@ pub(crate) struct PaneState {
     pub list_op: u64,
     /// The pane has received at least one listing.
     pub loaded: bool,
+    /// Cached filtered+sorted view (issue #38): keyed by
+    /// (list_op, entries len, show_hidden, sort, sort_desc) so
+    /// renders and keystrokes stop cloning+sorting the whole
+    /// listing several times per frame.
+    visible_cache: RefCell<Option<VisibleCache>>,
 }
 
 impl PaneState {
@@ -96,11 +106,26 @@ impl PaneState {
             error: None,
             list_op: 0,
             loaded: false,
+            visible_cache: RefCell::new(None),
         }
     }
 
     /// Entries as shown: hidden filter + sort. Directories first.
-    pub fn visible(&self, show_hidden: bool) -> Vec<FileEntry> {
+    /// Cached behind Rc; recomputed only when the listing or the
+    /// view parameters change.
+    pub fn visible(&self, show_hidden: bool) -> Rc<Vec<FileEntry>> {
+        let key = (
+            self.list_op,
+            self.entries.len(),
+            show_hidden,
+            self.sort,
+            self.sort_desc,
+        );
+        if let Some((cached_key, entries)) = &*self.visible_cache.borrow()
+            && *cached_key == key
+        {
+            return entries.clone();
+        }
         let mut entries: Vec<FileEntry> = self
             .entries
             .iter()
@@ -108,11 +133,13 @@ impl PaneState {
             .cloned()
             .collect();
         sort_entries(&mut entries, self.sort, self.sort_desc);
+        let entries = Rc::new(entries);
+        *self.visible_cache.borrow_mut() = Some((key, entries.clone()));
         entries
     }
 
     fn cursor_entry(&self, show_hidden: bool) -> Option<FileEntry> {
-        self.visible(show_hidden).into_iter().nth(self.cursor)
+        self.visible(show_hidden).get(self.cursor).cloned()
     }
 
     /// Selected entries in visible order; falls back to the cursor
@@ -127,7 +154,7 @@ impl PaneState {
         if !selected.is_empty() {
             return selected;
         }
-        visible.into_iter().nth(self.cursor).into_iter().collect()
+        visible.get(self.cursor).cloned().into_iter().collect()
     }
 }
 

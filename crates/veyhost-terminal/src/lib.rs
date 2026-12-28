@@ -46,11 +46,15 @@ pub enum TermColor {
     Rgb(u8, u8, u8),
 }
 
-/// One renderable cell. `text` is the base char plus any zero-width
-/// combining chars; wide chars occupy this cell plus a `spacer` cell.
+/// One renderable cell. `ch` is the base char; zero-width
+/// combining chars (rare) ride in `zerowidth` so the common case
+/// allocates nothing per cell (issue #38: a 182x45 snapshot used
+/// to allocate ~8k Strings per frame). Wide chars occupy this
+/// cell plus a `spacer` cell.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CellSnapshot {
-    pub text: String,
+    pub ch: char,
+    pub zerowidth: Option<Box<str>>,
     pub fg: TermColor,
     pub bg: TermColor,
     pub bold: bool,
@@ -68,7 +72,8 @@ pub struct CellSnapshot {
 impl Default for CellSnapshot {
     fn default() -> Self {
         Self {
-            text: " ".into(),
+            ch: ' ',
+            zerowidth: None,
             fg: TermColor::Foreground,
             bg: TermColor::Background,
             bold: false,
@@ -94,7 +99,7 @@ pub enum CursorKind {
 }
 
 /// Everything the renderer needs for one frame.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct Snapshot {
     pub rows: Vec<Vec<CellSnapshot>>,
     /// Cursor position in viewport coordinates (col, row), if visible.
@@ -285,11 +290,23 @@ impl Terminal {
     // ---------- rendering snapshot ----------
 
     pub fn snapshot(&self) -> Snapshot {
+        let mut snapshot = Snapshot::default();
+        self.snapshot_into(&mut snapshot);
+        snapshot
+    }
+
+    /// Fill `out`, reusing its row/cell allocations when the
+    /// geometry is unchanged (issue #38: per-frame snapshots at
+    /// focus geometry otherwise allocate ~400 KiB each).
+    pub fn snapshot_into(&self, out: &mut Snapshot) {
         let content = self.term.renderable_content();
         let display_offset = content.display_offset;
-        let mut rows: Vec<Vec<CellSnapshot>> = (0..self.rows)
-            .map(|_| vec![CellSnapshot::default(); self.cols])
-            .collect();
+        out.rows.resize_with(self.rows, Vec::new);
+        for row in &mut out.rows {
+            row.clear();
+            row.resize_with(self.cols, CellSnapshot::default);
+        }
+        let rows = &mut out.rows;
         for indexed in content.display_iter {
             let row = indexed.point.line.0 + display_offset as i32;
             let col = indexed.point.column.0;
@@ -300,13 +317,13 @@ impl Terminal {
             let flags = cell.flags;
             let (fg, fg_dim) = map_color(cell.fg);
             let (bg, _) = map_color(cell.bg);
-            let mut text = String::new();
-            text.push(cell.c);
-            if let Some(zerowidth) = cell.zerowidth() {
-                text.extend(zerowidth.iter());
-            }
+            let zerowidth = cell
+                .zerowidth()
+                .filter(|z| !z.is_empty())
+                .map(|z| z.iter().collect::<String>().into_boxed_str());
             rows[row as usize][col] = CellSnapshot {
-                text,
+                ch: cell.c,
+                zerowidth,
                 fg,
                 bg,
                 bold: flags.contains(Flags::BOLD),
@@ -343,12 +360,9 @@ impl Terminal {
                 }
             }
         };
-        Snapshot {
-            rows,
-            cursor,
-            display_offset,
-            total_lines: self.term.grid().total_lines(),
-        }
+        out.cursor = cursor;
+        out.display_offset = display_offset;
+        out.total_lines = self.term.grid().total_lines();
     }
 }
 
@@ -381,7 +395,15 @@ mod tests {
     fn row_text(term: &Terminal, row: usize) -> String {
         term.snapshot().rows[row]
             .iter()
-            .map(|c| c.text.as_str())
+            .flat_map(|c| {
+                std::iter::once(c.ch).chain(
+                    c.zerowidth
+                        .as_deref()
+                        .unwrap_or("")
+                        .chars()
+                        .collect::<Vec<_>>(),
+                )
+            })
             .collect::<String>()
             .trim_end()
             .to_string()
@@ -489,9 +511,9 @@ mod tests {
         let mut term = Terminal::new(10, 2);
         term.feed("a世b".as_bytes());
         let row = &term.snapshot().rows[0];
-        assert_eq!(row[0].text, "a");
+        assert_eq!(row[0].ch, 'a');
         assert!(row[1].wide);
         assert!(row[2].spacer);
-        assert_eq!(row[3].text, "b");
+        assert_eq!(row[3].ch, 'b');
     }
 }

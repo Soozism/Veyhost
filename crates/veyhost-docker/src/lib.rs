@@ -1046,12 +1046,9 @@ impl DockerClient {
             .request_json("GET", "/containers/json?all=1", None)
             .await?;
         let mut containers = parse_container_list(&value)?;
-        containers.sort_by(|a, b| {
-            b.state
-                .is_running()
-                .cmp(&a.state.is_running())
-                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
-        });
+        // Cached keys: to_lowercase once per container, not per
+        // comparison (issue #38).
+        containers.sort_by_cached_key(|c| (!c.state.is_running(), c.name.to_lowercase()));
         Ok(containers)
     }
 
@@ -1061,12 +1058,20 @@ impl DockerClient {
     /// the whole list — the container may have just exited.
     pub async fn list_with_stats(&self) -> Result<Vec<ContainerSummary>> {
         let mut containers = self.list_containers().await?;
+        // Bounded concurrency (issue #38): one SSH channel per
+        // stats call; 45 running containers must not open 45
+        // channels every poll.
+        let semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(8));
         let mut tasks = tokio::task::JoinSet::new();
         for (index, container) in containers.iter().enumerate() {
             if container.state == ContainerState::Running {
                 let client = self.clone();
                 let id = container.id.clone();
-                tasks.spawn(async move { (index, client.stats(&id).await) });
+                let semaphore = semaphore.clone();
+                tasks.spawn(async move {
+                    let _permit = semaphore.acquire().await;
+                    (index, client.stats(&id).await)
+                });
             }
         }
         while let Some(joined) = tasks.join_next().await {

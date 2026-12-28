@@ -399,6 +399,10 @@ pub(crate) struct Shell {
     pub term_focus: FocusHandle,
     pub term_focused: bool,
     pub term_geometry: Rc<RefCell<Option<TermGeometry>>>,
+    /// Reused terminal snapshot buffer (issue #38): the canvas
+    /// closure holds an Rc clone for one frame; next render
+    /// refills the same allocation when it is uniquely owned.
+    pub term_snapshot: RefCell<Option<Rc<veyhost_terminal::Snapshot>>>,
     pub term_selecting: bool,
     /// Dev/screenshot affordances (see main.rs): auto-trust host keys,
     /// auto-send text after connect. Never set for a real vault.
@@ -437,6 +441,9 @@ pub(crate) struct Shell {
     pub process_search_focus_monitor: FocusHandle,
     pub process_search_focus_demo: FocusHandle,
     pub proc_sort_focus: Vec<FocusHandle>,
+    /// False while the window is inactive/minimized: the ticker
+    /// stops repainting and chart flow pauses (issue #38).
+    pub window_active: bool,
     _ticker: Task<()>,
     _session_events: Task<()>,
     _term_focus_subs: Vec<gpui::Subscription>,
@@ -464,28 +471,21 @@ impl Shell {
         let demo = std::env::var("VEYHOST_DEMO").as_deref() == Ok("1");
         let reduced_motion = std::env::var("VEYHOST_REDUCED_MOTION").as_deref() == Ok("1");
 
-        // Chart flow: repaint on interpolation frames between 480 ms data
-        // samples. Reduced motion steps sample-to-sample with no flow.
+        // Adaptive ticker (issue #38): frame rate only while
+        // something actually animates (demo/monitor chart flow, a
+        // pending terminal resize); otherwise it sleeps — 100 ms
+        // with a live terminal, 250 ms on Docker/Files, 1 s for
+        // data-age text, up to 5 s fully idle, and 1 s with no
+        // repaints while the window is inactive. Chart flow
+        // repaints on interpolation frames between 480 ms data
+        // samples; reduced motion steps sample-to-sample.
         let ticker = cx.spawn_in(window, async move |this, cx| {
             loop {
-                let (delay, step) = match this.read_with(cx, |s, _| {
-                    (
-                        s.reduced_motion,
-                        s.term_sessions.iter().any(|t| t.is_live()),
-                    )
-                }) {
-                    // Live terminal: poll geometry/dev-send at frame rate.
-                    Ok((_, true)) => (
-                        motion::CHART_FRAME_MS,
-                        motion::CHART_FRAME_MS as f64 / motion::CHART_SAMPLE_MS as f64,
-                    ),
-                    Ok((true, false)) => (motion::CHART_SAMPLE_MS, 1.0),
-                    Ok((false, false)) => (
-                        motion::CHART_FRAME_MS,
-                        motion::CHART_FRAME_MS as f64 / motion::CHART_SAMPLE_MS as f64,
-                    ),
+                let delay = match this.read_with(cx, |s, _| s.ticker_delay_ms()) {
+                    Ok(delay) => delay,
                     Err(_) => return,
                 };
+                let step = delay as f64 / motion::CHART_SAMPLE_MS as f64;
                 cx.background_executor()
                     .timer(Duration::from_millis(delay))
                     .await;
@@ -501,7 +501,10 @@ impl Shell {
                         this.status_message = Some("Vault locked after inactivity".into());
                     }
                     if this.demo && !this.transfer_paused && this.transfer_progress < 1.0 {
-                        this.transfer_progress = (this.transfer_progress + 0.004).min(1.0);
+                        // 0.004 per 33 ms frame, scaled to the
+                        // actual ticker delay (issue #38).
+                        this.transfer_progress =
+                            (this.transfer_progress + 0.004 * step as f32).min(1.0);
                     }
                     // Files tab: make sure the shown host's panes are
                     // loading (covers host switches and reconnects
@@ -557,8 +560,12 @@ impl Shell {
                         }
                     }
                     // Repaint for chart flow (demo) or a terminal resize;
-                    // an idle live terminal does not re-render at 30fps.
-                    if this.demo || resized || monitor_flow || age_tick || docker_changed {
+                    // an idle live terminal does not re-render at 30fps,
+                    // and nothing repaints while the window is inactive
+                    // (activation itself notifies, issue #38).
+                    if this.window_active
+                        && (this.demo || resized || monitor_flow || age_tick || docker_changed)
+                    {
                         cx.notify();
                     }
                 });
@@ -792,12 +799,14 @@ impl Shell {
             term_focus,
             term_focused: false,
             term_geometry: Rc::new(RefCell::new(None)),
+            term_snapshot: RefCell::new(None),
             term_selecting: false,
             dev_trust_host_key: std::env::var("VEYHOST_DEV_TRUST_HOST_KEY").as_deref() == Ok("1"),
             dev_send: std::env::var("VEYHOST_DEV_SEND")
                 .ok()
                 .map(|text| text.replace("\\n", "\n").replace("\\r", "\r")),
             dev_send_at: None,
+            window_active: true,
             _ticker: ticker,
             _session_events: session_events,
             _term_focus_subs: Vec::new(),
@@ -821,7 +830,20 @@ impl Shell {
             this.hosts_grid_focused = false;
             cx.notify();
         });
-        shell._term_focus_subs = vec![on_focus, on_blur, on_grid_focus, on_grid_blur];
+        let on_activation = cx.observe_window_activation(window, |this, window, cx| {
+            this.window_active = window.is_window_active();
+            if this.window_active {
+                // One repaint with fresh data after being away.
+                cx.notify();
+            }
+        });
+        shell._term_focus_subs = vec![
+            on_focus,
+            on_blur,
+            on_grid_focus,
+            on_grid_blur,
+            on_activation,
+        ];
         // Dev/screenshot affordance only: unlock a throwaway vault without
         // typing. Never set this for a real vault; the password is read
         // from the environment the user themselves launched with.
@@ -2586,6 +2608,43 @@ impl Shell {
             });
         }
         let _ = pending.reply.send(accept);
+    }
+
+    /// How long the ticker may sleep before its next check
+    /// (issue #38). Frame rate only for real animation; a fully
+    /// idle shell wakes every 5 s just to check auto-lock.
+    fn ticker_delay_ms(&self) -> u64 {
+        if !self.window_active {
+            return 1_000;
+        }
+        let geometry_pending = match *self.term_geometry.borrow() {
+            Some(geometry) => self.active_session().is_some_and(|session| {
+                session.term.cols() != geometry.cols || session.term.rows() != geometry.rows
+            }),
+            None => false,
+        };
+        let monitor_flow = !self.reduced_motion
+            && !self.demo
+            && self.tab == Tab::Monitor
+            && self
+                .monitor_for(self.host().and_then(|h| h.id))
+                .is_some_and(|m| m.state == MonitorState::Live);
+        if geometry_pending || monitor_flow || (self.demo && !self.reduced_motion) {
+            return motion::CHART_FRAME_MS;
+        }
+        if self.demo {
+            return motion::CHART_SAMPLE_MS;
+        }
+        if self.term_sessions.iter().any(|t| t.is_live()) {
+            return 100;
+        }
+        if matches!(self.tab, Tab::Docker | Tab::Files) && self.vault.is_some() {
+            return 250;
+        }
+        if !self.monitors.is_empty() || self.dev_send_at.is_some() {
+            return 1_000;
+        }
+        5_000
     }
 
     /// Resize watcher: when the painted geometry disagrees with the
