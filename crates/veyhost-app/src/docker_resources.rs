@@ -297,6 +297,7 @@ impl Shell {
                 placeholder,
                 240.,
                 false,
+                self.input_caret("docker", &self.docker_query, self.docker_cursor),
             ))
             .child(
                 tool_button("docker-refresh", IconName::RefreshCw, "Refresh").on_click(
@@ -317,6 +318,11 @@ impl Shell {
                         "image:tag to pull…",
                         220.,
                         false,
+                        self.input_caret(
+                            "docker-pull",
+                            &self.docker_pull_query,
+                            self.docker_pull_cursor,
+                        ),
                     ))
                     .child(
                         action_button(
@@ -338,6 +344,7 @@ impl Shell {
                                 );
                             } else {
                                 this.docker_pull_query.clear();
+                                this.docker_pull_cursor = 0;
                                 this.docker_pull(host_id, reference);
                             }
                             cx.notify();
@@ -371,6 +378,8 @@ impl Shell {
                                 kind: DockerCreateKind::Volume,
                                 fields: [String::new(), "local".into(), String::new()],
                                 active: 0,
+                                cursor: 0,
+                                cursor_field: usize::MAX,
                                 internal: false,
                                 error: None,
                             });
@@ -405,6 +414,8 @@ impl Shell {
                                 kind: DockerCreateKind::Network,
                                 fields: [String::new(), "bridge".into(), String::new()],
                                 active: 0,
+                                cursor: 0,
+                                cursor_field: usize::MAX,
                                 internal: false,
                                 error: None,
                             });
@@ -1484,12 +1495,14 @@ impl Shell {
                             stroke()
                         })
                         .text_size(px(12.5))
-                        .cursor_pointer()
-                        .child(if value.is_empty() {
-                            div().text_color(rgb(placeholder())).child(hint.to_string())
-                        } else {
-                            div().text_color(rgb(text())).child(value)
-                        })
+                        .cursor_text()
+                        .child(div().flex_1().min_w(px(0.)).child(input_text(
+                            &value,
+                            hint,
+                            active.then(|| {
+                                field_caret(dialog.cursor, dialog.cursor_field, index, &value)
+                            }),
+                        )))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             if let Some(dialog) = &mut this.docker_create {
                                 dialog.active = index;

@@ -93,12 +93,16 @@ impl ServiceFilter {
 /// the filtering, the search box only narrows what arrived.
 pub(crate) struct OpsUi {
     pub logs_unit: String,
+    pub logs_unit_cursor: usize,
     pub logs_priority: Option<u8>,
     pub logs_since: usize,
     pub logs_lines: u32,
     pub logs_search: String,
+    pub logs_search_cursor: usize,
     pub network_search: String,
+    pub network_cursor: usize,
     pub services_search: String,
+    pub services_cursor: usize,
     pub services_filter: ServiceFilter,
 }
 
@@ -106,12 +110,16 @@ impl Default for OpsUi {
     fn default() -> Self {
         Self {
             logs_unit: String::new(),
+            logs_unit_cursor: 0,
             logs_priority: None,
             logs_since: 0,
             logs_lines: 200,
             logs_search: String::new(),
+            logs_search_cursor: 0,
             network_search: String::new(),
+            network_cursor: 0,
             services_search: String::new(),
+            services_cursor: 0,
             services_filter: ServiceFilter::All,
         }
     }
@@ -719,6 +727,7 @@ fn text_field(
     value: &str,
     placeholder_text: &'static str,
     width: f32,
+    caret: Option<usize>,
 ) -> Stateful<Div> {
     focus_ring(
         div()
@@ -735,18 +744,12 @@ fn text_field(
             .border_1()
             .border_color(stroke())
             .text_size(px(12.5))
-            .cursor_pointer()
+            .cursor_text()
             .child(
                 div()
                     .flex_1()
                     .min_w(px(0.))
-                    .truncate()
-                    .when(value.is_empty(), |el| {
-                        el.text_color(rgb(placeholder())).child(placeholder_text)
-                    })
-                    .when(!value.is_empty(), |el| {
-                        el.text_color(rgb(text())).child(value.to_string())
-                    }),
+                    .child(input_text(value, placeholder_text, caret)),
             ),
         handle,
     )
@@ -910,6 +913,11 @@ impl Shell {
                 &self.ops_ui.logs_unit,
                 "Unit (e.g. nginx.service)",
                 210.,
+                self.input_caret(
+                    "logs-unit",
+                    &self.ops_ui.logs_unit,
+                    self.ops_ui.logs_unit_cursor,
+                ),
             ))
             .child(search_field(
                 "logs-search",
@@ -918,6 +926,11 @@ impl Shell {
                 "Filter entries…",
                 220.,
                 false,
+                self.input_caret(
+                    "logs-search",
+                    &self.ops_ui.logs_search,
+                    self.ops_ui.logs_search_cursor,
+                ),
             ))
             .child(
                 tool_button("logs-refresh", IconName::RefreshCw, "Refresh").on_click(cx.listener(
@@ -1430,6 +1443,11 @@ impl Shell {
                 "Filter ports, processes, interfaces…",
                 280.,
                 false,
+                self.input_caret(
+                    "network",
+                    &self.ops_ui.network_search,
+                    self.ops_ui.network_cursor,
+                ),
             ))
             .child(
                 tool_button("network-refresh", IconName::RefreshCw, "Refresh").on_click(
@@ -1820,6 +1838,11 @@ impl Shell {
                 "Filter services…",
                 240.,
                 false,
+                self.input_caret(
+                    "services",
+                    &self.ops_ui.services_search,
+                    self.ops_ui.services_cursor,
+                ),
             ));
         for (index, option) in ServiceFilter::ALL.iter().enumerate() {
             let option = *option;

@@ -88,6 +88,7 @@ impl Shell {
         }
         self.main_view = MainView::NewTab;
         self.new_tab_query.clear();
+        self.new_tab_cursor = 0;
         self.new_tab_selected = 0;
         self.notifications_open = false;
         let handle = self.new_tab_focus.clone();
@@ -99,6 +100,7 @@ impl Shell {
     pub fn close_new_tab(&mut self, window: &mut gpui::Window, cx: &mut Context<Self>) {
         self.main_view = self.prev_view;
         self.new_tab_query.clear();
+        self.new_tab_cursor = 0;
         self.new_tab_selected = 0;
         // focus_active() is false while the page is open by
         // design; the armed flag is what Escape returns to.
@@ -277,21 +279,13 @@ impl Shell {
                     .border_1()
                     .border_color(stroke_strong())
                     .text_size(px(14.))
-                    .cursor_pointer()
+                    .cursor_text()
                     .child(icon(IconName::Search, 16., text_muted()))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(0.))
-                            .truncate()
-                            .when(self.new_tab_query.is_empty(), |el| {
-                                el.text_color(rgb(placeholder()))
-                                    .child("Search hosts or tabs")
-                            })
-                            .when(!self.new_tab_query.is_empty(), |el| {
-                                el.text_color(rgb(text())).child(self.new_tab_query.clone())
-                            }),
-                    )
+                    .child(div().flex_1().min_w(px(0.)).child(input_text(
+                        &self.new_tab_query,
+                        "Search hosts or tabs",
+                        self.input_caret("new-tab", &self.new_tab_query, self.new_tab_cursor),
+                    )))
                     .child(
                         div()
                             .px(px(6.))
@@ -613,6 +607,7 @@ impl Shell {
                 if let Some((index, _)) = self.hosts_page_filtered().first() {
                     let index = *index;
                     self.quick_query.clear();
+                    self.quick_cursor = 0;
                     self.quick_error = None;
                     self.connect_host_index(index, window, cx);
                 } else {
@@ -627,6 +622,7 @@ impl Shell {
         {
             let index = *index;
             self.quick_query.clear();
+            self.quick_cursor = 0;
             self.quick_error = None;
             self.connect_host_index(index, window, cx);
             return;
@@ -638,6 +634,7 @@ impl Shell {
         };
         if let Some(host_id) = vault.data.host_for_quick_connect(&target) {
             self.quick_query.clear();
+            self.quick_cursor = 0;
             self.quick_error = None;
             self.status_message = Some(format!("Connecting to saved host {}", target.label()));
             self.connect_host(host_id, window, cx);
@@ -660,6 +657,7 @@ impl Shell {
             Ok(host_id) => {
                 self.save_vault();
                 self.quick_query.clear();
+                self.quick_cursor = 0;
                 self.quick_error = None;
                 self.status_message = Some(format!(
                     "Saved host {} to your vault — connecting",
@@ -1183,22 +1181,17 @@ impl Shell {
                                         stroke_strong()
                                     })
                                     .text_size(px(13.5))
-                                    .cursor_pointer()
+                                    .cursor_text()
                                     .child(icon(IconName::Search, 15., text_muted()))
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w(px(0.))
-                                            .truncate()
-                                            .when(self.quick_query.is_empty(), |el| {
-                                                el.text_color(rgb(placeholder()))
-                                                    .child("Find a host or ssh user@hostname…")
-                                            })
-                                            .when(!self.quick_query.is_empty(), |el| {
-                                                el.text_color(rgb(text()))
-                                                    .child(self.quick_query.clone())
-                                            }),
-                                    ),
+                                    .child(div().flex_1().min_w(px(0.)).child(input_text(
+                                        &self.quick_query,
+                                        "Find a host or ssh user@hostname…",
+                                        self.input_caret(
+                                            "quick",
+                                            &self.quick_query,
+                                            self.quick_cursor,
+                                        ),
+                                    ))),
                                 &self.quick_focus,
                             ))
                             .child(

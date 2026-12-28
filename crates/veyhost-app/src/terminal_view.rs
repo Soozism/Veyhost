@@ -440,6 +440,7 @@ impl Shell {
             .min_h(px(0.))
             .rounded(px(radius::PANEL))
             .overflow_hidden()
+            .cursor_text()
             .bg(rgb(terminal()))
             .border_1()
             .border_color(if focused {

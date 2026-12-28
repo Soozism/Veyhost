@@ -1,7 +1,7 @@
 //! Host workspace: header, segmented tabs, real tab content
 //! and the honest empty state.
 
-use gpui::{Context, Div, FontWeight, Role, div, prelude::*, px, rgb};
+use gpui::{Context, Div, FontWeight, Role, SharedString, div, prelude::*, px, rgb};
 use gpui_kit_assets::IconName;
 
 use crate::components::*;
@@ -94,6 +94,10 @@ impl Shell {
             .bg(rgb(inset()))
             .border_1()
             .border_color(stroke());
+        // All seven sections always render (there is no right
+        // rail to carry Services/Logs/Network); on a narrow
+        // window the pills tighten instead of dropping tabs.
+        let compact = self.viewport_w < 1320.0;
         for (tab, label, ic) in tabs {
             let (tab, label, ic) = (*tab, *label, *ic);
             let active = tab == self.tab;
@@ -106,7 +110,7 @@ impl Shell {
                     .flex()
                     .items_center()
                     .gap_2()
-                    .px(px(12.))
+                    .px(px(if compact { 8. } else { 12. }))
                     .py(px(6.))
                     .rounded(px(7.))
                     .cursor_pointer()
@@ -444,6 +448,56 @@ impl Shell {
                 &self.focus_mode_focus_workspace,
             ));
         }
+        // Inspector toggle: clearly visible in the workspace
+        // header on every tab — the only Inspector control
+        // since the right sidebar rail was removed. Own
+        // element id + focus handle, tooltip and aria label
+        // naming the action.
+        {
+            let inspector_open = self.inspector_open_for_tab();
+            let label = if inspector_open {
+                "Hide inspector"
+            } else {
+                "Show inspector"
+            };
+            header_actions = header_actions.child(focus_ring(
+                div()
+                    .id("workspace-inspector-toggle")
+                    .role(Role::Button)
+                    .aria_label(label)
+                    .tooltip(tooltip_view(SharedString::from(label)))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .px(px(10.))
+                    .py(px(6.))
+                    .rounded(px(radius::CONTROL))
+                    .cursor_pointer()
+                    .bg(rgb(surface()))
+                    .border_1()
+                    .border_color(stroke())
+                    .text_size(px(type_scale::META))
+                    .text_color(rgb(text_secondary()))
+                    .when(inspector_open, |el| el.bg(selection()))
+                    .hover(|el| el.bg(rgb(raised())))
+                    .active(|el| el.bg(pressed()))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.toggle_inspector();
+                        cx.notify();
+                    }))
+                    .child(icon(
+                        IconName::PanelRight,
+                        14.,
+                        if inspector_open {
+                            accent()
+                        } else {
+                            text_secondary()
+                        },
+                    ))
+                    .child("Inspector"),
+                &self.inspector_toggle_focus,
+            ));
+        }
         // Edit/Delete also live in the inspector; in the header
         // they only appear when the window is wide enough that
         // they cannot clip against it (seen at 1460px, issue 2).
@@ -560,30 +614,12 @@ impl Shell {
                     .child(header_actions),
             );
 
-        // Terminal | Monitor over the one connection. Other tabs are
-        // reachable by keyboard/nav and answer honestly until their
-        // issues land.
-        // All seven sections when the window is wide enough;
-        // Services/Logs/Network stay on the right rail and
-        // Ctrl+5..7 when it is not.
-        let segmented: &[(Tab, &'static str, IconName)] = if self.viewport_w >= 1320.0 {
-            &[
-                (Tab::Terminal, "Terminal", IconName::SquareTerminal),
-                (Tab::Monitor, "Monitor", IconName::Activity),
-                (Tab::Files, "Files", IconName::Folder),
-                (Tab::Docker, "Docker", IconName::Container),
-                (Tab::Services, "Services", IconName::Layers),
-                (Tab::Logs, "Logs", IconName::ScrollText),
-                (Tab::Network, "Network", IconName::Network),
-            ]
-        } else {
-            &[
-                (Tab::Terminal, "Terminal", IconName::SquareTerminal),
-                (Tab::Monitor, "Monitor", IconName::Activity),
-                (Tab::Files, "Files", IconName::Folder),
-                (Tab::Docker, "Docker", IconName::Container),
-            ]
-        };
+        // All seven workspace sections in the sub-tabs at every
+        // width (there is no right rail); Ctrl+1..7 mirrors
+        // them and the focus switcher covers the four focus
+        // views. Narrow windows tighten the pills (see
+        // `segmented_tabs`) instead of dropping sections.
+        let segmented: &[(Tab, &'static str, IconName)] = &TABS;
         page = page.child(
             div()
                 .flex()

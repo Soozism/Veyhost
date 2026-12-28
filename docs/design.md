@@ -63,14 +63,17 @@ Termius علاوه بر کلاینت دسکتاپ، سینک ابری، Vault ت
   و Tunnels و Settings؛ تصمیم sooz در 2026-12-28) و بعد هاست‌های گروه‌بندی‌شده با
   نقطه وضعیت، اسم + آدرس در خط دوم و مینی‌بار CPU/Mem — مثل لیست دستگاه Argus که
   اسم و مدل را دوخطی نشان می‌دهد. Monitor و Docker و Files مقصد سطح‌بالا نیستند؛
-  بخش‌های Workspace‌اند و در Sub-tabها و ریل سایدبار راست هستند.
-- **سایدبار راست (Rail)**: ناحیه واقعی Layout با همان سطح سایدبار چپ (و Glass-aware)،
-  نه نوار شناور لبه پنجره: آیکون بخش‌های Workspace با حالت فعال و Tooltip، و کلید
-  Inspector در پایین؛ پنل Inspector کنار ریل باز و بسته می‌شود.
+  بخش‌های Workspace‌اند و در Sub-tabها هستند (هر هفت بخش در همهٔ پهناها؛
+  سوئیچر فوکوس و `Ctrl+1..7` هم همان‌ها را می‌روند). سایدبار راست (Rail)
+  به دستور sooz (2026-12-28) به‌طور کامل حذف شد.
+- **بدون سایدبار راست**: تعویض بخش فقط با Sub-tabها، سوئیچر نوار فوکوس و
+  `Ctrl+1..7` است و کلید Inspector دکمهٔ مشخص «Inspector» در هدر Workspace
+  است (شناسه و Handle فوکوس خودش را دارد).
 - **تب‌های Session در Title bar و جستجو/Command Palette وسط آن** (RustyFiles)،
   تب‌های Workspace به‌صورت Segmented pill.
-- **پنل Inspector/Preview راست** (هر دو): کنار ریل راست باز می‌شود و با کلید آن
-  جمع می‌شود؛ جزئیات آیتم انتخابی با متادیتای کامل در یک نگاه؛ محتوا با Context
+- **پنل Inspector/Preview راست** (هر دو): در لبهٔ راست Workspace باز می‌شود و
+  با دکمهٔ Inspector هدر Workspace جمع می‌شود؛ جزئیات آیتم انتخابی با
+  متادیتای کامل در یک نگاه؛ محتوا با Context
   عوض می‌شود (هاست/پروسس/کانتینر).
 - **دوپنله فایل + Status Center** (RustyFiles): Local | Remote و نوار انتقال پایین.
 - **شعاع ۸ تا ۱۲ پیکسل، Stroke یک‌پیکسلی ظریف، سطوح لایه‌ای** و مقیاس تایپ روشن:
@@ -1154,7 +1157,8 @@ Windows از این مسیر تشخیص داده نمی‌شود (Collector لی
   `Esc` — داخل ترمینال Captureشده Esc مال ریموت می‌ماند). فعلاً فقط پوستهٔ
   پنل است (هدر «Snippets» + حالت خالی صادقانهٔ Issue #8)؛ UI کامل در
   یکپارچه‌سازی Snippets می‌آید. `VEYHOST_NAV=snippets` پنل را باز می‌کند،
-  نه یک صفحهٔ سایدبار را. در Rail راست هم Snippets نیست.
+  نه یک صفحهٔ سایدبار را. دکمهٔ Zap در نوار فوکوس (حالت تمام‌صفحه) هم هست
+  و پنل روی نمای فوکوس باز می‌شود؛ هر نمونه شناسه و Handle خودش را دارد.
 - اسکرین‌شات‌ها: `docs/screenshots/no-demo-empty-{dark,light}.png`،
   `sidebar-collapsed-{dark,light}.png` و
   `snippets-panel-{dark,light}.png` (Vault دورانداختنی Seedشده روی Xvfb،
@@ -1168,7 +1172,7 @@ Windows از این مسیر تشخیص داده نمی‌شود (Collector لی
 - **ورود/خروج از هر چهار نما**: دکمه Maximize هدر Workspace حالا روی
   هر چهار تب Terminal/Monitor/Files/Docker هست (با Session یا بدون
   آن)، و `F11` / `Ctrl+Shift+F` از هر چهار نما کار می‌کند — داخل
-  ترمینال Captureشده هم. سایدبار چپ و راست، Inspector، هدر هاست،
+  ترمینال Captureشده هم. سایدبار چپ، Inspector، هدر هاست،
   ساب‌تب‌ها و Status bar جمع می‌شوند و نمای جاری تمام ناحیه را
   می‌گیرد: چارت‌های Monitor، هر دو پنل Files و جدول Docker با
   همان پدینگ داخلی خودشان، ترمینال با پدینگ ۸px برای بیشترین سطر.
@@ -1265,9 +1269,10 @@ Windows از این مسیر تشخیص داده نمی‌شود (Collector لی
   مجدد Fetch را شروع می‌کند (`ensure_ops` + تیکر)؛ قطع اتصال آخرین
   Snapshot را با برچسب Disconnected نگه می‌دارد؛ قفل Vault حالت Ops
   و نتایج Snippet را پاک می‌کند. Inspector روی تب‌های Ops پیش‌فرض
-  بسته است تا جدول‌های متراکم پهنا بگیرند (مثل Docker) و از ریل
-  راست باز می‌شود. در پهنای ≥1320px هر هفت بخش در ردیف Segmented
-  هستند؛ باریک‌تر، Ops روی ریل راست و Ctrl+5..7 می‌ماند. فوکوس
+  بسته است تا جدول‌های متراکم پهنا بگیرند (مثل Docker) و از دکمهٔ
+  Inspector هدر Workspace باز می‌شود. هر هفت بخش در همهٔ پهناها در ردیف
+  Segmented هستند (باریک‌تر، Pillها فشرده‌تر می‌شوند) و Ctrl+1..7 هم
+  هست. فوکوس
   همچنان فقط Terminal/Monitor/Files/Docker است.
 - **تأیید زنده (2026-12-28، OpenSSH محلی 127.0.0.1:2222 + systemd
   همین VM، Xvfb + xdotool)**: هر پنج اکشن سرویس روی واحد بی‌ضرر
@@ -1287,3 +1292,44 @@ Windows از این مسیر تشخیص داده نمی‌شود (Collector لی
   snippets}-{dark,light}.png`، `ops-glass-dark.png`،
   `ops-snippet-{run,results}-dark.png` و بازتولید
   `focus-switcher-dark.png` و `sidebar-collapsed-dark.png`.
+
+## اصلاحات UI: حذف ریل راست، Snippets در فوکوس، کرسر واقعی ورودی‌ها (2026-12-28)
+
+- **ریل سایدبار راست حذف شد** (دستور sooz): `right_sidebar` و
+  Handleهایش پاک شدند و هیچ اسلات Layoutی در راست نیست. تعویض بخش
+  Workspace با Sub-tabها (هر هفت بخش در همهٔ پهناها؛ باریک‌تر
+  Pillها فشرده می‌شوند)، سوئیچر نوار فوکوس و `Ctrl+1..7` است.
+  کلید Inspector دکمهٔ مشخص «Inspector» در هدر Workspace است
+  (شناسه `workspace-inspector-toggle`، Handle و Tooltip و
+  Aria-label خودش؛ روی Docker/Ops حالت پیش‌فرض‌بستهٔ خودشان را
+  Toggle می‌کند).
+- **سایدبار چپ**: دکمهٔ Collapse/Expand روی خود سایدبار است، در
+  هر دو حالت (ردیف «Collapse» پایین سایدبار باز و دکمهٔ آیکونی
+  پایین Rail جمع‌شده) و هر فرم شناسه و Handle فوکوس جدا دارد
+  (`sidebar-collapse-toggle` / `sidebar-expand-toggle`)؛
+  `Ctrl+B` سر جایش است.
+- **Snippets در حالت فوکوس**: دکمهٔ Zap در نوار باریک فوکوس هم
+  هست (`focus-bar-snippets`، Handle جدا از نمونهٔ Title bar) و
+  پنل روی نمای فوکوس باز می‌شود؛ ورود به فوکوس دیگر پنل را
+  نمی‌بندد.
+- **ورودی‌های متنی**: همهٔ ورودی‌ها (جستجوها/فیلترها، فرم‌های
+  Gate/Host/Identity/Connect، ویرایشگر و دیالوگ اجرای Snippet،
+  ساخت Volume/Network در Docker، مسیر و نام فایل در Files و
+  ترمینال) نشانگر I-beam دارند (`cursor_text`). کرسر واقعی در
+  نقطهٔ درج رسم می‌شود: یک Helper مشترک (`text_edit` /
+  `caret_text` / `input_text` در `components.rs`) متن را
+  قبل/کرسر/بعد می‌شکند، در متن بلند کرسر را داخل قاب نگه
+  می‌دارد و `Left/Right/Home/End/Delete/Backspace` و درج/Paste
+  در محل کرسر را برای همهٔ ورودی‌ها پیاده می‌کند. کرسر فقط در
+  فیلد فوکوس‌شده/فعال دیده می‌شود؛ فیلدهای Maskشده Bullet با
+  کرسر بعد از همان تعداد کاراکتر نشان می‌دهند. استثنا: فیلد
+  کلید Pasteشده در فرم Host فقط خلاصه نشان می‌دهد و مادهٔ کلید
+  را هرگز رندر نمی‌کند، پس کرسر صادقانه‌ای برای رسم ندارد
+  (ویرایش در محل کرسر در متن واقعی کار می‌کند).
+- اسکرین‌شات‌ها: `docs/screenshots/ui-no-right-rail-{dark,light}.png`،
+  `ui-sidebar-collapsed-{dark,light}.png`،
+  `ui-focus-snippets-{dark,light}.png` و
+  `ui-input-caret-{start,middle,end}-dark.png` +
+  `ui-input-caret-middle-light.png` (Vault دورانداختنی Seedشده
+  روی Xvfb، تایپ واقعی با xdotool، بازبینی‌شده). تأیید نهایی
+  روی Windows sooz هنوز باز است.

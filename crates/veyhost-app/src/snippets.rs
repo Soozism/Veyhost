@@ -36,6 +36,7 @@ const BUILTINS: [&str; 6] = ["host", "hostname", "port", "user", "date", "time"]
 #[derive(Default)]
 pub(crate) struct SnippetsUi {
     pub query: String,
+    pub query_cursor: usize,
     pub form: Option<SnippetForm>,
     pub run: Option<SnippetRunDialog>,
     pub results: Vec<SnippetResult>,
@@ -48,6 +49,8 @@ pub(crate) struct SnippetForm {
     pub editing: Option<Uuid>,
     pub fields: [String; 4],
     pub active: usize,
+    pub cursor: usize,
+    pub cursor_field: usize,
     pub error: Option<String>,
 }
 
@@ -68,6 +71,8 @@ pub(crate) struct SnippetRunDialog {
     /// prefilled, in first-appearance order.
     pub vars: Vec<(String, String)>,
     pub active: usize,
+    pub cursor: usize,
+    pub cursor_field: usize,
     pub target: SnippetTarget,
     pub selected: HashSet<Uuid>,
     pub error: Option<String>,
@@ -150,6 +155,8 @@ impl Shell {
             editing: None,
             fields: Default::default(),
             active: 0,
+            cursor: 0,
+            cursor_field: usize::MAX,
             error: None,
         });
     }
@@ -167,6 +174,8 @@ impl Shell {
             editing: Some(id),
             fields: [draft.name, draft.command, draft.description, draft.tags],
             active: 0,
+            cursor: 0,
+            cursor_field: usize::MAX,
             error: None,
         });
     }
@@ -244,6 +253,8 @@ impl Shell {
             command: snippet.command.clone(),
             vars,
             active: 0,
+            cursor: 0,
+            cursor_field: usize::MAX,
             target: SnippetTarget::ExecCurrent,
             selected,
             error: None,
@@ -487,18 +498,18 @@ impl Shell {
                         form.active = form.active.saturating_sub(1);
                     }
                 }
-                "backspace" => {
+                _ => {
                     if let Some(form) = &mut self.snippets_ui.form {
                         let active = form.active;
-                        form.fields[active].pop();
-                    }
-                }
-                _ => {
-                    if let Some(text) = text
-                        && let Some(form) = &mut self.snippets_ui.form
-                    {
-                        let active = form.active;
-                        form.fields[active].push_str(text);
+                        let mut cursor = field_caret(
+                            form.cursor,
+                            form.cursor_field,
+                            active,
+                            &form.fields[active],
+                        );
+                        text_edit(&mut form.fields[active], &mut cursor, key, text);
+                        form.cursor = cursor;
+                        form.cursor_field = active;
                     }
                 }
             }
@@ -532,19 +543,18 @@ impl Shell {
                         run.active = run.active.saturating_sub(1);
                     }
                 }
-                "backspace" => {
-                    if let Some(run) = &mut self.snippets_ui.run
-                        && let Some((_, value)) = run.vars.get_mut(run.active)
-                    {
-                        value.pop();
-                    }
-                }
                 _ => {
-                    if let Some(text) = text
-                        && let Some(run) = &mut self.snippets_ui.run
-                        && let Some((_, value)) = run.vars.get_mut(run.active)
-                    {
-                        value.push_str(text);
+                    if let Some(run) = &mut self.snippets_ui.run {
+                        let active = run.active;
+                        let mut cursor = run.cursor;
+                        let cursor_field = run.cursor_field;
+                        if let Some((_, value)) = run.vars.get_mut(active) {
+                            let mut pos = field_caret(cursor, cursor_field, active, value);
+                            text_edit(value, &mut pos, key, text);
+                            cursor = pos;
+                        }
+                        run.cursor = cursor;
+                        run.cursor_field = active;
                     }
                 }
             }
@@ -626,10 +636,13 @@ fn output_block(index: usize, label: &'static str, text: &str) -> Div {
 }
 
 impl Shell {
-    /// Snippets panel (top-bar Zap button): search, the vault's
-    /// saved commands, and the last run's per-host results.
+    /// Snippets panel (Zap button in the title bar and the
+    /// focus bar): search, the vault's saved commands, and the
+    /// last run's per-host results. A root-level overlay, so it
+    /// renders above the focus view as well as the normal
+    /// shell; only the vault gate covers it.
     pub(crate) fn snippets_panel(&self, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
-        if !self.snippets_open || self.gate_visible() || self.focus_active() {
+        if !self.snippets_open || self.gate_visible() {
             return None;
         }
         let snippets: Vec<veyhost_core::Snippet> = self
@@ -845,6 +858,11 @@ impl Shell {
                 "Search snippets…",
                 428.,
                 false,
+                self.input_caret(
+                    "snippets-search",
+                    &self.snippets_ui.query,
+                    self.snippets_ui.query_cursor,
+                ),
             ))
             .child(list);
 
@@ -1049,6 +1067,9 @@ impl Shell {
                     placeholder_text,
                     form.active == index,
                     false,
+                    (form.active == index).then(|| {
+                        field_caret(form.cursor, form.cursor_field, index, &form.fields[index])
+                    }),
                 )
                 .on_click(cx.listener(move |this, _, _, cx| {
                     if let Some(form) = &mut this.snippets_ui.form {
@@ -1139,6 +1160,8 @@ impl Shell {
                     "Value",
                     run.active == index,
                     false,
+                    (run.active == index)
+                        .then(|| field_caret(run.cursor, run.cursor_field, index, value)),
                 )
                 .on_click(cx.listener(move |this, _, _, cx| {
                     if let Some(run) = &mut this.snippets_ui.run {

@@ -169,6 +169,8 @@ pub(crate) struct HostFiles {
     pub remote_home: Option<String>,
     /// Path bar being edited (Ctrl+L or click), with its text.
     pub editing_path: Option<(PaneSide, String)>,
+    /// Cursor byte index into the editing path text.
+    pub editing_path_cursor: usize,
     /// Active remote edits (edit id, remote path).
     pub edits: Vec<(u64, String)>,
 }
@@ -183,6 +185,7 @@ impl HostFiles {
             show_hidden: false,
             remote_home: None,
             editing_path: None,
+            editing_path_cursor: 0,
             edits: Vec::new(),
         }
     }
@@ -243,6 +246,7 @@ pub(crate) struct PendingConflict {
     pub apply_all: bool,
     /// Some(text) while the rename choice is being typed.
     pub rename_input: Option<String>,
+    pub rename_cursor: usize,
 }
 
 /// Files dialogs. Text inputs ride the shell's key routing.
@@ -251,6 +255,7 @@ pub(crate) enum FilesDialog {
         host_id: Uuid,
         side: PaneSide,
         input: String,
+        cursor: usize,
         error: Option<String>,
     },
     Rename {
@@ -258,6 +263,7 @@ pub(crate) enum FilesDialog {
         side: PaneSide,
         path: String,
         input: String,
+        cursor: usize,
         error: Option<String>,
     },
     Chmod {
@@ -266,6 +272,7 @@ pub(crate) enum FilesDialog {
         path: String,
         name: String,
         input: String,
+        cursor: usize,
         error: Option<String>,
     },
     Delete {
@@ -759,6 +766,7 @@ impl Shell {
                 host_id,
                 side,
                 input,
+                cursor,
                 ..
             } => {
                 let name = match veyhost_sftp::validate_entry_name(&input) {
@@ -768,6 +776,7 @@ impl Shell {
                             host_id,
                             side,
                             input,
+                            cursor,
                             error: Some(error),
                         });
                         return;
@@ -792,6 +801,7 @@ impl Shell {
                 side,
                 path,
                 input,
+                cursor,
                 ..
             } => {
                 let name = match veyhost_sftp::validate_entry_name(&input) {
@@ -802,6 +812,7 @@ impl Shell {
                             side,
                             path,
                             input,
+                            cursor,
                             error: Some(error),
                         });
                         return;
@@ -831,6 +842,7 @@ impl Shell {
                 path,
                 name,
                 input,
+                cursor,
                 ..
             } => {
                 let mode = match veyhost_sftp::parse_octal_mode(&input) {
@@ -842,6 +854,7 @@ impl Shell {
                             path,
                             name,
                             input,
+                            cursor,
                             error: Some(error),
                         });
                         return;
@@ -935,6 +948,7 @@ impl Shell {
                 host_id,
                 side,
                 path: entry.path,
+                cursor: entry.name.len(),
                 input: entry.name,
                 error: None,
             });
@@ -960,15 +974,17 @@ impl Shell {
             None => files.pane(side).cursor_entry(files.show_hidden),
         };
         if let Some(entry) = entry {
+            let input = entry
+                .mode
+                .map(|m| format!("{:03o}", m & 0o7777))
+                .unwrap_or_else(|| "644".into());
             self.files_dialog = Some(FilesDialog::Chmod {
                 host_id,
                 side,
                 path: entry.path,
                 name: entry.name,
-                input: entry
-                    .mode
-                    .map(|m| format!("{:03o}", m & 0o7777))
-                    .unwrap_or_else(|| "644".into()),
+                cursor: input.len(),
+                input,
                 error: None,
             });
         }
@@ -1048,21 +1064,23 @@ impl Shell {
                         self.files_navigate(host_id, side, path);
                     }
                 }
-                "backspace" => {
-                    if let Some(files) = self.files.get_mut(&host_id)
-                        && let Some((_, text)) = &mut files.editing_path
-                    {
-                        text.pop();
-                    }
-                }
                 _ => {
-                    if !control
-                        && key.chars().count() == 1
-                        && let Some(files) = self.files.get_mut(&host_id)
+                    let insert = if !control && key.chars().count() == 1 {
+                        Some(key)
+                    } else {
+                        None
+                    };
+                    let handled = if let Some(files) = self.files.get_mut(&host_id)
                         && let Some((_, text)) = &mut files.editing_path
                     {
-                        text.push_str(key);
+                        let mut cursor = files.editing_path_cursor;
+                        let handled = text_edit(text, &mut cursor, key, insert).is_some();
+                        files.editing_path_cursor = cursor;
+                        handled
                     } else {
+                        false
+                    };
+                    if !handled {
                         return false;
                     }
                 }
@@ -1091,6 +1109,7 @@ impl Shell {
             "l" if control => {
                 if let Some(files) = self.files.get_mut(&host_id) {
                     let path = files.pane(active).path.clone();
+                    files.editing_path_cursor = path.len();
                     files.editing_path = Some((active, path));
                 }
             }
@@ -1159,6 +1178,7 @@ impl Shell {
                     host_id,
                     side: active,
                     input: String::new(),
+                    cursor: 0,
                     error: None,
                 });
             }
@@ -1193,13 +1213,15 @@ impl Shell {
                             }
                         }
                     }
-                    "backspace" => {
-                        input.pop();
-                    }
                     _ => {
-                        if !control && key.chars().count() == 1 {
-                            input.push_str(key);
-                        }
+                        let insert = if !control && key.chars().count() == 1 {
+                            Some(key)
+                        } else {
+                            None
+                        };
+                        let mut cursor = pending.rename_cursor;
+                        text_edit(input, &mut cursor, key, insert);
+                        pending.rename_cursor = cursor;
                     }
                 }
                 return true;
@@ -1218,25 +1240,22 @@ impl Shell {
             return false;
         };
         let input = match dialog {
-            FilesDialog::NewFolder { input, .. }
-            | FilesDialog::Rename { input, .. }
-            | FilesDialog::Chmod { input, .. } => Some(input),
+            FilesDialog::NewFolder { input, cursor, .. }
+            | FilesDialog::Rename { input, cursor, .. }
+            | FilesDialog::Chmod { input, cursor, .. } => Some((input, cursor)),
             FilesDialog::Delete { .. } | FilesDialog::ContextMenu { .. } => None,
         };
         match key {
             "escape" => self.files_dialog = None,
             "enter" => self.submit_files_dialog(),
-            "backspace" => {
-                if let Some(input) = input {
-                    input.pop();
-                }
-            }
             _ => {
-                if !control
-                    && key.chars().count() == 1
-                    && let Some(input) = input
-                {
-                    input.push_str(key);
+                if let Some((input, cursor)) = input {
+                    let insert = if !control && key.chars().count() == 1 {
+                        Some(key)
+                    } else {
+                        None
+                    };
+                    text_edit(input, cursor, key, insert);
                 }
             }
         }
@@ -1693,6 +1712,7 @@ impl Shell {
                         host_id,
                         side,
                         input: String::new(),
+                        cursor: 0,
                         error: None,
                     });
                     cx.notify();
@@ -1702,12 +1722,17 @@ impl Shell {
 
         // Breadcrumb / path entry.
         let editing = files.and_then(|f| match &f.editing_path {
-            Some((editing_side, text)) if *editing_side == side => Some(text.clone()),
+            Some((editing_side, text)) if *editing_side == side => {
+                Some((text.clone(), f.editing_path_cursor))
+            }
             _ => None,
         });
         let path = pane.map(|p| p.path.clone()).unwrap_or_default();
-        let path_bar = if let Some(text) = editing {
+        let path_bar = if let Some((text, cursor)) = editing {
             div()
+                .id(SharedString::from(format!("files-{side_key}-path-entry")))
+                .role(Role::TextInput)
+                .aria_label(SharedString::from(format!("{side_key} path")))
                 .flex()
                 .items_center()
                 .gap_2()
@@ -1721,13 +1746,13 @@ impl Shell {
                 .border_color(tint(accent(), 0.6))
                 .text_size(px(12.5))
                 .font_family(MONO_FONT)
+                .cursor_text()
                 .child(icon(IconName::PencilLine, 13., accent()))
                 .child(
                     div()
                         .flex_1()
                         .min_w(px(0.))
-                        .truncate()
-                        .child(format!("{text}▏")),
+                        .child(caret_text(&text, Some(clamp_cursor(&text, cursor)))),
                 )
                 .child(
                     div()
@@ -1735,6 +1760,7 @@ impl Shell {
                         .text_color(rgb(text_faint()))
                         .child("Enter go · Esc cancel"),
                 )
+                .into_any_element()
         } else {
             let mut crumbs = div()
                 .flex()
@@ -1799,12 +1825,13 @@ impl Shell {
                     if let Some(files) = this.files.get_mut(&host_id) {
                         files.active = side;
                         let path = files.pane(side).path.clone();
+                        files.editing_path_cursor = path.len();
                         files.editing_path = Some((side, path));
                     }
                     cx.notify();
                 })),
             );
-            crumbs
+            crumbs.into_any_element()
         };
         pane_el = pane_el.child(path_bar);
 
@@ -2573,8 +2600,18 @@ impl Shell {
             )
     }
 
-    fn files_text_input(&self, value: &str, placeholder_text: &str) -> Div {
+    fn files_text_input(
+        &self,
+        id: &'static str,
+        label: &'static str,
+        value: &str,
+        placeholder_text: &str,
+        cursor: usize,
+    ) -> gpui::Stateful<Div> {
         div()
+            .id(id)
+            .role(Role::TextInput)
+            .aria_label(label)
             .flex()
             .items_center()
             .px_3()
@@ -2585,13 +2622,12 @@ impl Shell {
             .border_color(tint(accent(), 0.55))
             .text_size(px(13.))
             .font_family(MONO_FONT)
-            .when(value.is_empty(), |el| {
-                el.text_color(rgb(placeholder()))
-                    .child(placeholder_text.to_string())
-            })
-            .when(!value.is_empty(), |el| {
-                el.text_color(rgb(text())).child(format!("{value}▏"))
-            })
+            .cursor_text()
+            .child(div().flex_1().min_w(px(0.)).child(input_text(
+                value,
+                placeholder_text,
+                Some(cursor),
+            )))
     }
 
     pub(crate) fn files_dialog_view(&self, cx: &mut Context<Self>) -> Option<Div> {
@@ -2602,7 +2638,11 @@ impl Shell {
         let dialog = self.files_dialog.as_ref()?;
         match dialog {
             FilesDialog::NewFolder {
-                side, input, error, ..
+                side,
+                input,
+                cursor,
+                error,
+                ..
             } => {
                 let body = div()
                     .flex()
@@ -2621,7 +2661,13 @@ impl Shell {
                                 }
                             }),
                     )
-                    .child(self.files_text_input(input, "Folder name"))
+                    .child(self.files_text_input(
+                        "files-new-folder-input",
+                        "Folder name",
+                        input,
+                        "Folder name",
+                        *cursor,
+                    ))
                     .when_some(error.clone(), |el, error| {
                         el.child(
                             div()
@@ -2660,12 +2706,23 @@ impl Shell {
                     );
                 Some(self.files_dialog_shell("New folder", body, actions))
             }
-            FilesDialog::Rename { input, error, .. } => {
+            FilesDialog::Rename {
+                input,
+                cursor,
+                error,
+                ..
+            } => {
                 let body = div()
                     .flex()
                     .flex_col()
                     .gap_2()
-                    .child(self.files_text_input(input, "New name"))
+                    .child(self.files_text_input(
+                        "files-rename-input",
+                        "New name",
+                        input,
+                        "New name",
+                        *cursor,
+                    ))
                     .when_some(error.clone(), |el, error| {
                         el.child(
                             div()
@@ -2707,6 +2764,7 @@ impl Shell {
             FilesDialog::Chmod {
                 name,
                 input,
+                cursor,
                 error,
                 side,
                 ..
@@ -2737,7 +2795,13 @@ impl Shell {
                                 }
                             )),
                     )
-                    .child(self.files_text_input(input, "755"))
+                    .child(self.files_text_input(
+                        "files-chmod-input",
+                        "Octal permissions",
+                        input,
+                        "755",
+                        *cursor,
+                    ))
                     .child(
                         div()
                             .text_size(px(type_scale::META))
@@ -3081,12 +3145,20 @@ impl Shell {
                     .child(info.dest_path.clone()),
             );
         if let Some(input) = &pending.rename_input {
-            body = body.child(self.files_text_input(input, "New name")).child(
-                div()
-                    .text_size(px(type_scale::META))
-                    .text_color(rgb(text_muted()))
-                    .child("Enter to transfer under this name · Esc back"),
-            );
+            body = body
+                .child(self.files_text_input(
+                    "files-conflict-rename-input",
+                    "New name",
+                    input,
+                    "New name",
+                    pending.rename_cursor,
+                ))
+                .child(
+                    div()
+                        .text_size(px(type_scale::META))
+                        .text_color(rgb(text_muted()))
+                        .child("Enter to transfer under this name · Esc back"),
+                );
         } else {
             body = body.child(
                 div()
@@ -3153,6 +3225,7 @@ impl Shell {
                     .on_click(cx.listener(|this, _, _, cx| {
                         if let Some(pending) = &mut this.pending_conflict {
                             let name = pending.info.file_name.clone();
+                            pending.rename_cursor = name.len();
                             pending.rename_input = Some(name);
                         }
                         cx.notify();

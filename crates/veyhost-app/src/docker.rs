@@ -113,6 +113,8 @@ pub(crate) struct DockerCreateDialog {
     pub kind: DockerCreateKind,
     pub fields: [String; 3],
     pub active: usize,
+    pub cursor: usize,
+    pub cursor_field: usize,
     pub internal: bool,
     pub error: Option<String>,
 }
@@ -1398,18 +1400,18 @@ impl Shell {
                     dialog.active = (dialog.active + count - 1) % count;
                 }
             }
-            "backspace" => {
+            _ => {
                 if let Some(dialog) = &mut self.docker_create {
                     let active = dialog.active;
-                    dialog.fields[active].pop();
-                }
-            }
-            _ => {
-                if let Some(text) = text
-                    && let Some(dialog) = &mut self.docker_create
-                {
-                    let active = dialog.active;
-                    dialog.fields[active].push_str(text);
+                    let mut cursor = field_caret(
+                        dialog.cursor,
+                        dialog.cursor_field,
+                        active,
+                        &dialog.fields[active],
+                    );
+                    text_edit(&mut dialog.fields[active], &mut cursor, key, text);
+                    dialog.cursor = cursor;
+                    dialog.cursor_field = active;
                 }
             }
         }
@@ -1698,6 +1700,7 @@ impl Shell {
                 "Filter containers…",
                 240.,
                 false,
+                self.input_caret("docker", &self.docker_query, self.docker_cursor),
             ))
             .child(
                 tool_button("docker-refresh", IconName::RefreshCw, "Refresh").on_click(
@@ -2313,6 +2316,11 @@ impl Shell {
                         "Search logs…",
                         190.,
                         false,
+                        self.input_caret(
+                            "docker-log",
+                            &self.docker_log_query,
+                            self.docker_log_cursor,
+                        ),
                     ))
                     .child(
                         tool_button(

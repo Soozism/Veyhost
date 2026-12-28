@@ -29,7 +29,8 @@
 //! `VEYHOST_REDUCED_MOTION=1`, `VEYHOST_DATA_DIR=<dir>` (vault location),
 //! `VEYHOST_DEV_UNLOCK_PASSWORD=<pw>` (unlock a throwaway vault),
 //! `VEYHOST_NAV=keys|settings|snippets|tunnels` (snippets opens the
-//! top-bar Snippets panel; it is not a sidebar page),
+//! Snippets panel — Zap button in the top bar and the focus bar; it
+//! is not a sidebar page),
 //! `VEYHOST_SIDEBAR=collapsed|expanded` (override the persisted
 //! left-sidebar state),
 //! `VEYHOST_OPEN=add-host|add-identity`,

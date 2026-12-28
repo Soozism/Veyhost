@@ -77,11 +77,13 @@ pub(crate) const TABS: [(Tab, &str, IconName); 7] = [
 
 /// Left sidebar navigation. Monitor/Docker/Files are workspace
 /// sections, not top-level destinations: they live in the
-/// workspace sub-tabs and the right sidebar rail (sooz,
-/// 2026-12-28), so they are deliberately absent here. Snippets
-/// is not a sidebar page either: it opens as a panel from the
-/// top-bar Zap button next to the theme toggle (sooz,
-/// 2026-12-28).
+/// workspace sub-tabs (all seven sections, always rendered),
+/// the focus-mode switcher and Ctrl+1..7, so they are
+/// deliberately absent here. There is no right sidebar rail
+/// (removed at sooz's direction, 2026-12-28). Snippets is not
+/// a sidebar page either: it opens as a panel from the Zap
+/// button in the top bar (next to the theme toggle) and in
+/// the focus-mode bar.
 pub(crate) const NAV: [(&str, IconName); 4] = [
     ("Hosts", IconName::Server),
     ("Keys", IconName::KeyRound),
@@ -248,6 +250,11 @@ pub(crate) struct Shell {
     pub gate_show_confirm: bool,
     pub gate_show_recovery: bool,
     pub gate_field: usize,
+    /// Gate text cursor (byte index) + which gate buffer owns
+    /// it (0 password, 1 confirm, 2 recovery; `usize::MAX`
+    /// before first edit, caret at end).
+    pub gate_cursor: usize,
+    pub gate_cursor_field: usize,
     pub gate_error: Option<String>,
     pub gate_busy: bool,
     /// Recovery key to show once after vault creation.
@@ -260,23 +267,32 @@ pub(crate) struct Shell {
     /// Dev/screenshot affordance: dialog or page to open after unlock.
     pub pending_open: Option<String>,
     pub palette_query: String,
+    pub palette_cursor: usize,
     pub host_query: String,
+    pub host_cursor: usize,
+    /// Which search/filter input currently holds keyboard
+    /// focus (by field key), tracked through focus
+    /// subscriptions so its caret renders only while focused.
+    pub focused_input: Option<&'static str>,
     /// Main-area view + the view Escape returns to from the
     /// new-tab page, its search query/selection and focus.
     pub main_view: MainView,
     pub prev_view: MainView,
     pub new_tab_query: String,
+    pub new_tab_cursor: usize,
     pub new_tab_selected: usize,
     pub new_tab_focus: FocusHandle,
     /// Hosts page: layout preference (persisted in the vault),
     /// quick-connect field and grid keyboard focus.
     pub hosts_view: veyhost_store::HostsView,
     pub quick_query: String,
+    pub quick_cursor: usize,
     pub quick_error: Option<String>,
     pub quick_focus: FocusHandle,
     pub hosts_grid_focus: FocusHandle,
     pub hosts_grid_focused: bool,
     pub process_query: String,
+    pub process_cursor: usize,
     pub confirm: Option<Confirm>,
     pub notifications_open: bool,
     /// Focus mode (issue 2, extended to all four workspace
@@ -327,11 +343,12 @@ pub(crate) struct Shell {
     pub docker_inspector_open: bool,
     /// Inspector panel visibility outside the real Docker tab
     /// (which keeps its own default-closed state above). Toggled
-    /// from the right sidebar rail; starts open.
+    /// from the workspace-header Inspector button; starts open.
     pub inspector_open: bool,
     /// Inspector on the ops tabs (Services/Logs/Network) also
     /// starts closed: their tables are the focal point and need
-    /// the width. The right rail toggles it there.
+    /// the width. The workspace-header Inspector button
+    /// toggles it there.
     pub ops_inspector_open: bool,
     pub docker_logs_open: bool,
     /// Set when leaving the Docker tab stopped the log stream,
@@ -343,6 +360,9 @@ pub(crate) struct Shell {
     /// instead of seven icons on every row.
     pub docker_hover_row: Option<usize>,
     pub docker_pull_query: String,
+    pub docker_cursor: usize,
+    pub docker_log_cursor: usize,
+    pub docker_pull_cursor: usize,
     pub docker_pull_focus: FocusHandle,
     pub docker_create: Option<crate::docker::DockerCreateDialog>,
     pub docker_prune: Option<crate::docker::DockerPruneDialog>,
@@ -386,6 +406,13 @@ pub(crate) struct Shell {
     pub palette_focus_title: FocusHandle,
     pub palette_focus_focusbar: FocusHandle,
     pub snippets_focus: FocusHandle,
+    /// Focus-bar copy of the Snippets toggle: its own handle
+    /// and element id, never shared with the title-bar copy
+    /// (issue #33 rule).
+    pub snippets_focus_focusbar: FocusHandle,
+    /// Workspace-header Inspector toggle (the only Inspector
+    /// control since the right rail was removed).
+    pub inspector_toggle_focus: FocusHandle,
     pub snippets_close_focus: FocusHandle,
     pub theme_focus: FocusHandle,
     /// Focus-mode toggle/exit, terminal copy and paste buttons.
@@ -417,12 +444,11 @@ pub(crate) struct Shell {
     pub nav_rail_focus: Vec<FocusHandle>,
     pub host_rail_focus: Vec<FocusHandle>,
     pub add_rail_focus: FocusHandle,
-    pub sidebar_toggle_focus: FocusHandle,
-    /// Right sidebar rail buttons: one handle per workspace
-    /// section, plus the inspector toggle's own handle
-    /// (issue #33 rule: one render site per handle).
-    pub rail_focus: Vec<FocusHandle>,
-    pub rail_inspector_focus: FocusHandle,
+    /// Sidebar collapse/expand toggle: one handle per rendered
+    /// form (expanded row / collapsed-rail button), even though
+    /// only one form renders at a time (issue #33 rule).
+    pub sidebar_toggle_focus_expanded: FocusHandle,
+    pub sidebar_toggle_focus_collapsed: FocusHandle,
     pub add_focus: FocusHandle,
     pub host_search_focus: FocusHandle,
     pub host_focus: Vec<FocusHandle>,
@@ -635,6 +661,10 @@ impl Shell {
             _ => None,
         };
         let pending_open = std::env::var("VEYHOST_OPEN").ok();
+        // Dev/screenshot affordance: prefill the quick field,
+        // caret after the prefilled text.
+        let quick_query = std::env::var("VEYHOST_QUICK").unwrap_or_default();
+        let quick_cursor = quick_query.len();
         let crash_notice = vault_path
             .parent()
             .and_then(crate::crash::pending_crash_log);
@@ -655,7 +685,10 @@ impl Shell {
             reduced_motion,
             sessions: Vec::new(),
             palette_query: String::new(),
+            palette_cursor: 0,
             host_query: String::new(),
+            host_cursor: 0,
+            focused_input: None,
             // Dev/screenshot affordances:
             // VEYHOST_VIEW=new-tab|hosts|workspace. A real vault
             // lands on the hosts grid after unlock unless a view
@@ -667,6 +700,7 @@ impl Shell {
             },
             prev_view: MainView::Workspace,
             new_tab_query: String::new(),
+            new_tab_cursor: 0,
             new_tab_selected: 0,
             new_tab_focus: cx.focus_handle().tab_index(22).tab_stop(true),
             hosts_view: if std::env::var("VEYHOST_HOSTS_VIEW").as_deref() == Ok("list") {
@@ -674,13 +708,14 @@ impl Shell {
             } else {
                 veyhost_store::HostsView::Grid
             },
-            // Dev/screenshot affordance: prefill the quick field.
-            quick_query: std::env::var("VEYHOST_QUICK").unwrap_or_default(),
+            quick_query,
+            quick_cursor,
             quick_error: None,
             quick_focus: cx.focus_handle().tab_index(23).tab_stop(true),
             hosts_grid_focus: cx.focus_handle().tab_index(24).tab_stop(true),
             hosts_grid_focused: false,
             process_query: String::new(),
+            process_cursor: 0,
             confirm: None,
             notifications_open: false,
             vault: None,
@@ -694,6 +729,8 @@ impl Shell {
             gate_show_confirm: false,
             gate_show_recovery: false,
             gate_field: 0,
+            gate_cursor: 0,
+            gate_cursor_field: usize::MAX,
             gate_error: None,
             gate_busy: false,
             recovery_to_show: None,
@@ -713,6 +750,8 @@ impl Shell {
             palette_focus_title: cx.focus_handle().tab_index(1).tab_stop(true),
             palette_focus_focusbar: cx.focus_handle().tab_index(1).tab_stop(true),
             snippets_focus: cx.focus_handle().tab_index(2).tab_stop(true),
+            snippets_focus_focusbar: cx.focus_handle().tab_index(2).tab_stop(true),
+            inspector_toggle_focus: cx.focus_handle().tab_index(49).tab_stop(true),
             snippets_close_focus: cx.focus_handle().tab_index(98).tab_stop(true),
             theme_focus: cx.focus_handle().tab_index(3).tab_stop(true),
             focus_mode_focus_workspace: cx.focus_handle().tab_index(4).tab_stop(true),
@@ -737,11 +776,8 @@ impl Shell {
                 .map(|i| cx.focus_handle().tab_index(30 + i as isize).tab_stop(true))
                 .collect(),
             add_rail_focus: cx.focus_handle().tab_index(20).tab_stop(true),
-            sidebar_toggle_focus: cx.focus_handle().tab_index(25).tab_stop(true),
-            rail_focus: (0..TABS.len())
-                .map(|i| cx.focus_handle().tab_index(90 + i as isize).tab_stop(true))
-                .collect(),
-            rail_inspector_focus: cx.focus_handle().tab_index(97).tab_stop(true),
+            sidebar_toggle_focus_expanded: cx.focus_handle().tab_index(25).tab_stop(true),
+            sidebar_toggle_focus_collapsed: cx.focus_handle().tab_index(25).tab_stop(true),
             add_focus: cx.focus_handle().tab_index(20).tab_stop(true),
             host_search_focus: cx.focus_handle().tab_index(21).tab_stop(true),
             // Sidebar host rows: one handle per row from this pool.
@@ -791,6 +827,9 @@ impl Shell {
             docker_logs_resume: false,
             docker_hover_row: None,
             docker_pull_query: String::new(),
+            docker_cursor: 0,
+            docker_log_cursor: 0,
+            docker_pull_cursor: 0,
             docker_pull_focus: cx.focus_handle().tab_index(82).tab_stop(true),
             docker_create: None,
             docker_prune: None,
@@ -849,13 +888,14 @@ impl Shell {
                 cx.notify();
             }
         });
-        shell._term_focus_subs = vec![
+        let subs = vec![
             on_focus,
             on_blur,
             on_grid_focus,
             on_grid_blur,
             on_activation,
         ];
+        shell._term_focus_subs = subs;
         // Dev/screenshot affordance only: unlock a throwaway vault without
         // typing. Never set this for a real vault; the password is read
         // from the environment the user themselves launched with.
@@ -902,6 +942,12 @@ impl Shell {
         if let Err(error) = settings.save(&self.appearance_path) {
             self.status_message = Some(format!("Could not save appearance settings: {error}"));
         }
+    }
+
+    /// Caret byte index to draw in a search/filter input:
+    /// `Some` only while that field holds keyboard focus.
+    pub fn input_caret(&self, field_key: &str, text: &str, cursor: usize) -> Option<usize> {
+        (self.focused_input == Some(field_key)).then(|| clamp_cursor(text, cursor))
     }
 
     /// All hosts currently visible: only real records from the
@@ -1034,10 +1080,9 @@ impl Shell {
         self.last_escape_at = None;
         if self.focus_mode {
             self.notifications_open = false;
-            // The Snippets panel never renders in focus mode;
-            // close it so Escape there exits focus instead of
-            // closing an invisible panel.
-            self.snippets_open = false;
+            // The Snippets panel renders above the focus view
+            // too (its toggle is in the focus bar), so entering
+            // focus mode leaves it as it is.
         }
         self.focus_view_keyboard(window, cx);
         cx.notify();
@@ -1100,6 +1145,44 @@ impl Shell {
         }
     }
 
+    /// Whether the Inspector panel is switched on for the
+    /// current tab (Docker and the ops tabs keep their own
+    /// default-closed state; the rest share `inspector_open`).
+    /// Width auto-collapse in the root render can still hide
+    /// the panel on a narrow window.
+    pub fn inspector_open_for_tab(&self) -> bool {
+        if self.tab == Tab::Docker {
+            self.docker_inspector_open
+        } else if matches!(self.tab, Tab::Services | Tab::Logs | Tab::Network) {
+            self.ops_inspector_open
+        } else {
+            self.inspector_open
+        }
+    }
+
+    /// Toggle the Inspector panel from the workspace-header
+    /// button. Opening it lands in the host workspace, where
+    /// the panel lives, so the control is never dead.
+    pub fn toggle_inspector(&mut self) {
+        if self.tab == Tab::Docker && self.nav == 0 {
+            self.docker_inspector_open = !self.docker_inspector_open;
+            if self.docker_inspector_open {
+                self.main_view = MainView::Workspace;
+            }
+        } else if matches!(self.tab, Tab::Services | Tab::Logs | Tab::Network) && self.nav == 0 {
+            self.ops_inspector_open = !self.ops_inspector_open;
+            if self.ops_inspector_open {
+                self.main_view = MainView::Workspace;
+            }
+        } else {
+            self.inspector_open = !self.inspector_open;
+            if self.inspector_open {
+                self.nav = 0;
+                self.main_view = MainView::Workspace;
+            }
+        }
+    }
+
     pub fn activate_nav(&mut self, i: usize) {
         // Leaving the host workspace (Hosts page included)
         // leaves focus mode with it — never armed underneath.
@@ -1112,8 +1195,9 @@ impl Shell {
         self.nav = i;
     }
 
-    /// Open a workspace section from the right sidebar rail or a
-    /// keyboard chord: always lands in the host workspace,
+    /// Open a workspace section from a keyboard chord (the
+    /// sub-tabs set `tab` directly): always lands in the host
+    /// workspace,
     /// whatever page was showing, so no route is dead. Switching
     /// between the four focus views (Ctrl+1..4) stays in focus
     /// mode; opening a non-focus section leaves it.
@@ -1298,14 +1382,19 @@ impl Shell {
         self.ops_ui = crate::ops::OpsUi::default();
         self.snippets_ui = crate::snippets::SnippetsUi::default();
         self.docker_query.clear();
+        self.docker_cursor = 0;
         self.docker_log_query.clear();
+        self.docker_log_cursor = 0;
         self.docker_pull_query.clear();
+        self.docker_pull_cursor = 0;
         self.docker_create = None;
         self.docker_prune = None;
         self.transfer_jobs.clear();
         self.pending_conflict = None;
         self.files_dialog = None;
         self.gate_password.zeroize();
+        self.gate_cursor = 0;
+        self.gate_cursor_field = usize::MAX;
         self.gate_confirm.zeroize();
         self.gate_recovery_input.zeroize();
         self.gate_error = None;
@@ -1314,6 +1403,7 @@ impl Shell {
         self.main_view = MainView::Workspace;
         self.prev_view = MainView::Workspace;
         self.new_tab_query.clear();
+        self.new_tab_cursor = 0;
         self.host = 0;
         self.reset_sessions();
     }
@@ -2058,6 +2148,8 @@ impl Shell {
                             show_password: false,
                             save_to_vault: true,
                             active: 1,
+                            cursor: 0,
+                            cursor_field: usize::MAX,
                             error: None,
                         });
                         return;
@@ -2529,6 +2621,7 @@ impl Shell {
                     reply,
                     apply_all: false,
                     rename_input: None,
+                    rename_cursor: 0,
                 });
             }
             SessionEvent::TransferDone {
@@ -2870,13 +2963,16 @@ impl Shell {
             || self.quick_focus.is_focused(window)
             || self.hosts_grid_focus.is_focused(window)
             || self.snippets_focus.is_focused(window)
+            || self.snippets_focus_focusbar.is_focused(window)
+            || self.inspector_toggle_focus.is_focused(window)
             || self.snippets_close_focus.is_focused(window)
             || self.snippets_search_focus.is_focused(window)
             || self.logs_unit_focus.is_focused(window)
             || self.logs_search_focus.is_focused(window)
             || self.network_search_focus.is_focused(window)
             || self.services_search_focus.is_focused(window)
-            || self.sidebar_toggle_focus.is_focused(window)
+            || self.sidebar_toggle_focus_expanded.is_focused(window)
+            || self.sidebar_toggle_focus_collapsed.is_focused(window)
             || self.theme_focus.is_focused(window)
             || self.focus_mode_focused(window)
             || self.focus_view_focus.iter().any(|h| h.is_focused(window))
@@ -3093,17 +3189,16 @@ impl Shell {
                 }
                 return;
             }
-            let buf: &mut String = if self.gate_mode_recovery && self.vault_exists {
-                &mut self.gate_recovery_input
+            // Which gate buffer is being edited (0 password,
+            // 1 confirm, 2 recovery) — the cursor owner key.
+            let gate_buf = if self.gate_mode_recovery && self.vault_exists {
+                2
             } else if self.gate_field == 1 && !self.vault_exists {
-                &mut self.gate_confirm
+                1
             } else {
-                &mut self.gate_password
+                0
             };
             match key {
-                "backspace" => {
-                    buf.pop();
-                }
                 "enter" => {
                     if !self.vault_exists && self.gate_field == 0 {
                         self.gate_field = 1;
@@ -3118,14 +3213,23 @@ impl Shell {
                 }
                 "up" => self.gate_field = 0,
                 _ => {
-                    if let Some(text) = paste {
-                        buf.push_str(&text);
-                    } else if !mods.control
-                        && !mods.platform
-                        && let Some(ch) = &event.keystroke.key_char
-                    {
-                        buf.push_str(ch);
-                    }
+                    let insert = if let Some(text) = paste.as_deref() {
+                        Some(text)
+                    } else if !mods.control && !mods.platform {
+                        event.keystroke.key_char.as_deref()
+                    } else {
+                        None
+                    };
+                    let buf: &mut String = match gate_buf {
+                        2 => &mut self.gate_recovery_input,
+                        1 => &mut self.gate_confirm,
+                        _ => &mut self.gate_password,
+                    };
+                    let mut cursor =
+                        field_caret(self.gate_cursor, self.gate_cursor_field, gate_buf, buf);
+                    text_edit(buf, &mut cursor, key, insert);
+                    self.gate_cursor = cursor;
+                    self.gate_cursor_field = gate_buf;
                 }
             }
             cx.notify();
@@ -3161,35 +3265,28 @@ impl Shell {
                         prompt.save_to_vault = !prompt.save_to_vault;
                     }
                 }
-                "backspace" => {
-                    if let Some(prompt) = &mut self.connect_prompt {
-                        match prompt.active {
-                            0 => {
-                                prompt.username.pop();
-                            }
-                            1 => {
-                                prompt.password.pop();
-                            }
-                            _ => {}
-                        }
-                    }
-                }
                 _ => {
-                    if let Some(prompt) = &mut self.connect_prompt {
-                        let text = if let Some(text) = paste.clone() {
+                    if let Some(prompt) = &mut self.connect_prompt
+                        && prompt.active < 2
+                    {
+                        let insert = if let Some(text) = paste.as_deref() {
                             Some(text)
                         } else if !mods.control && !mods.platform {
-                            event.keystroke.key_char.clone()
+                            event.keystroke.key_char.as_deref()
                         } else {
                             None
                         };
-                        if let Some(text) = text {
-                            match prompt.active {
-                                0 => prompt.username.push_str(&text),
-                                1 => prompt.password.push_str(&text),
-                                _ => {}
-                            }
-                        }
+                        let active = prompt.active;
+                        let buf = if active == 0 {
+                            &mut prompt.username
+                        } else {
+                            &mut prompt.password
+                        };
+                        let mut cursor =
+                            field_caret(prompt.cursor, prompt.cursor_field, active, buf);
+                        text_edit(buf, &mut cursor, key, insert);
+                        prompt.cursor = cursor;
+                        prompt.cursor_field = active;
                     }
                 }
             }
@@ -3215,8 +3312,13 @@ impl Shell {
                 "enter" => {
                     let form = self.host_form.as_mut().expect("checked above");
                     if form.active == 8 {
-                        // Pasted key: Enter is a newline, not advance.
-                        form.key_text.push('\n');
+                        // Pasted key: Enter is a newline at the
+                        // cursor, not advance.
+                        let mut cursor =
+                            field_caret(form.cursor, form.cursor_field, 8, &form.key_text);
+                        text_edit(&mut form.key_text, &mut cursor, "x", Some("\n"));
+                        form.cursor = cursor;
+                        form.cursor_field = 8;
                     } else {
                         let visible = form.visible_fields();
                         let pos = visible.iter().position(|f| *f == form.active).unwrap_or(0);
@@ -3239,34 +3341,30 @@ impl Shell {
                     let pos = visible.iter().position(|f| *f == form.active).unwrap_or(0);
                     form.active = visible[pos.saturating_sub(1)];
                 }
-                "backspace" => {
-                    let form = self.host_form.as_mut().expect("checked above");
-                    let active = form.active;
-                    if let Some(field) = form.field_mut(active) {
-                        field.pop();
-                    }
-                }
                 _ => {
                     let form = self.host_form.as_mut().expect("checked above");
                     let active = form.active;
                     // The pasted-key field keeps PEM newlines;
                     // every other field is single-line.
-                    let text = if active == 8 {
-                        paste_raw.clone()
+                    let insert = if active == 8 {
+                        paste_raw.as_deref()
                     } else {
-                        paste.clone()
-                    };
-                    if let Some(text) = text {
-                        if let Some(field) = form.field_mut(active) {
-                            field.push_str(&text);
-                        }
-                    } else if !mods.control
-                        && !mods.platform
-                        && let Some(ch) = &event.keystroke.key_char
-                        && let Some(field) = form.field_mut(active)
-                    {
-                        field.push_str(ch);
+                        paste.as_deref()
                     }
+                    .or(if !mods.control && !mods.platform {
+                        event.keystroke.key_char.as_deref()
+                    } else {
+                        None
+                    });
+                    let mut cursor = form.cursor;
+                    let cursor_field = form.cursor_field;
+                    if let Some(field) = form.field_mut(active) {
+                        let mut pos = field_caret(cursor, cursor_field, active, field);
+                        text_edit(field, &mut pos, key, insert);
+                        cursor = pos;
+                    }
+                    form.cursor = cursor;
+                    form.cursor_field = active;
                 }
             }
             cx.notify();
@@ -3305,24 +3403,19 @@ impl Shell {
                     let pos = visible.iter().position(|f| *f == form.active).unwrap_or(0);
                     form.active = visible[pos.saturating_sub(1)];
                 }
-                "backspace" => {
+                _ => {
                     let form = self.identity_form.as_mut().expect("checked above");
                     let active = form.active;
-                    form.fields[active].pop();
-                }
-                _ => {
-                    if let Some(text) = paste {
-                        let form = self.identity_form.as_mut().expect("checked above");
-                        let active = form.active;
-                        form.fields[active].push_str(&text);
-                    } else if !mods.control
-                        && !mods.platform
-                        && let Some(ch) = &event.keystroke.key_char
-                    {
-                        let form = self.identity_form.as_mut().expect("checked above");
-                        let active = form.active;
-                        form.fields[active].push_str(ch);
-                    }
+                    let insert = paste.as_deref().or(if !mods.control && !mods.platform {
+                        event.keystroke.key_char.as_deref()
+                    } else {
+                        None
+                    });
+                    let mut cursor =
+                        field_caret(form.cursor, form.cursor_field, active, &form.fields[active]);
+                    text_edit(&mut form.fields[active], &mut cursor, key, insert);
+                    form.cursor = cursor;
+                    form.cursor_field = active;
                 }
             }
             cx.notify();
@@ -3439,19 +3532,22 @@ impl Shell {
                             self.activate_new_tab_item(item, window, cx);
                         }
                     }
-                    "backspace" => {
-                        self.new_tab_query.pop();
-                        self.new_tab_selected = 0;
-                    }
                     _ => {
-                        if let Some(text) = paste {
-                            self.new_tab_query.push_str(&text);
-                            self.new_tab_selected = 0;
-                        } else if !mods.control
-                            && !mods.platform
-                            && let Some(ch) = &event.keystroke.key_char
+                        // Cursor keys edit the query; only an
+                        // actual text change resets the
+                        // selection to the first row.
+                        let insert = paste.as_deref().or(if !mods.control && !mods.platform {
+                            event.keystroke.key_char.as_deref()
+                        } else {
+                            None
+                        });
+                        if text_edit(
+                            &mut self.new_tab_query,
+                            &mut self.new_tab_cursor,
+                            key,
+                            insert,
+                        ) == Some(true)
                         {
-                            self.new_tab_query.push_str(ch);
                             self.new_tab_selected = 0;
                         }
                     }
@@ -3477,22 +3573,19 @@ impl Shell {
                             window.focus(&self.root_focus, cx);
                         } else {
                             self.quick_query.clear();
+                            self.quick_cursor = 0;
                             self.quick_error = None;
                         }
                     }
-                    "backspace" => {
-                        self.quick_query.pop();
-                        self.quick_error = None;
-                    }
                     _ => {
-                        if let Some(text) = paste {
-                            self.quick_query.push_str(&text);
-                            self.quick_error = None;
-                        } else if !mods.control
-                            && !mods.platform
-                            && let Some(ch) = &event.keystroke.key_char
+                        let insert = paste.as_deref().or(if !mods.control && !mods.platform {
+                            event.keystroke.key_char.as_deref()
+                        } else {
+                            None
+                        });
+                        if text_edit(&mut self.quick_query, &mut self.quick_cursor, key, insert)
+                            == Some(true)
                         {
-                            self.quick_query.push_str(ch);
                             self.quick_error = None;
                         }
                     }
@@ -3547,39 +3640,53 @@ impl Shell {
             }
         }
 
-        // Text inputs: palette, host filter, process search.
-        let input: Option<&mut String> = if self.palette_focused(window) {
-            Some(&mut self.palette_query)
+        // Text inputs: palette, host filter, process search,
+        // docker/ops/snippet filters — each with its cursor.
+        let input: Option<(&mut String, &mut usize)> = if self.palette_focused(window) {
+            Some((&mut self.palette_query, &mut self.palette_cursor))
         } else if self.host_search_focus.is_focused(window) {
-            Some(&mut self.host_query)
+            Some((&mut self.host_query, &mut self.host_cursor))
         } else if self.process_search_focused(window) {
-            Some(&mut self.process_query)
+            Some((&mut self.process_query, &mut self.process_cursor))
         } else if self.docker_search_focused(window) {
-            Some(&mut self.docker_query)
+            Some((&mut self.docker_query, &mut self.docker_cursor))
         } else if self.docker_log_search_focus.is_focused(window) {
-            Some(&mut self.docker_log_query)
+            Some((&mut self.docker_log_query, &mut self.docker_log_cursor))
         } else if self.docker_pull_focus.is_focused(window) {
-            Some(&mut self.docker_pull_query)
+            Some((&mut self.docker_pull_query, &mut self.docker_pull_cursor))
         } else if self.logs_unit_focus.is_focused(window) {
-            Some(&mut self.ops_ui.logs_unit)
+            Some((
+                &mut self.ops_ui.logs_unit,
+                &mut self.ops_ui.logs_unit_cursor,
+            ))
         } else if self.logs_search_focus.is_focused(window) {
-            Some(&mut self.ops_ui.logs_search)
+            Some((
+                &mut self.ops_ui.logs_search,
+                &mut self.ops_ui.logs_search_cursor,
+            ))
         } else if self.network_search_focus.is_focused(window) {
-            Some(&mut self.ops_ui.network_search)
+            Some((
+                &mut self.ops_ui.network_search,
+                &mut self.ops_ui.network_cursor,
+            ))
         } else if self.services_search_focus.is_focused(window) {
-            Some(&mut self.ops_ui.services_search)
+            Some((
+                &mut self.ops_ui.services_search,
+                &mut self.ops_ui.services_cursor,
+            ))
         } else if self.snippets_search_focus.is_focused(window) {
-            Some(&mut self.snippets_ui.query)
+            Some((
+                &mut self.snippets_ui.query,
+                &mut self.snippets_ui.query_cursor,
+            ))
         } else {
             None
         };
-        if let Some(buf) = input {
+        if let Some((buf, cursor)) = input {
             match key {
-                "backspace" => {
-                    buf.pop();
-                }
                 "escape" => {
                     buf.clear();
+                    *cursor = 0;
                     window.focus(&self.root_focus, cx);
                 }
                 "enter" => {
@@ -3594,6 +3701,7 @@ impl Shell {
                             && let Some(host_id) = self.docker_host_id()
                         {
                             self.docker_pull_query.clear();
+                            self.docker_pull_cursor = 0;
                             self.docker_pull(host_id, reference);
                         } else if !reference.is_empty() {
                             self.status_message = Some(
@@ -3609,6 +3717,7 @@ impl Shell {
                         {
                             self.host = i;
                             self.palette_query.clear();
+                            self.palette_cursor = 0;
                             // Quick switching: land on that host's
                             // latest session if it has one. In
                             // focus mode the current view stays up
@@ -3648,14 +3757,12 @@ impl Shell {
                     }
                 }
                 _ => {
-                    if let Some(text) = paste {
-                        buf.push_str(&text);
-                    } else if !mods.control
-                        && !mods.platform
-                        && let Some(ch) = &event.keystroke.key_char
-                    {
-                        buf.push_str(ch);
-                    }
+                    let insert = paste.as_deref().or(if !mods.control && !mods.platform {
+                        event.keystroke.key_char.as_deref()
+                    } else {
+                        None
+                    });
+                    text_edit(buf, cursor, key, insert);
                 }
             }
             cx.notify();
@@ -3932,11 +4039,17 @@ impl Shell {
                     self.term_copy_selection(cx);
                 } else if self.term_paste_focused(window) {
                     self.term_paste_clipboard(window, cx);
-                } else if self.snippets_focus.is_focused(window) {
+                } else if self.snippets_focus.is_focused(window)
+                    || self.snippets_focus_focusbar.is_focused(window)
+                {
                     self.toggle_snippets();
+                } else if self.inspector_toggle_focus.is_focused(window) {
+                    self.toggle_inspector();
                 } else if self.snippets_close_focus.is_focused(window) {
                     self.snippets_open = false;
-                } else if self.sidebar_toggle_focus.is_focused(window) {
+                } else if self.sidebar_toggle_focus_expanded.is_focused(window)
+                    || self.sidebar_toggle_focus_collapsed.is_focused(window)
+                {
                     self.toggle_sidebar();
                 } else if self.theme_focus.is_focused(window) {
                     self.theme_pref = match self.theme_pref {
@@ -4275,11 +4388,11 @@ impl Shell {
 
     /// Slim focus-mode top bar: session tabs + "+", the
     /// Terminal/Monitor/Files/Docker view switcher, quick host
-    /// search, terminal copy/paste (Terminal view only) and the
-    /// exit control. Everything else (sidebars, inspector,
-    /// workspace header, sub-tabs, status bar) is collapsed so
-    /// the current view fills the window. Switching views here
-    /// stays in focus mode.
+    /// search, terminal copy/paste (Terminal view only), the
+    /// Snippets toggle and the exit control. Everything else
+    /// (sidebars, inspector, workspace header, sub-tabs,
+    /// status bar) is collapsed so the current view fills the
+    /// window. Switching views here stays in focus mode.
     fn focus_bar(&self, cx: &mut Context<Self>) -> Div {
         let mut bar = div()
             .flex()
@@ -4364,6 +4477,7 @@ impl Shell {
             "Search hosts\u{2026}",
             if self.viewport_w < 1180.0 { 160. } else { 240. },
             false,
+            self.input_caret("palette", &self.palette_query, self.palette_cursor),
         ));
         // Copy/Paste act on the terminal selection/clipboard:
         // only relevant (and only rendered) on the Terminal view.
@@ -4395,6 +4509,14 @@ impl Shell {
                     &self.term_paste_focus_focusbar,
                 ));
         }
+        // Snippets toggle, mirroring the title bar's Zap button
+        // with its own id/handle; the panel renders above the
+        // focus view (root-level overlay).
+        bar = bar.child(self.snippets_button(
+            cx,
+            "focus-bar-snippets",
+            &self.snippets_focus_focusbar,
+        ));
         bar.child(focus_ring(
             tool_button("focus-bar-exit", IconName::Minimize, "Exit focus (F11)").on_click(
                 cx.listener(|this, _, window, cx| {
@@ -4403,6 +4525,60 @@ impl Shell {
             ),
             &self.focus_mode_focus_focusbar,
         ))
+    }
+
+    /// Snippets panel toggle (Zap): one builder, but every
+    /// rendered instance passes its own element id and focus
+    /// handle — title bar and focus bar never share either
+    /// (issue #33).
+    fn snippets_button(
+        &self,
+        cx: &mut Context<Self>,
+        id: &'static str,
+        handle: &FocusHandle,
+    ) -> gpui::Stateful<Div> {
+        focus_ring(
+            div()
+                .id(id)
+                .role(Role::Button)
+                .aria_label("Snippets")
+                .tooltip(tooltip_view(SharedString::from("Snippets")))
+                .relative()
+                .flex()
+                .items_center()
+                .justify_center()
+                .size(px(30.))
+                .rounded(px(radius::CONTROL))
+                .cursor_pointer()
+                .when(self.snippets_open, |el| el.bg(selection()))
+                .hover(|el| el.bg(rgb(surface())))
+                .active(|el| el.bg(pressed()))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.toggle_snippets();
+                    cx.notify();
+                }))
+                .when(self.snippets_open, |el| {
+                    el.child(
+                        div()
+                            .absolute()
+                            .bottom(px(1.))
+                            .w(px(14.))
+                            .h(px(2.))
+                            .rounded_full()
+                            .bg(rgb(accent())),
+                    )
+                })
+                .child(icon(
+                    IconName::Zap,
+                    16.,
+                    if self.snippets_open {
+                        accent()
+                    } else {
+                        text_secondary()
+                    },
+                )),
+            handle,
+        )
     }
 
     fn title_bar(&self, cx: &mut Context<Self>) -> Div {
@@ -4454,53 +4630,14 @@ impl Shell {
                 "Search hosts, run a command…",
                 if self.viewport_w < 1180.0 { 220. } else { 360. },
                 self.viewport_w >= 1180.0,
+                self.input_caret("palette", &self.palette_query, self.palette_cursor),
             ))
             .child(div().flex_1())
             // Snippets panel toggle (sooz, 2026-12-28): Zap icon
             // next to the day/night theme toggle; Snippets is no
-            // longer a left-sidebar page.
-            .child(focus_ring(
-                div()
-                    .id("title-snippets")
-                    .role(Role::Button)
-                    .aria_label("Snippets")
-                    .tooltip(tooltip_view(SharedString::from("Snippets")))
-                    .relative()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .size(px(30.))
-                    .rounded(px(radius::CONTROL))
-                    .cursor_pointer()
-                    .when(self.snippets_open, |el| el.bg(selection()))
-                    .hover(|el| el.bg(rgb(surface())))
-                    .active(|el| el.bg(pressed()))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.toggle_snippets();
-                        cx.notify();
-                    }))
-                    .when(self.snippets_open, |el| {
-                        el.child(
-                            div()
-                                .absolute()
-                                .bottom(px(1.))
-                                .w(px(14.))
-                                .h(px(2.))
-                                .rounded_full()
-                                .bg(rgb(accent())),
-                        )
-                    })
-                    .child(icon(
-                        IconName::Zap,
-                        16.,
-                        if self.snippets_open {
-                            accent()
-                        } else {
-                            text_secondary()
-                        },
-                    )),
-                &self.snippets_focus,
-            ))
+            // longer a left-sidebar page. The focus bar carries
+            // its own copy (own id/handle).
+            .child(self.snippets_button(cx, "title-snippets", &self.snippets_focus))
             .child(focus_ring(
                 icon_button(
                     "title-theme",
@@ -4572,9 +4709,11 @@ impl Shell {
             .collect()
     }
 
-    /// Collapse/expand toggle pinned at the sidebar's bottom in
-    /// both forms. One render site for its focus handle: this
-    /// builder is called by whichever form is showing.
+    /// Collapse/expand toggle pinned at the sidebar's own
+    /// bottom in both forms: a labelled "Collapse" row when
+    /// expanded, an icon button in the collapsed rail. Each
+    /// form owns its element id and focus handle (issue #33),
+    /// even though only one form renders at a time.
     fn sidebar_toggle(&self, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
         let collapsed = self.sidebar_collapsed;
         let label = if collapsed {
@@ -4584,7 +4723,11 @@ impl Shell {
         };
         focus_ring(
             div()
-                .id("sidebar-toggle")
+                .id(if collapsed {
+                    "sidebar-expand-toggle"
+                } else {
+                    "sidebar-collapse-toggle"
+                })
                 .role(Role::Button)
                 .aria_label(label)
                 .tooltip(tooltip_view(SharedString::from(label)))
@@ -4605,7 +4748,11 @@ impl Shell {
                 }))
                 .child(icon(IconName::PanelLeft, 17., text_muted()))
                 .when(!collapsed, |el| el.child("Collapse")),
-            &self.sidebar_toggle_focus,
+            if collapsed {
+                &self.sidebar_toggle_focus_collapsed
+            } else {
+                &self.sidebar_toggle_focus_expanded
+            },
         )
     }
 
@@ -4863,6 +5010,7 @@ impl Shell {
             "Filter hosts",
             240.,
             false,
+            self.input_caret("host-filter", &self.host_query, self.host_cursor),
         )));
 
         let hosts = self.hosts();
@@ -5107,141 +5255,6 @@ impl Shell {
             });
         }
         side.child(list).child(self.sidebar_toggle(cx))
-    }
-
-    // ---------- right sidebar rail ----------
-
-    /// Deliberate right sidebar (sooz, 2026-12-28): a real
-    /// layout region matching the left sidebar's surface, not a
-    /// faint strip floating at the window edge. Workspace
-    /// section icons (Terminal/Files/Monitor/Docker/…) with an
-    /// active state, and the inspector toggle pinned at the
-    /// bottom; the inspector panel opens beside the rail.
-    /// Glass-aware through `sidebar_bg()`, like the left side.
-    fn right_sidebar(&self, cx: &mut Context<Self>, inspector_visible: bool) -> Div {
-        let in_workspace = self.nav == 0 && self.main_view == MainView::Workspace;
-        let mut rail = div()
-            .flex()
-            .flex_col()
-            .items_center()
-            .w(px(52.))
-            .flex_shrink_0()
-            .h_full()
-            .bg(sidebar_bg())
-            .border_l_1()
-            .border_color(stroke())
-            .py_2()
-            .gap_1();
-
-        for (i, (tab, label, ic)) in TABS.iter().enumerate() {
-            let active = in_workspace && *tab == self.tab;
-            let tab = *tab;
-            rail = rail.child(focus_ring(
-                div()
-                    .id(("rail-tab", i))
-                    .role(Role::Button)
-                    .aria_label(*label)
-                    .tooltip(tooltip_view(SharedString::from(*label)))
-                    .relative()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .size(px(38.))
-                    .rounded(px(radius::CONTROL))
-                    .cursor_pointer()
-                    .when(active, |el| el.bg(selection()))
-                    .hover(|el| el.bg(hover()))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.open_tab(tab);
-                        cx.notify();
-                    }))
-                    .when(active, |el| {
-                        el.child(
-                            div()
-                                .absolute()
-                                .right(px(0.))
-                                .top(px(10.))
-                                .w(px(3.))
-                                .h(px(18.))
-                                .rounded_full()
-                                .bg(rgb(accent())),
-                        )
-                    })
-                    .child(icon(*ic, 18., if active { accent() } else { text_muted() })),
-                &self.rail_focus[i],
-            ));
-        }
-
-        rail.child(div().flex_1()).child(focus_ring(
-            div()
-                .id("rail-inspector")
-                .role(Role::Button)
-                .aria_label(if inspector_visible {
-                    "Hide inspector"
-                } else {
-                    "Show inspector"
-                })
-                .tooltip(tooltip_view(SharedString::from(if inspector_visible {
-                    "Hide inspector"
-                } else {
-                    "Show inspector"
-                })))
-                .relative()
-                .flex()
-                .items_center()
-                .justify_center()
-                .size(px(38.))
-                .rounded(px(radius::CONTROL))
-                .cursor_pointer()
-                .when(inspector_visible, |el| el.bg(selection()))
-                .hover(|el| el.bg(hover()))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    if this.tab == Tab::Docker && this.nav == 0 {
-                        this.docker_inspector_open = !this.docker_inspector_open;
-                        if this.docker_inspector_open {
-                            this.main_view = MainView::Workspace;
-                        }
-                    } else if matches!(this.tab, Tab::Services | Tab::Logs | Tab::Network)
-                        && this.nav == 0
-                    {
-                        this.ops_inspector_open = !this.ops_inspector_open;
-                        if this.ops_inspector_open {
-                            this.main_view = MainView::Workspace;
-                        }
-                    } else {
-                        this.inspector_open = !this.inspector_open;
-                        if this.inspector_open {
-                            // The panel lives beside the rail in
-                            // the workspace; go there to show it.
-                            this.nav = 0;
-                            this.main_view = MainView::Workspace;
-                        }
-                    }
-                    cx.notify();
-                }))
-                .when(inspector_visible, |el| {
-                    el.child(
-                        div()
-                            .absolute()
-                            .right(px(0.))
-                            .top(px(10.))
-                            .w(px(3.))
-                            .h(px(18.))
-                            .rounded_full()
-                            .bg(rgb(accent())),
-                    )
-                })
-                .child(icon(
-                    IconName::PanelRight,
-                    18.,
-                    if inspector_visible {
-                        accent()
-                    } else {
-                        text_muted()
-                    },
-                )),
-            &self.rail_inspector_focus,
-        ))
     }
 
     // ---------- placeholder pages (Keys / Tunnels / Settings) ----------
@@ -6446,6 +6459,42 @@ impl Render for Shell {
             self.glass_applied = Some(self.glass);
         }
         self.term_focused = self.terminal_capture(window);
+        // Which search/filter input holds keyboard focus, so
+        // exactly that field draws its caret. Derived from the
+        // window each frame (like term_focused): on_focus
+        // subscriptions registered in Shell::new never fired in
+        // live Xvfb testing. Two rendered copies of one field
+        // (palette title/focus-bar, docker containers/resources)
+        // share the field key and cursor.
+        self.focused_input = if self.palette_focused(window) {
+            Some("palette")
+        } else if self.host_search_focus.is_focused(window) {
+            Some("host-filter")
+        } else if self.process_search_focus_monitor.is_focused(window) {
+            Some("process")
+        } else if self.docker_search_focused(window) {
+            Some("docker")
+        } else if self.docker_log_search_focus.is_focused(window) {
+            Some("docker-log")
+        } else if self.docker_pull_focus.is_focused(window) {
+            Some("docker-pull")
+        } else if self.logs_unit_focus.is_focused(window) {
+            Some("logs-unit")
+        } else if self.logs_search_focus.is_focused(window) {
+            Some("logs-search")
+        } else if self.network_search_focus.is_focused(window) {
+            Some("network")
+        } else if self.services_search_focus.is_focused(window) {
+            Some("services")
+        } else if self.snippets_search_focus.is_focused(window) {
+            Some("snippets-search")
+        } else if self.new_tab_focus.is_focused(window) {
+            Some("new-tab")
+        } else if self.quick_focus.is_focused(window) {
+            Some("quick")
+        } else {
+            None
+        };
         let width = window.viewport_size().width.as_f32();
         self.viewport_w = width;
         self.viewport_h = window.viewport_size().height.as_f32();
@@ -6654,8 +6703,7 @@ impl Render for Shell {
                             } else {
                                 self.workspace(cx).into_any_element()
                             })
-                            .when(show_inspector, |el| el.child(self.inspector(cx)))
-                            .child(self.right_sidebar(cx, show_inspector)),
+                            .when(show_inspector, |el| el.child(self.inspector(cx))),
                     )
                     .child(self.status_bar())
             })

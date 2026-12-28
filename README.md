@@ -48,9 +48,13 @@ when the server exposes them. A real host with no session shows its
 stored connection details and pinned host key — no simulated metrics. There
 is no demo/sample mode: every host and metric comes from the user's vault
 and servers, and empty states say so. The left sidebar collapses to an icon
-rail (toggle button or Ctrl+B, persisted in the vault settings), and
-Snippets opens as a panel from the top-bar Zap button next to the theme
-toggle (saved commands from the vault, issue #8). First
+rail (the Collapse/Expand button on the sidebar itself or Ctrl+B,
+persisted in the vault settings). There is no right sidebar rail:
+workspace sections switch via the sub-tabs (all seven, at every
+width), the focus-mode switcher and Ctrl+1..7, and the Inspector
+toggles from its button in the workspace header. Snippets opens as a
+panel from the Zap button in the top bar (next to the theme toggle)
+and in the focus-mode bar (saved commands from the vault, issue #8). First
 run asks the user to create an encrypted vault.
 
 A panic writes `crash.log` next to the vault file (timestamp, message,

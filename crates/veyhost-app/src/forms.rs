@@ -49,6 +49,10 @@ pub(crate) struct HostForm {
     pub editing: Option<Uuid>,
     pub fields: [String; 6],
     pub active: usize,
+    /// Text cursor (byte index) + owning field index
+    /// (`usize::MAX` before first edit: caret at end).
+    pub cursor: usize,
+    pub cursor_field: usize,
     pub auth_mode: HostAuthMode,
     pub key_source: HostKeySource,
     /// Selected existing identity (Identity mode).
@@ -80,6 +84,8 @@ impl HostForm {
                 String::new(),
             ],
             active: 0,
+            cursor: 0,
+            cursor_field: usize::MAX,
             auth_mode: HostAuthMode::Password,
             key_source: HostKeySource::ImportFile,
             identity_id: None,
@@ -138,6 +144,8 @@ pub(crate) struct ConnectPrompt {
     pub save_to_vault: bool,
     /// 0 username, 1 password, 2 save checkbox.
     pub active: usize,
+    pub cursor: usize,
+    pub cursor_field: usize,
     pub error: Option<String>,
 }
 
@@ -156,6 +164,8 @@ pub(crate) struct IdentityForm {
     pub kind: IdentityKind,
     pub fields: [String; 5],
     pub active: usize,
+    pub cursor: usize,
+    pub cursor_field: usize,
     /// Secret-field visibility (issue #34); resets on kind switch.
     pub show_secret: bool,
     pub error: Option<String>,
@@ -170,6 +180,8 @@ impl IdentityForm {
             kind: IdentityKind::Password,
             fields: Default::default(),
             active: 0,
+            cursor: 0,
+            cursor_field: usize::MAX,
             show_secret: false,
             error: None,
             generated_public: None,
@@ -206,6 +218,9 @@ fn dialog_shell(width: f32, body: Div) -> Div {
 
 /// One labelled text field. The label is always visible; the placeholder is
 /// only a hint. Masked fields show bullets, never the secret.
+/// `caret` is the cursor byte index into `value`, `Some` only
+/// while this is the form's active field; masked fields map it
+/// to the bullet after the same number of characters.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn form_field(
     id: (&'static str, usize),
@@ -214,15 +229,15 @@ pub(crate) fn form_field(
     placeholder_text: &str,
     active: bool,
     masked: bool,
+    caret: Option<usize>,
 ) -> gpui::Stateful<Div> {
-    let display = if value.is_empty() {
-        div()
-            .text_color(rgb(placeholder()))
-            .child(placeholder_text.to_string())
-    } else if masked {
-        div().child("•".repeat(value.chars().count().min(40)))
+    let display = if masked && !value.is_empty() {
+        let bullets = "•".repeat(value.chars().count());
+        let bullet_caret =
+            caret.map(|pos| value[..clamp_cursor(value, pos)].chars().count() * "•".len());
+        caret_text(&bullets, bullet_caret)
     } else {
-        div().truncate().child(value.to_string())
+        input_text(value, placeholder_text, caret)
     };
     div()
         .id(id)
@@ -247,11 +262,8 @@ pub(crate) fn form_field(
                     stroke()
                 })
                 .text_size(px(type_scale::BODY))
-                .cursor_pointer()
-                .child(div().flex_1().min_w(px(0.)).child(display))
-                .when(active, |el| {
-                    el.child(div().w(px(2.)).h(px(16.)).ml_1().bg(rgb(accent())))
-                }),
+                .cursor_text()
+                .child(div().flex_1().min_w(px(0.)).child(display)),
         )
 }
 
@@ -469,6 +481,14 @@ impl Shell {
                         "At least 8 characters; longer is stronger",
                         self.gate_field == 0,
                         !self.gate_show_password,
+                        (self.gate_field == 0).then(|| {
+                            field_caret(
+                                self.gate_cursor,
+                                self.gate_cursor_field,
+                                0,
+                                &self.gate_password,
+                            )
+                        }),
                     )
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.gate_field = 0;
@@ -492,6 +512,14 @@ impl Shell {
                         "Type it again",
                         self.gate_field == 1,
                         !self.gate_show_confirm,
+                        (self.gate_field == 1).then(|| {
+                            field_caret(
+                                self.gate_cursor,
+                                self.gate_cursor_field,
+                                1,
+                                &self.gate_confirm,
+                            )
+                        }),
                     )
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.gate_field = 1;
@@ -534,6 +562,12 @@ impl Shell {
                     "XXXX-XXXX-XXXX-…",
                     true,
                     !self.gate_show_recovery,
+                    Some(field_caret(
+                        self.gate_cursor,
+                        self.gate_cursor_field,
+                        2,
+                        &self.gate_recovery_input,
+                    )),
                 )
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.gate_field = 0;
@@ -604,6 +638,12 @@ impl Shell {
                         "Your vault password",
                         true,
                         !self.gate_show_password,
+                        Some(field_caret(
+                            self.gate_cursor,
+                            self.gate_cursor_field,
+                            0,
+                            &self.gate_password,
+                        )),
                     )
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.gate_field = 0;
@@ -913,6 +953,8 @@ impl Shell {
             label_placeholder.1,
             form.active == index,
             false,
+            (form.active == index)
+                .then(|| field_caret(form.cursor, form.cursor_field, index, &form.fields[index])),
         )
         .on_click(cx.listener(move |this, _, _, cx| {
             if let Some(form) = &mut this.host_form {
@@ -971,6 +1013,10 @@ impl Shell {
             placeholder_text,
             form.active == index,
             masked,
+            // The pasted-key field renders only a summary, so
+            // there is no honest caret position to draw in it.
+            (form.active == index && index != 8)
+                .then(|| field_caret(form.cursor, form.cursor_field, index, &value)),
         )
         .on_click(cx.listener(move |this, _, _, cx| {
             if let Some(form) = &mut this.host_form {
@@ -1387,6 +1433,9 @@ impl Shell {
                     "deploy",
                     prompt.active == 0,
                     false,
+                    (prompt.active == 0).then(|| {
+                        field_caret(prompt.cursor, prompt.cursor_field, 0, &prompt.username)
+                    }),
                 )
                 .on_click(cx.listener(|this, _, _, cx| {
                     if let Some(prompt) = &mut this.connect_prompt {
@@ -1409,6 +1458,14 @@ impl Shell {
                                 "SSH password",
                                 prompt.active == 1,
                                 !prompt.show_password,
+                                (prompt.active == 1).then(|| {
+                                    field_caret(
+                                        prompt.cursor,
+                                        prompt.cursor_field,
+                                        1,
+                                        &prompt.password,
+                                    )
+                                }),
                             )
                             .on_click(cx.listener(|this, _, _, cx| {
                                 if let Some(prompt) = &mut this.connect_prompt {
@@ -1722,6 +1779,8 @@ impl Shell {
             placeholder_text,
             form.active == index,
             secret && !form.show_secret,
+            (form.active == index)
+                .then(|| field_caret(form.cursor, form.cursor_field, index, &form.fields[index])),
         )
         .on_click(cx.listener(move |this, _, _, cx| {
             if let Some(form) = &mut this.identity_form {

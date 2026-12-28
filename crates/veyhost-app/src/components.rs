@@ -210,8 +210,186 @@ pub(crate) fn tool_button(id: impl Into<ElementId>, ic: IconName, label: &str) -
         .child(label.to_string())
 }
 
+/// Clamp a byte-index text cursor into `text`, snapping back
+/// to a char boundary. Every cursor in the app is a byte
+/// index into its field's string; this is the one place that
+/// keeps a stale cursor (field cleared, shorter value loaded)
+/// from splitting a multi-byte character.
+pub(crate) fn clamp_cursor(text: &str, cursor: usize) -> usize {
+    let mut pos = cursor.min(text.len());
+    while pos > 0 && !text.is_char_boundary(pos) {
+        pos -= 1;
+    }
+    pos
+}
+
+/// The caret position to render for a field whose cursor
+/// belongs to `cursor_field`: the stored cursor when this
+/// field owns it, otherwise the end of the text (switching
+/// fields lands the caret at the end, like clicking into a
+/// prefilled field). Callers pass `None` instead when the
+/// field is not focused/active, so no caret renders then.
+pub(crate) fn field_caret(cursor: usize, cursor_field: usize, field: usize, text: &str) -> usize {
+    if cursor_field == field {
+        clamp_cursor(text, cursor)
+    } else {
+        text.len()
+    }
+}
+
+/// One text-editing key against a field buffer + byte-index
+/// cursor: Left/Right/Home/End move, Backspace/Delete erase
+/// at the cursor, and `insert` (typed text or a paste) lands
+/// at the cursor and advances it. Returns `Some(changed)`
+/// when the key was an editing key, `None` when the caller
+/// should keep routing it (Enter, Escape, Tab, arrows that
+/// move a selection, …). This is the single implementation
+/// every input in the app routes through.
+pub(crate) fn text_edit(
+    buf: &mut String,
+    cursor: &mut usize,
+    key: &str,
+    insert: Option<&str>,
+) -> Option<bool> {
+    *cursor = clamp_cursor(buf, *cursor);
+    match key {
+        "left" => {
+            if *cursor > 0 {
+                *cursor = buf[..*cursor]
+                    .char_indices()
+                    .next_back()
+                    .map(|(i, _)| i)
+                    .unwrap_or(0);
+            }
+            Some(false)
+        }
+        "right" => {
+            if *cursor < buf.len() {
+                *cursor += buf[*cursor..].chars().next().map_or(0, |c| c.len_utf8());
+            }
+            Some(false)
+        }
+        "home" => {
+            *cursor = 0;
+            Some(false)
+        }
+        "end" => {
+            *cursor = buf.len();
+            Some(false)
+        }
+        "backspace" => {
+            if *cursor > 0 {
+                let start = buf[..*cursor]
+                    .char_indices()
+                    .next_back()
+                    .map(|(i, _)| i)
+                    .unwrap_or(0);
+                buf.replace_range(start..*cursor, "");
+                *cursor = start;
+                Some(true)
+            } else {
+                Some(false)
+            }
+        }
+        "delete" => {
+            if *cursor < buf.len() {
+                let end = *cursor + buf[*cursor..].chars().next().map_or(0, |c| c.len_utf8());
+                buf.replace_range(*cursor..end, "");
+                Some(true)
+            } else {
+                Some(false)
+            }
+        }
+        _ => {
+            let text = insert.filter(|text| !text.is_empty())?;
+            buf.insert_str(*cursor, text);
+            *cursor += text.len();
+            Some(true)
+        }
+    }
+}
+
+/// Text with a real caret element exactly at the cursor byte
+/// index: before-span, caret bar, after-span in one clipped
+/// row. The before-span shrinks (clipped, no ellipsis) and
+/// the after-span keeps its width, so the caret stays
+/// visible at the start, middle and end of over-long text.
+/// `caret: None` renders plain truncated text (unfocused).
+pub(crate) fn caret_text(display: &str, caret: Option<usize>) -> Div {
+    let Some(caret) = caret else {
+        return div().truncate().child(display.to_string());
+    };
+    let caret = clamp_cursor(display, caret);
+    let (before, after) = display.split_at(caret);
+    div()
+        .flex()
+        .items_center()
+        .overflow_hidden()
+        .child(
+            div()
+                .min_w(px(0.))
+                .flex_shrink(1.)
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .child(before.to_string()),
+        )
+        .child(
+            div()
+                .w(px(2.))
+                .h(px(15.))
+                .flex_shrink_0()
+                .rounded_full()
+                .bg(rgb(accent())),
+        )
+        .child(
+            div()
+                .flex_shrink_0()
+                .whitespace_nowrap()
+                .child(after.to_string()),
+        )
+}
+
+/// A single-line input's text: the placeholder (muted) while
+/// empty — with the caret in front of it when focused — else
+/// the value with its caret. Masked fields build their bullet
+/// display themselves and call [`caret_text`] directly.
+pub(crate) fn input_text(value: &str, placeholder_text: &str, caret: Option<usize>) -> Div {
+    if value.is_empty() {
+        match caret {
+            Some(_) => div()
+                .flex()
+                .items_center()
+                .overflow_hidden()
+                .child(
+                    div()
+                        .w(px(2.))
+                        .h(px(15.))
+                        .flex_shrink_0()
+                        .rounded_full()
+                        .bg(rgb(accent())),
+                )
+                .child(
+                    div()
+                        .min_w(px(0.))
+                        .truncate()
+                        .text_color(rgb(placeholder()))
+                        .child(placeholder_text.to_string()),
+                ),
+            None => div()
+                .truncate()
+                .text_color(rgb(placeholder()))
+                .child(placeholder_text.to_string()),
+        }
+    } else {
+        caret_text(value, caret).text_color(rgb(text()))
+    }
+}
+
 /// Search/filter field. Real input: focus it and type; the shell routes
 /// keystrokes into the bound query and filters the list live.
+/// `caret` is the cursor byte index to draw, `Some` only while
+/// this field holds keyboard focus.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn search_field(
     id: &'static str,
     handle: &FocusHandle,
@@ -219,6 +397,7 @@ pub(crate) fn search_field(
     placeholder_text: &'static str,
     width: f32,
     show_shortcut: bool,
+    caret: Option<usize>,
 ) -> Stateful<Div> {
     focus_ring(
         div()
@@ -236,19 +415,13 @@ pub(crate) fn search_field(
             .border_1()
             .border_color(stroke())
             .text_size(px(12.5))
-            .cursor_pointer()
+            .cursor_text()
             .child(icon(IconName::Search, 14., text_muted()))
             .child(
                 div()
                     .flex_1()
                     .min_w(px(0.))
-                    .truncate()
-                    .when(query.is_empty(), |el| {
-                        el.text_color(rgb(placeholder())).child(placeholder_text)
-                    })
-                    .when(!query.is_empty(), |el| {
-                        el.text_color(rgb(text())).child(query.to_string())
-                    }),
+                    .child(input_text(query, placeholder_text, caret)),
             )
             .when(show_shortcut, |el| {
                 el.child(
@@ -299,7 +472,7 @@ pub(crate) fn cell(text_value: String, w: f32, color: u32) -> Div {
 
 #[cfg(test)]
 mod tests {
-    use super::single_line;
+    use super::{clamp_cursor, field_caret, single_line, text_edit};
 
     #[test]
     fn single_line_collapses_newlines_and_cr() {
@@ -311,5 +484,63 @@ mod tests {
         );
         assert_eq!(single_line("  one   two\tthree "), "one two three");
         assert_eq!(single_line(""), "");
+    }
+
+    #[test]
+    fn text_edit_inserts_and_erases_at_cursor() {
+        let mut buf = "hello world".to_string();
+        let mut cursor = 5;
+        assert_eq!(text_edit(&mut buf, &mut cursor, "x", Some(",")), Some(true));
+        assert_eq!(buf, "hello, world");
+        assert_eq!(cursor, 6);
+        // Backspace erases before the cursor, Delete after it.
+        assert_eq!(
+            text_edit(&mut buf, &mut cursor, "backspace", None),
+            Some(true)
+        );
+        assert_eq!(buf, "hello world");
+        assert_eq!(cursor, 5);
+        assert_eq!(text_edit(&mut buf, &mut cursor, "delete", None), Some(true));
+        assert_eq!(buf, "helloworld");
+        assert_eq!(cursor, 5);
+    }
+
+    #[test]
+    fn text_edit_moves_by_char_and_clamps() {
+        // Multi-byte chars: cursor steps whole characters.
+        let mut buf = "aé€b".to_string();
+        let mut cursor = buf.len();
+        assert_eq!(text_edit(&mut buf, &mut cursor, "left", None), Some(false));
+        assert_eq!(cursor, 6);
+        assert_eq!(text_edit(&mut buf, &mut cursor, "left", None), Some(false));
+        assert_eq!(cursor, 3);
+        assert_eq!(text_edit(&mut buf, &mut cursor, "home", None), Some(false));
+        assert_eq!(cursor, 0);
+        // At the edges movement/erase are handled no-ops.
+        assert_eq!(text_edit(&mut buf, &mut cursor, "left", None), Some(false));
+        assert_eq!(
+            text_edit(&mut buf, &mut cursor, "backspace", None),
+            Some(false)
+        );
+        assert_eq!(text_edit(&mut buf, &mut cursor, "end", None), Some(false));
+        assert_eq!(cursor, buf.len());
+        assert_eq!(
+            text_edit(&mut buf, &mut cursor, "delete", None),
+            Some(false)
+        );
+        // Non-editing keys fall through to the caller.
+        assert_eq!(text_edit(&mut buf, &mut cursor, "enter", None), None);
+        assert_eq!(text_edit(&mut buf, &mut cursor, "tab", None), None);
+        // A stale cursor past the end (field cleared) clamps.
+        let mut buf = "ab".to_string();
+        let mut cursor = 99;
+        assert_eq!(
+            text_edit(&mut buf, &mut cursor, "backspace", None),
+            Some(true)
+        );
+        assert_eq!(buf, "a");
+        assert_eq!(clamp_cursor("é", 1), 0);
+        assert_eq!(field_caret(2, 0, 1, "hello"), 5);
+        assert_eq!(field_caret(2, 1, 1, "hello"), 2);
     }
 }

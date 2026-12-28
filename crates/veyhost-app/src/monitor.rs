@@ -1164,6 +1164,11 @@ impl Shell {
                                     "Search processes",
                                     220.,
                                     false,
+                                    self.input_caret(
+                                        "process",
+                                        &self.process_query,
+                                        self.process_cursor,
+                                    ),
                                 )),
                         ),
                 );
