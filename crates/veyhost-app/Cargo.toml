@@ -3,11 +3,15 @@ name = "veyhost-app"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-description = "Veyhost desktop shell (GPUI): rail, host sidebar, workspace tabs, status bar"
+description = "Veyhost desktop shell (GPUI): Fluent server-operations console in the Argus/RustyFiles design language"
 
 [dependencies]
 gpui = "0.3"
 gpui_platform = { version = "0.3", features = ["font-kit", "wayland", "x11"] }
+# Lucide icon bundle from GPUI Kit (the toolkit Argus and RustyFiles build on).
+# gpui-component 1.2 pins gpui =0.3.0, so it is compatible; we take the icon
+# assets and build Fluent-styled components ourselves (see docs/design.md).
+gpui-kit-assets = { version = "1.2", features = ["bundled"] }
 
 [lints]
 workspace = true

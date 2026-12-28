@@ -22,10 +22,11 @@ Foundation in progress. What exists today:
 | `veyhost-sync` | Sync protocol types: encrypted record envelopes, revisions, tombstones, delta push/pull, field merge | Implemented + tested |
 | `veyhost-server` | Axum sync server: accounts (Argon2 password hashing), devices, vaults, encrypted record push/pull on SQLite | Implemented + integration-tested |
 | `veyhost-ssh` | russh connection layer: host-key verification callback, password/key auth, exec channels | Compile-checked; not yet tested against a live SSH server |
-| `veyhost-app` | GPUI desktop shell: rail, host sidebar, workspace tabs, status bar (empty states) | Shell only; excluded from default workspace builds |
+| `veyhost-app` | GPUI desktop shell in the Argus/RustyFiles Fluent language: merged sidebar, overview band with flowing charts, Monitor/Terminal/Docker/Files/Services/Logs/Network layouts, inspector, status bar | UI shell, dark+light themes, keyboard navigation; demo data is opt-in (off by default, toggle in title bar); screenshot-verified on Linux/Xvfb, see `docs/screenshots/`; excluded from default workspace builds |
 
-Not yet implemented: terminal rendering, SFTP, tunnels, monitoring
-collectors/UI, Docker UI, services/logs/network UI, team vaults, mobile.
+Not yet implemented: real terminal rendering, SFTP, tunnels, monitoring
+collectors, Docker/service/log data wiring, team vaults, mobile. The shell
+layouts above render demo data only when the user opts in, behind the visible Demo-data badge; first run starts on an honest empty state.
 See `docs/issues.md` for the full deliverable list and `docs/features.md`
 for the approved feature checklist.
 

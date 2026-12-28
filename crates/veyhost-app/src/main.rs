@@ -1,203 +1,163 @@
 //! Veyhost desktop shell (GPUI).
 //!
-//! Layout follows the Argus / RustyFiles direction from `docs/design.md`:
-//! a narrow navigation rail, a contextual host sidebar, a workspace area
-//! with per-host sub-tabs, and a live status bar. This foundation renders
-//! the shell with empty states only — no invented hosts or fake metrics.
-//! All I/O will live on Tokio tasks outside the UI thread; the UI renders
-//! snapshots.
+//! The UI follows the Argus / RustyFiles design language documented in
+//! `docs/design.md`: Windows 11 Fluent layering over a Mica-like backdrop,
+//! one merged sidebar (navigation + grouped hosts), an overview band with
+//! large numerals over flowing semantic-color charts, dense readable
+//! tables, a rich inspector pane, and a slim status bar. All I/O will live
+//! on Tokio tasks outside the UI thread; the UI renders snapshots.
+//!
+//! Sample hosts/metrics are opt-in: first run shows true empty states with
+//! a "Preview with demo data" action, and while demo data is on a visible
+//! badge says so. Nothing in `demo.rs` is a real server.
+//!
+//! Dev affordances for screenshot evaluation: `VEYHOST_TAB=monitor|
+//! terminal|docker|files|services|logs|network`, `VEYHOST_DEMO=1`,
+//! `VEYHOST_THEME=dark|light|system`, `VEYHOST_SIZE=1460x900`,
+//! `VEYHOST_REDUCED_MOTION=1`.
 
-use gpui::{
-    App, Bounds, Context, Window, WindowBounds, WindowOptions, div, prelude::*, px, rgb, size,
-};
+mod charts;
+mod components;
+mod demo;
+mod inspector;
+mod shell;
+mod theme;
+mod views;
+mod workspace;
+
+use gpui::{App, Bounds, KeyBinding, WindowBounds, WindowOptions, actions, prelude::*, px, size};
 use gpui_platform::application;
 
-// Palette: dark Fluent-style surfaces. Final theming (light/dark, system
-// accent, Mica on Windows) is its own issue; these constants keep the shell
-// coherent until then.
-const BG: u32 = 0x1b1e24;
-const SURFACE: u32 = 0x23272f;
-const SURFACE_RAISED: u32 = 0x2a2f38;
-const BORDER: u32 = 0x343a45;
-const TEXT: u32 = 0xe6e9ee;
-const TEXT_MUTED: u32 = 0x9aa3b2;
-const ACCENT: u32 = 0x4f8cff;
+gpui_kit_assets::icon_assets!(
+    AppAssets,
+    [
+        Activity,
+        Archive,
+        ArrowDown,
+        ArrowUp,
+        Bell,
+        Box,
+        Boxes,
+        Check,
+        ChevronDown,
+        ChevronRight,
+        CircleAlert,
+        Clock,
+        Columns2,
+        Command,
+        Container,
+        Copy,
+        Cpu,
+        Database,
+        Download,
+        EthernetPort,
+        File,
+        FileCode,
+        FileText,
+        Folder,
+        Gauge,
+        Globe,
+        HardDrive,
+        Image,
+        Info,
+        KeyRound,
+        Layers,
+        List,
+        Lock,
+        MemoryStick,
+        Minus,
+        Moon,
+        Network,
+        PanelRight,
+        Pause,
+        Play,
+        Plus,
+        Power,
+        RefreshCw,
+        RotateCw,
+        Rows2,
+        ScrollText,
+        Search,
+        Server,
+        Settings,
+        ShieldCheck,
+        Split,
+        Square,
+        SquareTerminal,
+        Sun,
+        Timer,
+        Trash,
+        TrendingUp,
+        TriangleAlert,
+        Upload,
+        Users,
+        Waypoints,
+        Wifi,
+        X,
+        Zap
+    ]
+);
 
-const RAIL_ITEMS: [&str; 8] = [
-    "Hosts", "Files", "Monitor", "Docker", "Snippets", "Keys", "Tunnels", "Settings",
-];
+actions!(
+    veyhost,
+    [
+        FocusNext,
+        FocusPrev,
+        FocusSearch,
+        TabTerminal,
+        TabFiles,
+        TabMonitor,
+        TabDocker,
+        TabServices,
+        TabLogs,
+        TabNetwork,
+        ToggleTheme,
+        Quit
+    ]
+);
 
-const WORKSPACE_TABS: [&str; 7] = [
-    "Terminal", "Files", "Monitor", "Docker", "Services", "Logs", "Network",
-];
-
-struct VeyhostShell {
-    active_rail: usize,
-    active_tab: usize,
-}
-
-impl VeyhostShell {
-    fn rail(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let mut rail = div()
-            .flex()
-            .flex_col()
-            .w(px(168.))
-            .h_full()
-            .bg(rgb(SURFACE))
-            .border_r_1()
-            .border_color(rgb(BORDER))
-            .p_2()
-            .gap_1()
-            .child(
-                div()
-                    .px_2()
-                    .py_2()
-                    .text_lg()
-                    .text_color(rgb(TEXT))
-                    .child("Veyhost"),
-            );
-        for (index, item) in RAIL_ITEMS.iter().enumerate() {
-            let active = index == self.active_rail;
-            rail = rail.child(
-                div()
-                    .id(("rail", index))
-                    .px_3()
-                    .py_2()
-                    .rounded_md()
-                    .cursor_pointer()
-                    .text_color(rgb(if active { TEXT } else { TEXT_MUTED }))
-                    .when(active, |el| el.bg(rgb(SURFACE_RAISED)))
-                    .hover(|el| el.bg(rgb(SURFACE_RAISED)))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.active_rail = index;
-                        cx.notify();
-                    }))
-                    .child(*item),
-            );
-        }
-        rail
+fn window_size() -> (f32, f32) {
+    if let Ok(spec) = std::env::var("VEYHOST_SIZE")
+        && let Some((w, h)) = spec.split_once('x')
+        && let (Ok(w), Ok(h)) = (w.parse::<f32>(), h.parse::<f32>())
+    {
+        return (w.clamp(880.0, 3840.0), h.clamp(560.0, 2160.0));
     }
-
-    fn host_sidebar(&self) -> impl IntoElement {
-        div()
-            .flex()
-            .flex_col()
-            .w(px(260.))
-            .h_full()
-            .bg(rgb(BG))
-            .border_r_1()
-            .border_color(rgb(BORDER))
-            .p_3()
-            .gap_2()
-            .child(div().text_color(rgb(TEXT)).child("Hosts"))
-            .child(
-                div()
-                    .text_sm()
-                    .text_color(rgb(TEXT_MUTED))
-                    .child("No hosts yet. Add a host or import from ~/.ssh/config."),
-            )
-    }
-
-    fn workspace(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let mut tabs = div()
-            .flex()
-            .flex_row()
-            .gap_1()
-            .px_2()
-            .pt_2()
-            .border_b_1()
-            .border_color(rgb(BORDER));
-        for (index, tab) in WORKSPACE_TABS.iter().enumerate() {
-            let active = index == self.active_tab;
-            tabs = tabs.child(
-                div()
-                    .id(("tab", index))
-                    .px_3()
-                    .py_2()
-                    .rounded_t_md()
-                    .cursor_pointer()
-                    .text_color(rgb(if active { TEXT } else { TEXT_MUTED }))
-                    .when(active, |el| el.bg(rgb(SURFACE_RAISED)))
-                    .hover(|el| el.bg(rgb(SURFACE_RAISED)))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.active_tab = index;
-                        cx.notify();
-                    }))
-                    .child(*tab),
-            );
-        }
-        div()
-            .flex()
-            .flex_col()
-            .flex_1()
-            .h_full()
-            .bg(rgb(BG))
-            .child(tabs)
-            .child(
-                div()
-                    .flex_1()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .text_color(rgb(TEXT_MUTED))
-                    .child("Select a host to open its workspace."),
-            )
-    }
-
-    fn status_bar(&self) -> impl IntoElement {
-        div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap_4()
-            .px_3()
-            .h(px(28.))
-            .bg(rgb(SURFACE))
-            .border_t_1()
-            .border_color(rgb(BORDER))
-            .text_sm()
-            .text_color(rgb(TEXT_MUTED))
-            .child(div().w(px(8.)).h(px(8.)).rounded_full().bg(rgb(ACCENT)))
-            .child("Not connected")
-            .child("Vault locked")
-    }
-}
-
-impl Render for VeyhostShell {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .flex()
-            .flex_col()
-            .size_full()
-            .bg(rgb(BG))
-            .text_color(rgb(TEXT))
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .flex_1()
-                    .child(self.rail(cx))
-                    .child(self.host_sidebar())
-                    .child(self.workspace(cx)),
-            )
-            .child(self.status_bar())
-    }
+    (1460.0, 900.0)
 }
 
 fn main() {
-    application().run(|cx: &mut App| {
-        let bounds = Bounds::centered(None, size(px(1280.), px(800.)), cx);
+    application().with_assets(AppAssets).run(|cx: &mut App| {
+        // Keyboard is a first-class citizen: Tab order is explicit on every
+        // interactive element, Ctrl+1..7 switch workspace tabs (Argus uses
+        // Ctrl+1..9 for pages), Ctrl+K focuses search. Keyboard-initiated
+        // actions never animate.
+        cx.bind_keys([
+            KeyBinding::new("tab", FocusNext, None),
+            KeyBinding::new("shift-tab", FocusPrev, None),
+            KeyBinding::new("ctrl-k", FocusSearch, None),
+            KeyBinding::new("ctrl-1", TabTerminal, None),
+            KeyBinding::new("ctrl-2", TabFiles, None),
+            KeyBinding::new("ctrl-3", TabMonitor, None),
+            KeyBinding::new("ctrl-4", TabDocker, None),
+            KeyBinding::new("ctrl-5", TabServices, None),
+            KeyBinding::new("ctrl-6", TabLogs, None),
+            KeyBinding::new("ctrl-7", TabNetwork, None),
+            KeyBinding::new("ctrl-shift-l", ToggleTheme, None),
+            KeyBinding::new("ctrl-q", Quit, None),
+        ]);
+
+        let (w, h) = window_size();
+        let bounds = Bounds::centered(None, size(px(w), px(h)), cx);
         cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
+                // Regions have minimums; below ~960px the inspector
+                // collapses instead of crushing the workspace.
+                window_min_size: Some(size(px(880.), px(560.))),
                 ..Default::default()
             },
-            |_, cx| {
-                cx.new(|_| VeyhostShell {
-                    active_rail: 0,
-                    active_tab: 0,
-                })
-            },
+            |window, cx| cx.new(|cx| shell::Shell::new(window, cx)),
         )
         .detach_and_log_err(cx);
         cx.activate(true);
