@@ -25,6 +25,16 @@ New-Item -ItemType Directory -Force $Out | Out-Null
 $Out = (Resolve-Path $Out).Path
 Write-Host "== Veyhost $Version windows-$Arch from $Bin"
 
+# Binary icons may be absent from a fresh checkout (text-only push
+# paths drop them); regenerate placeholders instead of failing.
+$IconIco = Join-Path $Root "packaging\icons\veyhost.ico"
+if (-not (Test-Path $IconIco)) {
+    $py = Get-Command python -ErrorAction SilentlyContinue
+    if (-not $py) { $py = Get-Command py -ErrorAction SilentlyContinue }
+    if ($py) { & $py.Source (Join-Path $Root "packaging\icons\generate-icons.py") }
+    if (-not (Test-Path $IconIco)) { Write-Warning "no icon available; packaging without it" }
+}
+
 function Invoke-Sign([string]$Path) {
     if ($env:SIGN_CERT_THUMBPRINT) {
         $ts = if ($env:TIMESTAMP_URL) { $env:TIMESTAMP_URL } else { "http://timestamp.digicert.com" }
@@ -45,14 +55,14 @@ New-Item -ItemType Directory -Force (Join-Path $Port "data") | Out-Null
 Copy-Item $Bin (Join-Path $Port "veyhost.exe")
 New-Item -ItemType File (Join-Path $Port "veyhost.portable") | Out-Null
 Copy-Item (Join-Path $Root "packaging\README-portable.txt") (Join-Path $Port "README.txt")
-Copy-Item (Join-Path $Root "packaging\icons\veyhost.ico") $Port
+if (Test-Path $IconIco) { Copy-Item $IconIco $Port }
 Compress-Archive -Path $Port -DestinationPath (Join-Path $Out "veyhost-$Version-windows-$Arch-portable.zip") -Force
 Write-Host "portable: $Out\veyhost-$Version-windows-$Arch-portable.zip"
 Copy-Item $Bin (Join-Path $Out "veyhost-$Version-windows-$Arch-portable.exe")
 Write-Host "portable-bin: $Out\veyhost-$Version-windows-$Arch-portable.exe"
 
 # ---- MSI (WiX v4) -----------------------------------------------------
-if (Get-Command wix -ErrorAction SilentlyContinue) {
+if ((Get-Command wix -ErrorAction SilentlyContinue) -and (Test-Path $IconIco)) {
     $Msi = Join-Path $Out "veyhost-$Version-windows-$Arch.msi"
     $SourceDir = (Resolve-Path (Split-Path $Bin)).Path
     Push-Location $Root
@@ -63,14 +73,15 @@ if (Get-Command wix -ErrorAction SilentlyContinue) {
     Invoke-Sign $Msi
     Write-Host "msi:      $Msi"
 } else {
-    Write-Warning "wix not found (dotnet tool install --global wix); skipping MSI"
+    Write-Warning "wix or icon not found; skipping MSI"
 }
 
 # ---- NSIS setup -------------------------------------------------------
 if (Get-Command makensis -ErrorAction SilentlyContinue) {
     $Setup = Join-Path $Out "veyhost-$Version-windows-$Arch-setup.exe"
-    & makensis "-DVERSION=$Version" "-DSOURCE_EXE=$((Resolve-Path $Bin).Path)" `
-        "-DOUTFILE=$Setup" (Join-Path $Root "packaging\windows\veyhost.nsi")
+    $NsisArgs = @("-DVERSION=$Version", "-DSOURCE_EXE=$((Resolve-Path $Bin).Path)", "-DOUTFILE=$Setup")
+    if (Test-Path $IconIco) { $NsisArgs += "-DICON=$IconIco" }
+    & makensis @NsisArgs (Join-Path $Root "packaging\windows\veyhost.nsi")
     if ($LASTEXITCODE -ne 0) { throw "makensis failed" }
     Invoke-Sign $Setup
     Write-Host "nsis:     $Setup"

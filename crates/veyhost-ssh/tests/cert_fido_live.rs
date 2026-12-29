@@ -16,6 +16,9 @@
 //! - Agent: a real `ssh-agent` + `ssh-add` (when present) signs for
 //!   `SshAuth::Agent` against the in-process server.
 
+// Unix-only: fake ssh-agent over a Unix socket, real sshd/ssh-agent.
+#![cfg(unix)]
+
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;

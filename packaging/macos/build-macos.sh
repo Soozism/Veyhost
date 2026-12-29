@@ -16,6 +16,12 @@ set -euo pipefail
 umask 022  # artifacts must be world-readable regardless of builder umask
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+# Binary icons may be absent from a fresh checkout (text-only push
+# paths drop them); regenerate placeholders instead of failing.
+if [ ! -f "$ROOT/packaging/icons/veyhost.png" ]; then
+  python3 "$ROOT/packaging/icons/generate-icons.py" || \
+    echo "WARNING: icon generation failed; packaging without icons" >&2
+fi
 BIN="${1:-$ROOT/target/release/veyhost-app}"
 OUT="${2:-$ROOT/dist}"
 VERSION="${VERSION:-$(sed -n 's/^version = "\(.*\)"/\1/p' "$ROOT/Cargo.toml" | head -1)}"
@@ -38,7 +44,7 @@ rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 install -m 0755 "$BIN" "$APP/Contents/MacOS/veyhost"
 sed "s/@VERSION@/$VERSION/g" "$ROOT/packaging/macos/Info.plist.in" > "$APP/Contents/Info.plist"
-install -m 0644 "$ROOT/packaging/icons/veyhost.icns" "$APP/Contents/Resources/veyhost.icns"
+[ -f "$ROOT/packaging/icons/veyhost.icns" ] && install -m 0644 "$ROOT/packaging/icons/veyhost.icns" "$APP/Contents/Resources/veyhost.icns" || true
 printf 'APPL????' > "$APP/Contents/PkgInfo"
 
 if [ -n "${SIGN_IDENTITY:-}" ]; then
@@ -84,7 +90,7 @@ mkdir -p "$PORT/data"
 install -m 0755 "$BIN" "$PORT/veyhost"
 touch "$PORT/veyhost.portable"
 install -m 0644 "$ROOT/packaging/README-portable.txt" "$PORT/README.txt"
-install -m 0644 "$ROOT/packaging/icons/veyhost.png" "$PORT/"
+[ -f "$ROOT/packaging/icons/veyhost.png" ] && install -m 0644 "$ROOT/packaging/icons/veyhost.png" "$PORT/" || true
 (cd "$STAGE" && zip -qr "$OUT/veyhost-$VERSION-macos-$MANIFEST_ARCH-portable.zip" \
   "veyhost-$VERSION-macos-$MANIFEST_ARCH-portable")
 echo "portable: $OUT/veyhost-$VERSION-macos-$MANIFEST_ARCH-portable.zip"
