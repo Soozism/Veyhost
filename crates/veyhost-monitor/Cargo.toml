@@ -7,6 +7,7 @@ description = "Veyhost agentless monitoring: parsers for Linux /proc and system 
 
 [dependencies]
 serde.workspace = true
+serde_json.workspace = true
 thiserror.workspace = true
 
 [lints]

@@ -1,0 +1,93 @@
+# Performance (issue #38)
+
+Measurement-first. Repeatable tools:
+
+- `scripts/perf/measure-idle.sh [binary] [seconds] [env...]` —
+  startup-to-window, idle CPU (% of one core), RSS, binary size.
+  Needs a display; Xvfb + software GL (`LIBGL_ALWAYS_SOFTWARE=1`)
+  is what the numbers below used, so repaint-heavy numbers are a
+  pessimistic bound — a real GPU composites far cheaper.
+- `cargo run --release -p veyhost-terminal --example perf` —
+  terminal flood throughput and snapshot cost.
+
+Environment for the table: Linux VM, 1.5 shared CPUs, Xvfb
+1920×1200, window 1460×900, release build. Windows numbers are
+sooz's to confirm (Mica, real GPU, Segoe UI Variable).
+
+Note (2026-12-28): the "demo" rows below are historical — demo mode
+was removed entirely, so those workloads no longer exist; the
+ticker/repaint rules they motivated still apply to the real
+monitor chart flow.
+
+## Baseline → after (2026-12-28)
+
+| Metric | Baseline | After | Notes |
+| --- | --- | --- | --- |
+| Release binary | 52,592,048 B | 38,994,168 B (−25.9 %) | strip + thin LTO |
+| Startup to window | ~0.12 s | 0.127 s | locked gate; unchanged within noise |
+| Idle CPU, locked gate | 1.20 % core | 0.4–0.6 % core | ticker woke every 33 ms; residual is GPUI/software-GL housekeeping |
+| Idle RSS, locked gate | 165.3 MiB | 163.0–164.8 MiB | GPUI + fonts + icon bundle |
+| Idle CPU, demo monitor (chart flow, software GL) | 55.8 % core | 53.7 % core active; ~0 inactive | 30 fps full-shell repaint while visible+active by design; pauses when window inactive |
+| Idle CPU, demo + glass + Midnight (software GL) | — | 70.7 % core, RSS 184.5 MiB | translucency costs ~+17 pts under software GL; real GPU/Mica expected far cheaper — Windows check needed |
+| Idle RSS, demo | 182.0 MiB | 182.2 MiB | |
+| Terminal flood feed | 61.3 MiB/s | 61.6 MiB/s | alacritty parser bound; unchanged |
+| Terminal snapshot 182×45 | 746.9 µs | 158.7 µs reused buffer (272.7 µs fresh) | no String per cell |
+| Terminal snapshot empty | 741.2 µs | 271.6 µs | |
+
+## What changed
+
+1. **Adaptive ticker.** The shell ticker woke every 33 ms
+   forever. Now: frame rate only for real animation (demo or
+   live-monitor chart flow, pending terminal resize), 100 ms
+   with a live terminal, 250 ms on Docker/Files, 1 s for
+   data-age text, 5 s fully idle (auto-lock check). While the
+   window is inactive it wakes 1×/s and never repaints; chart
+   flow and demo animation pause. Activation repaints once.
+2. **Terminal snapshot.** `CellSnapshot` carried a `String` per
+   cell (~8k allocations per frame at 182×45). Now `char` plus
+   a rare boxed zero-width suffix; `snapshot_into` reuses the
+   frame buffer via an `Rc` cache in the shell. Paint resolves
+   each cell's colors once per frame instead of per comparison.
+3. **Derived-list caches.** Files pane `visible()` cloned and
+   sorted the whole listing on every render/keystroke; now
+   cached behind `Rc`, keyed by listing/view parameters.
+   Compose grouping was recomputed on every Docker render
+   (including the sub-view count); now computed once when a
+   snapshot arrives.
+4. **Docker stats fan-out bounded** to 8 concurrent SSH
+   channels (was one per running container every 2 s poll —
+   45 channels on sooz's server). Container sort uses cached
+   lowercase keys.
+5. **Release profile:** `strip = true`, `lto = "thin"`.
+   `panic` stays unwind (crash-log hook + GPUI expect it);
+   `codegen-units` stays default so release builds on user
+   machines stay tolerable.
+
+## Reviewed, deliberately unchanged
+
+- **Argon2id** parameters are the crate defaults
+  (m=19 MiB, t=2, p=1) = OWASP first recommendation. Unlock
+  latency is the security budget; not weakened.
+- **Docker poll 2 s / monitor collector 2 s** while their tab
+  is open: freshness is the feature; both stop when the tab
+  closes (logs) or are event-driven (daemon events). Stats
+  fan-out is bounded instead.
+- **Chart flow 33 ms** while the monitor/demo is visible and
+  the window active: the Argus flow is the product feel. The
+  cost is bounded by pausing when inactive/reduced-motion.
+- **List virtualization:** process table is capped at 100
+  rows; Docker renders all rows (45 on sooz's server is fine);
+  files panes render all entries but now from a cached view.
+  GPUI `uniform_list` needs a `'static` closure that cannot
+  borrow the shell, so adopting it means restructuring row
+  builders around an entity read — deferred until a real
+  listing size hurts, noted here rather than faked.
+- **RSS floor** is GPUI + font-kit + the bundled Lucide icon
+  set; no app-level leak found (snapshot/file caches are
+  bounded by geometry/listing size).
+
+## Still to verify on Windows
+
+Idle CPU/RAM with Mica + glass on, chart flow on a real GPU,
+terminal flood repaint, Docker table with 45 running
+containers, startup from a cold disk cache.

@@ -35,6 +35,10 @@ pub enum ValidationError {
     EmptyUsername,
     #[error("snippet command must not be empty")]
     EmptyCommand,
+    #[error("invalid snippet placeholder: {0}")]
+    InvalidPlaceholder(String),
+    #[error("snippet variable {0} has conflicting defaults")]
+    ConflictingDefault(String),
     #[error("tunnel destination host must not be empty")]
     EmptyDestination,
 }
@@ -141,6 +145,20 @@ pub enum AuthMethod {
         certificate: String,
         passphrase: Option<String>,
     },
+    /// FIDO2 security key (`sk-ecdsa-sha2-nistp256@openssh.com` or
+    /// `sk-ssh-ed25519@openssh.com`, issue #3). `key_pem` is the
+    /// OpenSSH security-key handle file (`id_ed25519_sk`): it holds
+    /// only the public key, application string and key handle — the
+    /// private key never leaves the authenticator. Signing is
+    /// delegated to the local ssh-agent (which drives the device and
+    /// its touch/PIN prompt); see `veyhost-ssh`. `certificate` is the
+    /// optional OpenSSH user certificate for the security key.
+    SecurityKey {
+        key_pem: String,
+        passphrase: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        certificate: Option<String>,
+    },
     /// Use the local ssh-agent / Pageant; no secret stored.
     Agent,
     /// Ask the user at connect time; nothing stored.
@@ -196,6 +214,150 @@ pub enum Proxy {
     },
 }
 
+/// Operating system detected on a host from `/etc/os-release`
+/// (issue #35), recorded in the encrypted vault on each successful
+/// connection/monitor sample so host lists can show a distro tile
+/// while offline. Detection is agentless: the monitoring collector
+/// already reads os-release on its exec channel; nothing is
+/// installed on the server. Fields are exactly as reported —
+/// `id` is the os-release `ID` (lowercase, e.g. `ubuntu`),
+/// `id_like` the `ID_LIKE` tokens, `pretty_name` the
+/// `PRETTY_NAME`, `version_id` the `VERSION_ID` when present.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DistroInfo {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub id_like: Vec<String>,
+    #[serde(default)]
+    pub pretty_name: String,
+    #[serde(default)]
+    pub version_id: Option<String>,
+}
+
+/// Distro family for display (tile colour/letter). Classification
+/// is by `ID` first, then `ID_LIKE`, then the pretty name — a
+/// derivative (e.g. Rocky, `ID_LIKE="rhel centos fedora"`) keeps
+/// its own family when known and falls back to its parent family
+/// when not. Unknown is honest: the UI shows the default server
+/// tile, never a guessed logo.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DistroFamily {
+    Ubuntu,
+    Debian,
+    CentOs,
+    Rhel,
+    Rocky,
+    Alma,
+    Fedora,
+    Arch,
+    Alpine,
+    Suse,
+    Windows,
+    Unknown,
+}
+
+impl DistroInfo {
+    pub fn family(&self) -> DistroFamily {
+        fn by_id(id: &str) -> Option<DistroFamily> {
+            Some(match id {
+                "ubuntu" | "kubuntu" | "xubuntu" | "lubuntu" | "linuxmint" | "pop" => {
+                    DistroFamily::Ubuntu
+                }
+                "debian" | "raspbian" => DistroFamily::Debian,
+                "centos" => DistroFamily::CentOs,
+                "rhel" => DistroFamily::Rhel,
+                "rocky" => DistroFamily::Rocky,
+                "almalinux" | "alma" => DistroFamily::Alma,
+                "fedora" => DistroFamily::Fedora,
+                "arch" | "archlinux" | "manjaro" | "endeavouros" => DistroFamily::Arch,
+                "alpine" => DistroFamily::Alpine,
+                "sles" | "sled" | "opensuse" | "opensuse-leap" | "opensuse-tumbleweed" | "suse" => {
+                    DistroFamily::Suse
+                }
+                "windows" => DistroFamily::Windows,
+                _ => return None,
+            })
+        }
+        if let Some(family) = by_id(&self.id.to_lowercase()) {
+            return family;
+        }
+        for like in &self.id_like {
+            if let Some(family) = by_id(&like.to_lowercase()) {
+                return family;
+            }
+        }
+        // Pretty-name fallback for collectors that only reported
+        // PRETTY_NAME (older samples) — first word decides.
+        let pretty = self.pretty_name.to_lowercase();
+        for (needle, family) in [
+            ("ubuntu", DistroFamily::Ubuntu),
+            ("debian", DistroFamily::Debian),
+            ("centos", DistroFamily::CentOs),
+            ("red hat", DistroFamily::Rhel),
+            ("rocky", DistroFamily::Rocky),
+            ("alma", DistroFamily::Alma),
+            ("fedora", DistroFamily::Fedora),
+            ("arch", DistroFamily::Arch),
+            ("alpine", DistroFamily::Alpine),
+            ("suse", DistroFamily::Suse),
+            ("windows", DistroFamily::Windows),
+        ] {
+            if pretty.starts_with(needle) {
+                return family;
+            }
+        }
+        DistroFamily::Unknown
+    }
+
+    /// True when nothing was actually detected (empty id and
+    /// pretty name) — callers must not store or display a guess.
+    pub fn is_empty(&self) -> bool {
+        self.id.trim().is_empty() && self.pretty_name.trim().is_empty()
+    }
+}
+
+/// Parse `/etc/os-release` content into [`DistroInfo`]. Tolerates
+/// quoted/unquoted values, CRLF line endings (a Windows-side
+/// capture must not poison values with `\r`), comments and
+/// malformed lines (skipped). Returns `None` when neither `ID`
+/// nor `PRETTY_NAME` is present — no detection, no invention.
+pub fn parse_os_release(input: &str) -> Option<DistroInfo> {
+    let mut info = DistroInfo::default();
+    for line in input.lines() {
+        let line = line.trim().trim_end_matches('\r').trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        let value = value
+            .trim()
+            .trim_end_matches('\r')
+            .trim()
+            .trim_matches('"')
+            .trim_matches('\'')
+            .trim()
+            .to_string();
+        match key.trim() {
+            "ID" => info.id = value.to_lowercase(),
+            "ID_LIKE" => {
+                info.id_like = value
+                    .split_whitespace()
+                    .map(|token| token.to_lowercase())
+                    .collect()
+            }
+            "PRETTY_NAME" => info.pretty_name = value,
+            "VERSION_ID" => {
+                info.version_id = if value.is_empty() { None } else { Some(value) };
+            }
+            _ => {}
+        }
+    }
+    if info.is_empty() { None } else { Some(info) }
+}
+
 /// Inventory metadata for a host (provider, renewal, cost notes).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HostInventory {
@@ -228,6 +390,19 @@ pub struct Host {
     /// When true, destructive operations are refused for this host.
     pub read_only: bool,
     pub inventory: HostInventory,
+    /// Last successful SSH connection (shell session), recorded by
+    /// the app for the new-tab page's recent connections. Inside
+    /// the encrypted vault like everything else. `serde(default)`
+    /// so vaults written before this field existed still open —
+    /// their hosts simply have no recents yet.
+    #[serde(default)]
+    pub last_connected_at: Option<DateTime<Utc>>,
+    /// OS detected from `/etc/os-release` on connect (issue #35).
+    /// `serde(default)` so vaults written before detection existed
+    /// still open — their hosts show the default tile until the
+    /// next successful connection detects the distro.
+    #[serde(default)]
+    pub distro: Option<DistroInfo>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -265,6 +440,8 @@ impl Host {
             agent_forwarding: false,
             read_only: false,
             inventory: HostInventory::default(),
+            last_connected_at: None,
+            distro: None,
             created_at: ts,
             updated_at: ts,
         })
@@ -284,47 +461,151 @@ impl Host {
     }
 }
 
-/// A saved command. `{{name}}` placeholders are filled from built-ins
-/// (`host`, `hostname`, `port`, `user`, `date`, `time`) or prompted.
+/// A saved command. `{{name}}` / `{{name=default}}` placeholders are
+/// filled from built-ins (`host`, `hostname`, `port`, `user`, `date`,
+/// `time`) or prompted; expansion itself lives in `veyhost-ops`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Snippet {
     pub id: Id,
     pub vault_id: Id,
     pub name: String,
     pub command: String,
+    /// Free-text explanation shown beside the snippet. Serde-defaulted
+    /// so vaults written before it existed keep opening.
+    #[serde(default)]
+    pub description: String,
+    /// Free-form labels for search/grouping (plain strings, not vault
+    /// [`Tag`] records: snippet tags never need colours or renaming
+    /// across hosts). Serde-defaulted for old vaults.
+    #[serde(default)]
+    pub tags: Vec<String>,
+    /// Vault [`Tag`] ids, kept for vaults/sync records written before
+    /// `tags` existed; new code uses `tags`.
+    #[serde(default)]
     pub tag_ids: Vec<Id>,
+}
+
+/// One `{{name}}` / `{{name=default}}` placeholder in a snippet command.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SnippetVariable {
+    pub name: String,
+    /// Value used when the caller supplies none; `None` = must prompt.
+    pub default: Option<String>,
+}
+
+/// Extract placeholders from a snippet command, in order of first
+/// appearance, de-duplicated by name. Grammar: `{{ name }}` or
+/// `{{ name = default }}` (whitespace around name/`=` ignored, the
+/// default is trimmed and may itself contain `=` and spaces). A name is
+/// `[A-Za-z_][A-Za-z0-9_-]*`. There is no brace escaping: every `{{`
+/// starts a placeholder, so an unclosed or malformed one is an error,
+/// never silently passed through to the shell. Repeating a variable is
+/// fine; giving it two different defaults is not.
+pub fn extract_snippet_variables(command: &str) -> Result<Vec<SnippetVariable>> {
+    let mut vars: Vec<SnippetVariable> = Vec::new();
+    let mut rest = command;
+    while let Some(start) = rest.find("{{") {
+        let after = &rest[start + 2..];
+        let Some(end) = after.find("}}") else {
+            return Err(ValidationError::InvalidPlaceholder(format!(
+                "unclosed placeholder in {command:?}"
+            )));
+        };
+        let inner = after[..end].trim();
+        let (name, default) = match inner.split_once('=') {
+            Some((name, default)) => (name.trim(), Some(default.trim().to_string())),
+            None => (inner, None),
+        };
+        let valid_name = !name.is_empty()
+            && name
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+            && name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
+        if !valid_name {
+            return Err(ValidationError::InvalidPlaceholder(format!(
+                "{{{{{inner}}}}} is not a valid variable (use letters, digits, _ or -, \
+                 starting with a letter or _)"
+            )));
+        }
+        if let Some(existing) = vars.iter_mut().find(|v| v.name == name) {
+            match (&existing.default, &default) {
+                (Some(a), Some(b)) if a != b => {
+                    return Err(ValidationError::ConflictingDefault(name.to_string()));
+                }
+                (None, Some(_)) => existing.default = default,
+                _ => {}
+            }
+        } else {
+            vars.push(SnippetVariable {
+                name: name.to_string(),
+                default,
+            });
+        }
+        rest = &after[end + 2..];
+    }
+    Ok(vars)
 }
 
 impl Snippet {
     pub fn new(vault_id: Id, name: impl Into<String>, command: impl Into<String>) -> Result<Self> {
-        let name = name.into();
-        let command = command.into();
-        require_non_empty(&name, ValidationError::EmptyName)?;
-        require_non_empty(&command, ValidationError::EmptyCommand)?;
-        Ok(Self {
+        let snippet = Self {
             id: new_id(),
             vault_id,
-            name,
-            command,
+            name: name.into(),
+            command: command.into(),
+            description: String::new(),
+            tags: Vec::new(),
             tag_ids: Vec::new(),
-        })
+        };
+        snippet.validate()?;
+        Ok(snippet)
     }
 
-    /// Placeholder names used in the command, in order of first appearance.
-    pub fn variables(&self) -> Vec<String> {
-        let mut vars = Vec::new();
-        let mut rest = self.command.as_str();
-        while let Some(start) = rest.find("{{") {
-            let after = &rest[start + 2..];
-            let Some(end) = after.find("}}") else { break };
-            let name = after[..end].trim().to_string();
-            if !name.is_empty() && !vars.contains(&name) {
-                vars.push(name);
-            }
-            rest = &after[end + 2..];
-        }
-        vars
+    pub fn with_description(mut self, description: impl Into<String>) -> Self {
+        self.description = description.into();
+        self
     }
+
+    /// Replace tags, trimming blanks and de-duplicating
+    /// case-insensitively (first spelling wins).
+    pub fn with_tags(mut self, tags: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        self.tags = normalize_snippet_tags(tags.into_iter().map(Into::into));
+        self
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        require_non_empty(&self.name, ValidationError::EmptyName)?;
+        require_non_empty(&self.command, ValidationError::EmptyCommand)?;
+        extract_snippet_variables(&self.command)?;
+        Ok(())
+    }
+
+    /// Placeholders used in the command, in order of first appearance.
+    /// Empty when the command's placeholders are malformed — call
+    /// [`Snippet::validate`] (or `extract_snippet_variables`) to see why.
+    pub fn variables(&self) -> Vec<SnippetVariable> {
+        extract_snippet_variables(&self.command).unwrap_or_default()
+    }
+
+    /// Placeholder names only, in order of first appearance.
+    pub fn variable_names(&self) -> Vec<String> {
+        self.variables().into_iter().map(|v| v.name).collect()
+    }
+}
+
+/// Trim, drop blanks, de-duplicate case-insensitively.
+pub fn normalize_snippet_tags(tags: impl IntoIterator<Item = String>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for tag in tags {
+        let tag = tag.trim().to_string();
+        if !tag.is_empty() && !out.iter().any(|t| t.eq_ignore_ascii_case(&tag)) {
+            out.push(tag);
+        }
+    }
+    out
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -457,14 +738,143 @@ mod tests {
     }
 
     #[test]
+    fn host_without_last_connected_field_still_deserializes() {
+        // Vaults written before `last_connected_at` existed must
+        // keep opening: the field defaults to None (no recents).
+        let host = Host::new(Uuid::new_v4(), "web", "example.com", 22).unwrap();
+        let mut value = serde_json::to_value(&host).unwrap();
+        value.as_object_mut().unwrap().remove("last_connected_at");
+        let back: Host = serde_json::from_value(value).unwrap();
+        assert_eq!(back.last_connected_at, None);
+        assert_eq!(back.name, "web");
+    }
+
+    #[test]
+    fn parses_os_release_distros() {
+        let ubuntu = parse_os_release(
+            "PRETTY_NAME=\"Ubuntu 24.04.1 LTS\"\nNAME=\"Ubuntu\"\nVERSION_ID=\"24.04\"\nID=ubuntu\nID_LIKE=debian\n",
+        )
+        .unwrap();
+        assert_eq!(ubuntu.id, "ubuntu");
+        assert_eq!(ubuntu.id_like, vec!["debian"]);
+        assert_eq!(ubuntu.pretty_name, "Ubuntu 24.04.1 LTS");
+        assert_eq!(ubuntu.version_id.as_deref(), Some("24.04"));
+        assert_eq!(ubuntu.family(), DistroFamily::Ubuntu);
+
+        let debian = parse_os_release(
+            "PRETTY_NAME=\"Debian GNU/Linux 13 (trixie)\"\nID=debian\nVERSION_ID=\"13\"\n",
+        )
+        .unwrap();
+        assert_eq!(debian.family(), DistroFamily::Debian);
+
+        // RHEL-like derivative: own ID wins, ID_LIKE is the fallback.
+        let rocky = parse_os_release(
+            "NAME=\"Rocky Linux\"\nVERSION_ID=\"9.4\"\nID=\"rocky\"\nID_LIKE=\"rhel centos fedora\"\nPRETTY_NAME=\"Rocky Linux 9.4 (Blue Onyx)\"\n",
+        )
+        .unwrap();
+        assert_eq!(rocky.id_like, vec!["rhel", "centos", "fedora"]);
+        assert_eq!(rocky.family(), DistroFamily::Rocky);
+        let derivative = parse_os_release("ID=customos\nID_LIKE=\"rhel fedora\"\n").unwrap();
+        assert_eq!(derivative.family(), DistroFamily::Rhel);
+
+        let arch =
+            parse_os_release("NAME=\"Arch Linux\"\nPRETTY_NAME=\"Arch Linux\"\nID=arch\n").unwrap();
+        assert_eq!(arch.family(), DistroFamily::Arch);
+        assert_eq!(arch.version_id, None);
+
+        let alpine = parse_os_release(
+            "NAME=\"Alpine Linux\"\nID=alpine\nVERSION_ID=3.21.0\nPRETTY_NAME=\"Alpine Linux v3.21\"\n",
+        )
+        .unwrap();
+        assert_eq!(alpine.family(), DistroFamily::Alpine);
+
+        // Unknown distro: parsed honestly, family unknown.
+        let unknown = parse_os_release("ID=plan9\nPRETTY_NAME=\"Plan 9\"\n").unwrap();
+        assert_eq!(unknown.family(), DistroFamily::Unknown);
+
+        // Pretty-name-only (older collector samples) still classifies.
+        let pretty_only = parse_os_release("PRETTY_NAME=\"Fedora Linux 41\"\n").unwrap();
+        assert_eq!(pretty_only.family(), DistroFamily::Fedora);
+    }
+
+    #[test]
+    fn os_release_malformed_and_crlf() {
+        // CRLF must not poison values; comments/garbage are skipped.
+        let info = parse_os_release(
+            "# comment\r\nnot a key value\r\nID=ubuntu\r\nPRETTY_NAME=\"Ubuntu 24.04 LTS\"\r\nVERSION_ID=\r\n=orphan\r\n",
+        )
+        .unwrap();
+        assert_eq!(info.id, "ubuntu");
+        assert_eq!(info.pretty_name, "Ubuntu 24.04 LTS");
+        assert_eq!(info.version_id, None);
+        // Nothing detectable: None, never a guess.
+        assert_eq!(parse_os_release(""), None);
+        assert_eq!(parse_os_release("NAME=\"Mystery\"\nHOME_URL=x\n"), None);
+        assert_eq!(parse_os_release("garbage\n===\n"), None);
+    }
+
+    #[test]
+    fn host_without_distro_field_still_deserializes() {
+        let host = Host::new(Uuid::new_v4(), "web", "example.com", 22).unwrap();
+        let mut value = serde_json::to_value(&host).unwrap();
+        value.as_object_mut().unwrap().remove("distro");
+        let back: Host = serde_json::from_value(value).unwrap();
+        assert_eq!(back.distro, None);
+    }
+
+    #[test]
     fn snippet_variables_extracted_once_in_order() {
         let snippet = Snippet::new(
             Uuid::new_v4(),
             "restart",
-            "systemctl restart {{service}} && journalctl -u {{ service }} -n {{lines}}",
+            "systemctl restart {{service}} && journalctl -u {{ service }} -n {{lines=100}}",
         )
         .unwrap();
-        assert_eq!(snippet.variables(), vec!["service", "lines"]);
+        assert_eq!(snippet.variable_names(), vec!["service", "lines"]);
+        assert_eq!(snippet.variables()[0].default, None);
+        assert_eq!(snippet.variables()[1].default.as_deref(), Some("100"));
+    }
+
+    #[test]
+    fn snippet_placeholder_grammar_and_validation() {
+        // Default may contain '=' and spaces; later bare repeat keeps it,
+        // a later default fills in an earlier bare use.
+        let vars = extract_snippet_variables("echo {{msg=hello = world}} {{port}} {{ port = 22 }}")
+            .unwrap();
+        assert_eq!(vars[0].default.as_deref(), Some("hello = world"));
+        assert_eq!(vars[1].default.as_deref(), Some("22"));
+        for bad in [
+            "echo {{}}",
+            "echo {{1port}}",
+            "echo {{port}",
+            "echo {{po rt}}",
+            "echo {{port;rm}}",
+            "echo {{port=22}} {{port=23}}",
+        ] {
+            assert!(extract_snippet_variables(bad).is_err(), "{bad:?}");
+            assert!(Snippet::new(Uuid::new_v4(), "x", bad).is_err(), "{bad:?}");
+        }
+        assert!(Snippet::new(Uuid::new_v4(), " ", "ls").is_err());
+        assert!(Snippet::new(Uuid::new_v4(), "x", " ").is_err());
+    }
+
+    #[test]
+    fn snippet_without_description_or_tags_still_deserializes() {
+        // Vault/sync records written before description/tags existed.
+        let snippet = Snippet::new(Uuid::new_v4(), "disk", "df -h")
+            .unwrap()
+            .with_description("space left")
+            .with_tags([" Disk ", "disk", "", "ops"]);
+        assert_eq!(snippet.tags, vec!["Disk", "ops"]);
+        let mut value = serde_json::to_value(&snippet).unwrap();
+        let obj = value.as_object_mut().unwrap();
+        obj.remove("description");
+        obj.remove("tags");
+        obj.remove("tag_ids");
+        let back: Snippet = serde_json::from_value(value).unwrap();
+        assert_eq!(back.description, "");
+        assert!(back.tags.is_empty());
+        assert!(back.tag_ids.is_empty());
     }
 
     #[test]

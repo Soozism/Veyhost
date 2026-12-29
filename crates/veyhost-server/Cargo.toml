@@ -7,6 +7,8 @@ description = "Veyhost sync server: zero-knowledge encrypted record storage, acc
 
 [dependencies]
 veyhost-sync = { path = "../veyhost-sync" }
+# Wrapped-key blob shape validation only; the server never unwraps.
+veyhost-vault = { path = "../veyhost-vault" }
 axum = "0.8"
 tokio.workspace = true
 serde.workspace = true
@@ -20,6 +22,18 @@ base64.workspace = true
 rusqlite = { version = "0.44", features = ["bundled"] }
 tower = { version = "0.5", features = ["util"] }
 sha2 = "0.11"
+# Passkey (WebAuthn) verification (issue #3), pure Rust: ES256 and
+# EdDSA credential signatures. webauthn-rs was rejected because it
+# hard-depends on OpenSSL; the verifier here is small, bounded and
+# fixture-tested (see src/passkey.rs).
+p256 = { version = "0.14", default-features = false, features = ["ecdsa", "alloc"] }
+ed25519-dalek = { version = "3", default-features = false, features = ["alloc"] }
+# Native TLS when VEYHOST_TLS_CERT/KEY are set (see main.rs); rustls
+# with the ring provider, no OpenSSL. Reverse-proxy TLS also works.
+axum-server = { version = "0.8", features = ["tls-rustls-no-provider"] }
+# Explicit provider: reqwest (via veyhost-sync) pulls
+# ring, and rustls refuses to guess when two providers are present.
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
 
 [dev-dependencies]
 http-body-util = "0.1"

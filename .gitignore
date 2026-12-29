@@ -24,3 +24,7 @@ recovery-key*.txt
 .vscode/
 .DS_Store
 Thumbs.db
+
+# Release artifacts (Stage 5 packaging output)
+/dist/
+/.pkg-tmp/

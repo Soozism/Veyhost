@@ -43,23 +43,64 @@ Termius علاوه بر کلاینت دسکتاپ، سینک ابری، Vault ت
 ریسک شناخته‌شده: GPUI هنوز 1.0 نیست و API آن ممکن است بشکند؛ نسخه باید Pin شود و
 لایه UI از Core جدا بماند تا ارتقا ارزان باشد.
 
+### زبان طراحی برگرفته از Argus و RustyFiles
+
+بررسی ساختار و بازخورد کاربران هر دو ابزار (2026-12-28) نشان می‌دهد چیزی که مردم دوست
+دارند سرعت و نرمی نیتیو، زبان آشنای Fluent ویندوز ۱۱، و اطلاعات متراکم اما خواناست.
+قواعدی که از آن‌ها گرفته‌ایم و در پوسته پیاده شده‌اند:
+
+- **Mica و Accent سیستم** (Argus و RustyFiles هر دو): پس‌زمینه لایه‌ای تیره با سطوح
+  روی‌هم، یک Accent واحد، فونت Segoe UI Variable روی Windows. تا اتصال نیتیو Mica/Accent
+  روی Windows، ثابت‌های تم تیره در `theme.rs` همان مقادیر را تقریب می‌زنند.
+- **باند Overview با عددهای بزرگ** (Argus): خوانش زنده اول و درشت، چارت زیر آن جاری
+  می‌شود و زیر عدد محو می‌شود؛ کارت متریک = آیکون + برچسب + عدد بزرگ + زیرنویس + چارت.
+- **رنگ معنایی هر منبع** (Argus): CPU فیروزه‌ای، حافظه بنفش، دیسک کهربایی، شبکه سبز،
+  Load/GPU رز، مخرب مرجانی — در همه‌جا یک معنا: کارت، چارت، مینی‌بار سایدبار، Status bar.
+- **ردیف انتخابی = ته‌رنگ Accent + نوار عمودی لبه** (Argus) در ناوبری، هاست، پروسس و کانتینر.
+- **جدول متراکم با عددهای هم‌عرض** و هدر کوچک حروف بزرگ؛ اطلاعات زیاد ولی برچسب‌ها
+  ریز و ناخوانا نیستند (نکته‌ای که در RustyFiles تحسین شده).
+- **سایدبار چپ واحد**: ناوبری بالا فقط مقصدهای سطح‌بالاست (Hosts و Snippets و Keys
+  و Tunnels و Settings؛ تصمیم sooz در 2026-12-28) و بعد هاست‌های گروه‌بندی‌شده با
+  نقطه وضعیت، اسم + آدرس در خط دوم و مینی‌بار CPU/Mem — مثل لیست دستگاه Argus که
+  اسم و مدل را دوخطی نشان می‌دهد. Monitor و Docker و Files مقصد سطح‌بالا نیستند؛
+  بخش‌های Workspace‌اند و در Sub-tabها هستند (هر هفت بخش در همهٔ پهناها؛
+  سوئیچر فوکوس و `Ctrl+1..7` هم همان‌ها را می‌روند). سایدبار راست (Rail)
+  به دستور sooz (2026-12-28) به‌طور کامل حذف شد.
+- **بدون سایدبار راست**: تعویض بخش فقط با Sub-tabها، سوئیچر نوار فوکوس و
+  `Ctrl+1..7` است و کلید Inspector دکمهٔ مشخص «Inspector» در هدر Workspace
+  است (شناسه و Handle فوکوس خودش را دارد).
+- **تب‌های Session در Title bar و جستجو/Command Palette وسط آن** (RustyFiles)،
+  تب‌های Workspace به‌صورت Segmented pill.
+- **پنل Inspector/Preview راست** (هر دو): در لبهٔ راست Workspace باز می‌شود و
+  با دکمهٔ Inspector هدر Workspace جمع می‌شود؛ جزئیات آیتم انتخابی با
+  متادیتای کامل در یک نگاه؛ محتوا با Context
+  عوض می‌شود (هاست/پروسس/کانتینر).
+- **دوپنله فایل + Status Center** (RustyFiles): Local | Remote و نوار انتقال پایین.
+- **شعاع ۸ تا ۱۲ پیکسل، Stroke یک‌پیکسلی ظریف، سطوح لایه‌ای** و مقیاس تایپ روشن:
+  عنوان هاست ۱۹، عدد متریک ۳۰، متن اصلی ۱۲٫۵ تا ۱۳٫۵، کپشن ۱۱.
+- **حرکت Fluent**: چارت‌ها پیوسته جریان دارند و با هر نمونه جدید به‌روز می‌شوند؛
+  Hover و انتخاب بدون پرش. هیچ انیمیشن جعلی روی داده ثابت نداریم.
+- آیکون‌ها Lucide از باندل GPUI Kit (`gpui-kit-assets`) هستند؛ `gpui-component` 1.2 با
+  gpui ‏=0.3.0 سازگار است ولی تم shadcn آن با زبان Fluent می‌جنگد، پس کامپوننت‌ها را
+  خودمان با همین توکن‌ها می‌سازیم و فقط باندل آیکون را می‌گیریم.
+
+هیچ حالت Demo/نمونه‌ای وجود ندارد (حذف کامل، 2026-12-28 — بخش پایانی سند):
+هر هاست و متریکی که دیده می‌شود از Vault و سرورهای خود کاربر است و حالت‌های
+خالی صادقانه همین را می‌گویند.
+
 ### چیدمان اصلی
 
 ```text
-┌ Title bar + تب‌های Session/Workspace ─────────────────────────────┐
-│ Rail │ Sidebar متنی        │ ناحیه اصلی                          │
-│      │                     │  زیرتب‌های هاست:                    │
-│ Hosts│ گروه‌ها و هاست‌ها   │  Terminal | Files | Monitor |       │
-│ Files│ با وضعیت زنده:      │  Docker | Services | Logs |         │
-│ Mon. │ ● آنلاین  CPU/Mem   │  Network | Info                     │
-│ Dock.│ مینی‌بار روی هر هاست│                                     │
-│ Snip.│                     │  Split افقی/عمودی ترمینال           │
-│ Keys │                     │  Inspector راست: جزئیات آیتم انتخابی│
-│ Tun. │                     ├─────────────────────────────────────┤
-│ Sett.│                     │ پنل پایین: Transfer / Tunnel / Job  │
-├──────┴─────────────────────┴─────────────────────────────────────┤
-│ Status bar: اتصال، Latency، CPU/Mem/Disk/Net، کانتینرها، تونل‌ها │
-└──────────────────────────────────────────────────────────────────┘
+┌ Title bar: لوگو │ تب‌های Session │ جستجو Ctrl K │ Snippets ⚡ │ تم │ Vault ┐
+│ Sidebar واحد        │ Workspace هاست              │ Inspector      │
+│ ناوبری آیکون‌دار    │ هدر هاست + تب‌های Segmented │ جزئیات انتخاب  │
+│ ───────────────     │ Terminal | Files | Monitor  │ متادیتا +      │
+│ گروه‌ها و هاست‌ها   │ Docker | Services | Logs    │ مینی‌چارت      │
+│ ● اسم / آدرس        │ Network                     │                │
+│ مینی‌بار CPU/Mem    │ باند Overview + چارت + جدول │                │
+├─────────────────────┴─────────────────────────────┴────────────────┤
+│ Status bar: اتصال و Latency، Vault، Sync، انتقال، CPU/Mem/Disk/Net │
+└────────────────────────────────────────────────────────────────────┘
 ```
 
 - **Command Palette** با `Ctrl+K`: اتصال به هاست، اجرای Snippet، رفتن به بخش‌ها، دستورهای Docker/سرویس.
@@ -218,3 +259,1269 @@ Cargo Workspace با مرز crate مشخص؛ UI هیچ منطق شبکه/داد�
 4. سرور Sync: فقط نسخه Hosted خودمان، یا Self-hosted هم از اول پشتیبانی شود؟ (پیشنهاد سند: هر دو با یک پروتکل)
 5. اشتراک تیمی از فاز اول لازم است یا Vault شخصی بین دستگاه‌ها کافی است و تیم در فاز ۴ بیاید؟
 6. نام پروژه.
+
+## قرارداد توکن و کامپوننت (بازبینی 2026-12-28)
+
+`crates/veyhost-app/src/theme.rs` تنها جای رنگ خام است؛ بقیه کد فقط توکن
+معنایی مصرف می‌کند (`canvas()`، `text_muted()`، …) و
+`scripts/check-tokens.sh` این قانون را چک می‌کند. تم روشن و تیره از یک
+قرارداد `Theme` می‌آیند؛ انتخاب کاربر Dark/Light/System است و System از
+ظاهر سیستم‌عامل پیروی می‌کند. سطح ترمینال در هر دو تم تیره می‌ماند.
+
+توکن‌ها: canvas / sidebar / surface / raised / inset / popover / terminal،
+text / text_secondary / text_muted / text_faint / placeholder / disabled،
+accent / accent_deep / on_accent / focus_ring،
+success / warning / danger / info، رنگ‌های معنایی متریک
+cpu / memory / disk / network / gpu، و stroke / stroke_strong / hover /
+pressed / selection / scrim / meter_track. مقیاس‌ها: spacing (4–32)،
+radius (control 8 / card 12 / panel 14)، type (caption 11.5 تا display 30)،
+motion (fast 120ms / base 200ms / slow 320ms؛ نمونه چارت 480ms با
+درون‌یابی فریم 33ms؛ با Reduce motion قدم نمونه‌ای).
+
+کنتراست اندازه‌گیری‌شده (WCAG): متن اصلی هر دو تم بالای 12:1؛
+text_muted تیره 5.0–6.1:1 و روشن ≥4.6:1 روی همه سطوح؛ چیپ‌های وضعیت
+≥4.5:1 روی tint خودشان؛ متن سفید روی دکمه اصلی تیره 5.22:1 و روشن
+5.67:1؛ حلقه فوکوس و نشانه‌های وضعیت ≥3:1. سه شکست اولیه اصلاح شد:
+text_faint تیره، متن چیپ danger و پس‌زمینه دکمه اصلی.
+
+کاتالوگ کامپوننت (`components.rs`): `action_button` با
+Primary/Secondary/Danger (یک primary در هر نما؛ خطرناک‌ها تأیید می‌خواهند)،
+`icon_button` و `row_action` همیشه با tooltip و نام دسترس‌پذیر،
+`search_field` ورودی واقعی با فیلتر زنده، `focus_ring` حلقه فوکوس
+کیبوردی، `table_header`/`cell`/`usage_cell`، `chart_card`/`summary_card`.
+برچسب‌ها sentence case‌اند؛ فقط مخفف‌های واقعی (CPU، PID، SSH) بزرگ می‌مانند.
+
+کیبورد: Tab/Shift+Tab با ترتیب منطقی و حلقه فوکوس مرئی، جهت‌نما و
+Enter/Space روی nav/هاست/تب، Ctrl+1..7 تب‌ها، Ctrl+K جستجو،
+Ctrl+Shift+L تعویض تم، Ctrl+Q خروج. Inspector زیر عرض 1180px جمع می‌شود.
+داده نمونه پیش‌فرض خاموش است و فقط با انتخاب صریح کاربر روشن می‌شود.
+جزئیات بازبینی: `docs/ui-review.md`.
+
+## مرحله A — هاست واقعی و Vault محلی رمزدار (2026-12-28)
+
+پیاده‌سازی issueهای #2 و بخش محلی #3 و #10 در crate جدید `veyhost-store`
+و اتصال آن به پوسته GPUI:
+
+- **فایل Vault محلی** (`vault.json` در دیتا‌دایرکتوری پلتفرم؛
+  `VEYHOST_DATA_DIR` برای تست/اسکرین‌شات override می‌کند): کلید تصادفی
+  Vault با KEK مشتق‌شده از Master Password (Argon2id) و با Recovery Key
+  Wrap می‌شود؛ کل محتوای Vault (هاست، گروه، تگ، Identity شامل رازها،
+  تنظیمات) یک Payload رمز‌شده با XChaCha20-Poly1305 است و با AAD به
+  فرمت و شناسه Vault بسته شده تا Payload بین فایل‌ها جابه‌جا نشود.
+  فقط شناسه تصادفی Vault به‌صورت خوانا در فایل است؛ هیچ نام هاست یا
+  رازی plaintext نیست. نوشتن اتمیک است (فایل موقت + fsync + rename) و
+  روی Unix مجوزها 0600/0700 است؛ روی Windows فایل زیر پروفایل کاربر
+  (`%APPDATA%`) است و سخت‌سازی ACL صریح هنوز انجام نشده.
+- **قفل/بازکردن**: اجرای اول ساخت Vault (حداقل ۸ کاراکتر، تکرار رمز،
+  نمایش یک‌باره Recovery Key با دکمه Copy)، بعد Gate بازکردن با رمز یا
+  Recovery Key؛ رمز اشتباه و دستکاری فایل با خطای روشن رد می‌شوند و
+  هیچ مسیر جایگزینی نیست. Argon2 روی ترد پس‌زمینه اجرا می‌شود تا UI
+  فریز نشود. قفل دستی با دکمه یا Ctrl+L و Auto-lock قابل تنظیم
+  (پیش‌فرض ۱۵ دقیقه بی‌فعالیتی صفحه‌کلید/کلیک) کلید و داده رمزگشایی‌شده
+  را Drop می‌کند (Zeroize). تغییر Master Password هنوز نیست؛ بازکردن با
+  Recovery Key رمز را عوض نمی‌کند و UI همین را می‌گوید.
+- **تصمیم ذخیره کلید خصوصی**: ماده کلید **داخل Vault رمزدار Import
+  می‌شود** و هرگز با Path ارجاع داده نمی‌شود؛ ارجاع Path روی دستگاه
+  دیگر می‌شکند، به خواننده فایل لو می‌دهد کدام کلید استفاده می‌شود و
+  با جایگزینی فایل بی‌صدا معنایش عوض می‌شود. کلید Passphrase‌دار همان‌طور
+  رمز‌شده می‌ماند و Passphrase کنارش داخل Vault است تا اتصال Prompt دوم
+  نخواهد؛ دروازه واحد همان Master Password است. کلید تولیدی Ed25519
+  (با Passphrase اختیاری) هم همین قاعده را دارد و کلید عمومی‌اش برای
+  `authorized_keys` نمایش/Copy می‌شود.
+- **CRUD واقعی**: افزودن/ویرایش/حذف هاست (نام، آدرس، پورت، کاربر، گروه،
+  تگ، Identity) با اعتبارسنجی در `veyhost-store` (تست‌پذیر بدون GUI)؛
+  گروه و تگ با تایپ نام جدید ساخته و با نام موجود (بدون حساسیت به
+  حروف) reuse می‌شوند؛ حذف گروه هاست‌ها را Ungrouped می‌کند و حذف
+  Identity آن را از هاست‌ها جدا می‌کند؛ هر دو حذف تأیید با نام پیامد
+  می‌خواهند. جستجو/فیلتر سایدبار روی نام، آدرس، کاربر، گروه و تگ داده
+  واقعی است. صفحه Keys فهرست Identityها با نوع، کلید عمومی و Copy،
+  ویرایش و حذف است؛ رازها هرگز در فرم Prefill نمی‌شوند.
+- **صداقت داده**: حالت Demo کاملاً جدا و برچسب‌دار می‌ماند و با رکورد
+  واقعی مخلوط نمی‌شود؛ هاست واقعی متریک شبیه‌سازی‌شده ندارد و صفحه‌اش
+  جزئیات اتصال ذخیره‌شده + «Not connected» + شماره issue اتصال (#4) را
+  نشان می‌دهد. Import از `~/.ssh/config` هنوز issue #2 است و دکمه‌اش
+  همین را می‌گوید. Sync این Vault با سرور بخش بعدی #10 است؛ Payload
+  فعلی یک رکورد واحد است و هنگام Sync به Envelopeهای per-record
+  تقسیم می‌شود.
+
+## مرحله B — ترمینال واقعی SSH (2026-12-28)
+
+پیاده‌سازی هسته issueهای #4 و #5: اتصال واقعی از Vault به سرور SSH و
+ترمینال تعاملی، بدون هیچ داده شبیه‌سازی‌شده.
+
+- **لایه اتصال** (`veyhost-ssh` بازنویسی شد): پارامتر اتصال از هاست +
+  Identity داخل Vault ساخته می‌شود (پسورد، کلید خصوصی و کلید
+  Passphrase‌دار؛ احراز هویت Keyboard-interactive هم با همان پسورد
+  ذخیره‌شده پاسخ داده می‌شود چون OpenSSH+PAM معمولاً پسورد ساده را
+  خاموش می‌کند). فیچرهای russh شامل `key-rsa` و `key-ecdsa` و
+  `key-encryption` شد — قبلاً فقط Ed25519 کار می‌کرد. خطاها دسته‌بندی
+  شده‌اند و هر کدام پیام مشخص خودشان را در UI دارند: DNS،
+  Connection refused، Timeout، رد/تغییر Host Key، شکست احراز هویت و
+  کلید نامعتبر. Timeout اتصال ۱۵ ثانیه و احراز هویت ۳۰ ثانیه است و
+  هنگام انتظار برای تصمیم کاربر درباره Host Key، شمارش Timeout
+  متوقف می‌شود تا خواندن Fingerprint اتصال را قطع نکند.
+- **TOFU**: کلید ناشناخته دیالوگ اعتماد با Fingerprint ‏SHA-256، نوع
+  کلید و آدرس نشان می‌دهد؛ پذیرش آن را داخل Payload رمزدار Vault
+  Pin می‌کند (`known_hosts` در `veyhost-store`، کلیدش hostname:port
+  است مثل OpenSSH، نه رکورد هاست). کلید تغییرکرده اتصال را **بلاک**
+  می‌کند: هشدار سخت با Fingerprint پین‌شده و ارائه‌شده، دکمه پیش‌فرض
+  Disconnect و جایگزینی Pin فقط با اکشن Danger صریح. Enter برای کلید
+  جدید اعتماد است و برای کلید تغییرکرده قطع اتصال. Pin از صفحه هاست
+  قابل مشاهده و با تأیید قابل فراموش‌کردن است.
+- **Jump Host**: با `direct-tcpip` + SSH روی آن (مثل ProxyJump)؛ زنجیره
+  از `jump_host_ids` رکورد هاست خوانده می‌شود و هر Hop احراز هویت و
+  TOFU خودش را دارد. هنوز UI انتخاب Jump Host در فرم هاست نیست
+  (رکوردش از مرحله A هست)؛ Proxy ‏SOCKS/HTTP، Certificate/Agent/
+  Interactive Auth، Startup Command و Reconnect خودکار با Backoff
+  هنوز issue #4 هستند. Reconnect دستی و Disconnect هست.
+- **ترمینال** (crate جدید `veyhost-terminal` روی `alacritty_terminal`
+  ‏0.25 — همان Emulator ترمینال Zed؛ نوشتن VT Parser دستی انتخاب
+  بدتری بود): Snapshot سلول‌ها با رنگ انتزاعی به UI می‌رسد و رنگ‌ها
+  از توکن‌های تم حل می‌شوند (پالت ANSI شانزده‌رنگ + Cursor + Selection
+  در `theme.rs`؛ سطح ترمینال در هر دو تم تیره می‌ماند). رندر روی
+  Canvas ‏GPUI با Runهای هم‌استایل، پس‌زمینه/Selection/Cursor و
+  Scrollbar. ورودی: صفحه‌کلید کامل با Control/Alt/Function و حالت
+  Application Cursor، Paste با Bracketed Paste (Ctrl+Shift+V)، کپی
+  با انتخاب موس و Ctrl+Shift+C، Scrollback ده‌هزار خطی با چرخ موس و
+  Shift+PageUp/Down، گزارش موس SGR برای برنامه‌هایی مثل tmux/htop
+  (Shift انتخاب محلی را برمی‌گرداند)، Resize زنده PTY. وقتی ترمینال
+  فوکوس دارد کلیدها مال Shell راه دورند (Ctrl+C/K/Q و Tab) و
+  Ctrl+Shift+K جستجو و Ctrl+Shift+L تم را نگه می‌دارد. OSC 52 از
+  برنامه راه دور کلیپ‌بورد محلی را بی‌صدا عوض نمی‌کند.
+- **معماری Session**: هر Session یک Worker روی Runtime جدا‌ی Tokio و
+  یک Operation Id دارد؛ همه I/O شبکه خارج از ترد UI است، رویدادها
+  دسته‌ای به UI می‌رسند تا Burst خروجی یک رندر شود، رویداد Session
+  بسته‌شده نادیده گرفته می‌شود و بستن تب/قفل Vault/روشن‌کردن Demo
+  اتصال را تمیز می‌بندد. تب Session در Title Bar و نوار Session هاست،
+  چند Session هم‌زمان برای یک هاست، عنوان OSC در تب، بنر خطا/قطع
+  بالای ترمینال حفظ‌شده و Reconnect در همان جای تب.
+- **تست زنده**: تست یکپارچه خودکفا در `veyhost-ssh` یک سرور russh
+  واقعی روی Loopback بالا می‌آورد (احراز هویت پسورد/کلید/Passphrase،
+  PTY و Echo و Resize، TOFU قبول/رد/تغییر، Refused، Timeout سرور
+  ساکت، Jump Host). علاوه بر آن روی همین VM سرور OpenSSH واقعی
+  (sshd روی 127.0.0.1:2222، کاربر تست) با هر سه روش احراز هویت و
+  Jump Host از داخل اپ وصل شد و دستور واقعی (`uname -a`، `ls`،
+  tmux) اجرا شد؛ تایپ واقعی با xdotool و Ctrl+C هم بررسی شد.
+  اسکرین‌شات‌ها: `docs/screenshots/stage-b-*.png` (ترمینال تیره/روشن/
+  باریک، دیالوگ TOFU، هشدار تغییر کلید، خطای اتصال، tmux، Jump،
+  تایپ). برای بازتولید: `seed_live` در `veyhost-store` ‏Vault
+  دورانداختنی می‌سازد و `VEYHOST_DEV_CONNECT` /
+  `VEYHOST_DEV_TRUST_HOST_KEY` / `VEYHOST_DEV_SEND` فقط برای
+  اسکرین‌شات‌اند، هرگز برای Vault واقعی.
+- هنوز نیست: Split و Broadcast و جستجو در ترمینال و Local Terminal
+  (بقیه #5)، انتخاب Jump Host در فرم، Proxy، Agent/Certificate،
+  Reconnect خودکار. روی Windows واقعی (Mica/Accent/فونت/IME) هنوز
+  بررسی نشده است.
+
+## مرحله C — مانیتورینگ زنده Agentless (2026-12-28)
+
+پیاده‌سازی هسته issueهای #11 و #12: متریک و جدول پروسس واقعی از همان
+اتصال SSH، بدون نصب هیچ چیزی روی سرور و بدون هیچ عدد شبیه‌سازی‌شده
+برای هاست واقعی.
+
+- **Collector**: روی همان اتصال SSH ترمینال، یک کانال exec جدا باز
+  می‌شود و دستور فقط `exec sh` است؛ اسکریپت Collector
+  (`crates/veyhost-monitor/src/collector.sh`، POSIX sh + awk) از stdin
+  کانال فرستاده می‌شود و EOF می‌گیرد. پس نه فایلی روی سرور نوشته
+  می‌شود، نه متن اسکریپت در لیست پروسس‌های سرور دیده می‌شود (فقط
+  `sh` و `awk -f /dev/fd/3` و `sleep` دیده می‌شوند — خود Collector
+  هم صادقانه در جدول پروسس هست) و Shell کاربر فقط باید `exec sh`
+  را parse کند، پس روی sh/bash/zsh/fish/csh یکسان کار می‌کند. هر
+  ۲ ثانیه یک خط JSON (پروتکل v1، آرایه‌های فشرده) از `/proc` و
+  `/sys` خوانده می‌شود: CPU کلی و per-core، حافظه و Swap، Load و
+  Uptime، نرخ شبکه per-interface، نرخ و Busy دیسک، Filesystemها
+  (`df -P -k -l` — فقط Local، تا NFS خراب Collector را هنگ نکند؛
+  Mount شبکه‌ای عمداً نشان داده نمی‌شود)، دمای thermal/hwmon و
+  فرکانس CPU وقتی سرور ارائه‌شان کند (در این VM هیچ‌کدام نیست و UI
+  صادقانه حذفشان می‌کند)، Hostname/Kernel/OS/مدل CPU و لیست پروسس
+  (pid/ppid/uid/user/state/threads/RSS/command؛ نام کاربر از
+  `/etc/passwd` است، پس کاربر LDAP/NSS به‌صورت عددی دیده می‌شود؛
+  Command از cmdline با جداکننده NUL خوانده می‌شود — روی gawk و
+  mawk تست شده، BusyBox awk ممکن است Command را در اولین NUL قطع
+  کند و فقط argv[0] بماند). خطای مهلک یک خط
+  `{"v":1,"error":…}` می‌فرستد و با کد ۳ خارج می‌شود؛ نویز
+  Startup شل نادیده گرفته می‌شود و سه خط JSON خراب پشت سر هم
+  Collector را با خطای مشخص متوقف می‌کند، بدون اینکه ترمینال
+  آسیب ببیند.
+- **خاموش‌شدن تمیز**: بستن کانال/قطع اتصال/قفل Vault/بستن تب،
+  Collector را می‌بندد. روی سرور سه مکانیزم پشتیبان هست: trap برای
+  TERM/INT/HUP/PIPE، مرگ awk با سیگنال (SIGPIPE وقتی خواننده
+  بسته شود) حلقه را تمام می‌کند، و اگر پروسس والد بمیرد و
+  Collector یتیم شود خودش خارج می‌شود. در تست زنده، بعد از بستن
+  اپ و بعد از Disconnect داخل اپ، ظرف حدود ۳ ثانیه هیچ پروسس
+  Collectorای روی سرور نماند و هیچ فایل جدیدی در Home کاربر تست
+  ساخته نشد.
+- **مشتق‌سازی** (`veyhost-monitor::collector`): درصد CPU کلی و
+  per-core، نرخ شبکه/دیسک و CPU هر پروسس (درصد یک Core، مثل top)
+  از اختلاف Counterها حساب می‌شود؛ نمونه اول نرخ ندارد و UI «—»
+  نشان می‌دهد، نه صفر ساختگی؛ پروسس تازه هم تا نمونه بعد CPU
+  نامشخص دارد. Reset Counter منفی نمی‌شود. Filesystemهای
+  شبه‌سیستمی و Bind تکراری (از جمله زیر `/run/` و `/etc/`) حذف و
+  بر اساس اندازه مرتب می‌شوند. تاریخچه نمودار Ring Buffer
+  درون‌حافظه‌ای ۵ دقیقه‌ای است و بین نمونه‌های ۲ثانیه‌ای
+  Interpolation خطی دارد تا نمودار روان حرکت کند؛ بازه قبل از
+  شروع مانیتورینگ Gap است، نه خط تخت ساختگی؛ Reduced Motion
+  انتهای نمودار را روی آخرین نمونه قفل می‌کند (پله‌ای). فاصله
+  نمونه بیش از ۳۰ ثانیه نرخ‌ها و تاریخچه را Reset می‌کند تا
+  اختلاف Counter قدیمی به‌عنوان نرخ فعلی نشان داده نشود.
+- **UI**: هاست واقعی تب‌های Terminal | Monitor دارد (اتصال از تب
+  Monitor روی همان تب می‌ماند و کلیدها در Monitor به Shell راه
+  دور نمی‌روند). مانیتورینگ با اتصال خودکار شروع می‌شود؛ برای هر
+  هاست دقیقاً یک Collector هست و اگر Session مالک قطع شود به
+  Session زنده دیگر همان هاست تحویل داده می‌شود. Overview Band
+  (CPU/Memory/Disk/Network/Load با عدد بزرگ و نمودار روان)، کارت
+  جزئیات (per-core، Filesystem و Disk I/O، Interfaceها، دما،
+  OS/Kernel/Uptime/Threads)، Mini-Bar زنده CPU/Memory در Sidebar،
+  آمار زنده در Status Bar و نمودار CPU در Inspector همه از نمونه
+  واقعی‌اند. جدول پروسس واقعی با جستجو (command/user/pid)، مرتب‌سازی
+  PID/Process/CPU/Memory/Threads (کلیک، فوکوس+Enter، کلیدهای
+  C/M/P/T/N، پیش‌فرض CPU نزولی)، انتخاب با کلیک و ↑/↓ و Inspector
+  پروسس (Command کامل، Parent، UID، CPU/Memory، Threads، سن
+  نمونه)؛ در پنجره باریک ستون User و Threads پنهان می‌شود و جدول
+  ارتفاع ثابت با اسکرول داخلی دارد (۱۰۰ ردیف اول بعد از مرتب‌سازی
+  رندر می‌شود؛ Virtualization کامل هنوز کار بعدی است). Pause/Resume
+  مانیتورینگ از هدر جدول و بنر هست و Reconnect، Collector
+  Pauseشده را بی‌صدا روشن نمی‌کند.
+- **حالت‌های صادقانه**: هاست بدون اتصال «Not connected» با دکمه
+  Connect نشان می‌دهد و هیچ عددی ندارد؛ Connecting، انتظار نمونه
+  اول (Timeout ‏۱۲ ثانیه)، خطای Collector با Restart، Paused و
+  Disconnected همه جدا هستند. بعد از ۵ ثانیه بدون نمونه (دو نمونه
+  از دست‌رفته) داده Stale علامت می‌خورد: بنر با سن داده، Chip
+  ‏Stale روی کارت‌ها و جدول و Sidebar و Status Bar و رنگ خاموش —
+  رنگ تنها سیگنال نیست. قطع اتصال آخرین نمونه را با سن نگه می‌دارد
+  و Reconnect نمونه‌برداری را از سر می‌گیرد. تب‌های Files/Docker/
+  Services/Logs/Network برای هاست واقعی Placeholder صادقانه با
+  شماره Issue نشان می‌دهند، نه داده Demo.
+- **تست**: Fixture برای Parserها (diskstats، ‏`/proc/<pid>/stat` با
+  comm خصمانه، status، cmdline، thermal، os-release)، Parse و
+  Derive نمونه Collector، Interpolation تاریخچه و Reduced Motion،
+  اجرای واقعی اسکریپت Collector زیر `sh` و خروجش بعد از بسته‌شدن
+  stdout؛ تست یکپارچه `veyhost-ssh` کانال exec استریمی و ترمینال
+  را هم‌زمان روی یک اتصال به سرور russh درون‌پروسسی باز می‌کند و
+  خط‌های JSON واقعی Collector را Parse/Derive می‌کند. تست زنده
+  روی OpenSSH واقعی همین VM (sshd روی 127.0.0.1:2222، کاربر
+  دورانداختنی): مقادیر UI با `/proc` می‌خواند (۴ Core، ‏7.8 GB
+  RAM، Ubuntu 24.04.5، دیسک ریشه ۴٪، Load و Uptime)، یک پروسس
+  CPU-burner کاربر تست در صدر جدول دیده شد و با کلیک Inspectorش
+  باز شد، Pause/Resume و Disconnect و حالت Stale زنده بررسی شد.
+  اسکرین‌شات‌ها: `docs/screenshots/stage-c-monitor-dark.png`،
+  `stage-c-monitor-light.png`، `stage-c-monitor-narrow-dark.png`،
+  `stage-c-not-connected-dark.png`،
+  `stage-c-disconnected-dark.png`.
+- هنوز نیست: از #11 کاربران لاگین‌شده، لاگین‌های اخیر/ناموفق،
+  Updateهای معلق، Reboot-required، ‏SMART و مانیتورینگ
+  Windows/PowerShell؛ از #12 اکشن پروسس (Kill/Terminate tree/تغییر
+  Priority)، نمای درختی، دیسک/شبکه per-process و پورت‌های باز؛
+  #13 داشبورد چند‌هاست، تاریخچه پایدار منابع و Alert آستانه‌ای —
+  تاریخچه فعلی فقط درون‌حافظه‌ای است. روی Windows واقعی
+  (Mica/Accent/فونت/IME/Screen reader) هنوز بررسی نشده است.
+
+## رفع کرش «Add host» روی Windows و لاگ کرش (2026-12-28)
+
+اولین اجرای Windows با فشردن Add host کرش کرد: `Duplicate a11y node id`
+در gpui ‏0.3.0. علت: سازنده‌های کامپوننت (`action_button` و هم‌خانواده‌ها)
+شناسه المان را از برچسب می‌ساختند (`btn-{label}`) و چند کنترل هم‌برچسب
+هم‌زمان رندر می‌شدند (Add host در سایدبار + حالت خالی + خود دیالوگ؛
+همین‌طور Edit/Delete/Connect در هدر و Inspector). GPUI شناسه گره
+دسترس‌پذیری را از مسیر شناسه المان‌ها می‌سازد و بیشتر والدها شناسه
+ندارند، پس این‌ها روی هم می‌افتند و بیلد Debug ‏Panic می‌کند. روی Linux
+دیده نشده بود چون بدون فناوری کمکی متصل، درخت a11y اصلاً ساخته نمی‌شود؛
+روی Windows فعال بود.
+
+اصلاح: هر سازنده کامپوننت حالا شناسه نمونه صریح می‌گیرد
+(`"empty-add-host"`، `("container-remove", i)`، شناسه رکورد برای ردیف‌ها)
+و هیچ شناسه‌ای از برچسب تنها ساخته نمی‌شود — شامل chipها، تب‌های
+Segmented، مرتب‌سازی پروسس و تنظیمات. `scripts/check-element-ids.sh`
+برگشت این الگو را می‌گیرد. رگرسیون: اجرای Debug روی Xvfb با کلیک واقعی
+روی هر سه ورودی Add host (حالت خالی، سایدبار، Title bar)، ساخت هاست از
+فرم، فرم Identity، Settings، صفحه‌های Demo با اکشن‌های ردیفی تکراری و
+پنجره باریک — بدون کرش؛ محدودیت صادقانه: روی این VM فناوری کمکی نیست
+تا درخت a11y فعال شود، پس اثبات نهایی روی Windows با sooz است.
+
+تشخیص‌پذیری کرش: Panic Hook قبل از ساخت پنجره نصب می‌شود و
+`crash.log` را کنار فایل Vault می‌نویسد (زمان UTC، پیام، محل،
+Backtrace؛ به انتهای فایل اضافه می‌شود). اجرای بعدی بنری نشان می‌دهد
+که مسیر فایل را می‌گوید و دکمه Copy path و Dismiss دارد؛ Dismiss فایل
+را به `crash-<timestamp>.log.seen` تغییر نام می‌دهد (حذف نمی‌شود).
+لاگ هیچ راز Vault ندارد. برای گرفتن خروجی زنده روی Windows:
+`$env:RUST_BACKTRACE=1; cargo run -p veyhost-app`
+
+## مرحله D — مدیریت فایل دوپنله SFTP (issue #6، 2026-12-28)
+
+تب Files برای هاست واقعی حالا مدیر فایل دوپنله است: پنل محلی (فایل‌سیستم
+واقعی همین کامپیوتر) و پنل ریموت (Subsystem ‏SFTP روی همان اتصال SSH
+ترمینال و مانیتورینگ، با `russh-sftp`؛ کرِیت جدید `veyhost-sftp`).
+Subsystem با اولین استفاده از تب Files به‌صورت Lazy روی Session صاحب
+هاست باز می‌شود؛ قطع اتصال، پنل ریموت را صادقانه Disconnected نشان
+می‌دهد (آخرین لیست با بنر هشدار) و پنل محلی به کار ادامه می‌دهد.
+هیچ داده نمونه‌ای در مسیر واقعی نیست؛ Demo جدا و برچسب‌دار می‌ماند.
+
+قابلیت‌ها: Breadcrumb و ورود مسیر (Ctrl+L، پشتیبانی `~`)، مرتب‌سازی با
+کلیک روی هدر ستون (پوشه‌ها همیشه اول)، انتخاب چندتایی (Ctrl/Shift)،
+ناوبری کیبورد (F6/Tab جابه‌جایی پنل، جهت‌ها، Enter بازکردن/ویرایش،
+Backspace بالا، F5 انتقال، F7 پوشه جدید، F2 تغییر نام، Delete حذف با
+تأیید و نام‌بردن پیامد، Ctrl+A/H/R)، درگ‌ودراپ بین پنل‌ها به‌علاوه
+دکمه‌های صریح Upload/Download و منوی راست‌کلیک، آیکون نوع فایل،
+حجم/تاریخ جدولی (ستون‌های Modified/Permissions در عرض کم به نفع نام
+کنار می‌روند؛ Permissions فایل انتخاب‌شده در فوتر پنل دیده می‌شود)،
+نمایش/پنهان فایل‌های Hidden، ساخت پوشه/تغییر نام/حذف بازگشتی/chmod
+(اکتال با پیش‌نمایش `rwx`) در هر دو سمت. حذف روی سرور و محلی هر دو
+تأیید می‌خواهند و تعداد و محل را نام می‌برند؛ Symlink حذف می‌شود،
+دنبال نمی‌شود.
+
+صف انتقال/مرکز وضعیت: هر Job اول Plan می‌شود (تعداد فایل و بایت کل
+صادقانه قبل از شروع)، بعد فایل‌به‌فایل با پیشرفت هر فایل و کلی، سرعت
+و ETA، Pause/Resume/Cancel (Cancel فایل ناقص را برای Resume نگه
+می‌دارد و همین را می‌گوید). تداخل مقصد با دیالوگ حل می‌شود:
+Overwrite/Skip/Rename/Resume-from-partial + Apply-to-all؛ Enter/Esc
+پیش‌فرض امن Skip است. Resume یعنی Append از اندازه موجود با این فرض
+که بایت‌های موجود ابتدای همان فایل‌اند — Restart (Overwrite) کنارش
+هست. خطای هر فایل ثبت می‌شود و صف ادامه پیدا می‌کند؛ پوشه‌ها بدون
+پرسش Merge می‌شوند. Mode و mtime به‌صورت Best-effort حفظ می‌شوند.
+همه I/O خارج از UI Thread است (Worker ‏Session برای ریموت، Blocking
+Worker برای محلی) با Operation ID و لغو.
+
+ویرایش ریموت: دانلود به کپی موقت خصوصی، بازکردن در ادیتور سیستم
+(`$VISUAL`/`$EDITOR`، وگرنه Opener پلتفرم)، Poll هر یک ثانیه روی
+mtime/size و آپلود مجدد هنگام Save؛ چیپ «Editing …» با دکمه توقف.
+محدودیت‌های صادقانه: Poll به‌جای OS Watcher (یک مسیر کد روی هر سه
+پلتفرم)، `$EDITOR` با Whitespace جدا می‌شود (بدون Shell Quoting)،
+کپی موقت بعد از توقف/قطع روی دیسک می‌ماند و مسیرش در پیام وضعیت گفته
+می‌شود. Preview متن/عکس داخل اپ، جست‌وجوی ریموت، آرشیو و Disk Usage
+در این مرحله نیستند (جست‌وجو/آرشیو Issue جدا). نام‌های غیر UTF-8
+محلی Lossy نمایش داده می‌شوند.
+
+راستی‌آزمایی: تست یکپارچه با سرور russh درون‌پروسسی و هندلر SFTP روی
+Temp Dir (رفت‌وبرگشت آپلود/دانلود بازگشتی با برابری Checksum،
+Rename/Chmod/حذف بازگشتی، Skip/Resume/Cancel و ادامه Resume،
+طبقه‌بندی PermissionDenied) به‌علاوه Live علیه OpenSSH واقعی روی VM
+(کاربر غیرروت `veytest`، پورت 2222): آپلود/دانلود با MD5 برابر،
+آپلود بازگشتی Merge، فایل ۷۶ و ۲۸۶ مگابایتی با پیشرفت/سرعت زنده،
+Resume فایل نصفه با MD5 برابر، Conflict با Overwrite/Skip، ساخت
+پوشه، حذف با تأیید، Rename، Hidden، درگ‌ودراپ، ویرایش ریموت با
+آپلود هنگام Save، و Permission-denied واقعی داخل پوشه Readonly با
+پیام طبقه‌بندی‌شده. Pause/Cancel در تست یکپارچه اثبات شده؛ روی
+Localhost انتقال آن‌قدر سریع بود که Pause دستی به موقع نرسید.
+اسکرین‌شات‌ها: `docs/screenshots/stage-d-files-{dark,light,narrow}.png`
+(بازبینی‌شده؛ ستون نام در نسخه اول خفه می‌شد و اصلاح شد، chmod از
+منوی راست‌کلیک اول فایل Cursor را می‌گرفت و اصلاح شد). همه شناسه‌های
+المان در کد جدید صریح و یکتا هستند، هرگز از برچسب ساخته نمی‌شوند
+(درس کرش Add host).
+
+## اصلاح UX فرم هاست — احراز هویت Inline (2026-12-28)
+
+فرم هاست قبلاً هیچ جایی برای واردکردن پسورد نداشت و کاربر را اول به
+Keys می‌فرستاد. حالا بخش **Authentication** داخل خود فرم هاست است
+(مثل Termius): **Password** (فیلد ماسک‌شده با Show/Hide)، **Private
+key** (انتخاب کلید ذخیره‌شده، Import فایل، Paste متن PEM، یا Generate
+Ed25519 درجا با نمایش Public Key بعد از ذخیره)، **Saved identity**
+(انتخاب Identity موجود) و **None** (بدون Credential ذخیره‌شده).
+ذخیره با پسورد/کلید Inline، Identity را پشت صحنه در Vault رمزدار
+می‌سازد یا به‌روز می‌کند و به هاست وصل می‌کند؛ بازدید از Keys هیچ‌وقت
+پیش‌شرط نیست. فرم Edit روش فعلی را نشان می‌دهد («Current: …»)، فیلد
+خالی یعنی نگه‌داشتن Credential ذخیره‌شده، تغییر پسورد همان را
+به‌روز می‌کند، و انتخاب None آن را Detach می‌کند (Identity در Keys
+می‌ماند). اگر Identity با هاست دیگری مشترک باشد، تغییر Credential از
+فرم این هاست آن را **Fork** می‌کند تا لاگین هاست دیگر بی‌صدا عوض
+نشود و فرم همین را می‌گوید. اگر Username+Password تایپ‌شده دقیقاً با
+Identity موجودی یکی باشد، Hint استفاده مجدد پیشنهاد می‌دهد به‌جای
+ذخیره دوباره راز، همان Identity وصل شود (در Prompt اتصال هم همین).
+اتصال به هاست بدون Credential (یا Identity از نوع «Ask at connect»)
+دیگر بن‌بست نیست: دیالوگ پسورد با User قابل ویرایش و چک‌باکس
+«Save to vault» باز می‌شود؛ بدون ذخیره، Credential فقط برای همان
+اتصال استفاده می‌شود. Certificate و FIDO2/Security-Key و SSH ID
+Passkey در فرم با ارجاع به Issue #3 نام برده می‌شوند، بدون فیلد
+ساختگی. راستی‌آزمایی: تست رفت‌وبرگشت Vault رمزدار و
+Create/Update/Fork/Reuse در `veyhost-store`، به‌علاوه Live روی OpenSSH
+واقعی VM — ساخت هاست `inline-pass` با پسورد Inline و اتصال موفق
+(`whoami` = کاربر تست)، ساخت هاست None و اتصال از Prompt با ذخیره در
+Vault، و فرم Edit با روش فعلی و هشدار Fork. اسکرین‌شات‌ها:
+`docs/screenshots/stage-ux-host-form-{dark,light}.png` و
+`stage-ux-connect-prompt-dark.png` (بازبینی‌شده؛ Hint استفاده مجدد در
+نسخه اول از دیالوگ بیرون می‌زد و اصلاح شد).
+
+## Stage E — کانتینرهای Docker/Podman (Issue #16، 2026-12-28)
+
+تب Docker برای هاست واقعی دیگر Placeholder نیست. سوکت Daemon از
+طریق همان اتصال SSH با کانال `direct-streamlocal` فوروارد می‌شود؛
+هیچ پورت TCP داکری باز نمی‌شود و Jump Host بدون تغییر کار می‌کند
+(کانال روی Hop نهایی باز می‌شود). کلاینت جدید `veyhost-docker`
+به‌جای bollard، HTTP/1.1 مستقیم روی کانال است — دلیل در مستندات
+Crate: زیرمجموعه لازم از Engine API کوچک و پایدار است و Framing
+(Chunked، فریم‌های Multiplex لاگ، Hijack اکسک، طبقه‌بندی خطا)
+صریح و تست‌پذیر می‌ماند؛ هر درخواست یک کانال تازه است. کشف سوکت
+اول با یک Probe روی کانال Exec انجام می‌شود (کاندیداها:
+`/var/run/docker.sock`، `/run/podman/podman.sock` و سوکت‌های
+Rootless زیر Runtime کاربر) تا سه حالت «نصب نیست»، «دسترسی نداری
+(گروه docker)» و «فوروارد رد شد (AllowStreamLocalForwarding)» از
+هم جدا و صادقانه نمایش داده شوند؛ بعد `/version` موتور (Docker یا
+Podman) و نسخه API را مشخص می‌کند.
+
+UI: کارت‌های خلاصه واقعی Daemon (موتور/نسخه، Running/Total،
+Images، CPU/RAM میزبان، مسیر سوکت)، جدول متراکم با چیپ State و
+Health، Image، CPU/Memory زنده (فرمول خود Docker؛ قبل از نمونه
+دوم «collecting…» نه صفر ساختگی)، Ports و Uptime، فیلتر متنی،
+Poll هر ۲ ثانیه وقتی تب باز است و چیپ آخرین رویداد Daemon
+(Events Stream). اکشن‌ها: Start/Unpause مستقیم؛
+Stop/Restart/Pause/Kill/Remove با دیالوگ تأیید که پیامد را نام
+می‌برد (SIGTERM و مهلت ۱۰ ثانیه، SIGKILL بدون Cleanup، حذف
+اجباری کانتینر در حال اجرا و نگه‌داشتن Volumeها). پنل لاگ پایین
+جدول: Follow/Tail/Search/Timestamps، جداسازی stderr با چیپ،
+بافر محدود ۲۰۰۰ خط. Exec (`/bin/sh`) یک تب ترمینال واقعی باز
+می‌کند که ورودی/Resize/Close آن از طریق Session مالک فوروارد
+می‌شود و با قطع اتصال میزبان می‌میرد؛ کانتینر بدون Shell
+(Distroless) خطای صادقانه می‌گیرد. Inspector کانتینر انتخاب‌شده:
+State/Status/Stats کامل (Network/Block I/O و PIDs)، Inspect
+(Hostname/User/Command/Restart Policy/Privileged/Health)، Port
+Bindingها، Mountها، شبکه‌ها، Labelها و Environment با ماسک‌کردن
+رازها بر اساس نام کلید و Reveal تک‌ردیفی. ستون‌های کم‌اهمیت‌تر در
+عرض کم حذف می‌شوند، نه اینکه نام کانتینر خفه شود. Images/
+Volumes/Networks/Compose ساخته نشده‌اند (Issueهای #17/#18) و
+برای هاست واقعی هیچ کارت ساختگی نشان داده نمی‌شود؛ Demo جدا و
+برچسب‌دار می‌ماند.
+
+راستی‌آزمایی: تست واحد Parserها/Demuxer/Chunked/ماسک Env و
+تست یکپارچه با Fake Daemon وفادار (Framing واقعی HTTP، لاگ
+Multiplex، Hijack اکسک، Events، خطای Daemon) به‌علاوه همان
+کلاینت از طریق کانال Streamlocal یک سرور russh واقعی و از پشت
+Jump Host. Live روی VM: Podman 4.9.3 نصب و API Service واقعی آن
+روی `/run/podman/podman.sock` اجرا شد؛ اپ از طریق OpenSSH به آن
+رسید — کشف سوکت، لیست سه کانتینر، Inspect با Env ماسک‌شده و
+Mount، لاگ، حذف `old-job` با تأیید و چیپ رویداد
+«container remove»، و خطای صادقانه Daemon هنگام Start.
+محدودیت محیط: این VM خودش کانتینر محدود است و اجرای واقعی
+کانتینر را بلاک می‌کند (`crun: create keyring … Operation not
+permitted`، User Namespace و FUSE هم بسته‌اند؛ رجیستری هم در
+دسترس نبود و Image از Scratch ساخته شد)، پس کانتینرها در حالت
+Created ماندند و Stats/لاگ زنده/Exec روی کانتینر در حال اجرا
+فقط با Fake Daemon راستی‌آزمایی شده‌اند — تأیید روی Docker/
+Podman واقعیِ ماشین سوز یا سرورش هنوز باز است و در README و
+Issue #16 همین‌طور ثبت شده. اسکرین‌شات‌ها:
+`docs/screenshots/stage-e-docker-{dark,light}.png`
+(بازبینی‌شده؛ ستون نام در نسخه اول خفه و Inspector سرریز می‌شد،
+هر دو اصلاح شدند).
+
+## Stage F — Image/Volume/Network/Compose (Issueهای #17/#18، 2026-12-28)
+
+تب Docker پنج زیرنما گرفت: Containers (Stage E) و Images /
+Volumes / Networks / Compose، با شمارش زنده روی هر زیرنما و
+همان زبان طراحی (توکن معنایی، جدول متراکم، چیپ وضعیت،
+Inspector راست، تأیید مخرب با نام پیامد). منابع هر ۱۵ ثانیه
+وقتی زیرنمایش باز است Refresh می‌شوند و بعد از هر اکشن/Pull/
+Prune بلافاصله؛ Poll دوثانیه‌ای کانتینرها دست نخورده ماند.
+رویدادهای Daemon حالا Image/Volume/Network را هم شامل می‌شوند.
+
+- **Images**: لیست با Tagها، اندازه، تاریخ ساخت و وضعیت
+  In use (نام کانتینرهای استفاده‌کننده، از `ImageID` کانتینرها
+  نه از رشته Tag) / Dangling / Unused. Pull با ورودی
+  `image:tag` و پیشرفت زنده (خط‌های Stream دیمون + درصد لایه)،
+  Pull به‌روزرسانی از ردیف، حذف با تأیید که Untag و Delete را
+  از هم جدا می‌کند و برای Image در حال استفاده بلاک است (نام
+  استفاده‌کننده‌ها گفته می‌شود؛ Force وجود ندارد). Inspector:
+  Tagها با حذف تک‌تک، Digest، لایه‌ها، Command، پورت/Volume
+  تعریف‌شده، Label و Environment ماسک‌شده با Reveal تک‌ردیفی.
+  نکته Podman: لیست آن چند Tag یک Image را در یک ورودی جمع
+  می‌کند؛ Inspector Tagها را از Inspect می‌خواند.
+- **Volumes/Networks**: لیست با Driver، Mountpoint/Subnet،
+  استفاده‌کننده‌ها و چیپ Anonymous/Predefined/Internal؛ ساخت
+  با فرم مودال (نام، Driver، Subnet و Internal برای شبکه)؛ حذف
+  با تأیید و بلاک هنگام استفاده؛ شبکه‌های Predefined
+  (bridge/host/none) دکمه حذف ندارند. Inspector جزئیات کامل
+  Inspect (IPAM، کانتینرهای متصل، Label/Option) را نشان می‌دهد.
+- **Prune با Preview دقیق**: قبل از هر Prune دیالوگ دقیقاً
+  فهرست چیزهایی را که حذف می‌شوند با اندازه و مجموع قابل
+  بازیابی (تخمینی برای Imageها به‌خاطر لایه مشترک) نشان
+  می‌دهد؛ Imageها دو حالت Dangling-only و All-unused دارند،
+  Volumeها همه Unusedها (شامل Named، صریح گفته می‌شود) و
+  شبکه‌ها فقط Customهای Unused. چیز در حال استفاده هرگز در
+  Preview نیست. بعد از Prune گزارش دقیق Daemon (چه حذف شد و
+  چقدر آزاد شد) در کارت Result می‌ماند، نه فقط Status bar.
+- **Compose**: پروژه‌ها از Labelهای `com.docker.compose.*`
+  کشف و گروه‌بندی می‌شوند (پروژه → سرویس → کانتینر، با
+  Working dir و Config fileها). Up/Down/Restart/Pull و لاگ
+  تجمیعی با Prefix سرویس برای هر پروژه و هر سرویس از Engine
+  API انجام می‌شود؛ Up به ترتیب `depends_on` Labelها کانتینرهای
+  موجود را Start می‌کند، Down (با تأیید) کانتینرها و شبکه‌های
+  پروژه را حذف می‌کند و Volumeها را نگه می‌دارد، Pull هر Image
+  متمایز را یک‌بار با پیشرفت می‌گیرد. **مرز صادقانه** (در UI و
+  Inspector هم نوشته شده): ساخت کانتینر از فایل Compose —
+  Build، Interpolation و Reconciliation — با Engine API تنها
+  شدنی نیست و Veyhost روی سرور Compose CLI اجرا نمی‌کند؛ پس
+  پروژه‌ای که کانتینرهایش حذف شده‌اند تا اجرای
+  `docker compose up` روی سرور در کشف دیده نمی‌شود و Up در
+  Veyhost یعنی Start کانتینرهای موجود.
+
+راستی‌آزمایی: تست واحد Parserها/Preview/گروه‌بندی Compose/
+ترتیب وابستگی و تست یکپارچه Fake Daemon برای همه جریان‌ها
+(Pull با پیشرفت و خطای داخل Stream، حذف بلاک‌شده در حال
+استفاده، Preview دقیقاً برابر حذف Prune، ساخت/حذف
+Volume/Network، چرخه Up/Restart/Pull/Down/لاگ تجمیعی Compose).
+Live روی VM با Podman 4.9.3 واقعی از سوکت API
+(`crates/veyhost-docker/examples/live_podman.rs`): لیست و
+نشانه‌گذاری In-use هر سه منبع، Preview هر سه Prune،
+ساخت/Inspect/حذف Volume و Network، کشف پروژه Compose از
+Labelها و Pull که به‌خاطر نبود رجیستری با خطای صادقانه
+Daemon تمام شد. محدودیت محیط Stage E پابرجاست: VM اجرای
+واقعی کانتینر را بلاک می‌کند، پس کانتینرها Created ماندند و
+Up/Restart/لاگ زنده روی کانتینر در حال اجرا و Pull موفق از
+رجیستری فقط با Fake Daemon راستی‌آزمایی شده‌اند — تأیید روی
+ماشین/سرور سوز هنوز باز است. اسکرین‌شات‌ها:
+`docs/screenshots/stage-f-{images,volumes,networks,compose,prune}-dark.png`
+و `stage-f-{images,compose}-light.png` (از اپ واقعی روی
+OpenSSH + Podman، بازبینی‌شده).
+
+## رفع Issue 1 — Collector روی Windows با CRLF می‌مرد (2026-12-28)
+
+روی Windows سوز، Monitor روی سرور Debian واقعی خطای
+`trap: PIPE\r: bad trap` و `sh: 11: Syntax error` می‌داد. علت:
+Checkout با `core.autocrlf` فایل `collector.sh` را CRLF می‌کند و
+`include_str!` همان را Embed می‌کند؛ dash روی سرور با `\r` می‌میرد.
+دفاع دولایه: `.gitattributes` همه `*.sh` را `eol=lf` قفل می‌کند و
+در Runtime هم قبل از ارسال روی SSH همه `\r`ها حذف می‌شوند
+(`veyhost_monitor::collector_script_bytes`؛ همین اصلاح برای
+`DISCOVERY_SCRIPT` داکر که Literal چندخطی در `.rs` است:
+`veyhost_docker::discovery_script`). متن خطای Collector هم قبل از
+نمایش از `\r` و کاراکتر کنترلی پاک می‌شود. نمایش خطا: Status Bar
+همیشه یک خط است (پیام چندخطی فشرده + Truncate با Ellipsis، متن کامل
+در Tooltip) و کارت/بنر Monitor متن کامل را چندخطی و Wrapشده نشان
+می‌دهد؛ قبلاً دو خط روی هم می‌افتادند. رگرسیون: تست واحد
+Normalization، اجرای Collector نسخه CRLF بعد از Normalization زیر
+`sh` محلی، و تست زنده روی OpenSSH همین VM (CRLF خام همان خطای سوز
+را داد؛ نسخه Normalized نمونه JSON معتبر Stream کرد).
+اسکرین‌شات‌ها: `docs/screenshots/issue1-monitor-error-dark.png` و
+`issue1-monitor-error-light-narrow.png` (حالت خطا از اپ واقعی روی
+OpenSSH با Collector شکست‌خورده، تیره و روشن/باریک، بازبینی‌شده).
+تأیید نهایی روی Windows/سرور واقعی سوز هنوز باز است.
+
+## رفع Issue 2 — حالت فوکوس ترمینال و حذف تب تکراری (2026-12-28)
+
+بازخورد sooz روی Windows با سرور واقعی: ترمینال بزرگ نمی‌شد و تب‌های
+Session دوبار دیده می‌شدند (Title bar + ردیف Session داخل Workspace).
+مرجع تأییدشده Termius است: نمای ترمینال عملاً تمام‌صفحه با فقط نوار
+تب بالا.
+
+- **یک نوار تب واحد**: ردیف Session داخل Workspace (و چیپ‌های Session
+  در ترمینال Demo) حذف شد. تب‌های Title bar تنها سوئیچر Session‌اند
+  و در حالت فوکوس همان نوار به نوار باریک بالا تبدیل می‌شود، نه یک
+  نوار دوم. اکشن‌های ردیف حذف‌شده گم نشدند: بستن/تعویض Session روی
+  همان تب‌هاست، New session در هدر Workspace و در حالت فوکوس دکمه
+  «+» نوار باریک است، Copy/Paste دکمه آیکونی در فوتر ترمینال (حالت
+  عادی) و نوار باریک (حالت فوکوس) گرفتند و جستجوی هاست همان
+  Command Palette است. Split واقعی هنوز Issue #5 است و دکمه ساختگی
+  برایش ساخته نشد؛ Split فقط در Demo هست و در تولبارش ماند.
+- **حالت فوکوس (Focus mode)**: با دکمه Maximize در هدر Workspace و
+  فوتر ترمینال، یا `F11` و `Ctrl+Shift+F` (هر دو داخل ترمینال هم کار
+  می‌کنند). سایدبار چپ، Inspector راست، هدر هاست، ساب‌تب‌های
+  Workspace، Status bar و فوتر ترمینال جمع می‌شوند و ترمینال با
+  پدینگ ۸px تقریباً تمام پنجره را می‌گیرد؛ بالای آن فقط نوار باریک
+  ۴۰px می‌ماند: تب‌های Session، «+» سشن جدید روی همان هاست، جستجوی
+  سریع هاست، Copy/Paste و دکمه برچسب‌دار «Exit focus (F11)».
+  تعویض سریع با `Ctrl+Tab`/`Ctrl+Shift+Tab` بین Sessionها و Enter
+  در جستجو روی آخرین Session هاست مقصد فرود می‌آید (هاست بدون
+  Session از فوکوس خارج می‌شود تا Connect دیده شود). ترجیح فقط
+  Session‌ای است و ذخیره نمی‌شود؛ با قفل Vault، تعویض Demo/تب/ناوبری
+  یا بسته‌شدن آخرین Session خودش خاموش می‌شود. تغییر چیدمان با
+  کیبورد بدون انیمیشن است (قاعده motion).
+- **Escape**: تصمیم آگاهانه برخلاف خروج با یک Escape — یک Escape
+  همیشه و بی‌درنگ به Shell راه دور می‌رسد (vim/htop/tmux به آن
+  نیاز دارند و خروج تک‌Escape حالت فوکوس را برایشان غیرقابل‌استفاده
+  می‌کرد)؛ خروج با **Escape-Escape سریع** (دو بار در ۵۰۰ms، دومی
+  بلعیده می‌شود) است و بیرون از ترمینال Captureشده یک Escape کافی
+  است. `F11`/`Ctrl+Shift+F` مسیر اصلی و بدون ابهام‌اند.
+- **Resize ‏PTY**: اندازه Grid تابع خالص `terminal_grid` شد (تست
+  دارد) و Watcher موجود Geometry با ورود/خروج فوکوس و Resize پنجره
+  در هر دو حالت `SIGWINCH` مسیر موجود را می‌فرستد. راستی‌آزمایی
+  زنده روی OpenSSH همین VM با `stty size` داخل خود ترمینال: حالت
+  عادی 33×107، فوکوس 45×181، بعد از Escape-Escape برگشت 33×107،
+  Resize پنجره در فوکوس 34×135؛ «+» سشن دوم و `Ctrl+Tab` برگشت به
+  اولی هم زنده بررسی شد. اسکرین‌شات‌ها:
+  `docs/screenshots/issue2-terminal-{normal,focus}-{dark,light}.png`
+  (بازبینی‌شده؛ بریدگی دکمه Delete host در هدر در عرض 1460px هم
+  دیده و اصلاح شد — Edit/Delete هدر فقط از 1680px به بالا می‌آیند و
+  در Inspector همیشه هستند). برای بازتولید اسکرین‌شات فوکوس:
+  `VEYHOST_FOCUS=1` (فقط Dev). تأیید نهایی روی Windows/سرور واقعی
+  sooz هنوز باز است.
+
+## رفع Issue 3 — صفحه Docker شلوغ بود (2026-12-28)
+
+بازخورد sooz روی Windows با Docker واقعی 29.0.8 (۴۵ کانتینر، ۶۶
+Image): چهار کارت خلاصه بزرگ + قرص‌های زیرنما + ردیف فیلتر + جدول
+با ۷ آیکون همیشه‌نمایان در هر ردیف + پنل لاگ دائمی (یک‌سوم ارتفاع) +
+Inspector بزرگ، همه با هم رقابت می‌کردند. بازطراحی برای سلسله‌مراتب
+آرام با یک نقطه تمرکز — لیست کانتینرها — بدون حذف هیچ قابلیتی:
+
+- **کارت‌های خلاصه حذف شدند**: شمارش‌ها روی همان قرص‌های زیرنما
+  هستند؛ موتور/نسخه، تعداد Running و مسیر سوکت یک خط باریک و کم‌رنگ
+  در انتهای ردیف قرص‌هاست و جزئیات کامل (نسخه API، OS/Arch،
+  CPU/Memory میزبان، Imageهای Dangling) در Tooltip همان خط است.
+  نمای Demo هم همین خط باریک را گرفت.
+- **Inspector در Docker پیش‌فرض بسته است** و باریک‌تر شد (272px به‌جای
+  296px) با هدر فشرده به‌جای Hero بزرگ وسط‌چین؛ با دکمه «Details (I)»
+  در تولبار یا کلید `I` باز و با × خودش بسته می‌شود و بازکردن صریح
+  حتی در عرض باریک (زیر 1180px) هم کار می‌کند تا دکمه مرده نباشد.
+  تب‌های Monitor/Files/Terminal و Demo Inspector همیشه‌روشن خودشان را
+  نگه داشتند؛ تغییر فقط روی Docker واقعی اعمال شد.
+- **لاگ‌ها Drawer پایینی با پیش‌فرض بسته‌اند** (ارتفاع ثابت 240px،
+  دکمه بستن، Follow/Tail/Search/Timestamps سر جایشان): فقط با اکشن
+  صریح Logs (ردیف، تولبار «Logs (L)» یا کلید `L`) باز می‌شوند و
+  Stream هم فقط وقتی Drawer باز است برقرار می‌شود — انتخاب کانتینر
+  به‌تنهایی دیگر کانال لاگ نگه نمی‌دارد. همین رفتار برای لاگ تجمیعی
+  Compose هم هست؛ ترک تب Stream را می‌بندد و برگشت با Drawer باز آن
+  را یک‌بار از سر می‌گیرد (Stream تمام‌شده خودبه‌خود Restart نمی‌شود).
+- **جدول آرام‌تر**: اکشن‌های ردیف فقط روی ردیف Hoverشده یا انتخابی
+  رندر می‌شوند (عرضشان رزرو است تا پرش چیدمان نباشد؛ رندر مشروط است
+  نه Opacity، پس دکمه نامرئی قابل کلیک وجود ندارد). مسیر کیبورد:
+  جهت‌نماها انتخاب را روی لیست فیلترشده حرکت می‌دهند و اکشن‌ها
+  همراهش می‌آیند؛ `L` لاگ، `I` جزئیات، `E` شل، `S` Start/Stop،
+  `R` Restart و `Delete` حذف — مخرب‌ها همان تأیید دکمه‌ها را
+  می‌خواهند و میان‌بر در Tooltip/نام دسترس‌پذیر هر اکشن نوشته شده.
+  ستون Ports با Ellipsis کوتاه می‌شود و مقدار کامل در Tooltip و
+  Inspector است؛ هدر جدول و سلول‌ها روی یک Spine نشستند (Gap ردیف
+  که هدر را جابه‌جا می‌کرد حذف شد) و مقدارهای Environment در
+  Inspector باریک دیگر سرریز نمی‌کنند.
+- **CPU% همه 0.0% بود — بررسی شد**: مسیر Stats سالم است؛
+  `stats?stream=false` بدون `one-shot` دو چرخه جمع‌آوری صبر می‌کند
+  پس `precpu_stats` معتبر است و فرمول همان فرمول مستند Docker است
+  (Delta کانتینر / Delta سیستم × CPU آنلاین × ۱۰۰) و Poll
+  دوثانیه‌ای مقدارها را تازه می‌کند. علت ظاهری، گردکردن یک‌رقمی بود:
+  کانتینرهای Idle زیر 0.05% همه «0.0%» دیده می‌شدند و خراب به نظر
+  می‌رسیدند. زیر ۱٪ حالا دو رقم اعشار نشان داده می‌شود (`0.03%`) تا
+  مقدار واقعی و حرکتش دیده شود؛ تست واحد دارد.
+
+راستی‌آزمایی: اپ واقعی روی OpenSSH + Podman همین VM با ۴۵ کانتینر
+ساخته‌شده برای همین تست (بعد از اسکرین‌شات پاک شدند؛ کانتینرها به‌خاطر
+محدودیت VM در حالت Created ماندند، پس CPU زنده کانتینر در حال اجرا
+هنوز تأیید sooz روی Docker واقعی خودش را می‌خواهد). اسکرین‌شات‌ها:
+`docs/screenshots/issue3-docker-{dark,light}.png` در 1920px (ردیف
+انتخابی و Hoverشده اکشن دارند، بقیه ندارند)،
+`issue3-docker-narrow-dark.png` در 1100px و
+`issue3-docker-logs-details-dark.png` (Drawer و Inspector باز با
+کلیدهای جهت‌نما + `L` + `I` به‌صورت زنده آزموده شد). برای بازتولید
+حالت باز: `VEYHOST_DOCKER_LOGS=1` و `VEYHOST_DOCKER_INSPECTOR=1`
+(فقط Dev). تأیید نهایی روی Windows/Docker واقعی sooz هنوز باز است.
+
+## Issue 4 (بخش ۱) — صفحه New Tab به سبک Termius (2026-12-28)
+
+اسکرین‌شات‌های Termius که sooz فرستاد مرجع ایده بود، نه کپی
+برند/رنگ: اصل‌ها گرفته شد (جستجوی مرکزی، Recent connections،
+گرید هاست‌ها و Quick-connect) و با زبان Fluent/Argus و
+توکن‌های خودمان پیاده شد.
+
+- **مدل تب**: هنوز دقیقاً **یک** نوار تب Session وجود دارد
+  (Title bar، و در Focus mode همان نوار باریک؛ Issue 2).
+  دکمه «+» آن نوار حالا صفحه New Tab را باز می‌کند و صفحه،
+  تا وقتی باز است، به‌صورت یک شبه‌تب «New tab» با دکمه بستن
+  خودش داخل همان نوار می‌نشیند؛ ناحیه اصلی به‌جای Workspace
+  هاست آن را نشان می‌دهد و Inspector کنار می‌رود. انتخاب
+  هاست یعنی Connect واقعی (تب Session جای شبه‌تب را
+  می‌گیرد)، انتخاب تب باز یعنی سوئیچ به همان Session و
+  `Esc` یا × شبه‌تب یعنی برگشت به نمای قبلی — از Focus mode
+  برگشت به همان ترمینال تمام‌صفحه است، چون Focus مسلح
+  می‌ماند و صفحه جای ترمینال را در همان قاب باریک می‌گیرد.
+  «Add host» از «+» برداشته شد ولی در سایدبار، صفحه Hosts و
+  خود صفحه New Tab هست. میان‌برها: `Ctrl+T` بازکردن صفحه
+  (داخل ترمینال Transpose است و دست نمی‌خورد)، `Ctrl+K`
+  فوکوس جستجوی مرکزی صفحه، `Ctrl+Shift+K` از داخل ترمینال
+  همین صفحه را باز می‌کند؛ جهت‌نما + Enter انتخاب/اتصال و
+  حرکت با کیبورد بدون انیمیشن است.
+- **Recent connections واقعی**: روی رکورد هاست در Vault
+  رمزنگاری‌شده فیلد `last_connected_at` اضافه شد
+  (`#[serde(default)]`؛ Vaultهای قبلی بدون این فیلد باز
+  می‌شوند و فقط Recents ندارند — تست Migration دارد).
+  اتصال موفق Shell آن را ثبت و ذخیره می‌کند؛ Sessionهای
+  صرفاً Exec (حامل Monitor/Files/Docker) شمرده نمی‌شوند و
+  ویرایش هاست تاریخچه را نگه می‌دارد. لیست از جدید به قدیم
+  است (حداکثر ۸)، با آیکن، نام، `ssh user@host:port`، برچسب
+  Vault · گروه و زمان نسبی (just now / 5m ago / …). اگر هنوز
+  هیچ اتصالی ثبت نشده، همه هاست‌ها با برچسب صادقانه
+  «All hosts — no connections yet» می‌آیند و اگر هیچ هاستی
+  نیست، حالت خالی با Add host و Import (Issue #2) هست؛
+  Recents ساختگی ساخته نمی‌شود. جستجو هاست‌ها
+  (نام/آدرس/User/تگ/گروه) و تب‌های باز را فیلتر می‌کند و
+  بی‌نتیجه‌بودن صریح نوشته می‌شود. در Demo همین صفحه هاست‌های
+  نمونه را با برچسب Demo نشان می‌دهد و اتصال واقعی جعل
+  نمی‌شود.
+- اسکرین‌شات‌ها: `docs/screenshots/issue4-new-tab-{dark,light}.png`
+  و `issue4-new-tab-narrow-dark.png` (از Vault واقعی
+  Seedشده با تاریخچه اتصال پلکانی، بازبینی‌شده؛ ترمینال
+  Focus همان `issue2-terminal-focus-{dark,light}.png` است و
+  عوض نشده). برای بازتولید: `VEYHOST_VIEW=new-tab` (فقط
+  Dev). تأیید نهایی روی Windows/سرور واقعی sooz هنوز باز
+  است.
+
+## Issue 4 (بخش ۲) — گرید Hosts و Quick-connect (2026-12-28)
+
+- **صفحه Hosts**: ناوبری Hosts و فرود بعد از Unlock حالا
+  صفحه هاست‌هاست (سایدبار برای سوئیچ سریع سر جایش ماند؛
+  کلیک روی هاست سایدبار یا تب Session به Workspace می‌رود).
+  نمای پیش‌فرض **Grid** کارتی است: کاشی آیکن، نام، خط دوم
+  `ssh user@host:port`، چیپ گروه/تگ‌ها، چیپ Connected وقتی
+  Session زنده هست، آخرین اتصال («Last connected 2h ago» یا
+  صادقانه «Never connected») و اکشن‌های Connect/Edit/Delete
+  (حذف با تأیید). نمای **List** همان داده و اکشن‌ها را ردیفی
+  و فشرده نشان می‌دهد؛ انتخاب Grid/List در Settings داخل
+  Vault رمزنگاری‌شده ذخیره می‌شود (`hosts_view` با
+  `serde(default)`؛ تنظیمات قدیمی بدون آن باز می‌شوند) و در
+  Demo فقط Session‌ای است. کلیک فقط انتخاب می‌کند؛
+  دابل‌کلیک، Enter یا دکمه Connect وصل می‌شود و Connect فقط
+  روی کارت انتخابی Primary است (بودجه تأکید: یک اکشن اصلی
+  در هر نما). کیبورد گرید: جهت‌نما بر اساس تعداد ستون واقعی،
+  Enter اتصال، Delete تأیید حذف، Home/End؛ حلقه فوکوس روی
+  کارت انتخابی وقتی گرید فوکوس دارد دیده می‌شود. هاست Demo
+  کارت Demo دارد و Connect آن Workspace نمونه را باز می‌کند،
+  اتصال جعل نمی‌شود. اکشن Serial واقعی نیست، پس دکمه‌اش با
+  برچسب «Serial (#31)» فقط پیام Issue را می‌دهد.
+- **Quick-connect**: فیلد بالای صفحه
+  «Find a host or ssh user@hostname…» هم جستجوست هم اتصال
+  سریع. فرم‌های پذیرفته: `user@host`، `user@host:port`،
+  `host`، `host:port`، `ssh user@host`، `ssh -p 2222
+  user@host`، `ssh -l user host`، `ssh://user@host:port` و
+  IPv6 براکتی `user@[::1]:2222` (Parser خالص در
+  `veyhost-store` با تست جدولی). کلمه تنها اول فیلتر است:
+  Enter اولین هاست منطبق را وصل می‌کند و فقط وقتی چیزی
+  منطبق نیست Quick-connect می‌سازد؛ مقصد صریح (`@`، پیشوند
+  ssh یا پورت) همیشه Quick-connect است و Hint زنده زیر فیلد
+  دقیقاً می‌گوید Enter چه می‌کند (اتصال به هاست ذخیره‌شده یا
+  ذخیره در Vault و اتصال). هاست هم‌آدرس/هم‌پورت/هم‌کاربر
+  دوباره استفاده می‌شود و تکراری ساخته نمی‌شود؛ کاربر
+  متفاوت روی همان سرور رکورد جدا می‌گیرد. هاست جدید با
+  پیش‌فرض‌های معقول (نام = hostname) در Vault ذخیره و بعد
+  جریان اتصال معمول اجرا می‌شود، یعنی بدون Credential
+  ذخیره‌شده همان Prompt رمز با گزینه Save to vault می‌آید.
+  خطای اعتبارسنجی Inline و مشخص است (پورت نامعتبر، گزینه
+  ssh پشتیبانی‌نشده با ارجاع به Add host، …) و هیچ موفقیت
+  ساختگی گزارش نمی‌شود. اتصال از صفحه Hosts/New Tab روی
+  تب Terminal فرود می‌آید؛ اتصال از Monitor/Files همان‌جا
+  می‌ماند.
+- راستی‌آزمایی زنده روی OpenSSH همین VM: تایپ
+  `ssh veytest@127.0.0.1:2222` در فیلد، Enter، هاست در Vault
+  ساخته شد (شمارش ۵→۶)، Prompt رمز آمد، با Save to vault
+  وصل شد و Identity ذخیره شد؛ اتصال موفق `last_connected_at`
+  را ثبت کرد و بعد از بازگشایی، New Tab آن را «just now» در
+  Recent connections نشان داد. از ترمینال Focus هم
+  `Ctrl+Shift+K` صفحه New Tab را در همان نوار باریک باز کرد
+  (چیپ Connected روی هاست زنده) و `Esc` به ترمینال
+  تمام‌صفحه برگشت. اسکرین‌شات‌ها:
+  `docs/screenshots/issue4-hosts-grid-{dark,light}.png`،
+  `issue4-hosts-list-dark.png`،
+  `issue4-hosts-grid-narrow-dark.png`،
+  `issue4-quick-connect-dark.png` و
+  `issue4-new-tab-focus-dark.png` (همه بازبینی‌شده؛ گرید/لیست
+  از Vault Seedشده، Focus از اتصال زنده). برای بازتولید:
+  `VEYHOST_VIEW=hosts`، `VEYHOST_HOSTS_VIEW=list` و
+  `VEYHOST_QUICK=<text>` (فقط Dev). تأیید نهایی روی
+  Windows/سرور واقعی sooz هنوز باز است.
+
+## رفع Issue #33 — کرش Focus mode روی Windows (2026-12-28)
+
+sooz با فشردن دکمه تمام‌صفحه ترمینال کرش گرفت: gpui a11y با پیام
+`set_focus called more than once in a single frame` Panic کرد. علت:
+لایه دسترس‌پذیری GPUI برای هر المانی که Handle فوکوس‌شده را Track
+می‌کند یک بار `set_focus` صدا می‌زند؛ پس یک `FocusHandle` مشترک بین
+دو المان هم‌زمان‌رندرشده کرش می‌سازد. دقیقاً همین بود:
+`focus_mode_focus` هم در هدر Workspace و هم در فوتر ترمینال (هر دو
+در حالت عادی هم‌زمان دیده می‌شوند) و هم در نوار باریک Focus و تولبار
+ترمینال Demo استفاده می‌شد. روی Linux دیده نشده بود چون بدون فناوری
+کمکی متصل درخت a11y ساخته نمی‌شود.
+
+اصلاح — ممیزی همه Handleها، هر نمونه رندرشده Handle خودش را دارد و
+هیچ Allowlistی برای «ظاهراً هم‌زمان رندر نمی‌شوند» وجود ندارد:
+
+- Focus mode چهار Handle جدا گرفت (Workspace / فوتر ترمینال / Demo /
+  نوار Focus)، Copy/Paste ترمینال و نوار Focus جدا شدند، جستجوی
+  Palette در Title bar و نوار Focus جدا شد، جستجوی Process در
+  Monitor واقعی و Demo جدا شد و جستجوی Docker در Containers و
+  Resources جدا شد. مسیریابی کلید با Helperهای
+  `palette_focused`/`focus_mode_focused`/… هر نمونه را چک می‌کند و
+  `Ctrl+K` همان کپی‌ای را فوکوس می‌کند که واقعاً رندر شده است.
+  شناسه المان جستجوها هم یکتا شد (`palette-title` /
+  `palette-focus-bar` و معادل Docker).
+- ردیف‌های هاست سایدبار از Pool شصت‌وچهارتایی Handle می‌گیرند؛ ردیف
+  بعد از Pool بدون حلقه فوکوس رندر می‌شود، نه با Handle مشترک آخرین
+  ردیف (`host_focus[i.min(15)]` قبلی همین کلاس کرش بود).
+- نگهبان: `scripts/check-focus-handles.sh` — هر فیلد `*_focus*` فقط
+  یک محل رندر (`&self.<field>` در `focus_ring`/`search_field`/
+  `track_focus`) می‌تواند داشته باشد؛ Poolها فقط یک محل ایندکس‌دار
+  با ایندکس هویتی (نه Clamp/ثابت) و `track_focus` روی متغیر محلی فقط
+  در دو محل توجیه‌دار (تعریف `focus_ring` و پنل Files که روی
+  `PaneSide` Match می‌شود). اسکریپت با تست منفی (دوباره‌کردن عمدی یک
+  محل) بررسی شد که واقعاً Fail می‌شود.
+- رگرسیون: اجرای Debug روی Xvfb (Demo) با کلیک واقعی دکمه Focus و
+  Exit focus، `F11` ورود/خروج، `Ctrl+Shift+F` و Escape-Escape —
+  بدون کرش و برگشت به چیدمان عادی در اسکرین‌شات بررسی شد. محدودیت
+  صادقانه: درخت a11y روی این VM فعال نیست، پس اثبات نهایی روی
+  Windows با sooz است؛ اسکریپت نگهبان برگشت الگو را می‌گیرد.
+
+## Issue #34 — نمایش/پنهان‌کردن رمزها (2026-12-28)
+
+دکمه چشم (Show/Hide) حالا روی همه فیلدهای راز هست، با یک الگوی مشترک
+(`visibility_toggle` + `secret_field_row` در `forms.rs`): بازکردن
+Vault، ساخت Vault (هر دو فیلد رمز و تکرارش)، ورود با Recovery key
+(که قبلاً اصلاً Mask نمی‌شد و حالا پیش‌فرض Mask است)، فرم Identity
+(رمز یا Passphrase بسته به نوع)، فرم هاست (رمز و Passphrase — نام
+دسترس‌پذیر از «Show» به «Show password»/«Show passphrase» دقیق شد) و
+Prompt رمز هنگام اتصال که از قبل داشت و به همان الگو منتقل شد.
+نام دسترس‌پذیر همیشه راز را نام می‌برد («Show password» /
+«Hide passphrase» / «Show recovery key») و شناسه هر دکمه یکتاست.
+
+قاعده بازنشانی: هر پرچم نمایش از Mask شروع می‌شود و با قفل Vault،
+Submit (حتی وقتی اعتبارسنجی فرم را باز نگه می‌دارد)، بستن فرم و
+تعویض فرم/حالت (Password↔Recovery، حالت Authentication و منبع کلید
+در فرم هاست، نوع Identity، روشن/خاموش Demo) به Mask برمی‌گردد؛ رمز
+نمایش‌داده‌شده به سطح بعدی نمی‌رسد.
+
+راستی‌آزمایی روی Xvfb: تایپ در فیلد Unlock، کلیک چشم (رمز دیده شد)،
+رفتن به Recovery (فیلد Mask و تایپ Recovery هم Mask) و ساخت Vault با
+دو چشم جدا. اسکرین‌شات‌ها:
+`docs/screenshots/issue34-unlock-{dark,light}.png` (بازبینی‌شده).
+
+## Issue #35 — تشخیص OS و کاشی توزیع (2026-12-28)
+
+هنگام اتصال، توزیع سرور از `/etc/os-release` تشخیص داده می‌شود —
+بدون نصب Agent و بدون کانال اضافه: Collector مانیتورینگ از قبل روی
+همان کانال Exec فایل os-release را می‌خواند و `PRETTY_NAME` را
+می‌فرستاد؛ حالا `ID` و `ID_LIKE` و `VERSION_ID` هم در همان نمونه
+می‌آیند (آرایه `host` در پروتکل Collector سه فیلد انتهایی گرفت و
+نمونه‌های قدیمی چهارعضوی با `serde(default)` هنوز Parse می‌شوند؛
+CR انتهای خط هم در اسکریپت و هم در Parser پاک می‌شود). نتیجه در
+رکورد هاست داخل Vault رمزنگاری‌شده ذخیره می‌شود
+(`Host.distro` با `serde(default)`؛ Vaultهای قبلی باز می‌شوند و
+هاست‌هایشان تا اتصال بعدی کاشی پیش‌فرض دارند)، با هر نمونه
+مانیتورینگ به‌روز می‌شود ولی فقط وقتی مقدار عوض شده باشد ذخیره
+می‌شود، و ویرایش هاست آن را نگه می‌دارد. تشخیص خالی هرگز توزیع
+شناخته‌شده را پاک نمی‌کند. طبقه‌بندی خانواده اول با `ID`، بعد
+`ID_LIKE` (مشتق RHEL مثل Rocky خانواده خودش را دارد و مشتق ناشناخته
+به خانواده والد می‌رسد) و در آخر `PRETTY_NAME` است؛ Parser خالص در
+`veyhost-core` با تست Ubuntu/Debian/RHEL-like/Arch/Alpine/ناشناخته/
+خراب/CRLF پوشش دارد.
+
+نمایش: لوگوی مینیمال خود توزیع — گلیف سفید روی کاشی گرد با رنگ
+برند (چرخش Debian، حلقه دوستان Ubuntu، A ی Arch، f ی Fedora،
+بخش‌های CentOS، کلاه RHEL، قله‌های Rocky و Alpine، A و نقطه Alma،
+Geeko ی SUSE، پنجره Windows). گلیف‌ها مسیرهای ساده‌شده‌ای هستند که
+برای این اپ از نو کشیده شده‌اند (SVG تک‌رنگ داخل `distro.rs`؛
+GPUI آن را ماسک آلفا با رنگ متن می‌کشد) و فقط برای شناسایی
+اسمی سیستم‌عامل تشخیص‌داده‌شده به کار می‌روند، همان‌طور که
+Termius لوگوی توزیع را نشان می‌دهد؛ هیچ فایل لوگوی رسمی باندل
+نمی‌شود. رنگ‌های برند تنها استثنای مستند
+قاعده «رنگ خام فقط در theme.rs» هستند و در ماژول جدید `distro.rs`
+با Allowlist باریک و نام‌دار در `scripts/check-tokens.sh` زندگی
+می‌کنند (واقعیت خارجی‌اند و با تم روشن/تیره عوض نمی‌شوند). کاشی در
+کارت گرید و ردیف List صفحه Hosts (همراه برچسب متنی OS یا صادقانه
+«OS not detected yet»)، ردیف‌های سایدبار (نقطه وضعیت Online به‌صورت
+نشان گوشه کاشی ماند تا وضعیت قربانی برند نشود) و Inspector (کاشی
+بزرگ + ردیف OS؛ در تب Docker/Monitor آیکن زمینه خودش می‌ماند) دیده
+می‌شود. ناشناخته/تشخیص‌داده‌نشده همان کاشی پیش‌فرض آیکن سرور است.
+داده Demo برای نمایش کاشی‌ها هر یازده خانواده و یک هاست ناشناخته
+را دارد و فقط پشت نشان Demo data است. اسکرین‌شات‌ها:
+`docs/screenshots/distro-logos-grid-{dark,light}.png` و
+`distro-logos-inspector-dark.png` (بازبینی‌شده؛ گلیف‌ها در اندازه
+سایدبار ۲۰px هم خوانا هستند).
+
+راستی‌آزمایی زنده روی OpenSSH همین VM (`veytest@127.0.0.1:2222`،
+Ubuntu 24.04.5): قبل از اتصال کاشی پیش‌فرض و «OS not detected
+yet»، بعد از اتصال کاشی نارنجی Ubuntu و برچسب «Ubuntu 24.04.5
+LTS» در گرید، و بعد از بستن و بازکردن اپ همان کاشی از Vault
+خوانده شد (Offline هم دیده می‌شود). اسکرین‌شات‌ها:
+`docs/screenshots/issue35-hosts-grid-{dark,light}.png` و
+`issue35-inspector-{dark,light}.png` (Demo، بازبینی‌شده). سرور
+Windows از این مسیر تشخیص داده نمی‌شود (Collector لینوکسی است)؛
+خانواده Windows در جدول هست ولی تا مسیر PowerShell/CIM نیاید
+تشخیصش ادعا نمی‌شود.
+
+## حذف Demo، سایدبار تاشو و انتقال Snippets (2026-12-28)
+
+به دستور sooz حالت Demo به‌طور کامل حذف شد؛ بخش‌های تاریخی بالا که از آن
+حرف می‌زنند سابقه‌اند و این بخش جای آن‌ها را می‌گیرد:
+
+- **Demo حذف شد**: `demo.rs` و نمای‌های نمونهٔ `views.rs` (ترمینال/Docker/
+  Files/Services/Logs/Network نمونه)، نشان و سوییچ Title bar، دکمه‌های
+  «Preview with demo data» در Gate/حالت خالی/Settings، متغیر `VEYHOST_DEMO`،
+  سیگنال مصنوعی چارت‌ها (`demo_value`/`demo_series`) و همهٔ شاخه‌های دادهٔ
+  نمونه در Shell/Workspace/Inspector/صفحهٔ Hosts و New Tab پاک شدند.
+  مسیرهای واقعی دست‌نخورده ماندند؛ حالت خالی همان «Connect your first
+  server» و «No hosts yet» صادقانه است و هیچ عدد ساختگی در Status bar یا
+  Inspector نیست.
+- **سایدبار چپ تاشو**: دکمهٔ Toggle پایین سایدبار و میان‌بر `Ctrl+B`
+  (داخل ترمینال Captureشده `Ctrl+B` مال Shell ریموت است — Prefix tmux —
+  و دکمه همچنان کار می‌کند). حالت جمع‌شده Rail آیکونی است: آیکون‌های
+  ناوبری، Add host و کاشی Distro هاست‌ها با نقطهٔ Online، همه با Tooltip؛
+  فیلتر سایدبار همچنان اعمال می‌شود تا جمع‌کردن مجموعهٔ هاست‌های دیده‌شده
+  را عوض نکند. انتخاب در تنظیمات داخل Vault رمزنگاری‌شده ذخیره می‌شود
+  (`sidebar_collapsed` با `serde(default)`؛ Vaultهای قدیمی بدون آن باز
+  می‌شوند) و هنگام Unlock خوانده می‌شود. برای اسکرین‌شات:
+  `VEYHOST_SIDEBAR=collapsed|expanded` (فقط Dev، بدون دست‌کاری Vault).
+- **Snippets از سایدبار چپ رفت**: ناوبری چپ حالا Hosts/Keys/Tunnels/
+  Settings است. دکمهٔ Zap در Top bar کنار سوییچ روز/شب پنل Snippets را
+  باز/بسته می‌کند (`snippets_open`؛ بستن با دکمهٔ ×، خود دکمهٔ Zap یا
+  `Esc` — داخل ترمینال Captureشده Esc مال ریموت می‌ماند). فعلاً فقط پوستهٔ
+  پنل است (هدر «Snippets» + حالت خالی صادقانهٔ Issue #8)؛ UI کامل در
+  یکپارچه‌سازی Snippets می‌آید. `VEYHOST_NAV=snippets` پنل را باز می‌کند،
+  نه یک صفحهٔ سایدبار را. دکمهٔ Zap در نوار فوکوس (حالت تمام‌صفحه) هم هست
+  و پنل روی نمای فوکوس باز می‌شود؛ هر نمونه شناسه و Handle خودش را دارد.
+- اسکرین‌شات‌ها: `docs/screenshots/no-demo-empty-{dark,light}.png`،
+  `sidebar-collapsed-{dark,light}.png` و
+  `snippets-panel-{dark,light}.png` (Vault دورانداختنی Seedشده روی Xvfb،
+  بازبینی‌شده).
+
+## حالت فوکوس هر چهار نما — Terminal/Monitor/Files/Docker (2026-12-28)
+
+دستور sooz: فوکوس فقط برای ترمینال نیست؛ هر چهار نمای Workspace
+باید تمام‌صفحه شوند.
+
+- **ورود/خروج از هر چهار نما**: دکمه Maximize هدر Workspace حالا روی
+  هر چهار تب Terminal/Monitor/Files/Docker هست (با Session یا بدون
+  آن)، و `F11` / `Ctrl+Shift+F` از هر چهار نما کار می‌کند — داخل
+  ترمینال Captureشده هم. سایدبار چپ، Inspector، هدر هاست،
+  ساب‌تب‌ها و Status bar جمع می‌شوند و نمای جاری تمام ناحیه را
+  می‌گیرد: چارت‌های Monitor، هر دو پنل Files و جدول Docker با
+  همان پدینگ داخلی خودشان، ترمینال با پدینگ ۸px برای بیشترین سطر.
+  Services/Logs/Network فوکوس ندارند و بازکردنشان از
+  فوکوس خارج می‌شود.
+- **نوار باریک فوکوس**: تب‌های Session، دکمه «+» (صفحه New Tab؛
+  Escape به همان نمای فوکوس برمی‌گردد)، سوئیچر نما
+  Terminal/Monitor/Files/Docker با آیکن و برچسب و حالت فعال،
+  جستجوی سریع هاست و «Exit focus (F11)». Copy/Paste فقط روی نمای
+  Terminal رندر می‌شود. تعویض نما داخل فوکوس می‌ماند (کلیک سوئیچر،
+  جهت‌نما/Enter روی سوئیچر، یا `Ctrl+1..4` بیرون از ترمینال
+  Captureشده) و Files/Docker برای هاست نمایش‌داده‌شده مثل ساب‌تب‌ها
+  شروع به بارگذاری می‌کنند. تعویض Session با کلیک تب، `Ctrl+Tab` /
+  `Ctrl+Shift+Tab` یا Enter جستجوی هاست، نمای جاری را نگه می‌دارد و
+  هاست زیر آن عوض می‌شود؛ هاست بدون Session هم در فوکوس می‌ماند
+  (Monitor/Files/Docker حالت صادقانه Not connected و Terminal
+  جزئیات هاست + دکمه Connect را تمام‌صفحه نشان می‌دهد).
+- **Escape**: داخل ترمینال یک Escape بی‌درنگ به Shell راه دور
+  می‌رسد و خروج با Escape-Escape سریع است (مثل قبل). روی نماهای
+  دیگر یک Escape خارج می‌شود، مگر جایی که خود نما Escape را دارد
+  (ویرایش مسیر یا انتخاب در Files): اولی کار محلی را می‌کند و دومی
+  سریع (Esc-Esc) خارج می‌شود تا Escape در Files گیر نکند.
+- **Resize ‏PTY**: ورود/خروج فوکوس و برگشت به نمای Terminal هر سه
+  ترمینال را در اندازه جدید Paint می‌کنند و Watcher موجود Geometry
+  همان Grid را به PTY می‌فرستد؛ وقتی نمای دیگری ترمینال را
+  پوشانده Geometry کهنه نادیده گرفته می‌شود تا PTY با اندازه
+  اشتباه Resize نشود.
+- **دسترس‌پذیری**: هر دکمه سوئیچر Handle فوکوس و شناسه المان خودش
+  را دارد (`focus_view_focus` Pool با ایندکس هویتی و
+  `("focus-view", i)`)؛ `scripts/check-focus-handles.sh` و
+  `check-element-ids.sh` سبزند. Enter/Space روی کنترل‌های نوار
+  فوکوس قبل از Handlerهای نما گرفته می‌شود تا در Files به‌جای
+  فعال‌کردن دکمه، فایل باز نشود.
+- اسکرین‌شات‌ها (تیره، 1460×900، بازبینی‌شده):
+  `docs/screenshots/focus-{terminal,monitor,files,docker}-dark.png`.
+  برای بازتولید: `VEYHOST_FOCUS=1` با
+  `VEYHOST_TAB=terminal|monitor|files|docker` (فقط Dev؛ بدون
+  `VEYHOST_TAB` همان ترمینال قبلی است؛ با حذف Demo برای بازتولید
+  Vault دورانداختنی Seedشده با یک هاست لازم است). تأیید نهایی روی
+  Windows/سرور واقعی sooz هنوز باز است.
+
+
+## Ops UI: Services / Logs / Network / Snippets (2026-12-28)
+
+- **معماری**: هر چهار بخش Agentless روی همان اتصال SSH موجود کار
+  می‌کنند؛ کانال exec جدا، بدون Agent و بدون نصب چیزی روی سرور.
+  لایه Session فرمان‌های `OpsFetch { Logs(query)/Network/Services }`،
+  توقف Follow لاگ، `ServiceAction` و `SnippetRun` را با op id اجرا
+  می‌کند؛ خروجی روی Worker خوانده و Parse می‌شود (نه روی UI Thread)
+  و نتیجه کهنه (op یا Session نامطابق) نادیده گرفته می‌شود. سقف‌ها
+  صریح‌اند: Fetch ‏۲۰ ثانیه، اکشن سرویس ۳۰ ثانیه، Snippet ‏۶۰ ثانیه؛
+  خروجی بیش از سقف Drain و دور ریخته می‌شود تا کد خروج واقعی بماند
+  و بریدگی (Truncation) در UI گفته می‌شود، نه سکوت.
+- **ExecEvent::Eof جدا از Closed**: EOF یعنی خروجی تمام شده ولی
+  Exit Status و بستن کانال هنوز می‌آیند؛ یکی‌کردن این دو کد خروج
+  فرمان‌های سریع را گم می‌کرد (در تست زنده Stop سرویس «failed»
+  گزارش شد درحالی‌که سرویس واقعاً متوقف شده بود) و اصلاح شد.
+- **Logs**: فیلتر Unit، اولویت All و ≤0 تا ≤7، Since
+  (۱/۶/۲۴ ساعت، ۷ روز، همه)، تعداد خط، جستجوی سمت کلاینت، Refresh،
+  Follow جریانی با Pause نمایشی (ورودی‌ها Buffer می‌شوند و تعدادشان
+  روی چیپ می‌آید؛ Resume اعمالشان می‌کند). سقف نگهداری ۲۰۰۰ ورودی
+  با یادداشت حذف قدیمی‌ترین‌ها؛ نمایش حداکثر ۴۰۰ مورد جدیدترِ مطابق
+  فیلتر. حالت‌های صادقانه: وصل نیست، در حال بارگذاری، systemd نیست،
+  دسترسی نیست (گروه systemd-journal یا root؛ هرگز sudo بی‌صدا)،
+  ورودی‌ای نیست، خطای journalctl با متن خودش. ترک تب یا تعویض هاست
+  جریان Follow هاست‌های دیگر را متوقف می‌کند و برگشت، اگر تاگل روشن
+  مانده باشد، دوباره شروعش می‌کند.
+- **Network**: پورت‌های Listening، اتصال‌ها (بدون Listeningها)،
+  Interfaceها (وضعیت/آدرس با Prefix/MAC/MTU) و کارت‌های Firewall
+  برای ufw/firewalld/nftables/iptables با حالت‌های صادقانه
+  NoneDetected/NoPermission/Unknown و متن واقعی خطا؛ Process نامرئی
+  برای این لاگین «—» می‌گیرد، ساخته نمی‌شود. جستجو هر سه بخش را
+  فیلتر می‌کند؛ سقف نمایش ۳۰۰ سوکت در هر بخش با یادداشت.
+- **Services**: جستجو، فیلتر All/Running/Failed/Enabled، جدول
+  نام/وضعیت/Enabled/توضیح، اکشن‌های Start/Stop/Restart/Enable/
+  Disable هر پنج تا با تأیید پیامد‌نام‌بر (مثلاً Stop بلافاصله سرویس
+  را می‌خواباند و وابسته‌ها ممکن است Fail شوند)، بخش Timers، و
+  Refresh بعد از هر اکشن برای خواندن حقیقت از سرور. واحد Loadنشده
+  «not loaded» است نه جداکننده خالی. حالت‌های غیر-systemd و
+  بی‌دسترسی صادقانه‌اند و sudo بی‌صدا وجود ندارد.
+- **Snippets**: پنل Zap حالا واقعی است: جستجو، لیست از Vault،
+  New/Edit/Delete با تأیید حذف، فرم نام/فرمان/توضیح/تگ با راهنمای
+  متغیر (`{{name}}` پرسیده می‌شود، `{{name=default}}` پیش‌پر است،
+  Built-inهای `{{host}}`/`{{hostname}}`/`{{port}}`/`{{user}}`/
+  `{{date}}`/`{{time}}` برای هر هاست مقصد حل می‌شوند و پرسیده
+  نمی‌شوند)، دیالوگ اجرا با پیش‌نمایش فرمان گسترش‌یافته و سه مقصد:
+  ترمینال جاری (ارسال به ورودی Session فعال)، exec روی هاست جاری با
+  پنل خروجی، یا چند هاست با چک‌باکس و نتیجه جداگانه هر هاست
+  (کد خروج، stdout/stderr جمع‌شونده). هاست بدون Session زنده صریحاً
+  «Not connected» گزارش می‌شود؛ هرگز بی‌صدا رد یا خودکار وصل نمی‌شود.
+  مقدار خالی متغیر پرسیده‌شده خطاست، نه جایگذاری خالی بی‌صدا.
+  ذخیره از مسیر Vault save موجود است.
+- **چرخه عمر تب‌ها**: بازکردن تب Ops، تعویض هاست، اتصال و اتصال
+  مجدد Fetch را شروع می‌کند (`ensure_ops` + تیکر)؛ قطع اتصال آخرین
+  Snapshot را با برچسب Disconnected نگه می‌دارد؛ قفل Vault حالت Ops
+  و نتایج Snippet را پاک می‌کند. Inspector روی تب‌های Ops پیش‌فرض
+  بسته است تا جدول‌های متراکم پهنا بگیرند (مثل Docker) و از دکمهٔ
+  Inspector هدر Workspace باز می‌شود. هر هفت بخش در همهٔ پهناها در ردیف
+  Segmented هستند (باریک‌تر، Pillها فشرده‌تر می‌شوند) و Ctrl+1..7 هم
+  هست. فوکوس
+  همچنان فقط Terminal/Monitor/Files/Docker است.
+- **تأیید زنده (2026-12-28، OpenSSH محلی 127.0.0.1:2222 + systemd
+  همین VM، Xvfb + xdotool)**: هر پنج اکشن سرویس روی واحد بی‌ضرر
+  `veyhost-test.service` از UI اجرا و با `systemctl` بیرون از اپ
+  راستی‌آزمایی شد؛ Follow لاگ با ورودی تازه journal و Pause/Resume
+  با شمارش Buffer دیده شد؛ Network پورت sshd، اتصال جاری،
+  Interfaceها و NoPermission صادقانه Firewall (Netlink در این VM
+  حتی برای root بسته است) را نشان داد؛ Snippetها در هر سه مقصد اجرا
+  شدند (exec با Exit 0 و stdout واقعی، ترمینال با خروجی در Shell،
+  چند‌هاستی با Not connected صریح برای هاست بدون Session و
+  stderr/کد خروج جدا برای فرمان خطادار) و ساخت/ویرایش/حذف با تأیید
+  انجام شد. محدودیت: systemctl غیر-root در این VM به System Bus
+  نمی‌رسد، پس اکشن‌های سرویس با لاگین SSH روت تأیید شدند؛
+  Firewall فقط با ابزارهای موجود VM (nft/iptables) دیده شد؛
+  پذیرش روی Windows/سرور واقعی sooz هنوز باز است.
+- اسکرین‌شات‌ها: `docs/screenshots/ops-{services,logs,network,
+  snippets}-{dark,light}.png`، `ops-glass-dark.png`،
+  `ops-snippet-{run,results}-dark.png` و بازتولید
+  `focus-switcher-dark.png` و `sidebar-collapsed-dark.png`.
+
+## اصلاحات UI: حذف ریل راست، Snippets در فوکوس، کرسر واقعی ورودی‌ها (2026-12-28)
+
+- **ریل سایدبار راست حذف شد** (دستور sooz): `right_sidebar` و
+  Handleهایش پاک شدند و هیچ اسلات Layoutی در راست نیست. تعویض بخش
+  Workspace با Sub-tabها (هر هفت بخش در همهٔ پهناها؛ باریک‌تر
+  Pillها فشرده می‌شوند)، سوئیچر نوار فوکوس و `Ctrl+1..7` است.
+  کلید Inspector دکمهٔ مشخص «Inspector» در هدر Workspace است
+  (شناسه `workspace-inspector-toggle`، Handle و Tooltip و
+  Aria-label خودش؛ روی Docker/Ops حالت پیش‌فرض‌بستهٔ خودشان را
+  Toggle می‌کند).
+- **سایدبار چپ**: دکمهٔ Collapse/Expand روی خود سایدبار است، در
+  هر دو حالت (ردیف «Collapse» پایین سایدبار باز و دکمهٔ آیکونی
+  پایین Rail جمع‌شده) و هر فرم شناسه و Handle فوکوس جدا دارد
+  (`sidebar-collapse-toggle` / `sidebar-expand-toggle`)؛
+  `Ctrl+B` سر جایش است.
+- **Snippets در حالت فوکوس**: دکمهٔ Zap در نوار باریک فوکوس هم
+  هست (`focus-bar-snippets`، Handle جدا از نمونهٔ Title bar) و
+  پنل روی نمای فوکوس باز می‌شود؛ ورود به فوکوس دیگر پنل را
+  نمی‌بندد.
+- **ورودی‌های متنی**: همهٔ ورودی‌ها (جستجوها/فیلترها، فرم‌های
+  Gate/Host/Identity/Connect، ویرایشگر و دیالوگ اجرای Snippet،
+  ساخت Volume/Network در Docker، مسیر و نام فایل در Files و
+  ترمینال) نشانگر I-beam دارند (`cursor_text`). کرسر واقعی در
+  نقطهٔ درج رسم می‌شود: یک Helper مشترک (`text_edit` /
+  `caret_text` / `input_text` در `components.rs`) متن را
+  قبل/کرسر/بعد می‌شکند، در متن بلند کرسر را داخل قاب نگه
+  می‌دارد و `Left/Right/Home/End/Delete/Backspace` و درج/Paste
+  در محل کرسر را برای همهٔ ورودی‌ها پیاده می‌کند. کرسر فقط در
+  فیلد فوکوس‌شده/فعال دیده می‌شود؛ فیلدهای Maskشده Bullet با
+  کرسر بعد از همان تعداد کاراکتر نشان می‌دهند. استثنا: فیلد
+  کلید Pasteشده در فرم Host فقط خلاصه نشان می‌دهد و مادهٔ کلید
+  را هرگز رندر نمی‌کند، پس کرسر صادقانه‌ای برای رسم ندارد
+  (ویرایش در محل کرسر در متن واقعی کار می‌کند).
+- اسکرین‌شات‌ها: `docs/screenshots/ui-no-right-rail-{dark,light}.png`،
+  `ui-sidebar-collapsed-{dark,light}.png`،
+  `ui-focus-snippets-{dark,light}.png` و
+  `ui-input-caret-{start,middle,end}-dark.png` +
+  `ui-input-caret-middle-light.png` (Vault دورانداختنی Seedشده
+  روی Xvfb، تایپ واقعی با xdotool، بازبینی‌شده). تأیید نهایی
+  روی Windows sooz هنوز باز است.
+
+
+## Stage Sync: حساب، دستگاه و Sync رمزنگاری‌شده Vault (2026-12-28)
+
+- **اتصال اپ به سرور موجود** (Issueهای #9/#10): کارت Sync در Settings
+  (ثبت‌نام/ورود، URL سرور Self-hosted با پیش‌فرض Hosted، فهرست دستگاه‌ها و
+  Revoke با تأیید، حل تعارض Mine/Theirs با Mask رازها، Adopt Vault دستگاه
+  دوم پشت تأیید + Master Password) و وضعیت واقعی Sync در Status bar
+  به‌جای Placeholder قبلی. مرجع کامل پروتکل/امنیت/Self-hosting:
+  `docs/sync.md`.
+- **مدل**: هر رکورد (Vault Meta، گروه، تگ، Identity، هاست، Known Host،
+  Snippet، تنظیمات) با کلید Vault و XChaCha20-Poly1305 روی دستگاه رمز
+  می‌شود؛ کلید Vault فقط Wrapشده با KEK مشتق از Master Password
+  (Argon2id) و اسلات Recovery روی سرور می‌نشیند. Master Password و کلید
+  Vault هرگز دستگاه را ترک نمی‌کنند؛ پسورد حساب جداست و فقط احراز هویت
+  سرور است. سرور فقط Ciphertext و متادیتای حداقلی می‌بیند و به سرورهای
+  کاربر وصل نمی‌شود.
+- **پروتکل**: Offline-first و Delta با Revision و Tombstone؛ Base هر رکورد
+  داخل Payload رمزدار نگه داشته می‌شود، Merge فیلدی خودکار است و تعارض
+  هم‌فیلد در UI تصمیم می‌خواهد (هیچ ویرایشی بی‌صدا گم نمی‌شود). Sync روی
+  Unlock، بعد از تغییر محلی، هر ۶۰ ثانیه و دستی اجرا می‌شود؛ کار شبکه روی
+  Tokio است و Snapshot تمام‌شده با ویرایش‌های حین Sync Merge می‌شود.
+- **سخت‌سازی سرور**: توکن Session تصادفی با Hash ذخیره‌شده، انقضای ۳۰روزه
+  و اتصال به دستگاه (Revoke دقیقاً همان دستگاه را قطع می‌کند)، Rate Limit
+  ورود/ثبت‌نام، سقف اندازه Body/رکورد، هدرهای امنیتی، TLS بومی با
+  `VEYHOST_TLS_CERT/KEY` یا Reverse Proxy، بستن ثبت‌نام برای نصب خصوصی.
+  SQLite فعلی و مسیر مستند Postgres در `docs/sync.md`.
+- **تأیید زنده (2026-12-28)**: سرور واقعی محلی + دو Data Dir با
+  `sync_device` Example: ثبت‌نام و Push از A، Adopt در B (پسورد اشتباه
+  Master رد شد)، ویرایش دوطرفه هاست/Snippet/تنظیمات، Merge فیلدی جدا،
+  تعارض هم‌فیلد و حل آن، Tombstone، Revoke دستگاه B و رد شدن Sync بعدی،
+  TLS با Cert واقعی، و اسکن `grep -a` دیتابیس سرور بدون هیچ Plaintext از
+  Hostname/نام/پسوردها/توکن. اسکرین‌شات‌ها:
+  `docs/screenshots/stage-sync-{signed-out,conflict}-{dark,light}.png` و
+  `stage-sync-devices-dark.png` (Xvfb، سرور واقعی). پذیرش Windows هنوز
+  باز است؛ WebSocket لحظه‌ای، 2FA/Passkey، تیم و Docker Compose کارهای
+  بعدی‌اند.
+
+## Stage Team Vaults: Vault مشترک تیمی با نقش و چرخش کلید (2026-12-28)
+
+- **مدل** (Issue #24): هر Vault تیمی کلید تصادفی جدا دارد؛ رکوردها
+  (Meta شامل نام Vault، گروه، تگ، Identity، هاست، Snippet) با همان
+  Envelope و Delta شخصی ولی زیر کلید تیم رمز می‌شوند و در همان
+  لیست‌های محلی با `vault_id` تیمی می‌نشینند (Badge «نام تیم · نقش»
+  روی کارت هاست). تنظیمات و Known-Host Pin شخصی می‌مانند.
+- **کلید اشتراک**: هر حساب یک جفت‌کلید X25519 دارد؛ Secret فقط داخل
+  Vault شخصی رمزدار است و بین دستگاه‌های خود حساب Sync می‌شود،
+  Public روی سرور منتشر می‌شود. کلید تیم برای هر عضو جدا Wrap
+  می‌شود (Ephemeral-Static ECDH + HKDF-SHA256 + XChaCha20-Poly1305،
+  مقید به Vault/Epoch/Account). سرور فقط ایمیل اعضا، نقش‌ها، کلیدهای
+  عمومی و Ciphertext می‌بیند؛ نام Vault تیمی هم رمزدار است.
+- **نقش‌ها**: Owner (همه‌چیز، دقیقاً یکی، غیرقابل حذف/تنزل در این
+  مرحله)، Admin (مدیریت Editor/Viewer)، Editor (ویرایش رکورد)،
+  Viewer (فقط خواندن/اتصال). اجرا سه‌لایه است: UI پنهان می‌کند،
+  لایه داده Mutation Viewer را رد می‌کند، سرور Push Viewer را حتی
+  از Client خام با 403 رد می‌کند؛ Push با Epoch قدیمی هم 409 است.
+- **Invite با ایمیل حساب**: دعوت‌شونده باید یک‌بار Sign-in کرده باشد
+  تا کلید اشتراکش منتشر شود. Invite تا Accept معلق است و سرور قبل از
+  آن نه کلید Wrapشده می‌دهد نه رکورد؛ Decline/Cancel بدون چرخش کلید.
+  Share هاست یعنی Copy با Identity/گروه/تگ (اصل شخصی خصوصی می‌ماند).
+- **حذف عضو = چرخش اتمیک کلید**: کلید تازه، رمزنگاری دوباره همه
+  رکوردهای زنده، Wrap برای همه اعضای باقی‌مانده (شامل Inviteهای
+  معلق) و حذف عضویت در یک Transaction سرور؛ رکورد هم‌زمان ویرایش‌شده
+  چرخش را Abort می‌کند. عضو حذف‌شده کلید قدیمی را دارد ولی هیچ
+  رکورد بعد از چرخش را باز نمی‌کند؛ Sync بعدی کپی محلی‌اش را با
+  Notice پاک می‌کند. رازی که قبلاً کپی کرده باشد قابل پس‌گرفتن نیست
+  و متن تأیید حذف همین را می‌گوید.
+- **UI**: کارت Team Vaults در Settings (ساخت، Inviteهای دریافتی با
+  Accept/Decline، انتخاب Vault، هاست‌های مشترک، Share با تأیید،
+  اعضا با نقش و تغییر نقش/حذف/Cancel با تأیید پیامد، فرم Invite با
+  انتخاب نقش، تعارض‌های تیمی Mine/Theirs، وضعیت Push مسدود).
+- **تأیید**: تست دوحسابه روی سرور واقعی (Share، Invite معلق، رد
+  ویرایش Viewer در لایه داده و Push خام 403، ویرایش Editor، حذف و
+  چرخش Epoch 2، باز نشدن رکوردهای جدید با کلید قدیمی، اسکن
+  Plaintext شامل نام تیم) + تست نقش/چرخش سرور + همان جریان زنده با
+  دستورهای `team-*` در `sync_device` و `grep -a` دیتابیس سرور.
+  اسکرین‌شات: `docs/screenshots/stage-team-{dark,light}.png` و `stage-team-hosts-dark.png`.
+  باز: انتقال مالکیت، ترک داوطلبانه Vault، Invite ایمیل بدون حساب،
+  انتخاب Vault در فرم هاست، پذیرش Windows.
+
+## Stage 3: Certificate / FIDO2 / Passkey (Issue #3، 2026-12-28)
+
+- **Certificate**: Identity نوع Certificate (کلید خصوصی + فایل
+  `*-cert.pub` + Passphrase اختیاری) داخل Vault رمزدار ذخیره می‌شود.
+  هنگام ذخیره اعتبارسنجی واقعی: Parse گواهی، User Cert بودن، تعلق به
+  همان کلید، و داخل بازه اعتبار بودن؛ گواهی منقضی/کلید ناهم‌خوان با
+  دلیل مشخص رد می‌شود. صفحه Keys برای هر گواهی Key ID، Principalها،
+  بازه اعتبار (UTC) و Fingerprint CA را نشان می‌دهد. هنگام اتصال هم
+  انقضا/Principal قبل از Auth چک محلی می‌شود (خطای مشخص، نه Auth
+  Failed مبهم) و Auth با `authenticate_openssh_cert` russh انجام
+  می‌شود. تأیید زنده: `sshd` واقعی OpenSSH با CA تست و
+  `TrustedUserCAKeys` + `AuthorizedKeysFile none` — کلید ساده رد،
+  گواهی CA لاگین و اجرای دستور، Principal اشتباه و گواهی منقضی رد
+  محلی (`crates/veyhost-ssh/tests/cert_fido_live.rs`، خودکار با
+  `ssh-keygen`/`sshd` روی Loopback).
+- **FIDO2 Security Key**: Identity نوع Security Key با فایل Handle
+  (`id_ed25519_sk`/`id_ecdsa_sk`، گواهی اختیاری). کلید خصوصی روی
+  Authenticator می‌ماند؛ امضا از راه ssh-agent محلی انجام می‌شود
+  (russh `Signer`؛ روی Windows اول OpenSSH Agent Named Pipe بعد
+  Pageant) تا Touch/PIN دستگاه کار کند. ذخیره کلید معمولی به‌جای
+  Security Key رد می‌شود؛ نبودن Agent/لود نبودن کلید خطای مشخص دارد.
+  روی این VM Authenticator واقعی نیست: مسیر کامل با Fake Agent که
+  Payload دقیق PROTOCOL.u2f را امضا می‌کند و سرور russh امضای
+  `sk-ssh-ed25519@openssh.com` را Verify می‌کند تست شده، به‌علاوه
+  Auth با `ssh-agent` واقعی. UI صریحاً «hardware pending» برچسب
+  می‌زند تا روی YubiKey واقعی تأیید شود. Auth با خود ssh-agent
+  (Identityهای لودشده) هم در لایه SSH پیاده شد.
+- **Passkey برای Sync**: اپ دسکتاپ WebAuthn API ندارد، پس Ceremony
+  در مرورگر کاربر روی Origin خود سرور Sync اجرا می‌شود: اپ Ticket
+  یک‌بارمصرف ۵دقیقه‌ای می‌گیرد، `{server}/passkey?ticket=…` را در
+  مرورگر سیستم باز می‌کند، و با Poll Secret خودش نتیجه را می‌گیرد؛
+  Session فقط یک‌بار و هنگام Poll ساخته می‌شود (توکن در URL یا
+  Ticket ذخیره نمی‌شود). سرور Attestation/Assertion را خودش Verify
+  می‌کند (Rust خالص، ES256/EdDSA، فرمت `none` و Packed
+  Self-Attestation؛ webauthn-rs به‌خاطر وابستگی سخت به OpenSSL رد
+  شد): Challenge، Origin، rpIdHash، User Presence، امضا و Counter
+  یکنواخت (Passkey همگام با Counter صفر پذیرفته می‌شود). Enroll
+  نیازمند Sign-in است؛ Login بدون ایمیل (Discoverable) است؛ لیست و
+  حذف Passkey در Settings؛ ورود با پسورد همیشه می‌ماند. محدودیت
+  صادقانه: Passkey نیازمند HTTPS (یا localhost) است و روی سرور LAN
+  با http کار نمی‌کند؛ `VEYHOST_RP_ID/ORIGIN` برای استقرار عمومی.
+  تأیید: تست جریان کامل با Authenticator مصنوعی ES256 (Enroll،
+  Login، Replay Counter، Origin اشتباه، حذف، پسورد همچنان کار
+  می‌کند) + اجرای زنده روی باینری واقعی سرور با `sync_device`
+  (`passkey-enroll`/`passkey-login`/`passkeys`) و Ceremony مصنوعی
+  از راه HTTP — مرورگر/دستگاه واقعی هنوز تأیید نشده.
+- **UI/اسکرین‌شات**: فرم Identity با دو Kind تازه و یادداشت صادقانه،
+  ردیف Keys با جزئیات گواهی/Security Key، دکمه «Sign in with
+  passkey» و بخش Passkeys در Settings:
+  `docs/screenshots/stage3-{keys-dark,keys-light,identity-certificate-dark,identity-security-key-dark,settings-passkeys-dark,settings-passkey-signin-dark}.png`
+  (Xvfb، Vault Seedشده، سرور واقعی محلی برای بخش Passkey).
+  Overflow افقی صفحه Keys (خط بلند Public Key دکمه‌ها را از پنجره
+  بیرون می‌زد) هم با `min_w(0)` رفع شد.
+
+## Stage 4: Terminal — Split / Broadcast / Search / Local / Recording (Issue #5، 2026-12-28)
+
+- **مدل**: تب‌های Title Bar همه Sessionهای بازند؛ `term_layout` درخت
+  پنل‌های قابل مشاهده است (برگ = Session). کلیک روی تبِ پنهان آن را
+  جای پنل فوکوس‌شده می‌نشاند (Session قبلی به‌صورت تب باز می‌ماند).
+  Split (راست/پایین، تولبار یا Ctrl+Shift+→/↓) Session تازه می‌سازد:
+  برای SSH اتصال جدید به همان هاست، برای Local شل تازه، برای
+  Container Exec شل روی هاستش. سقف ۱۶ پنل. هر پنل Geometry/Snapshot/
+  Focus Handle خودش را دارد (Pool به ترتیب برگ‌ها؛ اشتراک Handle
+  همان کرش Issue #33 است) و PTY هر پنل به اندازه خودش Resize
+  می‌شود. Resize با Drag Divider (دابل‌کلیک = مساوی)، Ctrl+Alt+Arrow
+  و جابه‌جایی فوکوس با Alt+Arrow (جهتی، بر اساس مرکز پنل‌ها) یا کلیک.
+- **Broadcast**: Ctrl+Shift+B یا تولبار؛ فقط با حداقل دو Session
+  متصل روشن می‌شود و همه متصل‌ها را علامت می‌زند. نشانگرها هم‌زمان:
+  بنر قرمز بالای پنل‌ها با شمارش، Badge روی هدر پنل، حاشیه قرمز
+  پنل، علامت on/off روی هر تب (Toggle تکی)، دکمه تولبار با شمارش.
+  تایپ و Paste به همه علامت‌خورده‌ها می‌رود و برای هر گیرنده جدا
+  Encode می‌شود (App-Cursor/Bracketed-Paste هر Session فرق می‌کند).
+  پنل فوکوس همیشه گیرنده است و علامتش برداشته نمی‌شود. Mouse
+  Reporting تک‌پنل می‌ماند (مختصات مال همان پنل است). با کمتر از دو
+  علامت، حالت خودش خاموش می‌شود تا بنر دروغ نگوید.
+- **جستجوی Scrollback**: Ctrl+Shift+S؛ Case-Insensitive روی Scrollback
+  + صفحه، Matchهای Wrapشده یک Match با Segment به‌ازای هر خط،
+  Highlight کهربایی همه و نارنجیِ قوی‌تر برای Match جاری، شمارش
+  `n / total`، Enter/Shift+Enter و F3/Shift+F3 و دکمه‌های قبلی/بعدی،
+  اسکرول خودکار به Match. سقف ۱۰هزار Match ذخیره‌شده. خروجی تازه
+  هنگام باز بودن جستجو Matchها را Refresh می‌کند.
+- **Local Terminal**: شل سیستم در PTY واقعی (`portable-pty`: روی
+  Windows ‏ConPTY با pwsh ← Windows PowerShell ← cmd، روی Unix
+  ‏`$SHELL` ← `/bin/sh`) در همان سیستم تب/پنل: Split، Broadcast،
+  Search، Recording و Snippet رویش کار می‌کند؛ هاست/اتصال/Monitor
+  ندارد و Inspector برایش مخفی است. ورودی‌ها: تولبار، صفحه New Tab،
+  Empty State و Ctrl+Shift+T. قفل Vault همه Sessionها (از جمله
+  Local) را می‌بندد.
+- **Recording و Replay**: ضبط خروجی Session فوکوس‌شده در فرمت
+  asciinema cast v2 (Header + رویدادهای `o`/`r`)؛ **فقط خروجی** —
+  کلیدها هرگز ضبط نمی‌شوند تا پسورد تایپ‌شده در Prompt وارد فایل
+  نشود. نشانگر REC در تولبار/هدر پنل/تب با زمان سپری‌شده. توقف =
+  دیالوگ ذخیره `.cast` (لغو = Cast در حافظه می‌ماند؛ دکمه‌های
+  Export/Replay در تولبار). بستن/قطع Session در حال ضبط Cast را
+  نگه می‌دارد؛ قفل Vault ضبط و Cast را دور می‌اندازد. Replay
+  Viewer: Play/Pause، Restart، ±۱۰ ثانیه، سرعت ۰٫۵ تا ۴ برابر،
+  نوار Seek کلیکی، زمان/مدت و اندازه Cast؛ Seek به عقب Emulator را
+  از اول Replay می‌کند. فایل `.cast` خارجی هم از تولبار باز می‌شود
+  (رویداد ناشناخته Skip، فایل خراب خطای مشخص با شماره خط).
+- **تأیید زنده** (Linux/Xvfb، `sshd` واقعی OpenSSH روی Loopback و
+  شل محلی bash): Split راست دو Session SSH کنار هم (هر PTY ‏60×34)
+  با Broadcast روشن — یک دستور در هر دو اجرا شد؛ Split پایین دو
+  Local Terminal با جستجوی `needle` (‏1/6، Highlight جاری/بقیه)؛
+  نشانگر REC؛ Replay یک Cast ضبط‌شده از شل محلی واقعی
+  (`examples/record_demo.rs`: ضبط ← Export ← Parse ← Replay و
+  Assert روی صفحه)؛ تم روشن؛ تعامل واقعی با xdotool: کلیک پنل راست،
+  Alt+Left، تایپ فقط در پنل چپ، Drag Divider تا 107×44 در برابر
+  52×44. اسکرین‌شات‌ها: `docs/screenshots/stage4-*.png`.
+- **باز**: Restore تب‌ها بعد از باز شدن اپ (در Scope Issue #5 بود،
+  این Stage نبود)، تأیید Windows (ConPTY/PowerShell و دیالوگ‌های
+  فایل) روی ماشین sooz، و پخش Cast در Player خود asciinema (فرمت
+  استاندارد v2 است ولی اینجا Player خارجی در دسترس نبود).

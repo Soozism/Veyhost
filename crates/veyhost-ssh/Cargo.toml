@@ -7,7 +7,10 @@ description = "Veyhost SSH connection layer on russh: connect, host-key verifica
 
 [dependencies]
 veyhost-core = { path = "../veyhost-core" }
-russh = { version = "0.67", default-features = false, features = ["ring", "flate2"] }
+# ring crypto backend; key-rsa/key-ecdsa so RSA and ECDSA identities and
+# host keys work (not just Ed25519), key-encryption so passphrase-protected
+# private keys from the vault can be decoded.
+russh = { version = "0.67", default-features = false, features = ["ring", "flate2", "key-rsa", "key-ecdsa", "key-encryption"] }
 tokio.workspace = true
 serde.workspace = true
 thiserror.workspace = true
@@ -15,3 +18,17 @@ zeroize.workspace = true
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+# Integration test runs a real russh server in-process (loopback only):
+# password + key + passphrase auth, PTY, resize, TOFU, jump host.
+# ecdsa so sk-ecdsa security-key fixtures parse (issue #3).
+ssh-key = { version = "0.7", default-features = false, features = ["alloc", "ed25519", "ecdsa", "encryption", "std"] }
+# Fake FIDO2 agent in cert_fido_live.rs signs the PROTOCOL.u2f payload
+# (SHA256(application) || flags || counter || SHA256(data)) exactly as
+# an authenticator would; the physical device is the only missing part.
+ed25519-dalek = "3"
+sha2 = "0.11"
+rand_core = { version = "0.10", default-features = false }
+rand.workspace = true
+veyhost-monitor = { path = "../veyhost-monitor" }

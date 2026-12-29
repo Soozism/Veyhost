@@ -14,5 +14,13 @@ thiserror.workspace = true
 zeroize.workspace = true
 base64.workspace = true
 
+# Team vault sharing (issue #24): per-account X25519 keypair wraps the
+# team vault key for each member (ephemeral-static ECDH + HKDF-SHA256
+# + XChaCha20-Poly1305). static_secrets lets the account secret be
+# stored (inside the encrypted personal vault) and reused.
+x25519-dalek = { version = "2", features = ["static_secrets"] }
+hkdf = "0.12"
+sha2 = "0.10"
+
 [lints]
 workspace = true

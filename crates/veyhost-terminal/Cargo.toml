@@ -1,0 +1,19 @@
+[package]
+name = "veyhost-terminal"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Veyhost terminal emulation on alacritty_terminal: grid snapshots, selection, scrollback search, key/mouse/paste encoding, asciinema cast recording/replay, local shell PTY"
+
+[dependencies]
+# Same emulator Zed's terminal uses; default-features off drops serde.
+alacritty_terminal = { version = "0.25", default-features = false }
+# asciinema cast v2 is JSON lines (header + events).
+serde = { workspace = true }
+serde_json = { workspace = true }
+# Local terminal PTY: ConPTY on Windows, openpty on Unix (wezterm's
+# crate) — hand-rolling both is strictly worse.
+portable-pty = "0.9"
+
+[lints]
+workspace = true

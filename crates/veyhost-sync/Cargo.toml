@@ -3,13 +3,18 @@ name = "veyhost-sync"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-description = "Veyhost sync protocol types shared by client and server: encrypted record envelopes, revisions, tombstones, deltas"
+description = "Veyhost sync protocol and client: encrypted record envelopes, revisions, tombstones, deltas, account/device API"
 
 [dependencies]
 serde.workspace = true
 serde_json.workspace = true
 uuid.workspace = true
 chrono.workspace = true
+veyhost-vault = { path = "../veyhost-vault" }
+# Async HTTP client for the sync API. rustls only (no OpenSSL), JSON
+# only; the client runs on the app's Tokio runtime, never the UI thread.
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+thiserror.workspace = true
 
 [lints]
 workspace = true

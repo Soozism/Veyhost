@@ -3,11 +3,31 @@ name = "veyhost-app"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-description = "Veyhost desktop shell (GPUI): rail, host sidebar, workspace tabs, status bar"
+description = "Veyhost desktop shell (GPUI): Fluent server-operations console in the Argus/RustyFiles design language"
 
 [dependencies]
+veyhost-core = { path = "../veyhost-core" }
+veyhost-store = { path = "../veyhost-store" }
+veyhost-ssh = { path = "../veyhost-ssh" }
+veyhost-terminal = { path = "../veyhost-terminal" }
+veyhost-sftp = { path = "../veyhost-sftp" }
+veyhost-docker = { path = "../veyhost-docker" }
+chrono.workspace = true
+veyhost-monitor = { path = "../veyhost-monitor" }
+veyhost-ops = { path = "../veyhost-ops" }
+veyhost-update = { path = "../veyhost-update" }
+# Session workers run on a dedicated Tokio runtime; futures channels
+# carry events back to the GPUI executor.
+tokio.workspace = true
+futures = "0.3"
+uuid.workspace = true
+zeroize.workspace = true
 gpui = "0.3"
 gpui_platform = { version = "0.3", features = ["font-kit", "wayland", "x11"] }
+# Lucide icon bundle from GPUI Kit (the toolkit Argus and RustyFiles build on).
+# gpui-component 1.2 pins gpui =0.3.0, so it is compatible; we take the icon
+# assets and build Fluent-styled components ourselves (see docs/design.md).
+gpui-kit-assets = { version = "1.2", features = ["bundled"] }
 
 [lints]
 workspace = true

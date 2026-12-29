@@ -1,0 +1,66 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  WiX v4 installer definition for Veyhost (per-user MSI).
+
+  Build (on Windows, or any OS with the WiX toolset):
+    dotnet tool install --global wix
+    wix build packaging/windows/veyhost.wxs -arch x64 ^
+      -d Version=0.1.0 -d SourceDir=target\release ^
+      -o dist\veyhost-0.1.0-windows-x86_64.msi
+
+  Per-user install (no admin/UAC): %LocalAppData%\Programs\Veyhost,
+  Start Menu shortcut, uninstall entry. Upgrades replace in place
+  (MajorUpgrade); the vault in %APPDATA%\Veyhost is never touched.
+  Code signing is NOT configured here: sign the MSI (and the exe
+  before packaging) with signtool in CI when a certificate exists —
+  see docs/packaging.md. Unsigned builds trigger SmartScreen.
+-->
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package Name="Veyhost"
+           Manufacturer="Veyhost"
+           Version="$(var.Version)"
+           UpgradeCode="7d3f1a2e-9c4b-4e51-b8a6-2f5d0c91e7a4"
+           Scope="perUser">
+    <MajorUpgrade DowngradeErrorMessage="A newer version of Veyhost is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+
+    <Icon Id="VeyhostIcon" SourceFile="packaging\icons\veyhost.ico" />
+    <Property Id="ARPPRODUCTICON" Value="VeyhostIcon" />
+
+    <StandardDirectory Id="LocalAppDataFolder">
+      <Directory Id="ProgramsFolder" Name="Programs">
+        <Directory Id="INSTALLFOLDER" Name="Veyhost">
+          <Component Id="MainExecutable" Guid="b41c8e07-3a6d-4f92-9d15-6e8a2c47f0b3">
+            <File Id="VeyhostExe"
+                  Source="$(var.SourceDir)\veyhost-app.exe"
+                  Name="veyhost.exe"
+                  KeyPath="yes" />
+          </Component>
+        </Directory>
+      </Directory>
+    </StandardDirectory>
+
+    <StandardDirectory Id="ProgramMenuFolder">
+      <Component Id="StartMenuShortcut" Guid="c92d5f18-7b3e-4a60-8f24-1d6e9b35a7c8">
+        <Shortcut Id="VeyhostShortcut"
+                  Name="Veyhost"
+                  Description="SSH client with agentless server operations"
+                  Target="[INSTALLFOLDER]veyhost.exe"
+                  WorkingDirectory="INSTALLFOLDER"
+                  Icon="VeyhostIcon" />
+        <RegistryValue Root="HKCU"
+                       Key="Software\Veyhost"
+                       Name="installed"
+                       Type="integer"
+                       Value="1"
+                       KeyPath="yes" />
+        <RemoveFolder Id="RemoveProgramMenuFolder" On="uninstall" />
+      </Component>
+    </StandardDirectory>
+
+    <Feature Id="Main" Title="Veyhost" Level="1">
+      <ComponentRef Id="MainExecutable" />
+      <ComponentRef Id="StartMenuShortcut" />
+    </Feature>
+  </Package>
+</Wix>

@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Veyhost
+GenericName=SSH and Server Operations
+Comment=SSH client with agentless monitoring, Docker, SFTP and E2E-encrypted sync
+Exec=veyhost %U
+Icon=veyhost
+Terminal=false
+Categories=Network;RemoteAccess;System;
+Keywords=ssh;sftp;docker;server;monitoring;terminal;
+StartupWMClass=veyhost

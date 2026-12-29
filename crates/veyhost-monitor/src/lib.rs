@@ -4,9 +4,19 @@
 //! connection reads `/proc` and `/sys` and streams raw text/JSON back; this
 //! crate turns that raw output into typed samples. Parsers are pure
 //! functions over `&str` so they are unit-tested against realistic fixtures
-//! from several distributions.
+//! from several distributions. The [`collector`] module holds the
+//! ephemeral sh+awk collector script, its JSON-lines wire format, rate
+//! derivation and the bounded chart history.
 
 use serde::{Deserialize, Serialize};
+
+pub mod collector;
+
+pub use collector::{
+    COLLECTOR_COMMAND, COLLECTOR_SCRIPT, DiskCounters, DiskRate, FsKb, History, HistoryPoint,
+    HostFacts, MemKb, Metric, NetRate, ProcSample, ProcessInfo, SAMPLE_INTERVAL, Sample, Snapshot,
+    TempReading, collector_script_bytes, derive, normalize_script_line_endings, parse_sample_line,
+};
 
 #[derive(Debug, thiserror::Error)]
 pub enum ParseError {
@@ -14,6 +24,12 @@ pub enum ParseError {
     MissingField(&'static str),
     #[error("invalid number in field {field}: {value}")]
     InvalidNumber { field: &'static str, value: String },
+    /// The collector script itself reported a fatal problem.
+    #[error("collector error: {0}")]
+    Collector(String),
+    /// A collector line was not a valid v1 sample.
+    #[error("invalid collector sample: {0}")]
+    InvalidSample(String),
 }
 
 pub type Result<T> = std::result::Result<T, ParseError>;
@@ -299,6 +315,155 @@ pub fn parse_uptime(input: &str) -> Result<f64> {
     parse_f64("uptime", first)
 }
 
+/// One whole-disk row from `/proc/diskstats`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiskStat {
+    pub name: String,
+    pub reads_completed: u64,
+    pub sectors_read: u64,
+    pub writes_completed: u64,
+    pub sectors_written: u64,
+    pub io_time_ms: u64,
+}
+
+pub fn parse_diskstats(input: &str) -> Result<Vec<DiskStat>> {
+    let mut rows = Vec::new();
+    for line in input.lines() {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        if fields.len() < 14 {
+            continue;
+        }
+        rows.push(DiskStat {
+            name: fields[2].to_string(),
+            reads_completed: parse_u64("diskstats.reads", fields[3])?,
+            sectors_read: parse_u64("diskstats.sectors_read", fields[5])?,
+            writes_completed: parse_u64("diskstats.writes", fields[7])?,
+            sectors_written: parse_u64("diskstats.sectors_written", fields[9])?,
+            io_time_ms: parse_u64("diskstats.io_time", fields[12])?,
+        });
+    }
+    Ok(rows)
+}
+
+/// Fields Veyhost uses from `/proc/<pid>/stat`. `comm` may contain
+/// spaces and parentheses; it sits between the first `(` and last `)`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProcessStat {
+    pub pid: u32,
+    pub comm: String,
+    pub state: String,
+    pub ppid: u32,
+    pub utime: u64,
+    pub stime: u64,
+    pub threads: u64,
+    pub start_time: u64,
+}
+
+pub fn parse_proc_pid_stat(input: &str) -> Result<ProcessStat> {
+    let line = input.trim();
+    let open = line
+        .find('(')
+        .ok_or(ParseError::MissingField("stat.comm"))?;
+    let close = line
+        .rfind(')')
+        .ok_or(ParseError::MissingField("stat.comm"))?;
+    if close <= open {
+        return Err(ParseError::MissingField("stat.comm"));
+    }
+    let pid: u32 = line[..open]
+        .trim()
+        .parse()
+        .map_err(|_| ParseError::InvalidNumber {
+            field: "stat.pid",
+            value: line[..open].trim().to_string(),
+        })?;
+    // Fields after comm start at field 3 (state) of the man page.
+    let fields: Vec<&str> = line[close + 1..].split_whitespace().collect();
+    if fields.len() < 20 {
+        return Err(ParseError::MissingField("stat.fields"));
+    }
+    let num = |index: usize, field: &'static str| parse_u64(field, fields[index]);
+    Ok(ProcessStat {
+        pid,
+        comm: line[open + 1..close].to_string(),
+        state: fields[0].to_string(),
+        ppid: num(1, "stat.ppid")? as u32,
+        utime: num(11, "stat.utime")?,
+        stime: num(12, "stat.stime")?,
+        threads: num(17, "stat.threads")?,
+        start_time: num(19, "stat.start_time")?,
+    })
+}
+
+/// Fields Veyhost uses from `/proc/<pid>/status`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProcStatus {
+    pub uid: u32,
+    pub rss_kb: u64,
+    pub threads: u64,
+}
+
+pub fn parse_proc_status(input: &str) -> Result<ProcStatus> {
+    let mut status = ProcStatus::default();
+    let mut seen_uid = false;
+    for line in input.lines() {
+        let Some((key, rest)) = line.split_once(':') else {
+            continue;
+        };
+        let mut fields = rest.split_whitespace();
+        let Some(value) = fields.next() else { continue };
+        match key {
+            "Uid" => {
+                status.uid = parse_u64("status.uid", value)? as u32;
+                seen_uid = true;
+            }
+            "VmRSS" => status.rss_kb = parse_u64("status.rss", value)?,
+            "Threads" => status.threads = parse_u64("status.threads", value)?,
+            _ => {}
+        }
+    }
+    if !seen_uid {
+        return Err(ParseError::MissingField("Uid"));
+    }
+    Ok(status)
+}
+
+/// Decode `/proc/<pid>/cmdline` (NUL-separated argv). Empty for kernel
+/// threads; the caller substitutes `[comm]`.
+pub fn parse_cmdline(input: &[u8]) -> String {
+    let text = String::from_utf8_lossy(input);
+    text.split('\0')
+        .filter(|arg| !arg.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// One thermal sensor: label plus millidegrees Celsius, as read from
+/// `/sys/class/thermal/thermal_zone*/{type,temp}` or hwmon equivalents.
+pub fn parse_thermal(label: &str, millidegrees: &str) -> Result<(String, f64)> {
+    let value: i64 = millidegrees
+        .trim()
+        .parse()
+        .map_err(|_| ParseError::InvalidNumber {
+            field: "thermal.temp",
+            value: millidegrees.trim().to_string(),
+        })?;
+    Ok((label.trim().to_string(), value as f64 / 1000.0))
+}
+
+/// `PRETTY_NAME` from `/etc/os-release`, quotes stripped.
+pub fn parse_os_release(input: &str) -> Option<String> {
+    for line in input.lines() {
+        if let Some(value) = line.strip_prefix("PRETTY_NAME=") {
+            let value = value.trim().trim_matches('"').trim_matches('\'');
+            if !value.is_empty() {
+                return Some(value.to_string());
+            }
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -399,5 +564,55 @@ tmpfs          8589934592           0  8589934592   0% /dev/shm
         assert_eq!(parse_uptime("123456.78 987654.32\n").unwrap(), 123456.78);
         assert!(parse_proc_stat("nonsense\n").is_err());
         assert!(parse_meminfo("Foo: 1 kB\n").is_err());
+    }
+    #[test]
+    fn parses_diskstats() {
+        let input = "   8       0 sda 1000 0 200000 5000 500 0 100000 3000 0 30000 8000 0 0 0 0\n   8       1 sda1 900 0 190000 4500 400 0 90000 2500 0 28000 7000 0 0 0 0\n";
+        let rows = parse_diskstats(input).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].name, "sda");
+        assert_eq!(rows[0].sectors_read, 200_000);
+        assert_eq!(rows[0].io_time_ms, 30_000);
+    }
+
+    #[test]
+    fn parses_proc_pid_stat_with_hostile_comm() {
+        // comm with spaces and parentheses: fields must still align.
+        let input = "4242 (my (weird) proc) R 1 4242 4242 0 -1 4194560 100 0 0 0 5000 1000 0 0 20 0 12 0 987654 1000000 128000\n";
+        let stat = parse_proc_pid_stat(input).unwrap();
+        assert_eq!(stat.pid, 4242);
+        assert_eq!(stat.comm, "my (weird) proc");
+        assert_eq!(stat.state, "R");
+        assert_eq!(stat.ppid, 1);
+        assert_eq!(stat.utime, 5000);
+        assert_eq!(stat.stime, 1000);
+        assert_eq!(stat.threads, 12);
+        assert_eq!(stat.start_time, 987_654);
+        assert!(parse_proc_pid_stat("garbage").is_err());
+    }
+
+    #[test]
+    fn parses_proc_status_cmdline_thermal_os_release() {
+        let status = parse_proc_status(
+            "Name:\tapp\nUid:\t1000\t1000\t1000\t1000\nVmRSS:\t 512000 kB\nThreads:\t12\n",
+        )
+        .unwrap();
+        assert_eq!(status.uid, 1000);
+        assert_eq!(status.rss_kb, 512_000);
+        assert_eq!(status.threads, 12);
+        assert_eq!(
+            parse_cmdline(b"/usr/bin/app\0--config\0/etc/app.toml\0"),
+            "/usr/bin/app --config /etc/app.toml"
+        );
+        assert_eq!(parse_cmdline(b""), "");
+        assert_eq!(
+            parse_thermal("coretemp Package id 0", "55000\n").unwrap(),
+            ("coretemp Package id 0".to_string(), 55.0)
+        );
+        assert_eq!(
+            parse_os_release("NAME=\"Ubuntu\"\nPRETTY_NAME=\"Ubuntu 24.04.1 LTS\"\n").as_deref(),
+            Some("Ubuntu 24.04.1 LTS")
+        );
+        assert_eq!(parse_os_release("ID=alpine\n"), None);
     }
 }

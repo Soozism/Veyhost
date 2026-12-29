@@ -1,0 +1,36 @@
+[package]
+name = "veyhost-docker"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Veyhost Docker/Podman Engine API client over SSH-forwarded Unix sockets: containers, images, volumes, networks, Compose, stats, logs, exec, inspect"
+
+[dependencies]
+# Stream-generic like veyhost-sftp: the client speaks HTTP/1.1 over
+# whatever byte stream the caller opens (in the app, a
+# direct-streamlocal channel of the existing SSH connection), so it
+# has no russh coupling of its own. Direct HTTP instead of bollard:
+# bollard's custom transport needs a hyper connector over the SSH
+# channel plus its full model surface; the container endpoints used
+# here are a small, stable subset of the Engine API, and owning the
+# framing keeps logs/exec hijack, chunked bodies and error
+# classification explicit and testable against a fake daemon.
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+# Integration tests: a faithful fake Engine API server (loopback TCP
+# and a Unix socket behind an in-process russh server's
+# direct-streamlocal forwarding, incl. through a jump host).
+veyhost-ssh = { path = "../veyhost-ssh" }
+russh = { version = "0.67", default-features = false, features = ["ring", "flate2", "key-rsa", "key-ecdsa", "key-encryption"] }
+ssh-key = { version = "0.7", default-features = false, features = ["alloc", "ed25519", "encryption", "std"] }
+rand_core = { version = "0.10", default-features = false }
+rand.workspace = true
+zeroize.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

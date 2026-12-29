@@ -1,203 +1,287 @@
 //! Veyhost desktop shell (GPUI).
 //!
-//! Layout follows the Argus / RustyFiles direction from `docs/design.md`:
-//! a narrow navigation rail, a contextual host sidebar, a workspace area
-//! with per-host sub-tabs, and a live status bar. This foundation renders
-//! the shell with empty states only — no invented hosts or fake metrics.
-//! All I/O will live on Tokio tasks outside the UI thread; the UI renders
-//! snapshots.
+//! The UI follows the Argus / RustyFiles design language documented in
+//! `docs/design.md`: Windows 11 Fluent layering over a Mica-like backdrop,
+//! one merged sidebar (navigation + grouped hosts), an overview band with
+//! large numerals over flowing semantic-color charts, dense readable
+//! tables, a rich inspector pane, and a slim status bar. All I/O will live
+//! on Tokio tasks outside the UI thread; the UI renders snapshots.
+//!
+//! There is no demo/sample mode: first run shows true empty states, and
+//! every host and metric on screen comes from the user's own vault and
+//! servers.
+//!
+//! Real hosts, groups, tags and identities persist in an encrypted local
+//! vault (`veyhost-store`): create/unlock gate on launch, auto-lock.
+//! Connected hosts get
+//! live agentless monitoring (overview band, per-core/filesystem/
+//! network details, real process table) from a collector on a separate
+//! exec channel over the same SSH connection; nothing is installed on
+//! the server and disconnected hosts show no invented numbers.
+//!
+//! Dev affordances for screenshot evaluation: `VEYHOST_TAB=monitor|
+//! terminal|docker|files|services|logs|network`,
+//! `VEYHOST_DOCKER_VIEW=containers|images|volumes|networks|compose`,
+//! `VEYHOST_THEME=dark|light|system`,
+//! `VEYHOST_PRESET=fluent|midnight|sepia|contrast`,
+//! `VEYHOST_TERMINAL_SCHEME=one-dark|solarized-dark|gruvbox-dark|tokyo-night`,
+//! `VEYHOST_GLASS=1|0`, `VEYHOST_SIZE=1460x900`,
+//! `VEYHOST_REDUCED_MOTION=1`, `VEYHOST_DATA_DIR=<dir>` (vault location),
+//! `VEYHOST_DEV_UNLOCK_PASSWORD=<pw>` (unlock a throwaway vault),
+//! `VEYHOST_NAV=keys|settings|snippets|tunnels` (snippets opens the
+//! Snippets panel — Zap button in the top bar and the focus bar; it
+//! is not a sidebar page),
+//! `VEYHOST_SIDEBAR=collapsed|expanded` (override the persisted
+//! left-sidebar state),
+//! `VEYHOST_OPEN=add-host|add-identity|add-identity-certificate|add-identity-security-key`,
+//! `VEYHOST_DEV_CONNECT=<host name>` (auto-connect after unlock),
+//! `VEYHOST_DEV_TRUST_HOST_KEY=1` (auto-trust + pin the host key),
+//! `VEYHOST_DEV_SEND=<text>` (send after connect; `\n` = Enter),
+//! `VEYHOST_FOCUS=1` (start in focus mode; combine with
+//! `VEYHOST_TAB=terminal|monitor|files|docker` to pick the
+//! focus view, default terminal),
+//! `VEYHOST_VIEW=new-tab|hosts|workspace` (start on that page),
+//! `VEYHOST_HOSTS_VIEW=grid|list`, `VEYHOST_QUICK=<text>` (prefill
+//! the hosts quick-connect field),
+//! `VEYHOST_DOCKER_INSPECTOR=1` / `VEYHOST_DOCKER_LOGS=1` (start
+//! the Docker details pane / logs drawer open; both start
+//! closed for a calm table, issue 3),
+//! `VEYHOST_DEV_LOCAL=1` (open a local terminal after unlock),
+//! `VEYHOST_DEV_SPLIT=right|down`, `VEYHOST_DEV_BROADCAST=1`,
+//! `VEYHOST_DEV_SEARCH=<query>`, `VEYHOST_DEV_RECORD=1`,
+//! `VEYHOST_DEV_REPLAY=<cast path>` (Stage 4 terminal setup),
+//! `VEYHOST_PORTABLE=1` (data dir beside the exe), `VEYHOST_UPDATE_MANIFEST_URL` /
+//! `VEYHOST_UPDATE_PUBKEY` (self-hosted update channel; Stage 5).
+//! A panic writes `crash.log` next to the vault file (message,
+//! location, backtrace); the next launch shows a banner naming it
+//! until dismissed. The DEV_* affordances are for screenshot
+//! verification against
+//! throwaway vaults/servers only — never set them for a real vault.
 
-use gpui::{
-    App, Bounds, Context, Window, WindowBounds, WindowOptions, div, prelude::*, px, rgb, size,
-};
+mod charts;
+mod components;
+mod crash;
+mod distro;
+mod docker;
+mod docker_resources;
+mod files;
+mod forms;
+mod hosts_page;
+mod inspector;
+mod monitor;
+mod ops;
+mod session;
+mod settings;
+mod shell;
+mod snippets;
+mod sync_ui;
+mod terminal_view;
+mod terminal_workspace;
+mod theme;
+mod update_ui;
+mod workspace;
+
+use gpui::{App, Bounds, KeyBinding, WindowBounds, WindowOptions, actions, prelude::*, px, size};
 use gpui_platform::application;
 
-// Palette: dark Fluent-style surfaces. Final theming (light/dark, system
-// accent, Mica on Windows) is its own issue; these constants keep the shell
-// coherent until then.
-const BG: u32 = 0x1b1e24;
-const SURFACE: u32 = 0x23272f;
-const SURFACE_RAISED: u32 = 0x2a2f38;
-const BORDER: u32 = 0x343a45;
-const TEXT: u32 = 0xe6e9ee;
-const TEXT_MUTED: u32 = 0x9aa3b2;
-const ACCENT: u32 = 0x4f8cff;
+gpui_kit_assets::icon_assets!(
+    AppAssets,
+    [
+        Activity,
+        Archive,
+        ArrowDown,
+        ArrowUp,
+        Bell,
+        Box,
+        Boxes,
+        Check,
+        ChevronDown,
+        ChevronUp,
+        ChevronRight,
+        CircleAlert,
+        Circle,
+        ClipboardPaste,
+        Clock,
+        Columns2,
+        Command,
+        Container,
+        Copy,
+        Cpu,
+        Database,
+        Download,
+        EthernetPort,
+        File,
+        FileCode,
+        FileText,
+        Folder,
+        Gauge,
+        Globe,
+        HardDrive,
+        Image,
+        Info,
+        KeyRound,
+        Layers,
+        List,
+        Lock,
+        LockOpen,
+        Maximize,
+        Minimize,
+        MemoryStick,
+        Minus,
+        Moon,
+        Network,
+        PanelLeft,
+        PanelRight,
+        Pencil,
+        Pause,
+        Play,
+        Plus,
+        Power,
+        Radio,
+        RefreshCw,
+        Rewind,
+        RotateCw,
+        Rows2,
+        ScrollText,
+        Search,
+        Server,
+        Settings,
+        ShieldCheck,
+        Split,
+        Square,
+        SquareTerminal,
+        Sun,
+        Timer,
+        Trash,
+        TrendingUp,
+        TriangleAlert,
+        Upload,
+        Users,
+        Waypoints,
+        Wifi,
+        X,
+        ArrowLeft,
+        ArrowRight,
+        CornerUpLeft,
+        EllipsisVertical,
+        ExternalLink,
+        Eye,
+        EyeOff,
+        FileArchive,
+        FileCog,
+        FileDown,
+        FileImage,
+        FileMusic,
+        FileSpreadsheet,
+        FileSymlink,
+        FileTerminal,
+        FileUp,
+        FolderOpen,
+        FolderPlus,
+        FolderSymlink,
+        HardDriveDownload,
+        HardDriveUpload,
+        House,
+        Laptop,
+        ListChecks,
+        PencilLine,
+        Zap
+    ]
+);
 
-const RAIL_ITEMS: [&str; 8] = [
-    "Hosts", "Files", "Monitor", "Docker", "Snippets", "Keys", "Tunnels", "Settings",
-];
+actions!(
+    veyhost,
+    [
+        FocusNext,
+        FocusPrev,
+        FocusSearch,
+        FocusSearchAlt,
+        NewTab,
+        TabTerminal,
+        TabFiles,
+        TabMonitor,
+        TabDocker,
+        TabServices,
+        TabLogs,
+        TabNetwork,
+        ToggleTheme,
+        Quit
+    ]
+);
 
-const WORKSPACE_TABS: [&str; 7] = [
-    "Terminal", "Files", "Monitor", "Docker", "Services", "Logs", "Network",
-];
-
-struct VeyhostShell {
-    active_rail: usize,
-    active_tab: usize,
-}
-
-impl VeyhostShell {
-    fn rail(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let mut rail = div()
-            .flex()
-            .flex_col()
-            .w(px(168.))
-            .h_full()
-            .bg(rgb(SURFACE))
-            .border_r_1()
-            .border_color(rgb(BORDER))
-            .p_2()
-            .gap_1()
-            .child(
-                div()
-                    .px_2()
-                    .py_2()
-                    .text_lg()
-                    .text_color(rgb(TEXT))
-                    .child("Veyhost"),
-            );
-        for (index, item) in RAIL_ITEMS.iter().enumerate() {
-            let active = index == self.active_rail;
-            rail = rail.child(
-                div()
-                    .id(("rail", index))
-                    .px_3()
-                    .py_2()
-                    .rounded_md()
-                    .cursor_pointer()
-                    .text_color(rgb(if active { TEXT } else { TEXT_MUTED }))
-                    .when(active, |el| el.bg(rgb(SURFACE_RAISED)))
-                    .hover(|el| el.bg(rgb(SURFACE_RAISED)))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.active_rail = index;
-                        cx.notify();
-                    }))
-                    .child(*item),
-            );
-        }
-        rail
+fn window_size() -> (f32, f32) {
+    if let Ok(spec) = std::env::var("VEYHOST_SIZE")
+        && let Some((w, h)) = spec.split_once('x')
+        && let (Ok(w), Ok(h)) = (w.parse::<f32>(), h.parse::<f32>())
+    {
+        return (w.clamp(880.0, 3840.0), h.clamp(560.0, 2160.0));
     }
-
-    fn host_sidebar(&self) -> impl IntoElement {
-        div()
-            .flex()
-            .flex_col()
-            .w(px(260.))
-            .h_full()
-            .bg(rgb(BG))
-            .border_r_1()
-            .border_color(rgb(BORDER))
-            .p_3()
-            .gap_2()
-            .child(div().text_color(rgb(TEXT)).child("Hosts"))
-            .child(
-                div()
-                    .text_sm()
-                    .text_color(rgb(TEXT_MUTED))
-                    .child("No hosts yet. Add a host or import from ~/.ssh/config."),
-            )
-    }
-
-    fn workspace(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let mut tabs = div()
-            .flex()
-            .flex_row()
-            .gap_1()
-            .px_2()
-            .pt_2()
-            .border_b_1()
-            .border_color(rgb(BORDER));
-        for (index, tab) in WORKSPACE_TABS.iter().enumerate() {
-            let active = index == self.active_tab;
-            tabs = tabs.child(
-                div()
-                    .id(("tab", index))
-                    .px_3()
-                    .py_2()
-                    .rounded_t_md()
-                    .cursor_pointer()
-                    .text_color(rgb(if active { TEXT } else { TEXT_MUTED }))
-                    .when(active, |el| el.bg(rgb(SURFACE_RAISED)))
-                    .hover(|el| el.bg(rgb(SURFACE_RAISED)))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.active_tab = index;
-                        cx.notify();
-                    }))
-                    .child(*tab),
-            );
-        }
-        div()
-            .flex()
-            .flex_col()
-            .flex_1()
-            .h_full()
-            .bg(rgb(BG))
-            .child(tabs)
-            .child(
-                div()
-                    .flex_1()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .text_color(rgb(TEXT_MUTED))
-                    .child("Select a host to open its workspace."),
-            )
-    }
-
-    fn status_bar(&self) -> impl IntoElement {
-        div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap_4()
-            .px_3()
-            .h(px(28.))
-            .bg(rgb(SURFACE))
-            .border_t_1()
-            .border_color(rgb(BORDER))
-            .text_sm()
-            .text_color(rgb(TEXT_MUTED))
-            .child(div().w(px(8.)).h(px(8.)).rounded_full().bg(rgb(ACCENT)))
-            .child("Not connected")
-            .child("Vault locked")
-    }
-}
-
-impl Render for VeyhostShell {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .flex()
-            .flex_col()
-            .size_full()
-            .bg(rgb(BG))
-            .text_color(rgb(TEXT))
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .flex_1()
-                    .child(self.rail(cx))
-                    .child(self.host_sidebar())
-                    .child(self.workspace(cx)),
-            )
-            .child(self.status_bar())
-    }
+    (1460.0, 900.0)
 }
 
 fn main() {
-    application().run(|cx: &mut App| {
-        let bounds = Bounds::centered(None, size(px(1280.), px(800.)), cx);
+    // Crash log next to the vault file, installed before anything
+    // can panic: a double-clicked GUI app has no terminal, so the
+    // log file (and the next-launch banner) is the only evidence.
+    if let Some(data_dir) = veyhost_store::vault_path().parent() {
+        crash::install_panic_hook(data_dir.to_path_buf());
+    }
+    // This build runs, so the previous version's rollback copy
+    // from the last update can go (Stage 5).
+    if let Ok(exe) = veyhost_update::update_target_exe() {
+        veyhost_update::cleanup_backup(&exe);
+    }
+    application().with_assets(AppAssets).run(|cx: &mut App| {
+        // Keyboard is a first-class citizen: Tab order is explicit on every
+        // interactive element, Ctrl+1..7 switch workspace tabs (Argus uses
+        // Ctrl+1..9 for pages), Ctrl+K focuses search. Keyboard-initiated
+        // actions never animate.
+        cx.bind_keys([
+            KeyBinding::new("tab", FocusNext, None),
+            KeyBinding::new("shift-tab", FocusPrev, None),
+            KeyBinding::new("ctrl-k", FocusSearch, None),
+            // Search chord that also works from inside the terminal,
+            // where Ctrl+K belongs to the remote shell.
+            KeyBinding::new("ctrl-shift-k", FocusSearchAlt, None),
+            // New-tab page (search + recent connections). Ctrl+T
+            // is transpose-chars inside the terminal, so the
+            // handler ignores it there; Ctrl+Shift+K opens the
+            // page from inside the terminal instead.
+            KeyBinding::new("ctrl-t", NewTab, None),
+            KeyBinding::new("ctrl-1", TabTerminal, None),
+            KeyBinding::new("ctrl-2", TabFiles, None),
+            KeyBinding::new("ctrl-3", TabMonitor, None),
+            KeyBinding::new("ctrl-4", TabDocker, None),
+            KeyBinding::new("ctrl-5", TabServices, None),
+            KeyBinding::new("ctrl-6", TabLogs, None),
+            KeyBinding::new("ctrl-7", TabNetwork, None),
+            KeyBinding::new("ctrl-shift-l", ToggleTheme, None),
+            KeyBinding::new("ctrl-q", Quit, None),
+        ]);
+
+        let (w, h) = window_size();
+        let bounds = Bounds::centered(None, size(px(w), px(h)), cx);
+        // Glass material (issue #37) must be set at window creation
+        // for the backdrop to exist from the first frame; the shell
+        // re-applies it live when the Settings toggle changes.
+        let glass = match std::env::var("VEYHOST_GLASS").as_deref() {
+            Ok("1") => true,
+            Ok("0") => false,
+            _ => veyhost_store::vault_path()
+                .parent()
+                .map(|dir| settings::AppearanceSettings::load(&settings::settings_path(dir)).glass)
+                .unwrap_or(false),
+        };
         cx.open_window(
             WindowOptions {
+                window_background: theme::glass_background_appearance(glass),
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
+                // Regions have minimums; below ~960px the inspector
+                // collapses instead of crushing the workspace.
+                window_min_size: Some(size(px(880.), px(560.))),
                 ..Default::default()
             },
-            |_, cx| {
-                cx.new(|_| VeyhostShell {
-                    active_rail: 0,
-                    active_tab: 0,
-                })
-            },
+            |window, cx| cx.new(|cx| shell::Shell::new(window, cx)),
         )
         .detach_and_log_err(cx);
         cx.activate(true);
