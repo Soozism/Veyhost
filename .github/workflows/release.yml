@@ -1,17 +1,22 @@
-# Release pipeline (Stage 5): builds Veyhost for Windows, macOS and
-# Linux, packages installers + portable builds, signs the update
-# manifest, and publishes a GitHub Release.
+# Release pipeline: builds Veyhost for Windows, macOS and Linux,
+# packages installers + portable builds, signs the update manifest
+# when a signing key is configured, and publishes GitHub Releases.
 #
-# Trigger: push a tag `v<version>` matching the workspace version in
-# Cargo.toml (e.g. v0.2.0), or run manually with a version input
-# (dry run: artifacts only, no release published).
+# Triggers (PR #40 by OmidHaqi, integrated with the installer /
+# signed-manifest pipeline instead of replacing it):
+#   push to dev            -> prerelease v<version>-dev.<run_id>,
+#                             never marked latest
+#   PR merged into main    -> stable release v<version>+build.<run_id>
+#   push tag v<version>    -> stable release for that tag
+#   pull_request           -> build/test artifacts only, no release
+#   workflow_dispatch      -> dry run, artifacts only, no release
 #
-# Required repository configuration:
+# Optional repository configuration:
 #   secrets.VEYHOST_UPDATE_SIGNING_KEY  base64 Ed25519 private key
-#     (`veyhost-manifest keygen`); never commit it.
+#     (`veyhost-manifest keygen`); never commit it. Without it the
+#     release still publishes, but with no signed update manifest.
 #   vars.VEYHOST_UPDATE_PUBKEY          matching public key, pinned
 #     into every build so the client can verify the manifest.
-# Optional:
 #   vars.VEYHOST_UPDATE_MANIFEST_URL    default manifest URL pinned
 #     into builds; defaults to this repo's latest-release manifest.
 #   Code-signing secrets are NOT wired yet (no certificates): the
@@ -21,7 +26,11 @@ name: Release
 
 on:
   push:
+    branches: [dev]
     tags: ["v*"]
+  pull_request:
+    branches: [dev, main]
+    types: [opened, synchronize, reopened, closed]
   workflow_dispatch:
     inputs:
       version:
@@ -29,7 +38,12 @@ on:
         required: true
 
 permissions:
-  contents: write
+  contents: read
+
+# Superseded PR runs are cancelled; release-producing runs never are.
+concurrency:
+  group: release-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' && github.event.action != 'closed' }}
 
 env:
   CARGO_TERM_COLOR: always
@@ -39,7 +53,10 @@ env:
 jobs:
   build:
     name: Build (${{ matrix.name }})
+    # A closed-but-unmerged PR publishes nothing; skip the builds too.
+    if: github.event_name != 'pull_request' || github.event.action != 'closed' || github.event.pull_request.merged
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
@@ -54,26 +71,49 @@ jobs:
             os: macos-13
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Resolve version
         shell: bash
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
         run: |
-          if [ "${{ github.event_name }}" = "push" ]; then
-            VERSION="${GITHUB_REF_NAME#v}"
-          else
-            VERSION="${{ inputs.version }}"
-          fi
           CARGO_VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
-          if [ "$VERSION" != "$CARGO_VERSION" ]; then
-            echo "version $VERSION does not match Cargo.toml $CARGO_VERSION" >&2
-            exit 1
+          if [ "${{ github.event_name }}" = "push" ] && [ "${{ github.ref_type }}" = "tag" ]; then
+            VERSION="${GITHUB_REF_NAME#v}"
+            if [ "$VERSION" != "$CARGO_VERSION" ]; then
+              echo "tag version $VERSION does not match Cargo.toml $CARGO_VERSION" >&2
+              exit 1
+            fi
+          elif [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            VERSION="$INPUT_VERSION"
+            if [ "$VERSION" != "$CARGO_VERSION" ]; then
+              echo "version $VERSION does not match Cargo.toml $CARGO_VERSION" >&2
+              exit 1
+            fi
+          else
+            VERSION="$CARGO_VERSION"
           fi
           echo "VERSION=$VERSION" >> "$GITHUB_ENV"
           if [ -z "$VEYHOST_UPDATE_MANIFEST_URL" ]; then
             echo "VEYHOST_UPDATE_MANIFEST_URL=https://github.com/${{ github.repository }}/releases/latest/download/manifest.json" >> "$GITHUB_ENV"
           fi
 
-      - uses: dtolnay/rust-toolchain@stable
+      # Binary icons are not guaranteed in the checkout (text-only
+      # push paths drop them); regenerate placeholders if absent.
+      # Existing artwork is never overwritten.
+      - name: Ensure icons
+        shell: bash
+        run: |
+          if [ ! -f packaging/icons/veyhost.ico ]; then
+            python3 packaging/icons/generate-icons.py || \
+              python packaging/icons/generate-icons.py || \
+              echo "::warning::icon generation failed; packaging without icons"
+          fi
+          ls -l packaging/icons || true
+
+      - uses: dtolnay/rust-toolchain@1.89
 
       - name: Linux GUI dependencies
         if: runner.os == 'Linux'
@@ -99,7 +139,9 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          dotnet tool install --global wix
+          # Pin WiX 5: v6+ requires accepting the OSMF EULA before
+          # `wix build`, which fails unattended CI.
+          dotnet tool install --global wix --version 5.0.2
           choco install nsis -y --no-progress
           "$env:USERPROFILE\.dotnet\tools" >> $env:GITHUB_PATH
           "C:\Program Files (x86)\NSIS" >> $env:GITHUB_PATH
@@ -128,29 +170,61 @@ jobs:
   release:
     name: Sign manifest + publish
     needs: build
-    if: github.event_name == 'push'
+    # Publish only for: dev push (prerelease), version tag (stable),
+    # or a PR merged into main (stable). PR builds and manual dry
+    # runs stop at artifacts.
+    if: >-
+      (github.event_name == 'push') ||
+      (github.event_name == 'pull_request' && github.event.action == 'closed' &&
+       github.event.pull_request.merged && github.base_ref == 'main')
     runs-on: ubuntu-22.04
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@1.89
       - uses: actions/download-artifact@v4
         with:
           path: dist
           merge-multiple: true
 
-      - name: Build + sign update manifest
+      - name: Resolve release tag
+        shell: bash
+        run: |
+          VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+          if [ "${{ github.event_name }}" = "push" ] && [ "${{ github.ref_type }}" = "tag" ]; then
+            echo "RELEASE_TAG=${GITHUB_REF_NAME}" >> "$GITHUB_ENV"
+            echo "PRERELEASE=false" >> "$GITHUB_ENV"
+            echo "CHANNEL=stable" >> "$GITHUB_ENV"
+          elif [ "${{ github.event_name }}" = "push" ]; then
+            echo "RELEASE_TAG=v${VERSION}-dev.${{ github.run_id }}" >> "$GITHUB_ENV"
+            echo "PRERELEASE=true" >> "$GITHUB_ENV"
+            echo "CHANNEL=dev" >> "$GITHUB_ENV"
+          else
+            echo "RELEASE_TAG=v${VERSION}+build.${{ github.run_id }}" >> "$GITHUB_ENV"
+            echo "PRERELEASE=false" >> "$GITHUB_ENV"
+            echo "CHANNEL=stable" >> "$GITHUB_ENV"
+          fi
+
+      # Signing is best-effort: without the secret the release still
+      # publishes, just without a signed update manifest (the update
+      # client then simply finds no manifest on this release).
+      - name: Build + sign update manifest (when key configured)
+        if: env.CHANNEL == 'stable'
         env:
           VEYHOST_UPDATE_SIGNING_KEY: ${{ secrets.VEYHOST_UPDATE_SIGNING_KEY }}
         run: |
-          VERSION="${GITHUB_REF_NAME#v}"
           if [ -z "$VEYHOST_UPDATE_SIGNING_KEY" ]; then
-            echo "secrets.VEYHOST_UPDATE_SIGNING_KEY is not set; refusing to publish an unsigned update channel" >&2
-            exit 1
+            echo "::warning::secrets.VEYHOST_UPDATE_SIGNING_KEY is not set; publishing without a signed update manifest"
+            exit 0
           fi
           python3 packaging/make-manifest.py \
             --version "$VERSION" --channel stable \
-            --base-url "https://github.com/${{ github.repository }}/releases/download/${GITHUB_REF_NAME}" \
-            --notes-url "https://github.com/${{ github.repository }}/releases/tag/${GITHUB_REF_NAME}" \
+            --base-url "https://github.com/${{ github.repository }}/releases/download/${RELEASE_TAG}" \
+            --notes-url "https://github.com/${{ github.repository }}/releases/tag/${RELEASE_TAG}" \
             --out manifest.unsigned.json dist/*
           cargo run --locked --release -p veyhost-update --bin veyhost-manifest -- \
             sign - manifest.unsigned.json dist/manifest.json
@@ -160,6 +234,10 @@ jobs:
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ env.RELEASE_TAG }}
+          name: Veyhost ${{ env.RELEASE_TAG }}
+          prerelease: ${{ env.PRERELEASE }}
+          make_latest: ${{ env.PRERELEASE == 'false' }}
           files: dist/*
           generate_release_notes: true
           fail_on_unmatched_files: true

@@ -13,6 +13,12 @@ set -euo pipefail
 umask 022  # artifacts must be world-readable regardless of builder umask
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+# Binary icons may be absent from a fresh checkout (text-only push
+# paths drop them); regenerate placeholders instead of failing.
+if [ ! -f "$ROOT/packaging/icons/veyhost.png" ]; then
+  python3 "$ROOT/packaging/icons/generate-icons.py" || \
+    echo "WARNING: icon generation failed; packaging without icons" >&2
+fi
 BIN="${1:-$ROOT/target/release/veyhost-app}"
 OUT="${2:-$ROOT/dist}"
 VERSION="${VERSION:-$(sed -n 's/^version = "\(.*\)"/\1/p' "$ROOT/Cargo.toml" | head -1)}"
@@ -36,7 +42,7 @@ STAGE="$WORK/veyhost-$VERSION-linux-$ARCH"
 mkdir -p "$STAGE"
 install -m 0755 "$BIN" "$STAGE/veyhost"
 install -m 0644 "$ROOT/packaging/linux/veyhost.desktop" "$STAGE/"
-install -m 0644 "$ROOT/packaging/icons/veyhost.png" "$STAGE/"
+[ -f "$ROOT/packaging/icons/veyhost.png" ] && install -m 0644 "$ROOT/packaging/icons/veyhost.png" "$STAGE/" || true
 install -m 0644 "$ROOT/README.md" "$STAGE/"
 cat > "$STAGE/INSTALL.txt" <<'EOF'
 Run ./veyhost directly, or install system-wide:
@@ -58,8 +64,8 @@ mkdir -p "$DEB/DEBIAN" "$DEB/usr/bin" \
   "$DEB/usr/share/doc/veyhost"
 install -m 0755 "$BIN" "$DEB/usr/bin/veyhost"
 install -m 0644 "$ROOT/packaging/linux/veyhost.desktop" "$DEB/usr/share/applications/"
-install -m 0644 "$ROOT/packaging/icons/veyhost-512.png" "$DEB/usr/share/icons/hicolor/512x512/apps/veyhost.png"
-install -m 0644 "$ROOT/packaging/icons/veyhost-256.png" "$DEB/usr/share/icons/hicolor/256x256/apps/veyhost.png"
+[ -f "$ROOT/packaging/icons/veyhost-512.png" ] && install -m 0644 "$ROOT/packaging/icons/veyhost-512.png" "$DEB/usr/share/icons/hicolor/512x512/apps/veyhost.png" || true
+[ -f "$ROOT/packaging/icons/veyhost-256.png" ] && install -m 0644 "$ROOT/packaging/icons/veyhost-256.png" "$DEB/usr/share/icons/hicolor/256x256/apps/veyhost.png" || true
 install -m 0644 "$ROOT/README.md" "$DEB/usr/share/doc/veyhost/"
 INSTALLED_KB="$(du -sk "$DEB/usr" | cut -f1)"
 cat > "$DEB/DEBIAN/control" <<EOF
@@ -86,7 +92,7 @@ mkdir -p "$PORT/data"
 install -m 0755 "$BIN" "$PORT/veyhost"
 touch "$PORT/veyhost.portable"
 install -m 0644 "$ROOT/packaging/README-portable.txt" "$PORT/README.txt"
-install -m 0644 "$ROOT/packaging/icons/veyhost.png" "$PORT/"
+[ -f "$ROOT/packaging/icons/veyhost.png" ] && install -m 0644 "$ROOT/packaging/icons/veyhost.png" "$PORT/" || true
 (cd "$WORK" && zip -qr "$OUT/veyhost-$VERSION-linux-$ARCH-portable.zip" "veyhost-$VERSION-linux-$ARCH-portable")
 echo "portable: $OUT/veyhost-$VERSION-linux-$ARCH-portable.zip"
 # Raw binary: the portable self-update artifact in the manifest.
@@ -104,8 +110,8 @@ mkdir -p "$APPDIR/usr/bin" "$APPDIR/usr/share/applications" \
 install -m 0755 "$BIN" "$APPDIR/usr/bin/veyhost"
 install -m 0644 "$ROOT/packaging/linux/veyhost.desktop" "$APPDIR/usr/share/applications/"
 install -m 0644 "$ROOT/packaging/linux/veyhost.desktop" "$APPDIR/veyhost.desktop"
-install -m 0644 "$ROOT/packaging/icons/veyhost-512.png" "$APPDIR/usr/share/icons/hicolor/512x512/apps/veyhost.png"
-install -m 0644 "$ROOT/packaging/icons/veyhost-512.png" "$APPDIR/veyhost.png"
+[ -f "$ROOT/packaging/icons/veyhost-512.png" ] && install -m 0644 "$ROOT/packaging/icons/veyhost-512.png" "$APPDIR/usr/share/icons/hicolor/512x512/apps/veyhost.png" || true
+[ -f "$ROOT/packaging/icons/veyhost-512.png" ] && install -m 0644 "$ROOT/packaging/icons/veyhost-512.png" "$APPDIR/veyhost.png" || true
 ln -sf veyhost.png "$APPDIR/.DirIcon"
 cat > "$APPDIR/AppRun" <<'EOF'
 #!/bin/sh

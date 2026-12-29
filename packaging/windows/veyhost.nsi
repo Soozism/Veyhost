@@ -29,8 +29,10 @@ InstallDir "$LOCALAPPDATA\Programs\Veyhost"
 InstallDirRegKey HKCU "Software\Veyhost" "InstallDir"
 RequestExecutionLevel user
 SetCompressor /SOLID lzma
-Icon "..\icons\veyhost.ico"
-UninstallIcon "..\icons\veyhost.ico"
+!ifdef ICON
+  Icon "${ICON}"
+  UninstallIcon "${ICON}"
+!endif
 VIProductVersion "${VERSION}.0"
 VIAddVersionKey "ProductName" "Veyhost"
 VIAddVersionKey "FileVersion" "${VERSION}"

@@ -83,16 +83,34 @@ impl FsHandler {
 }
 
 fn attrs_of(meta: &std::fs::Metadata) -> FileAttributes {
-    use std::os::unix::fs::MetadataExt as _;
-    FileAttributes {
-        size: Some(meta.len()),
-        uid: Some(meta.uid()),
-        user: None,
-        gid: Some(meta.gid()),
-        group: None,
-        permissions: Some(meta.mode()),
-        atime: Some(meta.atime().max(0) as u32),
-        mtime: Some(meta.mtime().max(0) as u32),
+    // uid/gid/mode/timestamps are Unix metadata; on Windows report
+    // only the size (the client treats the rest as unknown).
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        FileAttributes {
+            size: Some(meta.len()),
+            uid: Some(meta.uid()),
+            user: None,
+            gid: Some(meta.gid()),
+            group: None,
+            permissions: Some(meta.mode()),
+            atime: Some(meta.atime().max(0) as u32),
+            mtime: Some(meta.mtime().max(0) as u32),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        FileAttributes {
+            size: Some(meta.len()),
+            uid: None,
+            user: None,
+            gid: None,
+            group: None,
+            permissions: None,
+            atime: None,
+            mtime: None,
+        }
     }
 }
 
@@ -227,11 +245,14 @@ impl russh_sftp::server::Handler for FsHandler {
         attrs: FileAttributes,
     ) -> Result<Status, Self::Error> {
         let local = self.resolve(&path)?;
+        #[cfg(unix)]
         if let Some(mode) = attrs.permissions {
             use std::os::unix::fs::PermissionsExt as _;
             std::fs::set_permissions(&local, std::fs::Permissions::from_mode(mode))
                 .map_err(|e| map_io(&e))?;
         }
+        #[cfg(not(unix))]
+        let _ = (&local, attrs.permissions); // no POSIX modes on Windows
         Ok(status(id))
     }
 
@@ -367,7 +388,16 @@ impl russh_sftp::server::Handler for FsHandler {
         targetpath: SftpString,
     ) -> Result<Status, Self::Error> {
         let link = self.resolve(&linkpath)?;
+        #[cfg(unix)]
         std::os::unix::fs::symlink(&*targetpath, &link).map_err(|e| map_io(&e))?;
+        #[cfg(not(unix))]
+        {
+            // Windows symlinks need a privilege CI runners may not
+            // grant; report unsupported instead of failing to build.
+            let _ = (id, &link, &targetpath);
+            return Err(StatusCode::OpUnsupported);
+        }
+        #[cfg(unix)]
         Ok(status(id))
     }
 }
