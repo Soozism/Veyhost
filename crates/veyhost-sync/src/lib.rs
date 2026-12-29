@@ -13,6 +13,15 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
+use veyhost_vault::{EncryptedRecord, MemberWrappedKey, WrappedVaultKey};
+
+pub mod client;
+
+/// Default hosted sync endpoint. Self-hosted installs override this in
+/// Settings; the protocol is identical either way. The account password
+/// authenticates to this server, but the master password and vault key
+/// never leave the device (only the Argon2id-wrapped vault key does).
+pub const DEFAULT_SERVER_URL: &str = "https://sync.veyhost.app";
 
 /// What kind of domain object a record holds. The server treats this as an
 /// opaque label; it is included so clients can route records without
@@ -31,6 +40,11 @@ pub enum RecordKind {
     Workspace,
     Note,
     Settings,
+    /// The account's X25519 sharing keypair (issue #24), synced
+    /// between the account's own devices inside the personal vault
+    /// so every device can unwrap team vault keys. Never present
+    /// in a team vault.
+    TeamIdentity,
 }
 
 /// One encrypted record as stored on the server and exchanged in deltas.
@@ -64,6 +78,12 @@ impl RecordEnvelope {
 pub struct PushRequest {
     pub vault_id: Uuid,
     pub records: Vec<RecordEnvelope>,
+    /// Team vaults only: the key epoch the records were encrypted
+    /// under. The server rejects a stale epoch (the key rotated
+    /// since) instead of storing ciphertext nobody can decrypt.
+    /// `None` for personal vaults.
+    #[serde(default)]
+    pub key_epoch: Option<u64>,
 }
 
 /// Per-record outcome of a push.
@@ -99,6 +119,385 @@ pub struct PullResponse {
     pub records: Vec<RecordEnvelope>,
     /// Highest revision in the vault; store it as the next `since_revision`.
     pub vault_revision: u64,
+    /// True when the server capped the page; pull again from the last
+    /// returned revision. Serde-defaulted for older servers.
+    #[serde(default)]
+    pub has_more: bool,
+    /// Team vaults only: current key epoch, so a client that missed
+    /// a rotation notices before pushing old-key ciphertext.
+    #[serde(default)]
+    pub key_epoch: Option<u64>,
+}
+
+// ---------- account / device / vault API (issue #9) ----------
+
+/// Register or log in. `password` here is the *account* password, which
+/// only authenticates to the sync server. It is unrelated to the vault
+/// master password, which is never sent anywhere.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Credentials {
+    pub email: String,
+    pub password: String,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct AuthResponse {
+    pub account_id: Uuid,
+    /// Bearer token; the server stores only its SHA-256 hash.
+    pub token: String,
+}
+
+/// Register (or re-bind) this device. `device_id` is sent when the
+/// device already has one so re-login does not mint a duplicate; the
+/// server rejects ids owned by another account or already revoked.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RegisterDeviceRequest {
+    pub name: String,
+    #[serde(default)]
+    pub device_id: Option<Uuid>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DeviceResponse {
+    pub device_id: Uuid,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceInfo {
+    pub device_id: Uuid,
+    pub name: String,
+    pub created_at: DateTime<Utc>,
+    #[serde(default)]
+    pub last_seen_at: Option<DateTime<Utc>>,
+    pub revoked: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DeviceListResponse {
+    pub devices: Vec<DeviceInfo>,
+}
+
+/// Create (or update the wrapped-key slots of) the account's vault.
+/// `wrapped_key` is the vault key encrypted under an Argon2id KEK from
+/// the master password; `recovery_wrapped` is the same key encrypted
+/// under the recovery key. Both are ciphertext the server cannot open.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CreateVaultRequest {
+    pub vault_id: Uuid,
+    #[serde(default)]
+    pub wrapped_key: Option<WrappedVaultKey>,
+    #[serde(default)]
+    pub recovery_wrapped: Option<EncryptedRecord>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VaultInfo {
+    pub vault_id: Uuid,
+    pub revision: u64,
+    #[serde(default)]
+    pub wrapped_key: Option<WrappedVaultKey>,
+    #[serde(default)]
+    pub recovery_wrapped: Option<EncryptedRecord>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VaultListResponse {
+    pub vaults: Vec<VaultInfo>,
+}
+
+// ---------- passkey login (issue #3) ----------
+//
+// WebAuthn runs in the user's browser on the sync server's own
+// origin (the desktop app has no WebAuthn API). The app asks the
+// server for a short-lived, single-use ticket, opens
+// `{server}/passkey?ticket=…` in the system browser, and polls with
+// a secret only the app knows. The browser page performs
+// `navigator.credentials.create/get`; the server verifies the
+// attestation/assertion itself. Password login remains available.
+
+/// A passkey ceremony ticket handed to the desktop app. `browser_url`
+/// is a path on the sync server; the app opens `server + browser_url`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PasskeyTicketResponse {
+    pub ticket_id: Uuid,
+    /// Secret the app presents when polling; never put in the URL.
+    pub poll_secret: String,
+    pub browser_url: String,
+    pub expires_in_secs: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PasskeyPollRequest {
+    pub poll_secret: String,
+}
+
+/// Poll result: `status` is `pending`, `complete` or `expired`.
+/// On a completed login ticket, `auth` + `email` carry the new
+/// session exactly like password login; the ticket is then deleted
+/// server-side, so the session is handed out exactly once.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PasskeyStatusResponse {
+    pub status: String,
+    #[serde(default)]
+    pub auth: Option<AuthResponse>,
+    #[serde(default)]
+    pub email: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PasskeyEnrollRequest {
+    /// Human label for the credential list (e.g. device name).
+    #[serde(default)]
+    pub label: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PasskeyInfo {
+    /// Credential id, base64url.
+    pub id: String,
+    pub label: String,
+    pub created_at: DateTime<Utc>,
+    #[serde(default)]
+    pub last_used_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PasskeyListResponse {
+    pub passkeys: Vec<PasskeyInfo>,
+}
+
+// ---------- team vaults (issue #24) ----------
+
+/// A member's role in a team vault. Enforced on the client (the UI
+/// and data layer refuse edits a Viewer cannot make) and again on
+/// the server (a Viewer push is rejected even from a raw client),
+/// because the server is the only side every member must go through.
+///
+/// - `Owner`: everything, including inviting Admins and removing
+///   anyone. Exactly one per vault; ownership transfer is not in
+///   this stage, so the owner cannot be removed or demoted.
+/// - `Admin`: edit records; invite/change/remove Editors and
+///   Viewers. Cannot touch the Owner or other Admins.
+/// - `Editor`: edit records.
+/// - `Viewer`: read-only. Pulls and decrypts, never pushes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Role {
+    Viewer,
+    Editor,
+    Admin,
+    Owner,
+}
+
+impl Role {
+    pub fn label(self) -> &'static str {
+        match self {
+            Role::Owner => "Owner",
+            Role::Admin => "Admin",
+            Role::Editor => "Editor",
+            Role::Viewer => "Viewer",
+        }
+    }
+
+    /// May create/edit/delete records in the vault.
+    pub fn can_edit(self) -> bool {
+        self >= Role::Editor
+    }
+
+    /// May invite members or change/remove at least some members.
+    pub fn can_manage_members(self) -> bool {
+        self >= Role::Admin
+    }
+
+    /// May `self` invite a member with role `invited`, or change a
+    /// member from `current` to `invited`? Nobody grants Owner;
+    /// Admins manage only Editor/Viewer and cannot touch Admins or
+    /// the Owner. This is the single rule table both sides use.
+    pub fn can_assign(self, current: Option<Role>, invited: Role) -> bool {
+        if invited == Role::Owner || current == Some(Role::Owner) {
+            return false;
+        }
+        match self {
+            Role::Owner => true,
+            Role::Admin => {
+                invited <= Role::Editor && current.is_none_or(|role| role <= Role::Editor)
+            }
+            Role::Editor | Role::Viewer => false,
+        }
+    }
+
+    /// May `self` remove a member whose role is `target`? Removing
+    /// an active member rotates the vault key (see
+    /// [`RemoveMemberRequest`]); cancelling a pending invite does
+    /// not need rotation because the invitee never received the key.
+    pub fn can_remove(self, target: Role) -> bool {
+        if target == Role::Owner {
+            return false;
+        }
+        match self {
+            Role::Owner => true,
+            Role::Admin => target <= Role::Editor,
+            Role::Editor | Role::Viewer => false,
+        }
+    }
+}
+
+/// Membership lifecycle. An invited member has a wrapped key waiting
+/// on the server but the server releases neither it nor any record
+/// until they accept — consent before access, and declining needs
+/// no key rotation because the key was never handed out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MemberStatus {
+    Invited,
+    Active,
+}
+
+/// Publish (or confirm) this account's X25519 sharing public key.
+/// The secret never leaves the user's devices.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PublishSharingKeyRequest {
+    pub public_key_b64: String,
+}
+
+/// Result of looking an account up by email for an invite. Only the
+/// public key: everything needed to wrap the team vault key for
+/// them, nothing that decrypts anything.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SharingKeyResponse {
+    pub account_id: Uuid,
+    pub email: String,
+    pub public_key_b64: String,
+}
+
+/// Create a team vault. `wrapped_key` is the new team vault key
+/// wrapped for the creator (the Owner). The vault name is *not*
+/// sent: it lives in the encrypted VaultMeta record, so the server
+/// never learns it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CreateTeamVaultRequest {
+    pub vault_id: Uuid,
+    pub wrapped_key: MemberWrappedKey,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemberInfo {
+    pub account_id: Uuid,
+    pub email: String,
+    pub role: Role,
+    pub status: MemberStatus,
+    /// The member's sharing public key, present once they have
+    /// published one. Needed to wrap a rotated key for them.
+    #[serde(default)]
+    pub public_key_b64: Option<String>,
+}
+
+/// One team vault as the server sees it for this account. For a
+/// pending invite, `wrapped_key` and `members` are withheld and
+/// only `invited_by_email` + `role` describe the offer; the name
+/// stays encrypted until acceptance.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TeamVaultInfo {
+    pub vault_id: Uuid,
+    pub role: Role,
+    pub status: MemberStatus,
+    pub key_epoch: u64,
+    pub revision: u64,
+    #[serde(default)]
+    pub wrapped_key: Option<MemberWrappedKey>,
+    #[serde(default)]
+    pub members: Vec<MemberInfo>,
+    #[serde(default)]
+    pub invited_by_email: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TeamVaultListResponse {
+    pub vaults: Vec<TeamVaultInfo>,
+}
+
+/// Invite an account by email. The inviter wraps the current team
+/// vault key for the invitee's sharing public key client-side; the
+/// server stores the wrapped blob and releases it only on accept.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InviteMemberRequest {
+    pub email: String,
+    pub role: Role,
+    pub wrapped_key: MemberWrappedKey,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChangeRoleRequest {
+    pub role: Role,
+}
+
+/// One remaining member's copy of the rotated vault key.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MemberKeyWrap {
+    pub account_id: Uuid,
+    pub wrapped_key: MemberWrappedKey,
+}
+
+/// Remove an active member *and* rotate the vault key, atomically.
+///
+/// The remover generates a fresh vault key, re-encrypts every live
+/// record under it (`records`, each with `base_revision` = the
+/// revision it replaces, so a concurrent edit aborts the rotation
+/// instead of being clobbered), and wraps the new key for every
+/// remaining member (`wrapped_keys`, invited members included).
+/// The server verifies the record set is exactly the live set and
+/// the wraps cover exactly the remaining members, then in one
+/// transaction: stores the re-encrypted records with new revisions,
+/// bumps `key_epoch` to `new_epoch`, replaces every wrapped key and
+/// deletes the removed membership. The removed member keeps the old
+/// key — it decrypts nothing written after the rotation.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RemoveMemberRequest {
+    pub new_epoch: u64,
+    pub wrapped_keys: Vec<MemberKeyWrap>,
+    pub records: Vec<RecordEnvelope>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RemoveMemberResponse {
+    pub key_epoch: u64,
+    pub vault_revision: u64,
+    /// New server revision per re-encrypted record.
+    pub revisions: Vec<RecordRevision>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecordRevision {
+    pub id: Uuid,
+    pub revision: u64,
+}
+
+/// Context binding a wrapped team key to its vault, epoch and
+/// recipient account (HKDF info + AEAD AAD in `veyhost-vault`), so
+/// a wrapped blob cannot be replayed into another slot.
+pub fn member_wrap_context(vault_id: Uuid, key_epoch: u64, account_id: Uuid) -> Vec<u8> {
+    format!("{vault_id}/epoch-{key_epoch}/{account_id}").into_bytes()
+}
+
+impl RecordKind {
+    /// Human label for conflict UI; never a record name (names are
+    /// inside the ciphertext and only the client can read them).
+    pub fn label(self) -> &'static str {
+        match self {
+            RecordKind::VaultMeta => "Vault",
+            RecordKind::Host => "Host",
+            RecordKind::Group => "Group",
+            RecordKind::Tag => "Tag",
+            RecordKind::Identity => "Identity",
+            RecordKind::Snippet => "Snippet",
+            RecordKind::TunnelRule => "Tunnel",
+            RecordKind::KnownHost => "Known host",
+            RecordKind::Workspace => "Workspace",
+            RecordKind::Note => "Note",
+            RecordKind::Settings => "Settings",
+            RecordKind::TeamIdentity => "Sharing key",
+        }
+    }
 }
 
 /// Decide whether a push conflicts with the stored record.
@@ -160,6 +559,24 @@ pub fn merge_json_fields(
     (serde_json::Value::Object(merged), conflicts)
 }
 
+impl std::fmt::Debug for Credentials {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Credentials")
+            .field("email", &self.email)
+            .field("password", &"[redacted]")
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for AuthResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AuthResponse")
+            .field("account_id", &self.account_id)
+            .field("token", &"[redacted]")
+            .finish()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -216,5 +633,31 @@ mod tests {
         let (merged, conflicts) = merge_json_fields(&base, &local, &remote);
         assert_eq!(conflicts, vec!["name"]);
         assert_eq!(merged["name"], "web-local");
+    }
+    #[test]
+    fn role_rules_table() {
+        // Editing: everyone but Viewer.
+        assert!(!Role::Viewer.can_edit());
+        assert!(Role::Editor.can_edit() && Role::Admin.can_edit() && Role::Owner.can_edit());
+        // Owner assigns anything but Owner, never touches the owner slot.
+        assert!(Role::Owner.can_assign(None, Role::Admin));
+        assert!(Role::Owner.can_assign(Some(Role::Admin), Role::Viewer));
+        assert!(!Role::Owner.can_assign(None, Role::Owner));
+        assert!(!Role::Owner.can_assign(Some(Role::Owner), Role::Admin));
+        // Admin manages Editor/Viewer only.
+        assert!(Role::Admin.can_assign(None, Role::Editor));
+        assert!(Role::Admin.can_assign(Some(Role::Viewer), Role::Editor));
+        assert!(!Role::Admin.can_assign(None, Role::Admin));
+        assert!(!Role::Admin.can_assign(Some(Role::Admin), Role::Viewer));
+        assert!(!Role::Admin.can_assign(Some(Role::Owner), Role::Viewer));
+        // Editor/Viewer manage nobody.
+        assert!(!Role::Editor.can_assign(None, Role::Viewer));
+        assert!(!Role::Viewer.can_assign(None, Role::Viewer));
+        // Removal mirrors assignment; owner is irremovable.
+        assert!(Role::Owner.can_remove(Role::Admin));
+        assert!(Role::Admin.can_remove(Role::Editor));
+        assert!(!Role::Admin.can_remove(Role::Admin));
+        assert!(!Role::Owner.can_remove(Role::Owner));
+        assert!(!Role::Editor.can_remove(Role::Viewer));
     }
 }

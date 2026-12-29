@@ -10,6 +10,12 @@
 //!
 //! Wrong passwords and tampered ciphertext fail authentication — there is
 //! no fallback path.
+//!
+//! Team vaults (issue #24) add a per-account X25519 sharing keypair:
+//! the team vault key is wrapped for each member with an
+//! ephemeral-static X25519 exchange, HKDF-SHA256 and the same AEAD.
+//! The account secret lives only inside the encrypted personal vault;
+//! the server stores public keys and wrapped team keys (ciphertext).
 
 use argon2::Argon2;
 use base64::{Engine, engine::general_purpose::STANDARD as BASE64};
@@ -224,6 +230,176 @@ pub fn unwrap_vault_key_with_recovery(
     Ok(SecretKey(key))
 }
 
+// ---------- team sharing keys (issue #24) ----------
+
+/// Per-account X25519 keypair used to receive wrapped team vault
+/// keys. The secret is stored only inside the encrypted personal
+/// vault (and syncs between the account's own devices as a record
+/// encrypted with the personal vault key); the public half is
+/// published to the sync server so teammates can wrap keys for it.
+/// Zeroized on drop; `Debug` never prints the secret.
+#[derive(Clone, Zeroize)]
+#[zeroize(drop)]
+pub struct SharingKeypair {
+    secret: [u8; KEY_LEN],
+}
+
+impl std::fmt::Debug for SharingKeypair {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SharingKeypair")
+            .field("public_key_b64", &self.public_key_b64())
+            .finish_non_exhaustive()
+    }
+}
+
+impl SharingKeypair {
+    pub fn generate() -> Self {
+        let mut secret = [0u8; KEY_LEN];
+        rand::rng().fill_bytes(&mut secret);
+        Self { secret }
+    }
+
+    /// Restore from the base64 secret stored in the personal vault.
+    pub fn from_secret_b64(secret_b64: &str) -> Result<Self> {
+        let bytes = BASE64
+            .decode(secret_b64)
+            .map_err(|e| VaultError::InvalidEncoding(e.to_string()))?;
+        let secret: [u8; KEY_LEN] = bytes
+            .try_into()
+            .map_err(|_| VaultError::InvalidEncoding("bad sharing secret length".into()))?;
+        Ok(Self { secret })
+    }
+
+    pub fn secret_b64(&self) -> String {
+        BASE64.encode(self.secret)
+    }
+
+    pub fn public_key_b64(&self) -> String {
+        let secret = x25519_dalek::StaticSecret::from(self.secret);
+        BASE64.encode(x25519_dalek::PublicKey::from(&secret).as_bytes())
+    }
+
+    fn static_secret(&self) -> x25519_dalek::StaticSecret {
+        x25519_dalek::StaticSecret::from(self.secret)
+    }
+}
+
+fn parse_public_key(public_key_b64: &str) -> Result<x25519_dalek::PublicKey> {
+    let bytes = BASE64
+        .decode(public_key_b64)
+        .map_err(|e| VaultError::InvalidEncoding(e.to_string()))?;
+    let bytes: [u8; KEY_LEN] = bytes
+        .try_into()
+        .map_err(|_| VaultError::InvalidEncoding("bad public key length".into()))?;
+    Ok(x25519_dalek::PublicKey::from(bytes))
+}
+
+/// A team vault key wrapped for one member: a fresh ephemeral X25519
+/// public key plus the AEAD-encrypted vault key. Safe to store on
+/// the sync server; only the member's sharing secret opens it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemberWrappedKey {
+    pub ephemeral_public_b64: String,
+    pub wrapped: EncryptedRecord,
+}
+
+const MEMBER_WRAP_INFO: &[u8] = b"veyhost/team-vault-key-wrap/v1";
+
+/// Derive the wrapping KEK from an X25519 shared secret. HKDF salt
+/// binds both public keys; `context` (vault id + key epoch +
+/// recipient account id, built by the caller) is the HKDF info
+/// suffix and the AEAD AAD, so a wrapped key cannot be replayed
+/// into another vault, epoch or member slot.
+fn member_wrap_kek(
+    shared: &[u8; KEY_LEN],
+    ephemeral_public: &[u8; KEY_LEN],
+    recipient_public: &[u8; KEY_LEN],
+    context: &[u8],
+) -> SecretKey {
+    let mut salt = Vec::with_capacity(KEY_LEN * 2);
+    salt.extend_from_slice(ephemeral_public);
+    salt.extend_from_slice(recipient_public);
+    let hkdf = hkdf::Hkdf::<sha2::Sha256>::new(Some(&salt), shared);
+    let mut info = Vec::with_capacity(MEMBER_WRAP_INFO.len() + 1 + context.len());
+    info.extend_from_slice(MEMBER_WRAP_INFO);
+    info.push(b'/');
+    info.extend_from_slice(context);
+    let mut kek = [0u8; KEY_LEN];
+    hkdf.expand(&info, &mut kek)
+        .expect("32-byte HKDF output is always valid");
+    SecretKey(kek)
+}
+
+fn member_wrap_aad(context: &[u8]) -> Vec<u8> {
+    let mut aad = Vec::with_capacity(MEMBER_WRAP_INFO.len() + 1 + context.len());
+    aad.extend_from_slice(MEMBER_WRAP_INFO);
+    aad.push(b'/');
+    aad.extend_from_slice(context);
+    aad
+}
+
+/// Wrap `vault_key` for the member owning `recipient_public_b64`.
+/// A fresh ephemeral keypair per wrap means two wraps of the same
+/// vault key for the same member share nothing.
+pub fn wrap_vault_key_for_member(
+    vault_key: &SecretKey,
+    recipient_public_b64: &str,
+    context: &[u8],
+) -> Result<MemberWrappedKey> {
+    let recipient = parse_public_key(recipient_public_b64)?;
+    let mut ephemeral_secret = [0u8; KEY_LEN];
+    rand::rng().fill_bytes(&mut ephemeral_secret);
+    let ephemeral = x25519_dalek::StaticSecret::from(ephemeral_secret);
+    ephemeral_secret.zeroize();
+    let ephemeral_public = x25519_dalek::PublicKey::from(&ephemeral);
+    let shared = ephemeral.diffie_hellman(&recipient);
+    if !shared.was_contributory() {
+        // Small-order recipient key: the shared secret would be
+        // known to anyone. Refuse rather than wrap under it.
+        return Err(VaultError::InvalidEncoding(
+            "recipient public key is not contributory".into(),
+        ));
+    }
+    let kek = member_wrap_kek(
+        shared.as_bytes(),
+        ephemeral_public.as_bytes(),
+        recipient.as_bytes(),
+        context,
+    );
+    Ok(MemberWrappedKey {
+        ephemeral_public_b64: BASE64.encode(ephemeral_public.as_bytes()),
+        wrapped: encrypt_record(&kek, &vault_key.0, &member_wrap_aad(context)),
+    })
+}
+
+/// Unwrap a team vault key with the member's sharing secret. Fails
+/// authentication for the wrong recipient, a tampered blob, or a
+/// context (vault/epoch/account) different from the wrap.
+pub fn unwrap_vault_key_for_member(
+    keypair: &SharingKeypair,
+    wrapped: &MemberWrappedKey,
+    context: &[u8],
+) -> Result<SecretKey> {
+    let ephemeral_public = parse_public_key(&wrapped.ephemeral_public_b64)?;
+    let recipient_public = x25519_dalek::PublicKey::from(&keypair.static_secret());
+    let shared = keypair.static_secret().diffie_hellman(&ephemeral_public);
+    if !shared.was_contributory() {
+        return Err(VaultError::DecryptionFailed);
+    }
+    let kek = member_wrap_kek(
+        shared.as_bytes(),
+        ephemeral_public.as_bytes(),
+        recipient_public.as_bytes(),
+        context,
+    );
+    let bytes = decrypt_record(&kek, &wrapped.wrapped, &member_wrap_aad(context))?;
+    let key: [u8; KEY_LEN] = bytes
+        .as_slice()
+        .try_into()
+        .map_err(|_| VaultError::DecryptionFailed)?;
+    Ok(SecretKey(key))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -287,5 +463,56 @@ mod tests {
         let a = encrypt_record(&key, b"same", b"r");
         let b = encrypt_record(&key, b"same", b"r");
         assert_ne!(a.ciphertext_b64, b.ciphertext_b64);
+    }
+    #[test]
+    fn member_wrap_round_trip_and_wrong_recipient() {
+        let alice = SharingKeypair::generate();
+        let bob = SharingKeypair::generate();
+        let vault_key = SecretKey::generate();
+        let context = b"vault-1/epoch-1/account-a";
+        let wrapped =
+            wrap_vault_key_for_member(&vault_key, &alice.public_key_b64(), context).unwrap();
+        let unwrapped = unwrap_vault_key_for_member(&alice, &wrapped, context).unwrap();
+        assert_eq!(unwrapped.0, vault_key.0);
+        // Another member's secret cannot open it.
+        assert!(matches!(
+            unwrap_vault_key_for_member(&bob, &wrapped, context),
+            Err(VaultError::DecryptionFailed)
+        ));
+        // Neither can the right secret under a different context
+        // (another vault, epoch or account slot).
+        assert!(
+            unwrap_vault_key_for_member(&alice, &wrapped, b"vault-1/epoch-2/account-a").is_err()
+        );
+        assert!(
+            unwrap_vault_key_for_member(&alice, &wrapped, b"vault-2/epoch-1/account-a").is_err()
+        );
+        // Fresh ephemeral per wrap: same key, same member, different blob.
+        let again =
+            wrap_vault_key_for_member(&vault_key, &alice.public_key_b64(), context).unwrap();
+        assert_ne!(wrapped.ephemeral_public_b64, again.ephemeral_public_b64);
+        assert_ne!(wrapped.wrapped.ciphertext_b64, again.wrapped.ciphertext_b64);
+        // Secret persistence round-trip keeps the same public key.
+        let restored = SharingKeypair::from_secret_b64(&alice.secret_b64()).unwrap();
+        assert_eq!(restored.public_key_b64(), alice.public_key_b64());
+        assert!(SharingKeypair::from_secret_b64("not-base64!!").is_err());
+        // Tampering fails authentication.
+        let mut tampered = wrapped.clone();
+        let mut raw = BASE64.decode(&tampered.wrapped.ciphertext_b64).unwrap();
+        raw[0] ^= 0xff;
+        tampered.wrapped.ciphertext_b64 = BASE64.encode(raw);
+        assert!(unwrap_vault_key_for_member(&alice, &tampered, context).is_err());
+        // Debug never prints the secret.
+        assert!(!format!("{alice:?}").contains(&alice.secret_b64()));
+    }
+
+    #[test]
+    fn member_wrap_rejects_small_order_public_key() {
+        // The all-zero u-coordinate is a small-order point; wrapping
+        // for it would use a publicly known shared secret.
+        let vault_key = SecretKey::generate();
+        let zero_public = BASE64.encode([0u8; KEY_LEN]);
+        assert!(wrap_vault_key_for_member(&vault_key, &zero_public, b"ctx").is_err());
+        assert!(wrap_vault_key_for_member(&vault_key, "AAAA", b"ctx").is_err());
     }
 }

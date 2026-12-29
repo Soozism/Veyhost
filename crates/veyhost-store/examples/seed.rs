@@ -113,6 +113,56 @@ fn main() {
             .data
             .record_connection(*id, now - chrono::Duration::hours(hours_ago));
     }
+    // Issue #3 identities for Keys-page screenshots: a CA-signed
+    // certificate identity (throwaway fixture CA, same as the store
+    // tests) and a FIDO2 security-key handle fixture (no real
+    // authenticator exists for it; it only renders the row).
+    vault
+        .data
+        .add_identity(&IdentityDraft {
+            name: "deploy cert".into(),
+            username: "deploy".into(),
+            auth: IdentityAuthDraft::Certificate {
+                key_pem: FIXTURE_USER_KEY.into(),
+                certificate: FIXTURE_CERT.into(),
+                passphrase: None,
+            },
+        })
+        .expect("certificate identity");
+    vault
+        .data
+        .add_identity(&IdentityDraft {
+            name: "yubikey".into(),
+            username: "deploy".into(),
+            auth: IdentityAuthDraft::SecurityKey {
+                key_pem: sk_fixture_pem(),
+                passphrase: None,
+                certificate: None,
+            },
+        })
+        .expect("security-key identity");
     vault.save().expect("save vault");
     println!("seeded {} (recovery key: {recovery})", path.display());
+}
+
+const FIXTURE_USER_KEY: &str = "-----BEGIN OPENSSH PRIVATE KEY-----\n\
+    b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAMwAAAAtzc2gtZW\n\
+    QyNTUxOQAAACAQxQP12E3R5kagc/11VamAhL50VjGHBfRA/GKIbf7vBgAAAJAuQxvxLkMb\n\
+    8QAAAAtzc2gtZWQyNTUxOQAAACAQxQP12E3R5kagc/11VamAhL50VjGHBfRA/GKIbf7vBg\n\
+    AAAEA8fnFOFi+7eMP9aUrg/2GHsqpz56x6XnPvFW3OzvTr5RDFA/XYTdHmRqBz/XVVqYCE\n\
+    vnRWMYcF9ED8Yoht/u8GAAAADGZpeHR1cmUtdXNlcgE=\n\
+    -----END OPENSSH PRIVATE KEY-----\n";
+const FIXTURE_CERT: &str = "ssh-ed25519-cert-v01@openssh.com AAAAIHNzaC1lZDI1NTE5LWNlcnQtdjAxQG9wZW5zc2guY29tAAAAID/AHBaX26XX7gQpJmmR/y3smEz/VJVcxING6qeHoY4/AAAAIBDFA/XYTdHmRqBz/XVVqYCEvnRWMYcF9ED8Yoht/u8GAAAAAAAAACoAAAABAAAADmZpeHR1cmUta2V5LWlkAAAAEQAAAAZkZXBsb3kAAAADb3BzAAAAAF4L4QAAAAAA9IZXAAAAAAAAAACCAAAAFXBlcm1pdC1YMTEtZm9yd2FyZGluZwAAAAAAAAAXcGVybWl0LWFnZW50LWZvcndhcmRpbmcAAAAAAAAAFnBlcm1pdC1wb3J0LWZvcndhcmRpbmcAAAAAAAAACnBlcm1pdC1wdHkAAAAAAAAADnBlcm1pdC11c2VyLXJjAAAAAAAAAAAAAAAzAAAAC3NzaC1lZDI1NTE5AAAAIKQe9Uqlq35k7pWOFYpa9FnFzMYFumvyge81n1IK+zFIAAAAUwAAAAtzc2gtZWQyNTUxOQAAAEALZDbs343xFI4ONz42G9aZCAr7ABan8TNSWNKsKNTmOtOtGjfHDJWIk2AYzGK+FwcM71dxyYTER/TAdarO2pgC fixture-user";
+
+fn sk_fixture_pem() -> String {
+    use ssh_key::private::{KeypairData, SkEd25519};
+    use ssh_key::public::{Ed25519PublicKey, SkEd25519 as SkEd25519Public};
+    use ssh_key::{LineEnding, PrivateKey};
+    let public = SkEd25519Public::new(Ed25519PublicKey([7u8; 32]), "ssh:");
+    let sk = SkEd25519::new(public, 0x01 | 0x04, vec![9u8; 32]).expect("sk fixture");
+    PrivateKey::new(KeypairData::SkEd25519(sk), "fixture-sk")
+        .expect("sk key")
+        .to_openssh(LineEnding::LF)
+        .expect("sk pem")
+        .to_string()
 }

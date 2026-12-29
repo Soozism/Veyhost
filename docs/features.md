@@ -19,12 +19,12 @@
 ### Parity با Termius
 - [ ] **[تو]** تمام فیچرهای Termius (در سطح دسکتاپ)
 - [ ] **[پیشنهاد]** Hosts، Groups، Tags، Vaultهای جدا، جستجو و مرتب‌سازی — فاز ۱
-- [ ] **[پیشنهاد]** Identity/Keychain: پسورد، کلید خصوصی، Certificate، Passphrase، SSH Agent و Pageant — فاز ۱
+- [x] **[پیشنهاد]** Identity/Keychain: پسورد، کلید خصوصی، Certificate، Passphrase، SSH Agent و Pageant و FIDO2 Security Key انجام شد (Stage 3، Issue #3؛ تأیید سخت‌افزار واقعی Security Key باز است) — فاز ۱
 - [ ] **[پیشنهاد]** تولید کلید Ed25519/RSA داخل اپ و Import از `~/.ssh/config` — فاز ۱
 - [ ] **[پیشنهاد]** Jump Host/ProxyJump چندمرحله‌ای، Proxy SOCKS5 و HTTP CONNECT — فاز ۱
 - [ ] **[پیشنهاد]** Keepalive، Reconnect خودکار، Startup Command، Environment، Host Key با TOFU و Fingerprint — فاز ۱
-- [ ] **[پیشنهاد]** ترمینال: تب و Split افقی/عمودی، Broadcast Input، تم و فونت، جستجو، Session Log، Restore تب‌ها — فاز ۱
-- [ ] **[پیشنهاد]** Local Terminal — فاز ۱
+- [x] **[پیشنهاد]** ترمینال: تب و Split افقی/عمودی، Broadcast Input، تم و فونت، جستجو، Session Log (ضبط asciinema cast + Replay)، Restore تب‌ها (هنوز باز) — فاز ۱
+- [x] **[پیشنهاد]** Local Terminal — فاز ۱
 - [ ] **[پیشنهاد]** SFTP دوپنله Local/Remote، Drag & Drop، صف انتقال با Pause/Resume، ویرایش ریموت با ادیتور محلی، chmod — فاز ۱
 - [ ] **[پیشنهاد]** Port Forwarding نوع Local/Remote/Dynamic با UI و وضعیت زنده — فاز ۱
 - [ ] **[پیشنهاد]** Snippet با متغیر و اجرای هم‌زمان روی چند هاست با نتیجه جدا — فاز ۱
@@ -67,13 +67,13 @@
 - [ ] **[پیشنهاد]** گواهی TLS و تاریخ انقضا (Let's Encrypt و بقیه) — فاز ۴
 
 ### سرور Sync و اشتراک اطلاعات اتصال
-- [ ] **[تو]** سروری وجود داشته باشد که اطلاعات SSH و بقیه اطلاعات اتصال کاربر در آن مشترک باشد
-- [ ] **[پیشنهاد]** Zero-knowledge و E2E: سرور فقط متن رمز‌شده می‌بیند — فاز ۱
-- [ ] **[پیشنهاد]** Sync هاست/گروه/Identity/Snippet/تونل/Known Host/یادداشت/تنظیمات بین دستگاه‌ها — فاز ۱
-- [ ] **[پیشنهاد]** Offline-first با Sync دلتا، Revision، Tombstone و Merge تعارض — فاز ۱
-- [ ] **[پیشنهاد]** حساب کاربری، 2FA/Passkey، ثبت دستگاه و Revoke از راه دور، Recovery Key — فاز ۱
-- [ ] **[پیشنهاد]** نسخه Hosted و Self-hosted با یک پروتکل (Docker Compose تک‌دستوری) — فاز ۱
-- [ ] **[پیشنهاد]** Vault مشترک تیمی با نقش Owner/Admin/Editor/Viewer و چرخش کلید هنگام حذف عضو — فاز ۴
+- [x] **[تو]** سروری وجود داشته باشد که اطلاعات SSH و بقیه اطلاعات اتصال کاربر در آن مشترک باشد — Stage Sync (2026-12-28): سرور واقعی + اتصال اپ، تأیید زنده دو دستگاه
+- [x] **[پیشنهاد]** Zero-knowledge و E2E: سرور فقط متن رمز‌شده می‌بیند — فاز ۱ (Stage Sync؛ اسکن plaintext دیتابیس سرور در `docs/sync.md`)
+- [x] **[پیشنهاد]** Sync هاست/گروه/Identity/Snippet/Known Host/تنظیمات بین دستگاه‌ها — فاز ۱ (Stage Sync؛ تونل/یادداشت هنوز در Vault محلی مدل نشده‌اند)
+- [x] **[پیشنهاد]** Offline-first با Sync دلتا، Revision، Tombstone و Merge تعارض — فاز ۱ (Stage Sync؛ Merge فیلدی + UI تعارض Mine/Theirs)
+- [ ] **[پیشنهاد]** حساب کاربری و ثبت دستگاه و Revoke از راه دور انجام شد (Stage Sync)؛ Passkey انجام شد (Stage 3، Issue #3؛ تأیید مرورگر/دستگاه واقعی باز است)؛ 2FA و Recovery Key برای دستگاه جدید هنوز باز است — فاز ۱
+- [ ] **[پیشنهاد]** Hosted و Self-hosted با یک پروتکل انجام شد (Stage Sync؛ URL سرور در Settings، TLS بومی/Reverse Proxy)؛ Docker Compose تک‌دستوری هنوز باز است — فاز ۱
+- [x] **[پیشنهاد]** Vault مشترک تیمی با نقش Owner/Admin/Editor/Viewer و چرخش کلید هنگام حذف عضو — Stage Team Vaults (2026-12-28): کلید X25519 هر حساب، Invite با ایمیل و Accept، چرخش اتمیک کلید هنگام حذف، تأیید زنده دو حساب (`docs/sync.md`)
 
 ## ب) فیچرهای پیشنهادی اضافه (همه تأییدشده)
 

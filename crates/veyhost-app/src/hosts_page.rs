@@ -105,8 +105,7 @@ impl Shell {
         // focus_active() is false while the page is open by
         // design; the armed flag is what Escape returns to.
         if self.focus_mode && self.tab == Tab::Terminal && self.active_session().is_some() {
-            let handle = self.term_focus.clone();
-            window.focus(&handle, cx);
+            self.focus_terminal_pane(window, cx);
         } else {
             window.focus(&self.root_focus, cx);
         }
@@ -215,18 +214,11 @@ impl Shell {
                 self.connect_host(host_id, window, cx);
             }
             NewTabItem::Session(id) => {
-                self.active_session = Some(id);
                 self.nav = 0;
                 self.tab = Tab::Terminal;
                 self.main_view = MainView::Workspace;
-                if let Some(session) = self.active_session() {
-                    let host_id = session.host_id;
-                    if let Some(i) = self.hosts().iter().position(|h| h.id == Some(host_id)) {
-                        self.host = i;
-                    }
-                }
-                let handle = self.term_focus.clone();
-                window.focus(&handle, cx);
+                self.show_session(id);
+                self.focus_terminal_pane(window, cx);
             }
         }
         cx.notify();
@@ -298,6 +290,59 @@ impl Shell {
                     ),
                 &self.new_tab_focus,
             ));
+
+        // Local terminal (issue #5): always available, no host
+        // needed — the system shell in the same tab/pane system.
+        column = column.child(
+            div()
+                .id("new-tab-local-terminal")
+                .role(Role::Button)
+                .aria_label("Open local terminal")
+                .flex()
+                .items_center()
+                .gap_3()
+                .px_3()
+                .py_2()
+                .rounded(px(radius::CARD))
+                .cursor_pointer()
+                .hover(|el| el.bg(hover()))
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.open_local_terminal(window, cx);
+                }))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .size(px(36.))
+                        .flex_shrink_0()
+                        .rounded(px(radius::CONTROL))
+                        .bg(tint(success(), 0.14))
+                        .border_1()
+                        .border_color(tint(success(), 0.3))
+                        .child(icon(IconName::SquareTerminal, 18., success())),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .gap(px(1.))
+                        .child(
+                            div()
+                                .text_size(px(type_scale::BODY_STRONG))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child("Local terminal"),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(type_scale::BODY))
+                                .text_color(rgb(text_muted()))
+                                .child("System shell on this computer (Ctrl+Shift+T)"),
+                        ),
+                ),
+        );
 
         if hosts_empty && rows.is_empty() {
             column = column.child(
@@ -577,7 +622,9 @@ impl Shell {
             return;
         };
         self.host = index;
-        if let Some(host_id) = host.id {
+        if host.can_edit
+            && let Some(host_id) = host.id
+        {
             self.connect_host(host_id, window, cx);
         }
         cx.notify();
@@ -829,6 +876,7 @@ impl Shell {
                         .flex_1()
                         .min_w(px(0.))
                         .child(chip(host.group.clone(), info()))
+                        .children(host.team_badge.clone().map(|badge| chip(badge, warning())))
                         .children(
                             distro_label(host.distro.as_ref()).map(|label| chip(label, info())),
                         )
@@ -860,7 +908,9 @@ impl Shell {
                         this.connect_host_index(index, window, cx);
                     })),
                 );
-            if let Some(host_id) = host.id {
+            if host.can_edit
+                && let Some(host_id) = host.id
+            {
                 let host_name = host.name.clone();
                 row = row
                     .child(
@@ -978,6 +1028,7 @@ impl Shell {
                     .gap_1()
                     .when(host.online, |el| el.child(chip("● Connected", success())))
                     .child(chip(host.group.clone(), info()))
+                    .children(host.team_badge.clone().map(|badge| chip(badge, warning())))
                     .children(host.tags.iter().map(|tag| chip(tag.clone(), info()))),
             );
         // Meta line: last connection (or honest absence), full
@@ -1018,7 +1069,9 @@ impl Shell {
                     this.connect_host_index(index, window, cx);
                 })),
             );
-        if let Some(host_id) = host.id {
+        if host.can_edit
+            && let Some(host_id) = host.id
+        {
             let host_name = host.name.clone();
             footer = footer
                 .child(

@@ -1333,3 +1333,195 @@ Windows از این مسیر تشخیص داده نمی‌شود (Collector لی
   `ui-input-caret-middle-light.png` (Vault دورانداختنی Seedشده
   روی Xvfb، تایپ واقعی با xdotool، بازبینی‌شده). تأیید نهایی
   روی Windows sooz هنوز باز است.
+
+
+## Stage Sync: حساب، دستگاه و Sync رمزنگاری‌شده Vault (2026-12-28)
+
+- **اتصال اپ به سرور موجود** (Issueهای #9/#10): کارت Sync در Settings
+  (ثبت‌نام/ورود، URL سرور Self-hosted با پیش‌فرض Hosted، فهرست دستگاه‌ها و
+  Revoke با تأیید، حل تعارض Mine/Theirs با Mask رازها، Adopt Vault دستگاه
+  دوم پشت تأیید + Master Password) و وضعیت واقعی Sync در Status bar
+  به‌جای Placeholder قبلی. مرجع کامل پروتکل/امنیت/Self-hosting:
+  `docs/sync.md`.
+- **مدل**: هر رکورد (Vault Meta، گروه، تگ، Identity، هاست، Known Host،
+  Snippet، تنظیمات) با کلید Vault و XChaCha20-Poly1305 روی دستگاه رمز
+  می‌شود؛ کلید Vault فقط Wrapشده با KEK مشتق از Master Password
+  (Argon2id) و اسلات Recovery روی سرور می‌نشیند. Master Password و کلید
+  Vault هرگز دستگاه را ترک نمی‌کنند؛ پسورد حساب جداست و فقط احراز هویت
+  سرور است. سرور فقط Ciphertext و متادیتای حداقلی می‌بیند و به سرورهای
+  کاربر وصل نمی‌شود.
+- **پروتکل**: Offline-first و Delta با Revision و Tombstone؛ Base هر رکورد
+  داخل Payload رمزدار نگه داشته می‌شود، Merge فیلدی خودکار است و تعارض
+  هم‌فیلد در UI تصمیم می‌خواهد (هیچ ویرایشی بی‌صدا گم نمی‌شود). Sync روی
+  Unlock، بعد از تغییر محلی، هر ۶۰ ثانیه و دستی اجرا می‌شود؛ کار شبکه روی
+  Tokio است و Snapshot تمام‌شده با ویرایش‌های حین Sync Merge می‌شود.
+- **سخت‌سازی سرور**: توکن Session تصادفی با Hash ذخیره‌شده، انقضای ۳۰روزه
+  و اتصال به دستگاه (Revoke دقیقاً همان دستگاه را قطع می‌کند)، Rate Limit
+  ورود/ثبت‌نام، سقف اندازه Body/رکورد، هدرهای امنیتی، TLS بومی با
+  `VEYHOST_TLS_CERT/KEY` یا Reverse Proxy، بستن ثبت‌نام برای نصب خصوصی.
+  SQLite فعلی و مسیر مستند Postgres در `docs/sync.md`.
+- **تأیید زنده (2026-12-28)**: سرور واقعی محلی + دو Data Dir با
+  `sync_device` Example: ثبت‌نام و Push از A، Adopt در B (پسورد اشتباه
+  Master رد شد)، ویرایش دوطرفه هاست/Snippet/تنظیمات، Merge فیلدی جدا،
+  تعارض هم‌فیلد و حل آن، Tombstone، Revoke دستگاه B و رد شدن Sync بعدی،
+  TLS با Cert واقعی، و اسکن `grep -a` دیتابیس سرور بدون هیچ Plaintext از
+  Hostname/نام/پسوردها/توکن. اسکرین‌شات‌ها:
+  `docs/screenshots/stage-sync-{signed-out,conflict}-{dark,light}.png` و
+  `stage-sync-devices-dark.png` (Xvfb، سرور واقعی). پذیرش Windows هنوز
+  باز است؛ WebSocket لحظه‌ای، 2FA/Passkey، تیم و Docker Compose کارهای
+  بعدی‌اند.
+
+## Stage Team Vaults: Vault مشترک تیمی با نقش و چرخش کلید (2026-12-28)
+
+- **مدل** (Issue #24): هر Vault تیمی کلید تصادفی جدا دارد؛ رکوردها
+  (Meta شامل نام Vault، گروه، تگ، Identity، هاست، Snippet) با همان
+  Envelope و Delta شخصی ولی زیر کلید تیم رمز می‌شوند و در همان
+  لیست‌های محلی با `vault_id` تیمی می‌نشینند (Badge «نام تیم · نقش»
+  روی کارت هاست). تنظیمات و Known-Host Pin شخصی می‌مانند.
+- **کلید اشتراک**: هر حساب یک جفت‌کلید X25519 دارد؛ Secret فقط داخل
+  Vault شخصی رمزدار است و بین دستگاه‌های خود حساب Sync می‌شود،
+  Public روی سرور منتشر می‌شود. کلید تیم برای هر عضو جدا Wrap
+  می‌شود (Ephemeral-Static ECDH + HKDF-SHA256 + XChaCha20-Poly1305،
+  مقید به Vault/Epoch/Account). سرور فقط ایمیل اعضا، نقش‌ها، کلیدهای
+  عمومی و Ciphertext می‌بیند؛ نام Vault تیمی هم رمزدار است.
+- **نقش‌ها**: Owner (همه‌چیز، دقیقاً یکی، غیرقابل حذف/تنزل در این
+  مرحله)، Admin (مدیریت Editor/Viewer)، Editor (ویرایش رکورد)،
+  Viewer (فقط خواندن/اتصال). اجرا سه‌لایه است: UI پنهان می‌کند،
+  لایه داده Mutation Viewer را رد می‌کند، سرور Push Viewer را حتی
+  از Client خام با 403 رد می‌کند؛ Push با Epoch قدیمی هم 409 است.
+- **Invite با ایمیل حساب**: دعوت‌شونده باید یک‌بار Sign-in کرده باشد
+  تا کلید اشتراکش منتشر شود. Invite تا Accept معلق است و سرور قبل از
+  آن نه کلید Wrapشده می‌دهد نه رکورد؛ Decline/Cancel بدون چرخش کلید.
+  Share هاست یعنی Copy با Identity/گروه/تگ (اصل شخصی خصوصی می‌ماند).
+- **حذف عضو = چرخش اتمیک کلید**: کلید تازه، رمزنگاری دوباره همه
+  رکوردهای زنده، Wrap برای همه اعضای باقی‌مانده (شامل Inviteهای
+  معلق) و حذف عضویت در یک Transaction سرور؛ رکورد هم‌زمان ویرایش‌شده
+  چرخش را Abort می‌کند. عضو حذف‌شده کلید قدیمی را دارد ولی هیچ
+  رکورد بعد از چرخش را باز نمی‌کند؛ Sync بعدی کپی محلی‌اش را با
+  Notice پاک می‌کند. رازی که قبلاً کپی کرده باشد قابل پس‌گرفتن نیست
+  و متن تأیید حذف همین را می‌گوید.
+- **UI**: کارت Team Vaults در Settings (ساخت، Inviteهای دریافتی با
+  Accept/Decline، انتخاب Vault، هاست‌های مشترک، Share با تأیید،
+  اعضا با نقش و تغییر نقش/حذف/Cancel با تأیید پیامد، فرم Invite با
+  انتخاب نقش، تعارض‌های تیمی Mine/Theirs، وضعیت Push مسدود).
+- **تأیید**: تست دوحسابه روی سرور واقعی (Share، Invite معلق، رد
+  ویرایش Viewer در لایه داده و Push خام 403، ویرایش Editor، حذف و
+  چرخش Epoch 2، باز نشدن رکوردهای جدید با کلید قدیمی، اسکن
+  Plaintext شامل نام تیم) + تست نقش/چرخش سرور + همان جریان زنده با
+  دستورهای `team-*` در `sync_device` و `grep -a` دیتابیس سرور.
+  اسکرین‌شات: `docs/screenshots/stage-team-{dark,light}.png` و `stage-team-hosts-dark.png`.
+  باز: انتقال مالکیت، ترک داوطلبانه Vault، Invite ایمیل بدون حساب،
+  انتخاب Vault در فرم هاست، پذیرش Windows.
+
+## Stage 3: Certificate / FIDO2 / Passkey (Issue #3، 2026-12-28)
+
+- **Certificate**: Identity نوع Certificate (کلید خصوصی + فایل
+  `*-cert.pub` + Passphrase اختیاری) داخل Vault رمزدار ذخیره می‌شود.
+  هنگام ذخیره اعتبارسنجی واقعی: Parse گواهی، User Cert بودن، تعلق به
+  همان کلید، و داخل بازه اعتبار بودن؛ گواهی منقضی/کلید ناهم‌خوان با
+  دلیل مشخص رد می‌شود. صفحه Keys برای هر گواهی Key ID، Principalها،
+  بازه اعتبار (UTC) و Fingerprint CA را نشان می‌دهد. هنگام اتصال هم
+  انقضا/Principal قبل از Auth چک محلی می‌شود (خطای مشخص، نه Auth
+  Failed مبهم) و Auth با `authenticate_openssh_cert` russh انجام
+  می‌شود. تأیید زنده: `sshd` واقعی OpenSSH با CA تست و
+  `TrustedUserCAKeys` + `AuthorizedKeysFile none` — کلید ساده رد،
+  گواهی CA لاگین و اجرای دستور، Principal اشتباه و گواهی منقضی رد
+  محلی (`crates/veyhost-ssh/tests/cert_fido_live.rs`، خودکار با
+  `ssh-keygen`/`sshd` روی Loopback).
+- **FIDO2 Security Key**: Identity نوع Security Key با فایل Handle
+  (`id_ed25519_sk`/`id_ecdsa_sk`، گواهی اختیاری). کلید خصوصی روی
+  Authenticator می‌ماند؛ امضا از راه ssh-agent محلی انجام می‌شود
+  (russh `Signer`؛ روی Windows اول OpenSSH Agent Named Pipe بعد
+  Pageant) تا Touch/PIN دستگاه کار کند. ذخیره کلید معمولی به‌جای
+  Security Key رد می‌شود؛ نبودن Agent/لود نبودن کلید خطای مشخص دارد.
+  روی این VM Authenticator واقعی نیست: مسیر کامل با Fake Agent که
+  Payload دقیق PROTOCOL.u2f را امضا می‌کند و سرور russh امضای
+  `sk-ssh-ed25519@openssh.com` را Verify می‌کند تست شده، به‌علاوه
+  Auth با `ssh-agent` واقعی. UI صریحاً «hardware pending» برچسب
+  می‌زند تا روی YubiKey واقعی تأیید شود. Auth با خود ssh-agent
+  (Identityهای لودشده) هم در لایه SSH پیاده شد.
+- **Passkey برای Sync**: اپ دسکتاپ WebAuthn API ندارد، پس Ceremony
+  در مرورگر کاربر روی Origin خود سرور Sync اجرا می‌شود: اپ Ticket
+  یک‌بارمصرف ۵دقیقه‌ای می‌گیرد، `{server}/passkey?ticket=…` را در
+  مرورگر سیستم باز می‌کند، و با Poll Secret خودش نتیجه را می‌گیرد؛
+  Session فقط یک‌بار و هنگام Poll ساخته می‌شود (توکن در URL یا
+  Ticket ذخیره نمی‌شود). سرور Attestation/Assertion را خودش Verify
+  می‌کند (Rust خالص، ES256/EdDSA، فرمت `none` و Packed
+  Self-Attestation؛ webauthn-rs به‌خاطر وابستگی سخت به OpenSSL رد
+  شد): Challenge، Origin، rpIdHash، User Presence، امضا و Counter
+  یکنواخت (Passkey همگام با Counter صفر پذیرفته می‌شود). Enroll
+  نیازمند Sign-in است؛ Login بدون ایمیل (Discoverable) است؛ لیست و
+  حذف Passkey در Settings؛ ورود با پسورد همیشه می‌ماند. محدودیت
+  صادقانه: Passkey نیازمند HTTPS (یا localhost) است و روی سرور LAN
+  با http کار نمی‌کند؛ `VEYHOST_RP_ID/ORIGIN` برای استقرار عمومی.
+  تأیید: تست جریان کامل با Authenticator مصنوعی ES256 (Enroll،
+  Login، Replay Counter، Origin اشتباه، حذف، پسورد همچنان کار
+  می‌کند) + اجرای زنده روی باینری واقعی سرور با `sync_device`
+  (`passkey-enroll`/`passkey-login`/`passkeys`) و Ceremony مصنوعی
+  از راه HTTP — مرورگر/دستگاه واقعی هنوز تأیید نشده.
+- **UI/اسکرین‌شات**: فرم Identity با دو Kind تازه و یادداشت صادقانه،
+  ردیف Keys با جزئیات گواهی/Security Key، دکمه «Sign in with
+  passkey» و بخش Passkeys در Settings:
+  `docs/screenshots/stage3-{keys-dark,keys-light,identity-certificate-dark,identity-security-key-dark,settings-passkeys-dark,settings-passkey-signin-dark}.png`
+  (Xvfb، Vault Seedشده، سرور واقعی محلی برای بخش Passkey).
+  Overflow افقی صفحه Keys (خط بلند Public Key دکمه‌ها را از پنجره
+  بیرون می‌زد) هم با `min_w(0)` رفع شد.
+
+## Stage 4: Terminal — Split / Broadcast / Search / Local / Recording (Issue #5، 2026-12-28)
+
+- **مدل**: تب‌های Title Bar همه Sessionهای بازند؛ `term_layout` درخت
+  پنل‌های قابل مشاهده است (برگ = Session). کلیک روی تبِ پنهان آن را
+  جای پنل فوکوس‌شده می‌نشاند (Session قبلی به‌صورت تب باز می‌ماند).
+  Split (راست/پایین، تولبار یا Ctrl+Shift+→/↓) Session تازه می‌سازد:
+  برای SSH اتصال جدید به همان هاست، برای Local شل تازه، برای
+  Container Exec شل روی هاستش. سقف ۱۶ پنل. هر پنل Geometry/Snapshot/
+  Focus Handle خودش را دارد (Pool به ترتیب برگ‌ها؛ اشتراک Handle
+  همان کرش Issue #33 است) و PTY هر پنل به اندازه خودش Resize
+  می‌شود. Resize با Drag Divider (دابل‌کلیک = مساوی)، Ctrl+Alt+Arrow
+  و جابه‌جایی فوکوس با Alt+Arrow (جهتی، بر اساس مرکز پنل‌ها) یا کلیک.
+- **Broadcast**: Ctrl+Shift+B یا تولبار؛ فقط با حداقل دو Session
+  متصل روشن می‌شود و همه متصل‌ها را علامت می‌زند. نشانگرها هم‌زمان:
+  بنر قرمز بالای پنل‌ها با شمارش، Badge روی هدر پنل، حاشیه قرمز
+  پنل، علامت on/off روی هر تب (Toggle تکی)، دکمه تولبار با شمارش.
+  تایپ و Paste به همه علامت‌خورده‌ها می‌رود و برای هر گیرنده جدا
+  Encode می‌شود (App-Cursor/Bracketed-Paste هر Session فرق می‌کند).
+  پنل فوکوس همیشه گیرنده است و علامتش برداشته نمی‌شود. Mouse
+  Reporting تک‌پنل می‌ماند (مختصات مال همان پنل است). با کمتر از دو
+  علامت، حالت خودش خاموش می‌شود تا بنر دروغ نگوید.
+- **جستجوی Scrollback**: Ctrl+Shift+S؛ Case-Insensitive روی Scrollback
+  + صفحه، Matchهای Wrapشده یک Match با Segment به‌ازای هر خط،
+  Highlight کهربایی همه و نارنجیِ قوی‌تر برای Match جاری، شمارش
+  `n / total`، Enter/Shift+Enter و F3/Shift+F3 و دکمه‌های قبلی/بعدی،
+  اسکرول خودکار به Match. سقف ۱۰هزار Match ذخیره‌شده. خروجی تازه
+  هنگام باز بودن جستجو Matchها را Refresh می‌کند.
+- **Local Terminal**: شل سیستم در PTY واقعی (`portable-pty`: روی
+  Windows ‏ConPTY با pwsh ← Windows PowerShell ← cmd، روی Unix
+  ‏`$SHELL` ← `/bin/sh`) در همان سیستم تب/پنل: Split، Broadcast،
+  Search، Recording و Snippet رویش کار می‌کند؛ هاست/اتصال/Monitor
+  ندارد و Inspector برایش مخفی است. ورودی‌ها: تولبار، صفحه New Tab،
+  Empty State و Ctrl+Shift+T. قفل Vault همه Sessionها (از جمله
+  Local) را می‌بندد.
+- **Recording و Replay**: ضبط خروجی Session فوکوس‌شده در فرمت
+  asciinema cast v2 (Header + رویدادهای `o`/`r`)؛ **فقط خروجی** —
+  کلیدها هرگز ضبط نمی‌شوند تا پسورد تایپ‌شده در Prompt وارد فایل
+  نشود. نشانگر REC در تولبار/هدر پنل/تب با زمان سپری‌شده. توقف =
+  دیالوگ ذخیره `.cast` (لغو = Cast در حافظه می‌ماند؛ دکمه‌های
+  Export/Replay در تولبار). بستن/قطع Session در حال ضبط Cast را
+  نگه می‌دارد؛ قفل Vault ضبط و Cast را دور می‌اندازد. Replay
+  Viewer: Play/Pause، Restart، ±۱۰ ثانیه، سرعت ۰٫۵ تا ۴ برابر،
+  نوار Seek کلیکی، زمان/مدت و اندازه Cast؛ Seek به عقب Emulator را
+  از اول Replay می‌کند. فایل `.cast` خارجی هم از تولبار باز می‌شود
+  (رویداد ناشناخته Skip، فایل خراب خطای مشخص با شماره خط).
+- **تأیید زنده** (Linux/Xvfb، `sshd` واقعی OpenSSH روی Loopback و
+  شل محلی bash): Split راست دو Session SSH کنار هم (هر PTY ‏60×34)
+  با Broadcast روشن — یک دستور در هر دو اجرا شد؛ Split پایین دو
+  Local Terminal با جستجوی `needle` (‏1/6، Highlight جاری/بقیه)؛
+  نشانگر REC؛ Replay یک Cast ضبط‌شده از شل محلی واقعی
+  (`examples/record_demo.rs`: ضبط ← Export ← Parse ← Replay و
+  Assert روی صفحه)؛ تم روشن؛ تعامل واقعی با xdotool: کلیک پنل راست،
+  Alt+Left، تایپ فقط در پنل چپ، Drag Divider تا 107×44 در برابر
+  52×44. اسکرین‌شات‌ها: `docs/screenshots/stage4-*.png`.
+- **باز**: Restore تب‌ها بعد از باز شدن اپ (در Scope Issue #5 بود،
+  این Stage نبود)، تأیید Windows (ConPTY/PowerShell و دیالوگ‌های
+  فایل) روی ماشین sooz، و پخش Cast در Player خود asciinema (فرمت
+  استاندارد v2 است ولی اینجا Player خارجی در دسترس نبود).

@@ -8,6 +8,10 @@ description = "Veyhost local encrypted vault store: vault file, host/group/tag/i
 [dependencies]
 veyhost-core = { path = "../veyhost-core" }
 veyhost-vault = { path = "../veyhost-vault" }
+veyhost-sync = { path = "../veyhost-sync" }
+# Portable-mode detection (marker/data dir beside the exe) lives with
+# the update client, which also needs it to pick the artifact kind.
+veyhost-update = { path = "../veyhost-update" }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
@@ -15,10 +19,22 @@ uuid.workspace = true
 chrono.workspace = true
 zeroize.workspace = true
 rand.workspace = true
+# Passkey ticket polling sleeps between polls (issue #3); the engine
+# otherwise only needs futures on the caller's runtime.
+tokio = { version = "1", default-features = false, features = ["time", "rt"] }
 # Same ssh-key version russh 0.67 already pulls in; used to generate and
 # validate OpenSSH private keys so generated keys are real SSH keys.
-ssh-key = { version = "0.7", default-features = false, features = ["alloc", "ed25519", "encryption", "std"] }
+# ecdsa (sec1 encoding only) so ECDSA and sk-ecdsa security-key files
+# parse for certificate/security-key validation (issue #3).
+ssh-key = { version = "0.7", default-features = false, features = ["alloc", "ed25519", "ecdsa", "encryption", "std"] }
 rand_core = { version = "0.10", default-features = false }
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+tokio.workspace = true
+veyhost-server = { path = "../veyhost-server" }
+axum = "0.8"
+serde_json.workspace = true
+uuid.workspace = true

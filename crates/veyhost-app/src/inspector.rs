@@ -444,10 +444,16 @@ impl Shell {
                     "Vault locked"
                 },
             ))
-            .child(status_item(
-                IconName::RefreshCw,
-                "Not signed in · sync issue #10",
-            ))
+            .child({
+                let (label, color) = self.sync_status();
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .flex_shrink_0()
+                    .child(icon(IconName::RefreshCw, 12., color))
+                    .child(label)
+            })
             .when_some(self.status_message.clone(), |el, msg| {
                 // One line, always: the bar is fixed-height, so a
                 // multi-line message (collector stderr) must collapse

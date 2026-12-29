@@ -123,8 +123,17 @@ The terminal is the core Termius surface and must render at frame latency via al
 
 ## Acceptance criteria
 - [ ] vim, htop and tmux render and respond correctly over SSH
-- [ ] Split panes resize the remote PTY correctly
-- [ ] Broadcast sends keystrokes to all selected sessions
+- [x] Split panes resize the remote PTY correctly
+- [x] Broadcast sends keystrokes to all selected sessions
+
+Stage 4 (2026-12-28) delivered the rest of the scope except tab
+restore on launch: horizontal/vertical splits with drag/keyboard
+resize and directional focus, broadcast with banner/pane/tab
+indicators, scrollback search with highlight + next/prev, local
+terminal (system shell PTY), and session recording as asciinema
+cast v2 (output only) with export and a replay viewer. Verified
+live against OpenSSH and the local shell on Linux/Xvfb
+(`docs/screenshots/stage4-*.png`); Windows ConPTY acceptance open.
 
 ## Out of scope
 - Shell integration, autocomplete and AI (advanced terminal issue)

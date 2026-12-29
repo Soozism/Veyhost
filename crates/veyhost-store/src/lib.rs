@@ -28,18 +28,28 @@
 
 mod data;
 mod keys;
+pub mod sync;
+pub mod team;
 
 pub use data::{
-    HostDraft, HostsView, IdentityAuthDraft, IdentityDraft, QuickConnect, SnippetDraft, VaultData,
-    VaultSettings, parse_quick_connect,
+    HostDraft, HostsView, IdentityAuthDraft, IdentityDraft, MemberInfo, MemberStatus, QuickConnect,
+    Role, SnippetDraft, TeamIdentity, TeamInvite, TeamVaultState, VaultData, VaultSettings,
+    parse_quick_connect,
 };
 pub use keys::{
-    GeneratedKey, auth_label, generate_ed25519, identity_public_key, import_private_key_file,
-    validate_private_key_pem,
+    CertificateInfo, GeneratedKey, SecurityKeyInfo, auth_label, format_unix_utc, generate_ed25519,
+    identity_certificate_info, identity_public_key, identity_security_key_info,
+    import_certificate_file, import_private_key_file, parse_certificate,
+    validate_certificate_identity, validate_private_key_pem, validate_security_key_identity,
+};
+pub use sync::{
+    DEFAULT_SERVER_URL, FieldConflict, RecordSyncState, SignInOutcome, SyncConflict, SyncError,
+    SyncReport, SyncSnapshot, SyncState, merge_snapshot_data, resolve_team_conflict,
 };
 /// The snippet record stored in [`VaultData::snippets`]; expansion
 /// lives in `veyhost-ops::snippets`.
 pub use veyhost_core::Snippet;
+pub use veyhost_sync::{DeviceInfo, PasskeyInfo, TeamVaultInfo, VaultInfo};
 
 use std::fs;
 use std::io::Write;
@@ -89,8 +99,12 @@ fn io_err(e: std::io::Error) -> StoreError {
 
 /// Platform data directory for the vault file.
 ///
-/// `VEYHOST_DATA_DIR` overrides everything (tests, screenshots, portable
-/// installs). Otherwise: `%APPDATA%\Veyhost` on Windows,
+/// Precedence: `VEYHOST_DATA_DIR` (tests, screenshots) wins over
+/// everything; then portable mode — a `veyhost.portable` marker
+/// file or a `data/` directory beside the executable, or
+/// `VEYHOST_PORTABLE=1` — keeps the vault in `<exe dir>/data` so a
+/// portable zip is fully self-contained (Stage 5); otherwise the
+/// platform directory: `%APPDATA%\Veyhost` on Windows,
 /// `~/Library/Application Support/Veyhost` on macOS,
 /// `$XDG_DATA_HOME/veyhost` or `~/.local/share/veyhost` on Linux.
 pub fn data_dir() -> PathBuf {
@@ -98,6 +112,9 @@ pub fn data_dir() -> PathBuf {
         && !dir.trim().is_empty()
     {
         return PathBuf::from(dir);
+    }
+    if let Some(portable) = veyhost_update::portable::portable_data_dir() {
+        return portable;
     }
     platform_data_dir(
         std::env::var("APPDATA").ok().as_deref(),
@@ -434,6 +451,7 @@ mod tests {
         let (identity_id, forked) = unlocked
             .data
             .upsert_host_credential(
+                unlocked.data.vault.id,
                 None,
                 None,
                 "deploy@api-01",

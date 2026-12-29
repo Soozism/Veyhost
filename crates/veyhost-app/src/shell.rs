@@ -6,7 +6,7 @@
 //! and every control either works, is disabled with a reason, or is absent.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -22,7 +22,8 @@ use gpui_kit_assets::IconName;
 use uuid::Uuid;
 use veyhost_store::{
     HostDraft, IdentityAuthDraft, IdentityDraft, UnlockedVault, create_vault, generate_ed25519,
-    import_private_key_file, unlock_vault, unlock_vault_with_recovery, vault_exists, vault_path,
+    import_certificate_file, import_private_key_file, unlock_vault, unlock_vault_with_recovery,
+    vault_exists, vault_path,
 };
 use zeroize::Zeroize;
 
@@ -33,7 +34,10 @@ use crate::forms::{
 use crate::monitor::{HostMonitor, MonitorState, ProcSort};
 use crate::session::{SessionEvent, SessionState, TermSession, spawn_session};
 use crate::settings::{AppearanceSettings, ThemePref, settings_path};
-use crate::terminal_view::TermGeometry;
+use crate::terminal_workspace::{
+    BroadcastSet, DividerDrag, GeometryCache, MAX_PANES, PaneNode, Recordings, SnapshotCache,
+    SplitDir,
+};
 use crate::theme::*;
 use crate::{
     FocusNext, FocusPrev, FocusSearch, FocusSearchAlt, NewTab, Quit, TabDocker, TabFiles, TabLogs,
@@ -124,6 +128,11 @@ pub(crate) struct HostInfo {
     /// recorded in the vault at the last detection. `None` =
     /// never detected; surfaces show the default tile.
     pub distro: Option<veyhost_core::DistroInfo>,
+    /// `Some("Team name · Viewer")` for team-vault hosts (#24).
+    pub team_badge: Option<String>,
+    /// False for Viewer team hosts: edit/delete are hidden and
+    /// the data layer refuses them anyway.
+    pub can_edit: bool,
 }
 
 /// Distro detection from one collector sample's host facts
@@ -318,6 +327,26 @@ pub(crate) struct Shell {
     /// monotonic; events for removed sessions are ignored.
     pub term_sessions: Vec<TermSession>,
     pub active_session: Option<u64>,
+    /// Stage 4 terminal workspace (issue #5): visible split-pane
+    /// tree (leaves are session ids), last focused pane, broadcast
+    /// mode + marked sessions, scrollback-search bar state,
+    /// per-session recordings, last finished cast, replay player
+    /// and an in-progress divider drag. See terminal_workspace.rs.
+    pub term_layout: Option<PaneNode>,
+    pub term_layout_focus: Option<u64>,
+    pub broadcast_on: bool,
+    pub broadcast_targets: BroadcastSet,
+    pub term_search_open: bool,
+    pub term_search_query: String,
+    pub term_search_cursor: usize,
+    pub term_search_focus: FocusHandle,
+    pub recordings: Recordings,
+    pub last_cast: Option<(String, veyhost_terminal::cast::Cast)>,
+    pub replay: Option<veyhost_terminal::cast::CastPlayer>,
+    pub replay_name: String,
+    pub replay_last_tick: Option<Instant>,
+    pub replay_bar_bounds: Rc<RefCell<Option<(f32, f32)>>>,
+    pub divider_drag: Option<DividerDrag>,
     /// Live monitoring per real host (Stage C). One collector per
     /// host, carried by one session's connection.
     pub monitors: HashMap<Uuid, HostMonitor>,
@@ -372,6 +401,14 @@ pub(crate) struct Shell {
     pub ops_ui: crate::ops::OpsUi,
     /// Snippets panel/dialog state (issue #8).
     pub snippets_ui: crate::snippets::SnippetsUi,
+    /// Sync settings/status state (issues #9/#10); network work runs
+    /// on the Tokio runtime, results drain in the ticker.
+    pub sync_ui: crate::sync_ui::SyncUi,
+    pub sync_focus: Vec<FocusHandle>,
+    /// Auto-update settings/state (Stage 5); check/download run on
+    /// the Tokio runtime, results drain in the ticker.
+    pub update_ui: crate::update_ui::UpdateUi,
+    pub update_focus: Vec<FocusHandle>,
     pub transfer_jobs: Vec<crate::files::TransferJob>,
     pub pending_conflict: Option<crate::files::PendingConflict>,
     pub files_dialog: Option<crate::files::FilesDialog>,
@@ -388,14 +425,20 @@ pub(crate) struct Shell {
     pub session_event_tx: mpsc::UnboundedSender<SessionEvent>,
     /// Host-key decision waiting on the user, if any.
     pub pending_host_key: Option<PendingHostKey>,
-    pub term_focus: FocusHandle,
+    /// One focus handle per visible pane (pool index = leaf
+    /// order, capped by MAX_PANES). Sharing one handle across
+    /// panes is the issue #33 crash; the pool is the fix.
+    pub term_pane_focus: Vec<FocusHandle>,
     pub term_focused: bool,
-    pub term_geometry: Rc<RefCell<Option<TermGeometry>>>,
-    /// Reused terminal snapshot buffer (issue #38): the canvas
+    /// Per-pane painted geometry (issue #5 splits): each pane's
+    /// PTY is resized to its own rect, never the whole surface.
+    pub term_geometries: GeometryCache,
+    /// Reused per-pane snapshot buffers (issue #38): the canvas
     /// closure holds an Rc clone for one frame; next render
     /// refills the same allocation when it is uniquely owned.
-    pub term_snapshot: RefCell<Option<Rc<veyhost_terminal::Snapshot>>>,
-    pub term_selecting: bool,
+    pub term_snapshots: SnapshotCache,
+    /// Session whose pane is mouse-selecting, if any.
+    pub term_selecting: Option<u64>,
     /// Dev/screenshot affordances (see main.rs): auto-trust host keys,
     /// auto-send text after connect. Never set for a real vault.
     pub dev_trust_host_key: bool,
@@ -511,6 +554,22 @@ impl Shell {
                     .timer(Duration::from_millis(delay))
                     .await;
                 let alive = this.update_in(cx, |this, _, cx| {
+                    // Sync results from the Tokio runtime; periodic
+                    // delta sync while signed in (offline-first: a
+                    // failure only updates the status, never blocks).
+                    let sync_changed = this.sync_drain_results();
+                    let update_changed = this.update_drain();
+                    if this.vault.is_some()
+                        && this
+                            .sync_ui
+                            .last_attempt
+                            .is_none_or(|t| t.elapsed() >= Duration::from_secs(60))
+                    {
+                        this.sync_schedule(true);
+                    }
+                    if sync_changed || update_changed {
+                        cx.notify();
+                    }
                     // Auto-lock: idle means no keyboard or mouse-click
                     // activity for the configured span.
                     if let Some(vault) = &this.vault
@@ -564,21 +623,40 @@ impl Shell {
                     }
                     // Dev affordance: send queued text shortly after a
                     // dev auto-connect lands (screenshot verification).
+                    // Wait for every session to connect first, so a
+                    // dev split/broadcast screenshot shows the text
+                    // landing in all panes, not just the fastest.
+                    if this.dev_send_at.is_some_and(|at| Instant::now() >= at)
+                        && this
+                            .term_sessions
+                            .iter()
+                            .any(|s| s.state == SessionState::Connecting)
+                    {
+                        this.dev_send_at = Some(Instant::now() + Duration::from_millis(500));
+                    }
                     if let (Some(at), Some(text)) = (this.dev_send_at, this.dev_send.clone())
                         && Instant::now() >= at
                     {
                         this.dev_send_at = None;
                         this.dev_send = None;
-                        if let Some(session) = this.active_session() {
-                            session.send_input(text.into_bytes());
-                        }
+                        // Through the broadcast-aware path so a dev
+                        // broadcast screenshot shows every marked
+                        // pane receiving the same input.
+                        this.send_terminal_bytes(text.as_bytes());
                     }
+                    let replay_changed = this.replay_tick();
                     // Repaint for chart flow or a terminal resize;
                     // an idle live terminal does not re-render at 30fps,
                     // and nothing repaints while the window is inactive
                     // (activation itself notifies, issue #38).
                     if this.window_active
-                        && (resized || monitor_flow || age_tick || docker_changed || ops_changed)
+                        && (resized
+                            || monitor_flow
+                            || age_tick
+                            || docker_changed
+                            || ops_changed
+                            || replay_changed
+                            || !this.recordings.is_empty())
                     {
                         cx.notify();
                     }
@@ -613,7 +691,9 @@ impl Shell {
 
         let root_focus = cx.focus_handle();
         window.focus(&root_focus, cx);
-        let term_focus = cx.focus_handle().tab_index(55).tab_stop(true);
+        let term_pane_focus: Vec<FocusHandle> = (0..MAX_PANES)
+            .map(|i| cx.focus_handle().tab_index(55 + i as isize).tab_stop(true))
+            .collect();
         let vault_path = vault_path();
         let vault_exists = vault_exists(&vault_path);
         // Persisted appearance (issues #36/#37); the VEYHOST_* env
@@ -800,6 +880,21 @@ impl Shell {
                 .collect(),
             term_sessions: Vec::new(),
             active_session: None,
+            term_layout: None,
+            term_layout_focus: None,
+            broadcast_on: false,
+            broadcast_targets: HashSet::new(),
+            term_search_open: false,
+            term_search_query: String::new(),
+            term_search_cursor: 0,
+            term_search_focus: cx.focus_handle().tab_index(56).tab_stop(true),
+            recordings: HashMap::new(),
+            last_cast: None,
+            replay: None,
+            replay_name: String::new(),
+            replay_last_tick: None,
+            replay_bar_bounds: Rc::new(RefCell::new(None)),
+            divider_drag: None,
             monitors: HashMap::new(),
             files: HashMap::new(),
             docker: HashMap::new(),
@@ -807,6 +902,14 @@ impl Shell {
             next_ops_op: 1,
             ops_ui: crate::ops::OpsUi::default(),
             snippets_ui: crate::snippets::SnippetsUi::default(),
+            sync_ui: crate::sync_ui::SyncUi::default(),
+            sync_focus: (0..crate::sync_ui::SYNC_FIELDS)
+                .map(|i| cx.focus_handle().tab_index(90 + i as isize).tab_stop(true))
+                .collect(),
+            update_ui: crate::update_ui::UpdateUi::new(veyhost_store::data_dir()),
+            update_focus: (0..crate::update_ui::UPDATE_FIELDS)
+                .map(|i| cx.focus_handle().tab_index(100 + i as isize).tab_stop(true))
+                .collect(),
             next_docker_op: 1,
             docker_query: String::new(),
             docker_log_query: String::new(),
@@ -847,11 +950,11 @@ impl Shell {
             next_session_id: 1,
             session_event_tx,
             pending_host_key: None,
-            term_focus,
+            term_pane_focus,
             term_focused: false,
-            term_geometry: Rc::new(RefCell::new(None)),
-            term_snapshot: RefCell::new(None),
-            term_selecting: false,
+            term_geometries: RefCell::new(HashMap::new()),
+            term_snapshots: RefCell::new(HashMap::new()),
+            term_selecting: None,
             dev_trust_host_key: std::env::var("VEYHOST_DEV_TRUST_HOST_KEY").as_deref() == Ok("1"),
             dev_send: std::env::var("VEYHOST_DEV_SEND")
                 .ok()
@@ -862,16 +965,19 @@ impl Shell {
             _session_events: session_events,
             _term_focus_subs: Vec::new(),
         };
-        // Track terminal focus for cursor rendering and key routing.
-        let focus_handle = shell.term_focus.clone();
-        let on_focus = cx.on_focus(&focus_handle, window, |this, _, cx| {
-            this.term_focused = true;
-            cx.notify();
-        });
-        let on_blur = cx.on_focus_out(&focus_handle, window, |this, _, _, cx| {
-            this.term_focused = false;
-            cx.notify();
-        });
+        // Track terminal focus for cursor rendering and key routing
+        // (render also derives it from the window each frame).
+        let mut subs: Vec<gpui::Subscription> = Vec::new();
+        for handle in shell.term_pane_focus.clone() {
+            subs.push(cx.on_focus(&handle, window, |this, _, cx| {
+                this.term_focused = true;
+                cx.notify();
+            }));
+            subs.push(cx.on_focus_out(&handle, window, |this, _, _, cx| {
+                this.term_focused = false;
+                cx.notify();
+            }));
+        }
         let grid_handle = shell.hosts_grid_focus.clone();
         let on_grid_focus = cx.on_focus(&grid_handle, window, |this, _, cx| {
             this.hosts_grid_focused = true;
@@ -888,13 +994,7 @@ impl Shell {
                 cx.notify();
             }
         });
-        let subs = vec![
-            on_focus,
-            on_blur,
-            on_grid_focus,
-            on_grid_blur,
-            on_activation,
-        ];
+        subs.extend([on_grid_focus, on_grid_blur, on_activation]);
         shell._term_focus_subs = subs;
         // Dev/screenshot affordance only: unlock a throwaway vault without
         // typing. Never set this for a real vault; the password is read
@@ -982,6 +1082,8 @@ impl Shell {
                     .into(),
                 tags: vault.data.tag_names(h),
                 identity_name: vault.data.identity(h.identity_id).map(|i| i.name.clone()),
+                team_badge: vault.data.team_badge(h.vault_id),
+                can_edit: vault.data.can_edit_vault(h.vault_id),
                 online: self
                     .term_sessions
                     .iter()
@@ -1062,8 +1164,7 @@ impl Shell {
         // Only a rendered terminal pane may take keyboard focus;
         // Terminal details (no session) keep the root.
         if self.tab == Tab::Terminal && self.active_session().is_some() {
-            let handle = self.term_focus.clone();
-            window.focus(&handle, cx);
+            self.focus_terminal_pane(window, cx);
         } else {
             window.focus(&self.root_focus, cx);
         }
@@ -1268,10 +1369,14 @@ impl Shell {
             }
             Some(Confirm::DeleteGroup(id, name)) => {
                 if let Some(vault) = &mut self.vault {
-                    vault.data.delete_group(id);
-                    self.save_vault();
-                    self.status_message =
-                        Some(format!("Group {name} deleted; its hosts are ungrouped"));
+                    match vault.data.delete_group(id) {
+                        Ok(()) => {
+                            self.save_vault();
+                            self.status_message =
+                                Some(format!("Group {name} deleted; its hosts are ungrouped"));
+                        }
+                        Err(e) => self.status_message = Some(e.to_string()),
+                    }
                 }
             }
             Some(Confirm::DockerAction {
@@ -1381,6 +1486,7 @@ impl Shell {
         self.ops.clear();
         self.ops_ui = crate::ops::OpsUi::default();
         self.snippets_ui = crate::snippets::SnippetsUi::default();
+        self.sync_ui.reset_on_lock();
         self.docker_query.clear();
         self.docker_cursor = 0;
         self.docker_log_query.clear();
@@ -1416,7 +1522,11 @@ impl Shell {
             && let Err(e) = vault.save()
         {
             self.status_message = Some(format!("Could not save vault: {e}"));
+            return;
         }
+        // Offline-first: every mutation is already saved locally;
+        // sync pushes the delta in the background when signed in.
+        self.sync_schedule(false);
     }
 
     fn reset_sessions(&mut self) {
@@ -1465,8 +1575,27 @@ impl Shell {
             match open.as_str() {
                 "add-host" => self.open_add_host(),
                 "add-identity" => self.open_add_identity(),
+                // Issue #3 form kinds, for screenshot verification.
+                "add-identity-certificate" => {
+                    self.open_add_identity();
+                    if let Some(form) = &mut self.identity_form {
+                        form.kind = crate::forms::IdentityKind::Certificate;
+                    }
+                }
+                "add-identity-security-key" => {
+                    self.open_add_identity();
+                    if let Some(form) = &mut self.identity_form {
+                        form.kind = crate::forms::IdentityKind::SecurityKey;
+                    }
+                }
                 _ => {}
             }
+        }
+        // Sync: prefill the Settings form, pull/push deltas and load
+        // the device list when signed in (all background).
+        self.sync_prefill();
+        if self.vault.as_ref().is_some_and(|v| v.data.sync.signed_in()) {
+            self.sync_schedule(true);
         }
         // Dev/screenshot affordance: auto-connect a named host in a
         // throwaway vault (VEYHOST_DEV_CONNECT=<host name>).
@@ -1478,6 +1607,9 @@ impl Shell {
         {
             self.connect_host(host_id, window, cx);
         }
+        // Dev/screenshot terminal setup (local/split/broadcast/
+        // search/record/replay) after any dev auto-connect.
+        self.dev_terminal_setup(window, cx);
     }
 
     /// Create or unlock, with Argon2id on a background thread so the UI
@@ -1575,6 +1707,22 @@ impl Shell {
     pub fn open_edit_host(&mut self, id: Uuid) {
         if let Some(vault) = &self.vault
             && let Some(host) = vault.data.host(id)
+            && !vault.data.can_edit_vault(host.vault_id)
+        {
+            // Viewer team host (#24): read-only everywhere, not
+            // just on the card that hides the edit button.
+            self.status_message = Some(format!(
+                "{} is shared with you read-only ({}); editing needs Editor access.",
+                host.name,
+                vault
+                    .data
+                    .team_badge(host.vault_id)
+                    .unwrap_or_else(|| "team vault".into())
+            ));
+            return;
+        }
+        if let Some(vault) = &self.vault
+            && let Some(host) = vault.data.host(id)
         {
             let draft = HostDraft::from_host(&vault.data, host);
             let identity = vault.data.identity(draft.identity_id);
@@ -1655,7 +1803,19 @@ impl Shell {
 
         // Resolve the Authentication section into an identity id,
         // creating/updating/forking the vault identity behind the
-        // scenes for inline credentials.
+        // scenes for inline credentials. The credential lands in
+        // the host's vault (personal, or the team vault for a
+        // shared host edited as Editor).
+        let form_vault_id = self
+            .vault
+            .as_ref()
+            .map(|vault| {
+                editing
+                    .and_then(|id| vault.data.host(id))
+                    .map(|host| host.vault_id)
+                    .unwrap_or(vault.data.vault.id)
+            })
+            .unwrap_or_default();
         let original_identity_id = form.original_identity_id;
         let suggested_name = format!("{username}@{hostname}");
         let mut generated_public = None;
@@ -1682,6 +1842,7 @@ impl Shell {
                         Some(vault) => vault
                             .data
                             .upsert_host_credential(
+                                form_vault_id,
                                 original_identity_id,
                                 editing,
                                 &suggested_name,
@@ -1758,6 +1919,7 @@ impl Shell {
                         Some(vault) => vault
                             .data
                             .upsert_host_credential(
+                                form_vault_id,
                                 original_identity_id,
                                 editing,
                                 &suggested_name,
@@ -1848,10 +2010,21 @@ impl Shell {
     pub fn open_edit_identity(&mut self, id: Uuid) {
         if let Some(vault) = &self.vault
             && let Some(identity) = vault.data.identity(Some(id))
+            && !vault.data.can_edit_vault(identity.vault_id)
+        {
+            self.status_message = Some(format!(
+                "{} is shared with you read-only; editing needs Editor access.",
+                identity.name
+            ));
+            return;
+        }
+        if let Some(vault) = &self.vault
+            && let Some(identity) = vault.data.identity(Some(id))
         {
             let kind = match &identity.auth {
-                veyhost_core::AuthMethod::PrivateKey { .. }
-                | veyhost_core::AuthMethod::Certificate { .. } => IdentityKind::KeyFile,
+                veyhost_core::AuthMethod::PrivateKey { .. } => IdentityKind::KeyFile,
+                veyhost_core::AuthMethod::Certificate { .. } => IdentityKind::Certificate,
+                veyhost_core::AuthMethod::SecurityKey { .. } => IdentityKind::SecurityKey,
                 _ => IdentityKind::Password,
             };
             let mut form = IdentityForm::new();
@@ -1928,6 +2101,103 @@ impl Shell {
                                 form.error = Some(e.to_string());
                             }
                             return;
+                        }
+                    }
+                }
+            }
+            IdentityKind::Certificate | IdentityKind::SecurityKey => {
+                let security_key = form.kind == IdentityKind::SecurityKey;
+                let key_path = form.fields[3].trim().to_string();
+                let cert_path = form.fields[5].trim().to_string();
+                if editing.is_some() && key_path.is_empty() && cert_path.is_empty() {
+                    // Editing name/username only: keep stored material.
+                    match self
+                        .vault
+                        .as_ref()
+                        .and_then(|v| v.data.identity(editing))
+                        .map(|i| i.auth.clone())
+                    {
+                        Some(veyhost_core::AuthMethod::Certificate {
+                            key_pem,
+                            certificate,
+                            passphrase,
+                        }) if !security_key => IdentityAuthDraft::Certificate {
+                            key_pem,
+                            certificate,
+                            passphrase,
+                        },
+                        Some(veyhost_core::AuthMethod::SecurityKey {
+                            key_pem,
+                            passphrase,
+                            certificate,
+                        }) if security_key => IdentityAuthDraft::SecurityKey {
+                            key_pem,
+                            passphrase,
+                            certificate,
+                        },
+                        _ => {
+                            if let Some(form) = &mut self.identity_form {
+                                form.error = Some(
+                                    "Enter the key file path (and certificate path) to replace the stored material."
+                                        .into(),
+                                );
+                            }
+                            return;
+                        }
+                    }
+                } else {
+                    if key_path.is_empty() || (!security_key && cert_path.is_empty()) {
+                        if let Some(form) = &mut self.identity_form {
+                            form.error = Some(if security_key {
+                                "Enter the security-key file path (e.g. ~/.ssh/id_ed25519_sk)."
+                                    .into()
+                            } else {
+                                "Enter both the private key and certificate file paths.".into()
+                            });
+                        }
+                        return;
+                    }
+                    let passphrase = if secret.is_empty() {
+                        None
+                    } else {
+                        Some(secret.clone())
+                    };
+                    let key_pem = match import_private_key_file(
+                        &expand_home(&key_path),
+                        passphrase.as_deref(),
+                    ) {
+                        Ok(pem) => pem.to_string(),
+                        Err(e) => {
+                            if let Some(form) = &mut self.identity_form {
+                                form.error = Some(e.to_string());
+                            }
+                            return;
+                        }
+                    };
+                    let certificate = if cert_path.is_empty() {
+                        None
+                    } else {
+                        match import_certificate_file(&expand_home(&cert_path)) {
+                            Ok(text) => Some(text),
+                            Err(e) => {
+                                if let Some(form) = &mut self.identity_form {
+                                    form.error = Some(e.to_string());
+                                }
+                                return;
+                            }
+                        }
+                    };
+                    if security_key {
+                        IdentityAuthDraft::SecurityKey {
+                            key_pem,
+                            passphrase,
+                            certificate,
+                        }
+                    } else {
+                        IdentityAuthDraft::Certificate {
+                            key_pem,
+                            certificate: certificate.expect("checked non-empty above"),
+                            passphrase,
                         }
                     }
                 }
@@ -2019,6 +2289,7 @@ impl Shell {
             return;
         };
         self.active_session = Some(next);
+        self.reconcile_layout();
         self.nav = 0;
         // In focus mode Ctrl+Tab changes the host underneath the
         // current view (Monitor/Files/Docker follow the session);
@@ -2073,14 +2344,39 @@ impl Shell {
         self.focus_mode = false;
         // Dropping the reply counts as rejection in the worker.
         self.pending_host_key = None;
-        self.term_selecting = false;
+        self.term_selecting = None;
+        // Stage 4 state dies with the sessions: layout, broadcast,
+        // search, recordings and casts (a cast can contain session
+        // output, so it must not survive a vault lock).
+        self.term_layout = None;
+        self.term_layout_focus = None;
+        self.broadcast_on = false;
+        self.broadcast_targets.clear();
+        self.term_search_open = false;
+        self.term_search_query.clear();
+        self.recordings.clear();
+        self.last_cast = None;
+        self.replay = None;
+        self.replay_last_tick = None;
+        self.divider_drag = None;
     }
 
     /// Connect to a real host from the vault. Builds the hop chain
     /// (jump hosts first, target last) from vault records; every hop's
     /// pinned fingerprint travels with its parameters.
     pub fn connect_host(&mut self, host_id: Uuid, window: &mut Window, cx: &mut Context<Self>) {
-        self.connect_host_with(host_id, window, cx, None);
+        let _ = self.connect_host_with(host_id, window, cx, None);
+    }
+
+    /// Connect and return the new session id (`None` when a
+    /// password prompt or an error intervened) — splits need it.
+    pub fn connect_host_id(
+        &mut self,
+        host_id: Uuid,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<u64> {
+        self.connect_host_with(host_id, window, cx, None)
     }
 
     /// Connect, optionally with a transient connect-time credential
@@ -2091,10 +2387,10 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
         transient: Option<(Uuid, veyhost_core::Identity)>,
-    ) {
+    ) -> Option<u64> {
         let Some(vault) = &self.vault else {
             self.status_message = Some("Unlock your vault first".into());
-            return;
+            return None;
         };
         // Walk the jump chain (nearest first in the record), guarding
         // against cycles and missing records.
@@ -2103,7 +2399,7 @@ impl Shell {
         while let Some(id) = current {
             if chain.contains(&id) {
                 self.status_message = Some("Jump host chain loops back on itself".into());
-                return;
+                return None;
             }
             chain.push(id);
             current = vault
@@ -2117,7 +2413,7 @@ impl Shell {
         for id in &chain {
             let Some(host) = vault.data.host(*id) else {
                 self.status_message = Some("A host in the jump chain no longer exists".into());
-                return;
+                return None;
             };
             // No stored credential (or an "ask at connect"
             // identity) is not a dead end: prompt for the login
@@ -2152,7 +2448,7 @@ impl Shell {
                             cursor_field: usize::MAX,
                             error: None,
                         });
-                        return;
+                        return None;
                     }
                 }
             } else {
@@ -2166,7 +2462,7 @@ impl Shell {
                 Ok(params) => hops.push(params),
                 Err(e) => {
                     self.status_message = Some(e.user_message());
-                    return;
+                    return None;
                 }
             }
         }
@@ -2184,9 +2480,8 @@ impl Shell {
             .unwrap_or_default();
         let address_label = format!("{}@{}:{}", username, target.hostname, target.port);
         let (cols, rows) = self
-            .term_geometry
-            .borrow()
-            .map(|g| (g.cols as u32, g.rows as u32))
+            .active_session()
+            .map(|s| (s.term.cols() as u32, s.term.rows() as u32))
             .unwrap_or((100, 30));
         let id = self.next_session_id;
         self.next_session_id += 1;
@@ -2217,10 +2512,11 @@ impl Shell {
             self.host = i;
         }
         self.status_message = Some(format!("Connecting to {host_name}…"));
+        self.reconcile_layout();
         if self.tab == Tab::Terminal {
-            let handle = self.term_focus.clone();
-            window.focus(&handle, cx);
+            self.focus_terminal_pane(window, cx);
         }
+        Some(id)
     }
 
     /// Submit the connect-time password prompt: optionally save
@@ -2255,11 +2551,12 @@ impl Shell {
             let suggested_name = format!("{username}@{}", host.hostname);
             // Same login already stored? Attach that identity
             // instead of storing the secret a second time.
-            if let Some(reuse_id) =
-                vault
-                    .data
-                    .find_reusable_password_identity(&username, &password, host.identity_id)
-            {
+            if let Some(reuse_id) = vault.data.find_reusable_password_identity(
+                host.vault_id,
+                &username,
+                &password,
+                host.identity_id,
+            ) {
                 let mut draft = HostDraft::from_host(&vault.data, &host);
                 draft.username = username;
                 draft.identity_id = Some(reuse_id);
@@ -2273,6 +2570,7 @@ impl Shell {
                 return;
             }
             match vault.data.upsert_host_credential(
+                host.vault_id,
                 host.identity_id,
                 Some(credential_host_id),
                 &suggested_name,
@@ -2339,14 +2637,24 @@ impl Shell {
         if let Some(session) = self.term_sessions.iter().find(|t| t.id == id) {
             session.request_close();
         }
+        // A recording of a closing session is kept as the last cast.
+        self.finalize_recording(id);
+        self.broadcast_targets.remove(&id);
         self.release_monitor(id);
         self.release_files(id);
         self.release_docker(id);
         self.release_ops(id);
         self.release_snippet_runs(id);
         self.term_sessions.retain(|t| t.id != id);
+        if let Some(layout) = self.term_layout.take() {
+            self.term_layout = layout.remove(id);
+        }
         if self.active_session == Some(id) {
-            self.active_session = self.term_sessions.last().map(|t| t.id);
+            self.active_session = self
+                .layout_leaves()
+                .first()
+                .copied()
+                .or_else(|| self.term_sessions.last().map(|t| t.id));
             // Follow the session that took over, so the workspace
             // (and focus mode) shows the host that is now active.
             if let Some(session) = self.active_session() {
@@ -2369,21 +2677,49 @@ impl Shell {
         {
             self.pending_host_key = None;
         }
+        self.reconcile_layout();
     }
 
-    /// Reconnect: replace a dead session in place with a fresh attempt
-    /// to the same host, keeping tab order.
+    /// Reconnect: replace a dead session in place with a fresh
+    /// attempt to the same host (or a fresh local shell), keeping
+    /// tab order and the pane it occupied.
     pub fn reconnect_session(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
         let Some(position) = self.term_sessions.iter().position(|t| t.id == id) else {
             return;
         };
-        let host_id = self.term_sessions[position].host_id;
+        let (host_id, is_local) = {
+            let session = &self.term_sessions[position];
+            (session.host_id, session.is_local())
+        };
+        let new_id = if is_local {
+            self.active_session = Some(id);
+            let new_id = self.create_local_session();
+            self.tab = Tab::Terminal;
+            self.main_view = MainView::Workspace;
+            Some(new_id)
+        } else {
+            self.connect_host_id(host_id, window, cx)
+        };
+        let Some(new_id) = new_id else {
+            return;
+        };
+        // The new session takes over the old pane; closing the old
+        // one then cannot collapse the layout under it.
+        if let Some(layout) = &mut self.term_layout {
+            layout.replace(id, new_id);
+        }
+        self.active_session = Some(new_id);
         self.close_session(id);
-        self.connect_host(host_id, window, cx);
+        self.active_session = Some(new_id);
         // Move the new session back to the old tab position.
-        if let Some(new) = self.term_sessions.pop() {
+        if let Some(at) = self.term_sessions.iter().position(|t| t.id == new_id) {
+            let session = self.term_sessions.remove(at);
             let at = position.min(self.term_sessions.len());
-            self.term_sessions.insert(at, new);
+            self.term_sessions.insert(at, session);
+        }
+        self.reconcile_layout();
+        if self.tab == Tab::Terminal {
+            self.focus_terminal_pane(window, cx);
         }
     }
 
@@ -2421,8 +2757,7 @@ impl Shell {
                     session.send_resize(session.term.cols() as u32, session.term.rows() as u32);
                     self.status_message = Some(format!("Connected to {}", session.host_name));
                     if self.active_session == Some(id) && self.tab == Tab::Terminal {
-                        let handle = self.term_focus.clone();
-                        window.focus(&handle, cx);
+                        self.focus_terminal_pane(window, cx);
                     }
                     if self.dev_send.is_some() {
                         self.dev_send_at = Some(Instant::now() + Duration::from_millis(900));
@@ -2515,6 +2850,7 @@ impl Shell {
                 }
             }
             SessionEvent::Output { id, bytes } => {
+                self.record_output(id, &bytes);
                 let mut replies: Vec<Vec<u8>> = Vec::new();
                 if let Some(session) = self.term_sessions.iter_mut().find(|t| t.id == id) {
                     for event in session.term.feed(&bytes) {
@@ -2542,6 +2878,7 @@ impl Shell {
                 }
             }
             SessionEvent::Closed { id, reason } => {
+                self.finalize_recording(id);
                 if let Some(session) = self.term_sessions.iter_mut().find(|t| t.id == id)
                     && session.is_live()
                 {
@@ -2560,6 +2897,7 @@ impl Shell {
                 self.release_snippet_runs(id);
             }
             SessionEvent::Failed { id, message } => {
+                self.finalize_recording(id);
                 if let Some(session) = self.term_sessions.iter_mut().find(|t| t.id == id) {
                     session.state = SessionState::Failed(message.clone());
                     self.status_message = Some(message);
@@ -2841,12 +3179,24 @@ impl Shell {
         // painted; on another focus view it is stale and must
         // not resize the PTY (returning repaints + resyncs).
         let geometry_pending = self.terminal_visible()
-            && match *self.term_geometry.borrow() {
-                Some(geometry) => self.active_session().is_some_and(|session| {
-                    session.term.cols() != geometry.cols || session.term.rows() != geometry.rows
-                }),
-                None => false,
-            };
+            && self.layout_leaves().into_iter().any(|id| {
+                match (
+                    self.pane_geometry(id),
+                    self.term_sessions.iter().find(|s| s.id == id),
+                ) {
+                    (Some(geometry), Some(session)) => {
+                        session.term.cols() != geometry.cols || session.term.rows() != geometry.rows
+                    }
+                    _ => false,
+                }
+            });
+        if self
+            .replay
+            .as_ref()
+            .is_some_and(|player| player.is_playing())
+        {
+            return 50;
+        }
         let monitor_flow = !self.reduced_motion
             && self.tab == Tab::Monitor
             && self
@@ -2854,6 +3204,9 @@ impl Shell {
                 .is_some_and(|m| m.state == MonitorState::Live);
         if geometry_pending || monitor_flow {
             return motion::CHART_FRAME_MS;
+        }
+        if self.sync_ui.busy {
+            return 250;
         }
         if self.term_sessions.iter().any(|t| t.is_live()) {
             return 100;
@@ -2883,22 +3236,26 @@ impl Shell {
     /// path reports every grid change; while another view covers
     /// the terminal the stale geometry is ignored.
     fn sync_terminal_size(&mut self) -> bool {
-        if !self.terminal_visible() {
+        if !self.terminal_visible() || self.replay.is_some() {
             return false;
         }
-        let Some(geometry) = *self.term_geometry.borrow() else {
-            return false;
-        };
-        if let Some(session) = self.active_session_mut()
-            && (session.term.cols() != geometry.cols || session.term.rows() != geometry.rows)
-        {
-            session.term.resize(geometry.cols, geometry.rows);
-            if session.state == SessionState::Connected {
-                session.send_resize(geometry.cols as u32, geometry.rows as u32);
+        let mut changed = false;
+        for id in self.layout_leaves() {
+            let Some(geometry) = self.pane_geometry(id) else {
+                continue;
+            };
+            if let Some(session) = self.term_sessions.iter_mut().find(|s| s.id == id)
+                && (session.term.cols() != geometry.cols || session.term.rows() != geometry.rows)
+            {
+                session.term.resize(geometry.cols, geometry.rows);
+                if session.state == SessionState::Connected {
+                    session.send_resize(geometry.cols as u32, geometry.rows as u32);
+                }
+                self.record_resize(id, geometry.cols, geometry.rows);
+                changed = true;
             }
-            return true;
         }
-        false
+        changed
     }
 
     // ---------- terminal input ----------
@@ -2950,7 +3307,7 @@ impl Shell {
         {
             return false;
         }
-        if self.term_focus.is_focused(window) {
+        if self.term_pane_focus.iter().any(|h| h.is_focused(window)) {
             return true;
         }
         let other_focused = self.palette_focused(window)
@@ -2978,6 +3335,7 @@ impl Shell {
             || self.focus_view_focus.iter().any(|h| h.is_focused(window))
             || self.term_copy_focused(window)
             || self.term_paste_focused(window)
+            || self.term_search_focus.is_focused(window)
             || self.add_focus.is_focused(window)
             || self.add_rail_focus.is_focused(window)
             || self.nav_focus.iter().any(|h| h.is_focused(window))
@@ -2993,13 +3351,7 @@ impl Shell {
         let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) else {
             return;
         };
-        if let Some(session) = self.active_session_mut()
-            && session.state == SessionState::Connected
-        {
-            let bytes = veyhost_terminal::encode_paste(&text, session.term.bracketed_paste());
-            session.term.scroll_to_bottom();
-            session.send_input(bytes);
-        }
+        self.send_terminal_paste(&text);
         cx.notify();
     }
 
@@ -3013,22 +3365,26 @@ impl Shell {
         }
     }
 
-    fn term_cell_at(&self, position: gpui::Point<gpui::Pixels>) -> Option<(usize, usize)> {
-        self.term_geometry
-            .borrow()
+    fn term_cell_at(
+        &self,
+        session_id: u64,
+        position: gpui::Point<gpui::Pixels>,
+    ) -> Option<(usize, usize)> {
+        self.pane_geometry(session_id)
             .map(|g| g.cell_at(position.x.as_f32(), position.y.as_f32()))
     }
 
     pub fn term_mouse_down(
         &mut self,
+        session_id: u64,
         event: &gpui::MouseDownEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.last_activity = Instant::now();
-        let handle = self.term_focus.clone();
-        window.focus(&handle, cx);
-        let Some((col, row)) = self.term_cell_at(event.position) else {
+        self.show_session(session_id);
+        self.focus_terminal_pane(window, cx);
+        let Some((col, row)) = self.term_cell_at(session_id, event.position) else {
             return;
         };
         let shift = event.modifiers.shift;
@@ -3048,17 +3404,22 @@ impl Shell {
                 session.send_input(bytes);
             } else {
                 session.term.selection_start(col, row);
-                self.term_selecting = true;
+                self.term_selecting = Some(session_id);
             }
         }
         cx.notify();
     }
 
-    pub fn term_mouse_move(&mut self, event: &gpui::MouseMoveEvent, cx: &mut Context<Self>) {
-        let Some((col, row)) = self.term_cell_at(event.position) else {
+    pub fn term_mouse_move(
+        &mut self,
+        session_id: u64,
+        event: &gpui::MouseMoveEvent,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((col, row)) = self.term_cell_at(session_id, event.position) else {
             return;
         };
-        if self.term_selecting {
+        if self.term_selecting == Some(session_id) {
             if let Some(session) = self.active_session_mut() {
                 session.term.selection_update(col, row);
             }
@@ -3084,10 +3445,15 @@ impl Shell {
         }
     }
 
-    pub fn term_mouse_up(&mut self, event: &gpui::MouseUpEvent, cx: &mut Context<Self>) {
-        let cell = self.term_cell_at(event.position);
-        if self.term_selecting {
-            self.term_selecting = false;
+    pub fn term_mouse_up(
+        &mut self,
+        session_id: u64,
+        event: &gpui::MouseUpEvent,
+        cx: &mut Context<Self>,
+    ) {
+        let cell = self.term_cell_at(session_id, event.position);
+        if self.term_selecting == Some(session_id) {
+            self.term_selecting = None;
             if let (Some((col, row)), Some(session)) = (cell, self.active_session_mut()) {
                 session.term.selection_update(col, row);
             }
@@ -3115,7 +3481,12 @@ impl Shell {
         cx.notify();
     }
 
-    pub fn term_scroll_wheel(&mut self, event: &gpui::ScrollEvent, cx: &mut Context<Self>) {
+    pub fn term_scroll_wheel(
+        &mut self,
+        session_id: u64,
+        event: &gpui::ScrollEvent,
+        cx: &mut Context<Self>,
+    ) {
         self.last_activity = Instant::now();
         let lines = match event.delta {
             gpui::ScrollDelta::Lines(delta) => delta.y,
@@ -3126,10 +3497,10 @@ impl Shell {
         if lines == 0.0 {
             return;
         }
-        let Some((col, row)) = self.term_cell_at(event.position) else {
+        let Some((col, row)) = self.term_cell_at(session_id, event.position) else {
             return;
         };
-        if let Some(session) = self.active_session_mut() {
+        if let Some(session) = self.term_sessions.iter_mut().find(|s| s.id == session_id) {
             if session.term.mouse_mode()
                 && !event.modifiers.shift
                 && session.state == SessionState::Connected
@@ -3624,6 +3995,7 @@ impl Shell {
                     }
                     "delete" | "backspace" => {
                         if let Some(host) = self.host()
+                            && host.can_edit
                             && let Some(host_id) = host.id
                         {
                             self.confirm = Some(Confirm::DeleteHost(host_id, host.name.clone()));
@@ -3634,6 +4006,75 @@ impl Shell {
                         window.focus(&handle, cx);
                     }
                     _ => {}
+                }
+                cx.notify();
+                return;
+            }
+        }
+
+        // Update form fields (Settings → Updates): manifest URL +
+        // channel public key; Enter checks, Escape leaves.
+        if self.nav == 3 && !modal_open {
+            let update_field = (0..crate::update_ui::UPDATE_FIELDS)
+                .find(|i| self.update_focus[*i].is_focused(window));
+            if let Some(index) = update_field {
+                match key {
+                    "escape" => {
+                        window.focus(&self.root_focus, cx);
+                    }
+                    "enter" => {
+                        self.update_check(false);
+                    }
+                    _ => {
+                        let insert = paste.as_deref().or(if !mods.control && !mods.platform {
+                            event.keystroke.key_char.as_deref()
+                        } else {
+                            None
+                        });
+                        let (buf, cursor) = self.update_ui.field_mut(index);
+                        text_edit(buf, cursor, key, insert);
+                    }
+                }
+                cx.notify();
+                return;
+            }
+        }
+
+        // Sync form fields (Settings): real text inputs with
+        // cursors; Enter signs in (or confirms adoption from the
+        // master-password field), Escape just leaves the field.
+        if self.nav == 3 && !modal_open {
+            let sync_field =
+                (0..crate::sync_ui::SYNC_FIELDS).find(|i| self.sync_focus[*i].is_focused(window));
+            if let Some(index) = sync_field {
+                match key {
+                    "escape" => {
+                        window.focus(&self.root_focus, cx);
+                    }
+                    "enter" => {
+                        if index == crate::sync_ui::SYNC_FIELD_MASTER_PW
+                            && self.sync_ui.confirm_adopt
+                        {
+                            self.sync_adopt();
+                        } else if index == crate::sync_ui::SYNC_FIELD_TEAM_NAME {
+                            self.team_create();
+                        } else if index == crate::sync_ui::SYNC_FIELD_INVITE_EMAIL {
+                            if let Some(vault_id) = self.selected_team_vault() {
+                                self.team_invite(vault_id);
+                            }
+                        } else if index != crate::sync_ui::SYNC_FIELD_MASTER_PW {
+                            self.sync_sign_in();
+                        }
+                    }
+                    _ => {
+                        let insert = paste.as_deref().or(if !mods.control && !mods.platform {
+                            event.keystroke.key_char.as_deref()
+                        } else {
+                            None
+                        });
+                        let (buf, cursor) = self.sync_ui.field_mut(index);
+                        text_edit(buf, cursor, key, insert);
+                    }
                 }
                 cx.notify();
                 return;
@@ -3824,6 +4265,35 @@ impl Shell {
             return;
         }
 
+        // Scrollback search bar (issue #5): while it holds focus it
+        // owns typing; Enter/Shift+Enter step matches, Esc closes
+        // and returns focus to the pane.
+        if self.term_search_open && self.term_search_focus.is_focused(window) {
+            match key {
+                "enter" => self.search_step(!mods.shift, cx),
+                "escape" => self.close_search(window, cx),
+                "f3" => self.search_step(!mods.shift, cx),
+                _ => {
+                    let insert = paste.as_deref().or(if !mods.control && !mods.platform {
+                        event.keystroke.key_char.as_deref()
+                    } else {
+                        None
+                    });
+                    if text_edit(
+                        &mut self.term_search_query,
+                        &mut self.term_search_cursor,
+                        key,
+                        insert,
+                    ) == Some(true)
+                    {
+                        self.apply_search();
+                    }
+                }
+            }
+            cx.notify();
+            return;
+        }
+
         // Focus-bar / Maximize keyboard activation claims Enter,
         // Space and switcher arrows before the view handlers:
         // Files would open the cursor entry on Enter, Docker and
@@ -3980,12 +4450,54 @@ impl Shell {
             } else {
                 self.last_escape_at = None;
             }
-            if mods.control && mods.shift {
+            if mods.control && mods.shift && !mods.alt {
+                // App chords inside the terminal (issue #5): copy/
+                // paste, scrollback search, broadcast, local
+                // terminal, recording, splits, close pane. Every
+                // other Ctrl+Shift combination is swallowed rather
+                // than sent (existing behavior).
                 match key {
                     "c" => self.term_copy_selection(cx),
                     "v" => self.term_paste_clipboard(window, cx),
+                    "s" => self.open_search(window, cx),
+                    "b" => self.toggle_broadcast(cx),
+                    "t" => self.open_local_terminal(window, cx),
+                    "r" => self.toggle_recording(window, cx),
+                    "right" => self.split_focused(SplitDir::Right, window, cx),
+                    "down" => self.split_focused(SplitDir::Down, window, cx),
+                    "w" => {
+                        if let Some(id) = self.active_session {
+                            self.close_session(id);
+                        }
+                    }
                     _ => {}
                 }
+                cx.notify();
+                return;
+            }
+            // Pane focus/resize (issue #5), only with >1 pane so
+            // Alt+Arrow keeps reaching the shell in a single pane.
+            if self.layout_leaves().len() > 1
+                && mods.alt
+                && !mods.platform
+                && matches!(key, "left" | "right" | "up" | "down")
+            {
+                let dir = match key {
+                    "left" => (-1, 0),
+                    "right" => (1, 0),
+                    "up" => (0, -1),
+                    _ => (0, 1),
+                };
+                if mods.control {
+                    self.resize_focused_split(dir, cx);
+                } else if !mods.shift {
+                    self.focus_pane_direction(dir, window, cx);
+                }
+                cx.notify();
+                return;
+            }
+            if key == "f3" && self.term_search_open {
+                self.search_step(!mods.shift, cx);
                 cx.notify();
                 return;
             }
@@ -4004,14 +4516,9 @@ impl Shell {
                 shift: mods.shift,
                 platform: mods.platform,
             };
-            if let Some(session) = self.active_session_mut()
-                && session.state == SessionState::Connected
-                && let Some(bytes) = veyhost_terminal::encode_key(&input, session.term.app_cursor())
-            {
-                session.term.scroll_to_bottom();
-                session.term.selection_clear();
-                session.send_input(bytes);
-            }
+            // Encoded per recipient: broadcast targets may differ
+            // in app-cursor mode.
+            self.send_terminal_key(&input);
             cx.notify();
             return;
         }
@@ -4221,7 +4728,7 @@ impl Shell {
                         })
                         .hover(|el| el.bg(rgb(surface())))
                         .on_click(cx.listener(move |this, _, window, cx| {
-                            this.active_session = Some(id);
+                            this.show_session(id);
                             this.nav = 0;
                             // From the focus bar the current view
                             // stays up and follows the session's
@@ -4250,6 +4757,52 @@ impl Shell {
                         }))
                         .child(dot(dot_color, 7.))
                         .child(div().max_w(px(180.)).truncate().child(label))
+                        // Recording indicator on the tab itself.
+                        .when(self.is_recording(id), |el| el.child(dot(danger(), 7.)))
+                        // Broadcast mark toggle: only while broadcast
+                        // is on, so tabs stay calm otherwise. The
+                        // mark is text+icon, never color alone.
+                        .when(self.broadcast_on, |el| {
+                            let marked = self.broadcast_targets.contains(&id);
+                            el.child(
+                                div()
+                                    .id(("term-session-broadcast", id as usize))
+                                    .role(Role::Button)
+                                    .aria_label(SharedString::from(format!(
+                                        "{} {} in broadcast input",
+                                        if marked { "Exclude" } else { "Include" },
+                                        session.host_name
+                                    )))
+                                    .tooltip(tooltip_view(SharedString::from(if marked {
+                                        "Receiving broadcast input — click to exclude"
+                                    } else {
+                                        "Not receiving broadcast — click to include"
+                                    })))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(3.))
+                                    .px(px(5.))
+                                    .py(px(2.))
+                                    .rounded(px(5.))
+                                    .text_size(px(10.))
+                                    .when(marked, |el| {
+                                        el.bg(tint(danger(), 0.18)).text_color(rgb(danger()))
+                                    })
+                                    .when(!marked, |el| {
+                                        el.text_color(rgb(text_faint()))
+                                            .hover(|el| el.bg(pressed()))
+                                    })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.toggle_broadcast_target(id, cx);
+                                    }))
+                                    .child(icon(
+                                        IconName::Radio,
+                                        11.,
+                                        if marked { danger() } else { text_faint() },
+                                    ))
+                                    .child(if marked { "on" } else { "off" }),
+                            )
+                        })
                         .child(
                             div()
                                 .id(("term-session-close", id as usize))
@@ -5717,6 +6270,9 @@ impl Shell {
                     ),
             )
             .child(self.vault_settings_card(cx))
+            .child(self.update_settings_card(cx))
+            .child(self.sync_settings_card(cx))
+            .child(self.team_settings_card(cx))
     }
 
     fn vault_settings_card(&self, cx: &mut Context<Self>) -> Div {
@@ -5795,18 +6351,23 @@ impl Shell {
                     .text_size(px(type_scale::META))
                     .text_color(rgb(text_muted()))
                     .child(format!(
-                        "Encrypted vault file: {}. Ctrl+L locks immediately. Sync with other devices arrives with issue #10.",
+                        "Encrypted vault file: {}. Ctrl+L locks immediately.",
                         self.vault_path.display()
                     )),
             )
             .child(
                 div().flex().child(
-                    action_button("settings-lock-vault", IconName::Lock, "Lock vault now", ButtonVariant::Secondary)
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.lock_vault();
-                            this.status_message = Some("Vault locked".into());
-                            cx.notify();
-                        })),
+                    action_button(
+                        "settings-lock-vault",
+                        IconName::Lock,
+                        "Lock vault now",
+                        ButtonVariant::Secondary,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.lock_vault();
+                        this.status_message = Some("Vault locked".into());
+                        cx.notify();
+                    })),
                 ),
             );
         card
@@ -6458,6 +7019,7 @@ impl Render for Shell {
             window.set_background_appearance(glass_background_appearance(self.glass));
             self.glass_applied = Some(self.glass);
         }
+        self.reconcile_layout();
         self.term_focused = self.terminal_capture(window);
         // Which search/filter input holds keyboard focus, so
         // exactly that field draws its caret. Derived from the
@@ -6466,7 +7028,9 @@ impl Render for Shell {
         // live Xvfb testing. Two rendered copies of one field
         // (palette title/focus-bar, docker containers/resources)
         // share the field key and cursor.
-        self.focused_input = if self.palette_focused(window) {
+        self.focused_input = if self.term_search_focus.is_focused(window) {
+            Some("term-search")
+        } else if self.palette_focused(window) {
             Some("palette")
         } else if self.host_search_focus.is_focused(window) {
             Some("host-filter")
@@ -6492,6 +7056,24 @@ impl Render for Shell {
             Some("new-tab")
         } else if self.quick_focus.is_focused(window) {
             Some("quick")
+        } else if self.update_focus[crate::update_ui::UPDATE_FIELD_URL].is_focused(window) {
+            Some("update-url")
+        } else if self.update_focus[crate::update_ui::UPDATE_FIELD_KEY].is_focused(window) {
+            Some("update-key")
+        } else if self.sync_focus[crate::sync_ui::SYNC_FIELD_SERVER].is_focused(window) {
+            Some("sync-server")
+        } else if self.sync_focus[crate::sync_ui::SYNC_FIELD_EMAIL].is_focused(window) {
+            Some("sync-email")
+        } else if self.sync_focus[crate::sync_ui::SYNC_FIELD_ACCOUNT_PW].is_focused(window) {
+            Some("sync-account-pw")
+        } else if self.sync_focus[crate::sync_ui::SYNC_FIELD_DEVICE].is_focused(window) {
+            Some("sync-device")
+        } else if self.sync_focus[crate::sync_ui::SYNC_FIELD_MASTER_PW].is_focused(window) {
+            Some("sync-master-pw")
+        } else if self.sync_focus[crate::sync_ui::SYNC_FIELD_TEAM_NAME].is_focused(window) {
+            Some("team-name")
+        } else if self.sync_focus[crate::sync_ui::SYNC_FIELD_INVITE_EMAIL].is_focused(window) {
+            Some("team-invite-email")
         } else {
             None
         };
@@ -6515,6 +7097,10 @@ impl Render for Shell {
         let show_inspector = !focus
             && self.main_view == MainView::Workspace
             && self.host().is_some()
+            // A local terminal has no host to inspect.
+            && !self
+                .active_session()
+                .is_some_and(|session| session.is_local())
             && self.nav == 0
             && ((width >= 1180.0
                 && (self.inspector_open || docker_details || ops_details)

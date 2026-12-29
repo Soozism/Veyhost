@@ -3,8 +3,9 @@
 //! One connection per host carries many channels (PTY, SFTP, exec for
 //! monitoring/ops, Docker socket forwarding, tunnels). This layer
 //! implements connect (direct or through one jump host) + host-key
-//! verification + password / keyboard-interactive / private-key auth +
-//! PTY shell channels + exec channels. SFTP and forwarding build on the
+//! verification + password / keyboard-interactive / private-key /
+//! OpenSSH-certificate / FIDO2 security-key / ssh-agent auth (issue
+//! #3) + PTY shell channels + exec channels. SFTP and forwarding build on the
 //! same [`SshConnection`] handle in later issues.
 //!
 //! Host-key policy is TOFU with an explicit asynchronous decision
@@ -25,7 +26,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use russh::keys::{HashAlg, PrivateKeyWithHashAlg, decode_secret_key};
+use russh::keys::agent::client::AgentClient;
+use russh::keys::{Algorithm, Certificate, HashAlg, PrivateKeyWithHashAlg, decode_secret_key};
 use russh::{ChannelMsg, Disconnect, client};
 use veyhost_core::{AuthMethod, Host, Identity};
 use zeroize::Zeroizing;
@@ -56,6 +58,17 @@ pub enum SshError {
     UnsupportedAuth(&'static str),
     #[error("invalid private key: {0}")]
     InvalidKey(String),
+    /// Certificate cannot be used for this login (expired, not yet
+    /// valid, wrong principal, key mismatch, host certificate).
+    /// Detected locally before any auth attempt, with the specific
+    /// reason — never collapsed into a generic auth failure.
+    #[error("certificate problem: {0}")]
+    Certificate(String),
+    /// FIDO2 security-key / ssh-agent signing could not happen:
+    /// no agent reachable, key not loaded in the agent, or the
+    /// authenticator refused (touch/PIN). The detail says which.
+    #[error("security key / agent unavailable: {0}")]
+    SecurityKeyUnavailable(String),
     #[error("ssh transport error: {0}")]
     Transport(String),
     #[error("command did not report an exit status")]
@@ -94,6 +107,13 @@ impl SshError {
             SshError::InvalidKey(detail) => {
                 format!("The stored private key could not be used: {detail}.")
             }
+            SshError::Certificate(detail) => {
+                format!("The stored certificate cannot log in: {detail}.")
+            }
+            SshError::SecurityKeyUnavailable(detail) => format!(
+                "Security-key signing did not happen: {detail}. \
+                 Load the key into ssh-agent (ssh-add) and touch the authenticator when it blinks."
+            ),
             SshError::Transport(detail) => format!("SSH transport error: {detail}"),
             SshError::NoExitStatus => "The command did not report an exit status.".into(),
         }
@@ -166,6 +186,29 @@ pub enum SshAuth {
         key_pem: Zeroizing<String>,
         passphrase: Option<Zeroizing<String>>,
     },
+    /// OpenSSH user certificate + its private key (issue #3).
+    Certificate {
+        key_pem: Zeroizing<String>,
+        certificate: String,
+        passphrase: Option<Zeroizing<String>>,
+    },
+    /// FIDO2 security key (issue #3). `key_pem` is the `sk-` handle
+    /// file; the private key stays on the authenticator and signing
+    /// is delegated to the local ssh-agent, which drives the device
+    /// (touch/PIN). `agent_socket` overrides `SSH_AUTH_SOCK`
+    /// (tests, non-standard agents); `None` uses the environment /
+    /// platform default (Pageant / OpenSSH named pipe on Windows).
+    SecurityKey {
+        key_pem: Zeroizing<String>,
+        passphrase: Option<Zeroizing<String>>,
+        certificate: Option<String>,
+        agent_socket: Option<String>,
+    },
+    /// Sign with whatever identities the local ssh-agent holds
+    /// (including security keys loaded into it). No secret stored.
+    Agent {
+        agent_socket: Option<String>,
+    },
 }
 
 /// Everything needed to open one SSH connection.
@@ -201,16 +244,26 @@ impl ConnectParams {
                 key_pem: Zeroizing::new(key_pem.clone()),
                 passphrase: passphrase.clone().map(Zeroizing::new),
             },
-            AuthMethod::Certificate { .. } => {
-                return Err(SshError::UnsupportedAuth(
-                    "certificate auth lands with the keychain issue (#3)",
-                ));
-            }
-            AuthMethod::Agent => {
-                return Err(SshError::UnsupportedAuth(
-                    "ssh-agent auth lands with the keychain issue (#3); attach a password or key identity",
-                ));
-            }
+            AuthMethod::Certificate {
+                key_pem,
+                certificate,
+                passphrase,
+            } => SshAuth::Certificate {
+                key_pem: Zeroizing::new(key_pem.clone()),
+                certificate: certificate.clone(),
+                passphrase: passphrase.clone().map(Zeroizing::new),
+            },
+            AuthMethod::SecurityKey {
+                key_pem,
+                passphrase,
+                certificate,
+            } => SshAuth::SecurityKey {
+                key_pem: Zeroizing::new(key_pem.clone()),
+                passphrase: passphrase.clone().map(Zeroizing::new),
+                certificate: certificate.clone(),
+                agent_socket: None,
+            },
+            AuthMethod::Agent => SshAuth::Agent { agent_socket: None },
             AuthMethod::Interactive => {
                 return Err(SshError::UnsupportedAuth(
                     "interactive auth needs a connect-time prompt (issue #4 follow-up); attach a password or key identity",
@@ -681,17 +734,40 @@ async fn authenticate(handle: &mut client::Handle<Handler>, params: &ConnectPara
         SshAuth::PrivateKey {
             key_pem,
             passphrase,
+        } => key_auth(handle, &params.username, key_pem, passphrase, None, None).await?,
+        SshAuth::Certificate {
+            key_pem,
+            certificate,
+            passphrase,
         } => {
-            let key = decode_secret_key(key_pem, passphrase.as_deref().map(|p| p.as_str()))
-                .map_err(|e| SshError::InvalidKey(e.to_string()))?;
-            let hash_alg = handle.best_supported_rsa_hash().await?.flatten();
-            handle
-                .authenticate_publickey(
-                    &params.username,
-                    PrivateKeyWithHashAlg::new(Arc::new(key), hash_alg),
-                )
-                .await?
-                .success()
+            key_auth(
+                handle,
+                &params.username,
+                key_pem,
+                passphrase,
+                Some(certificate),
+                None,
+            )
+            .await?
+        }
+        SshAuth::SecurityKey {
+            key_pem,
+            passphrase,
+            certificate,
+            agent_socket,
+        } => {
+            key_auth(
+                handle,
+                &params.username,
+                key_pem,
+                passphrase,
+                certificate.as_deref(),
+                Some(agent_socket.as_deref()),
+            )
+            .await?
+        }
+        SshAuth::Agent { agent_socket } => {
+            agent_auth(handle, &params.username, agent_socket.as_deref()).await?
         }
     };
     if authenticated {
@@ -702,6 +778,238 @@ async fn authenticate(handle: &mut client::Handle<Handler>, params: &ConnectPara
             hostname: params.hostname.clone(),
         })
     }
+}
+
+fn is_security_key(algorithm: Algorithm) -> bool {
+    matches!(
+        algorithm,
+        Algorithm::SkEd25519 | Algorithm::SkEcdsaSha2NistP256
+    )
+}
+
+/// Parse + locally validate a user certificate for this login:
+/// user cert (not host), belongs to the key, inside its validity
+/// window, and `username` is one of its principals (empty principal
+/// list means any, per OpenSSH). Failing here is a specific
+/// [`SshError::Certificate`], not a mysterious server rejection.
+fn checked_certificate(
+    certificate: &str,
+    key: &russh::keys::PrivateKey,
+    username: &str,
+) -> Result<Certificate> {
+    let cert = Certificate::from_openssh(certificate.trim())
+        .map_err(|e| SshError::Certificate(format!("cannot parse certificate: {e}")))?;
+    if cert.cert_type() != russh::keys::ssh_key::certificate::CertType::User {
+        return Err(SshError::Certificate(
+            "this is a host certificate, not a user certificate".into(),
+        ));
+    }
+    if key.public_key().key_data() != cert.public_key() {
+        return Err(SshError::Certificate(
+            "certificate does not belong to the stored private key".into(),
+        ));
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    if now < cert.valid_after() {
+        return Err(SshError::Certificate(format!(
+            "certificate \u{201c}{}\u{201d} is not valid yet (valid from unix {})",
+            cert.key_id(),
+            cert.valid_after()
+        )));
+    }
+    if now > cert.valid_before() {
+        return Err(SshError::Certificate(format!(
+            "certificate \u{201c}{}\u{201d} expired (valid until unix {}); ask your CA to re-issue it",
+            cert.key_id(),
+            cert.valid_before()
+        )));
+    }
+    let principals = cert.valid_principals();
+    if !principals.is_empty() && !principals.iter().any(|p| p == username) {
+        return Err(SshError::Certificate(format!(
+            "certificate \u{201c}{}\u{201d} principals are [{}], which does not include login user {username}",
+            cert.key_id(),
+            principals.join(", ")
+        )));
+    }
+    Ok(cert)
+}
+
+/// Connect to the local ssh-agent. `socket` overrides the platform
+/// default (`SSH_AUTH_SOCK` on Unix; OpenSSH named pipe, then
+/// Pageant, on Windows). Errors are honest about which step failed:
+/// a security key cannot sign without its agent.
+async fn connect_agent(
+    socket: Option<&str>,
+) -> Result<AgentClient<Box<dyn russh::keys::agent::client::AgentStream + Send + Unpin>>> {
+    #[cfg(unix)]
+    {
+        let client = match socket {
+            Some(path) => AgentClient::connect_uds(path).await,
+            None => AgentClient::connect_env().await,
+        };
+        client.map(|c| c.dynamic()).map_err(|e| {
+            SshError::SecurityKeyUnavailable(format!(
+                "cannot reach ssh-agent{}: {e}",
+                socket
+                    .map(|p| format!(" at {p}"))
+                    .unwrap_or_else(|| " (SSH_AUTH_SOCK)".into())
+            ))
+        })
+    }
+    #[cfg(windows)]
+    {
+        if let Some(pipe) = socket {
+            return AgentClient::connect_named_pipe(pipe)
+                .await
+                .map(|c| c.dynamic())
+                .map_err(|e| {
+                    SshError::SecurityKeyUnavailable(format!(
+                        "cannot reach ssh-agent pipe {pipe}: {e}"
+                    ))
+                });
+        }
+        // Windows OpenSSH agent first (it drives FIDO2 keys), then
+        // Pageant. Neither running is reported, not papered over.
+        match AgentClient::connect_named_pipe(r"\\.\pipe\openssh-ssh-agent").await {
+            Ok(client) => Ok(client.dynamic()),
+            Err(openssh_err) => AgentClient::connect_pageant()
+                .await
+                .map(|c| c.dynamic())
+                .map_err(|pageant_err| {
+                    SshError::SecurityKeyUnavailable(format!(
+                        "cannot reach the Windows OpenSSH agent ({openssh_err}) or Pageant ({pageant_err})"
+                    ))
+                }),
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = socket;
+        Err(SshError::SecurityKeyUnavailable(
+            "ssh-agent signing is not available on this platform".into(),
+        ))
+    }
+}
+
+/// Key-based auth for plain keys, certificates and security keys.
+/// A security key (explicit, or an `sk-` key saved through the plain
+/// path) has no private material to sign with locally: signing is
+/// delegated to ssh-agent via russh's `Signer` path, which is also
+/// what makes the authenticator blink for touch/PIN. `agent` is
+/// `Some(socket_override)` when the identity is a security key.
+async fn key_auth(
+    handle: &mut client::Handle<Handler>,
+    username: &str,
+    key_pem: &str,
+    passphrase: &Option<Zeroizing<String>>,
+    certificate: Option<&str>,
+    agent: Option<Option<&str>>,
+) -> Result<bool> {
+    let key = decode_secret_key(key_pem, passphrase.as_deref().map(|p| p.as_str()))
+        .map_err(|e| SshError::InvalidKey(e.to_string()))?;
+    let cert = certificate
+        .map(|text| checked_certificate(text, &key, username))
+        .transpose()?;
+    let hash_alg = handle.best_supported_rsa_hash().await?.flatten();
+    if is_security_key(key.algorithm()) || agent.is_some() {
+        if !is_security_key(key.algorithm()) {
+            return Err(SshError::InvalidKey(
+                "identity is marked as a security key but the stored key is not an sk- key".into(),
+            ));
+        }
+        let mut agent_client = connect_agent(agent.flatten()).await?;
+        let result = match cert {
+            Some(cert) => {
+                handle
+                    .authenticate_certificate_with(username, cert, hash_alg, &mut agent_client)
+                    .await
+            }
+            None => {
+                handle
+                    .authenticate_publickey_with(
+                        username,
+                        key.public_key().clone(),
+                        hash_alg,
+                        &mut agent_client,
+                    )
+                    .await
+            }
+        };
+        return result.map(|r| r.success()).map_err(|e| {
+            SshError::SecurityKeyUnavailable(format!(
+                "ssh-agent could not sign with the security key ({e}); \
+                 is the key loaded (ssh-add) and the authenticator plugged in?"
+            ))
+        });
+    }
+    let key = PrivateKeyWithHashAlg::new(Arc::new(key), hash_alg);
+    let result = match cert {
+        Some(cert) => {
+            handle
+                .authenticate_openssh_cert(username, key, cert)
+                .await?
+        }
+        None => handle.authenticate_publickey(username, key).await?,
+    };
+    Ok(result.success())
+}
+
+/// ssh-agent auth: try every identity the agent holds (plain keys,
+/// certificates and security keys alike — the agent signs, including
+/// driving a FIDO2 authenticator). An empty agent is a specific
+/// error, not an auth failure.
+async fn agent_auth(
+    handle: &mut client::Handle<Handler>,
+    username: &str,
+    socket: Option<&str>,
+) -> Result<bool> {
+    use russh::keys::agent::AgentIdentity;
+    let mut agent_client = connect_agent(socket).await?;
+    let identities = agent_client.request_identities().await.map_err(|e| {
+        SshError::SecurityKeyUnavailable(format!("ssh-agent did not list identities: {e}"))
+    })?;
+    if identities.is_empty() {
+        return Err(SshError::SecurityKeyUnavailable(
+            "ssh-agent holds no identities; load a key with ssh-add first".into(),
+        ));
+    }
+    let hash_alg = handle.best_supported_rsa_hash().await?.flatten();
+    for identity in identities {
+        let result = match identity {
+            AgentIdentity::PublicKey { key, .. } => {
+                handle
+                    .authenticate_publickey_with(username, key, hash_alg, &mut agent_client)
+                    .await
+            }
+            AgentIdentity::Certificate { certificate, .. } => {
+                handle
+                    .authenticate_certificate_with(
+                        username,
+                        certificate,
+                        hash_alg,
+                        &mut agent_client,
+                    )
+                    .await
+            }
+        };
+        match result {
+            Ok(r) if r.success() => return Ok(true),
+            // Server refused this identity; try the next one.
+            Ok(_) => continue,
+            // Agent refused to sign (e.g. touch timeout): surface it
+            // rather than silently moving on.
+            Err(e) => {
+                return Err(SshError::SecurityKeyUnavailable(format!(
+                    "ssh-agent could not sign: {e}"
+                )));
+            }
+        }
+    }
+    Ok(false)
 }
 
 async fn keyboard_interactive_password(

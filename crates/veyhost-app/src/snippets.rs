@@ -169,6 +169,17 @@ impl Shell {
         else {
             return;
         };
+        if self
+            .vault
+            .as_ref()
+            .is_some_and(|vault| !vault.data.can_edit_vault(snippet.vault_id))
+        {
+            self.status_message = Some(format!(
+                "Snippet “{}” is shared with you read-only; editing needs Editor access.",
+                snippet.name
+            ));
+            return;
+        }
         let draft = SnippetDraft::from_snippet(&snippet);
         self.snippets_ui.form = Some(SnippetForm {
             editing: Some(id),
@@ -324,10 +335,9 @@ impl Shell {
         let run = self.snippets_ui.run.take().expect("checked above");
         match run.target {
             SnippetTarget::Terminal => {
-                let Some(session) = self
-                    .active_session()
-                    .filter(|s| s.is_shell() && s.state == SessionState::Connected)
-                else {
+                let Some(session) = self.active_session().filter(|s| {
+                    (s.is_shell() || s.is_local()) && s.state == SessionState::Connected
+                }) else {
                     self.snippets_ui.run = Some(SnippetRunDialog {
                         error: Some(
                             "No connected terminal — connect to a host first, or run as exec."
@@ -351,7 +361,7 @@ impl Shell {
                         self.nav = 0;
                         self.main_view = MainView::Workspace;
                         self.tab = Tab::Terminal;
-                        self.active_session = Some(session_id);
+                        self.show_session(session_id);
                         if let Some(i) = self.hosts().iter().position(|h| h.id == Some(host_id)) {
                             self.host = i;
                         }
@@ -1454,6 +1464,8 @@ mod tests {
             online: true,
             last_connected_at: None,
             distro: None,
+            team_badge: None,
+            can_edit: true,
         }
     }
 

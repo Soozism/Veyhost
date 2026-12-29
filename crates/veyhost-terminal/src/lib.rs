@@ -7,11 +7,15 @@
 //! This crate is the boundary between the emulator and the UI: it owns
 //! the grid, turns PTY bytes into renderable [`Snapshot`]s with abstract
 //! colors (the app maps them through its token contract — raw palette
-//! values live in the app theme, never here), and encodes keyboard,
-//! paste and mouse input back into PTY bytes. No I/O, no GUI: fully
-//! testable headless.
+//! values live in the app theme, never here), encodes keyboard, paste
+//! and mouse input back into PTY bytes, and searches the scrollback.
+//! The [`cast`] module records/replays sessions as asciinema casts and
+//! [`local`] spawns the system shell in a PTY for the local terminal.
+//! No GUI: fully testable headless.
 
+pub mod cast;
 mod input;
+pub mod local;
 
 pub use input::{KeyInput, MouseButton, encode_key, encode_mouse, encode_paste};
 
@@ -67,6 +71,11 @@ pub struct CellSnapshot {
     pub wide: bool,
     pub spacer: bool,
     pub selected: bool,
+    /// Part of a scrollback-search match (issue #5); the current
+    /// match additionally carries `search_current` so the renderer
+    /// can paint it stronger than the rest.
+    pub search_match: bool,
+    pub search_current: bool,
 }
 
 impl Default for CellSnapshot {
@@ -86,6 +95,8 @@ impl Default for CellSnapshot {
             wide: false,
             spacer: false,
             selected: false,
+            search_match: false,
+            search_current: false,
         }
     }
 }
@@ -163,12 +174,35 @@ impl Dimensions for Size {
 }
 
 /// One terminal session's emulator state.
+/// One scrollback-search match, in grid coordinates: `line` is the
+/// alacritty line index (negative = scrollback, 0 = first screen
+/// row), `col`/`len` are cell columns. A match that wraps onto the
+/// next visual line is stored as one segment per line, sharing the
+/// same match index in [`Terminal::search_state`]'s count.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SearchMatch {
+    pub line: i32,
+    pub col: usize,
+    pub len: usize,
+}
+
+/// Cap on stored matches: a one-letter query in 10k lines of
+/// scrollback must not turn every snapshot into a hash-join. The
+/// count shown to the user is the stored count, and next/prev wrap
+/// within it — documented, never silently wrong about position.
+pub const MAX_SEARCH_MATCHES: usize = 10_000;
+
 pub struct Terminal {
     term: Term<EventProxy>,
     parser: Processor,
     events: Rc<RefCell<Vec<TermEvent>>>,
     cols: usize,
     rows: usize,
+    search_query: String,
+    /// Match segments grouped by match: each inner vec is one
+    /// logical match (one segment unless it wraps).
+    search_matches: Vec<Vec<SearchMatch>>,
+    search_current: Option<usize>,
 }
 
 impl Terminal {
@@ -187,6 +221,9 @@ impl Terminal {
             events,
             cols,
             rows,
+            search_query: String::new(),
+            search_matches: Vec::new(),
+            search_current: None,
         }
     }
 
@@ -202,6 +239,9 @@ impl Terminal {
     /// `PtyWrite` bytes back to the PTY, update the tab title, …).
     pub fn feed(&mut self, bytes: &[u8]) -> Vec<TermEvent> {
         self.parser.advance(&mut self.term, bytes);
+        if !self.search_query.is_empty() {
+            self.refresh_search();
+        }
         std::mem::take(&mut *self.events.borrow_mut())
     }
 
@@ -214,6 +254,9 @@ impl Terminal {
         self.cols = cols;
         self.rows = rows;
         self.term.resize(Size { cols, rows });
+        if !self.search_query.is_empty() {
+            self.refresh_search();
+        }
     }
 
     // ---------- modes the input layer needs ----------
@@ -258,6 +301,193 @@ impl Terminal {
 
     pub fn scroll_to_bottom(&mut self) {
         self.term.scroll_display(Scroll::Bottom);
+    }
+
+    // ---------- scrollback search (issue #5) ----------
+
+    /// Set (or clear, with an empty query) the search query and
+    /// recompute matches over scrollback + screen. Case-insensitive;
+    /// matches may span wrapped lines. The current match becomes
+    /// the first one at or after the visible viewport (wrapping to
+    /// the first overall), and the view scrolls to it. Returns
+    /// `(current, total)` with `current` 1-based, `None` when the
+    /// query is empty or nothing matches.
+    pub fn set_search(&mut self, query: &str) -> Option<(usize, usize)> {
+        self.search_query = query.to_string();
+        self.search_matches = self.compute_matches();
+        if self.search_matches.is_empty() {
+            self.search_current = None;
+            return None;
+        }
+        // First match whose line is in or below the viewport top.
+        let viewport_top = -(self.display_offset() as i32);
+        let index = self
+            .search_matches
+            .iter()
+            .position(|segments| segments[0].line >= viewport_top)
+            .unwrap_or(0);
+        self.search_current = Some(index);
+        self.scroll_to_match(index);
+        self.search_state()
+    }
+
+    pub fn clear_search(&mut self) {
+        self.search_query.clear();
+        self.search_matches.clear();
+        self.search_current = None;
+    }
+
+    pub fn search_query(&self) -> &str {
+        &self.search_query
+    }
+
+    /// `(current, total)`, current 1-based; `None` = no matches.
+    pub fn search_state(&self) -> Option<(usize, usize)> {
+        self.search_current
+            .map(|current| (current + 1, self.search_matches.len()))
+    }
+
+    pub fn search_next(&mut self) -> Option<(usize, usize)> {
+        self.step_search(1)
+    }
+
+    pub fn search_prev(&mut self) -> Option<(usize, usize)> {
+        self.step_search(-1)
+    }
+
+    fn step_search(&mut self, delta: isize) -> Option<(usize, usize)> {
+        let total = self.search_matches.len();
+        if total == 0 {
+            return None;
+        }
+        let current = self.search_current.unwrap_or(0) as isize;
+        let next = (current + delta).rem_euclid(total as isize) as usize;
+        self.search_current = Some(next);
+        self.scroll_to_match(next);
+        self.search_state()
+    }
+
+    /// Recompute after output/resize, keeping the current match
+    /// anchored by its line when it still exists.
+    fn refresh_search(&mut self) {
+        let anchor = self
+            .search_current
+            .and_then(|i| self.search_matches.get(i))
+            .map(|segments| segments[0].line);
+        self.search_matches = self.compute_matches();
+        self.search_current = if self.search_matches.is_empty() {
+            None
+        } else if let Some(line) = anchor {
+            Some(
+                self.search_matches
+                    .iter()
+                    .position(|segments| segments[0].line >= line)
+                    .unwrap_or(self.search_matches.len() - 1),
+            )
+        } else {
+            Some(0)
+        };
+    }
+
+    fn scroll_to_match(&mut self, index: usize) {
+        let Some(segments) = self.search_matches.get(index) else {
+            return;
+        };
+        let line = segments[0].line;
+        // Center the match line in the viewport when possible.
+        let history = self.term.grid().history_size() as i32;
+        let desired = (-(line - self.rows as i32 / 2)).clamp(0, history);
+        let delta = desired - self.display_offset() as i32;
+        if delta != 0 {
+            self.term.scroll_display(Scroll::Delta(delta));
+        }
+    }
+
+    /// All matches of the current query. Lines are joined across
+    /// wrap flags into logical lines first, so a match split by the
+    /// terminal's wrapping still counts once, with one segment per
+    /// visual line for highlighting.
+    fn compute_matches(&self) -> Vec<Vec<SearchMatch>> {
+        let query = self.search_query.to_lowercase();
+        if query.is_empty() {
+            return Vec::new();
+        }
+        let grid = self.term.grid();
+        let history = grid.history_size() as i32;
+        let screen = grid.screen_lines() as i32;
+        let mut matches: Vec<Vec<SearchMatch>> = Vec::new();
+        // Logical line under construction: (line, col) per char of
+        // the lowercased text, so a byte hit maps back to cells.
+        let mut text = String::new();
+        let mut cells: Vec<(i32, usize)> = Vec::new();
+        let flush = |text: &mut String,
+                     cells: &mut Vec<(i32, usize)>,
+                     matches: &mut Vec<Vec<SearchMatch>>| {
+            if !text.is_empty() {
+                let mut start = 0;
+                while matches.len() < MAX_SEARCH_MATCHES {
+                    let Some(found) = text[start..].find(&query) else {
+                        break;
+                    };
+                    let byte = start + found;
+                    let char_index = text[..byte].chars().count();
+                    let char_len = query.chars().count();
+                    // Segment the match per visual line.
+                    let mut segments: Vec<SearchMatch> = Vec::new();
+                    for &(line, col) in &cells[char_index..char_index + char_len] {
+                        match segments.last_mut() {
+                            Some(segment)
+                                if segment.line == line && segment.col + segment.len == col =>
+                            {
+                                segment.len += 1;
+                            }
+                            _ => segments.push(SearchMatch { line, col, len: 1 }),
+                        }
+                    }
+                    matches.push(segments);
+                    start = byte + query.len().max(1);
+                }
+            }
+            text.clear();
+            cells.clear();
+        };
+        for line in -history..screen {
+            let row = &grid[Line(line)];
+            let mut wrapped = false;
+            for col in 0..self.cols {
+                let cell = &row[Column(col)];
+                if cell.flags.contains(Flags::WIDE_CHAR_SPACER)
+                    || cell.flags.contains(Flags::LEADING_WIDE_CHAR_SPACER)
+                {
+                    continue;
+                }
+                // Lowercasing can expand a char (İ → i̇); every
+                // produced char maps to the same cell.
+                for ch in cell.c.to_lowercase() {
+                    text.push(ch);
+                    cells.push((line, col));
+                }
+                if let Some(zerowidth) = cell.zerowidth() {
+                    for &ch in zerowidth {
+                        for lowered in ch.to_lowercase() {
+                            text.push(lowered);
+                            cells.push((line, col));
+                        }
+                    }
+                }
+                if cell.flags.contains(Flags::WRAPLINE) {
+                    wrapped = true;
+                }
+            }
+            if !wrapped {
+                flush(&mut text, &mut cells, &mut matches);
+                if matches.len() >= MAX_SEARCH_MATCHES {
+                    break;
+                }
+            }
+        }
+        flush(&mut text, &mut cells, &mut matches);
+        matches
     }
 
     // ---------- selection (viewport coordinates) ----------
@@ -306,6 +536,27 @@ impl Terminal {
             row.clear();
             row.resize_with(self.cols, CellSnapshot::default);
         }
+        // Search highlight lookup for the visible lines only:
+        // (line, col) -> is-current. Built once per snapshot when a
+        // search is active; empty (and free) otherwise.
+        let search_cells: std::collections::HashMap<(i32, usize), bool> =
+            if self.search_matches.is_empty() {
+                std::collections::HashMap::new()
+            } else {
+                let top = -(display_offset as i32);
+                let bottom = top + self.rows as i32;
+                let mut map = std::collections::HashMap::new();
+                for (index, segments) in self.search_matches.iter().enumerate() {
+                    for segment in segments {
+                        if segment.line >= top && segment.line < bottom {
+                            for col in segment.col..segment.col + segment.len {
+                                map.insert((segment.line, col), Some(index) == self.search_current);
+                            }
+                        }
+                    }
+                }
+                map
+            };
         let rows = &mut out.rows;
         for indexed in content.display_iter {
             let row = indexed.point.line.0 + display_offset as i32;
@@ -339,6 +590,12 @@ impl Terminal {
                 selected: content
                     .selection
                     .is_some_and(|range| range.contains(indexed.point)),
+                search_match: search_cells
+                    .contains_key(&(indexed.point.line.0, indexed.point.column.0)),
+                search_current: search_cells
+                    .get(&(indexed.point.line.0, indexed.point.column.0))
+                    .copied()
+                    .unwrap_or(false),
             };
         }
         let cursor = match content.cursor.shape {
@@ -504,6 +761,57 @@ mod tests {
                 .any(|e| matches!(e, TermEvent::PtyWrite(bytes) if !bytes.is_empty())),
             "expected PtyWrite reply, got {events:?}"
         );
+    }
+
+    #[test]
+    fn search_finds_scrollback_matches_and_steps() {
+        let mut term = Terminal::new(20, 3);
+        for i in 0..10 {
+            term.feed(format!("line{i} needle\r\n").as_bytes());
+        }
+        term.feed(b"tail");
+        // Case-insensitive, across scrollback and screen.
+        assert_eq!(term.set_search("NEEDLE"), Some((9, 10)));
+        // Current match is scrolled into the viewport and painted.
+        let snap = term.snapshot();
+        assert!(
+            snap.rows
+                .iter()
+                .flatten()
+                .any(|c| c.search_match && c.search_current),
+            "current match highlighted"
+        );
+        assert_eq!(term.search_next(), Some((10, 10)));
+        assert_eq!(term.search_prev(), Some((9, 10)));
+        // Stepping wraps around both ends.
+        for _ in 0..8 {
+            term.search_prev();
+        }
+        assert_eq!(term.search_state(), Some((1, 10)));
+        assert_eq!(term.search_prev(), Some((10, 10)));
+        assert_eq!(term.search_next(), Some((1, 10)));
+        // No match / cleared query report honestly.
+        assert_eq!(term.set_search("absent"), None);
+        assert_eq!(term.search_state(), None);
+        term.set_search("needle");
+        term.clear_search();
+        assert_eq!(term.search_state(), None);
+        assert!(
+            term.snapshot()
+                .rows
+                .iter()
+                .flatten()
+                .all(|c| !c.search_match)
+        );
+    }
+
+    #[test]
+    fn search_match_spanning_a_wrap_counts_once() {
+        let mut term = Terminal::new(10, 3);
+        term.feed(b"0123456789ABCDE needle");
+        // "89ABC" straddles the wrap at column 10.
+        assert_eq!(term.set_search("89abc"), Some((1, 1)));
+        assert_eq!(term.set_search("needle"), Some((1, 1)));
     }
 
     #[test]

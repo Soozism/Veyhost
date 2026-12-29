@@ -1,0 +1,2770 @@
+//! Sync settings card, status and background task plumbing
+//! (issues #9/#10), plus the team vaults card (issue #24):
+//! members, roles, invites, removal with key rotation and host
+//! sharing, all over the same background-task channel.
+//!
+//! All network work runs on the Tokio runtime (see `session.rs`);
+//! results come back over a channel the shell ticker drains, so the
+//! UI thread never blocks. A finished snapshot is merged with
+//! `merge_snapshot_data`, so edits made while sync ran are kept and
+//! pushed by the next round instead of being overwritten.
+//!
+//! Secrets: the account password and the adopt master password live
+//! only in these form buffers, are masked, and are zeroized on
+//! submit and on vault lock. The master password is never sent to
+//! the server — it only unwraps the vault key locally.
+
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+
+use gpui::{Context, Div, FontWeight, Role, SharedString, div, prelude::*, px, rgb};
+use gpui_kit_assets::IconName;
+use uuid::Uuid;
+use veyhost_store::sync::{AdoptRequest, adopt_remote_vault, pending_count, resolve_conflict};
+use veyhost_store::{
+    DeviceInfo, MemberStatus, PasskeyInfo, Role as TeamRole, SignInOutcome, SyncError, SyncReport,
+    SyncSnapshot, UnlockedVault, VaultData, VaultInfo, merge_snapshot_data, resolve_team_conflict,
+};
+use zeroize::Zeroize;
+
+use crate::components::*;
+use crate::forms::{form_field, visibility_toggle};
+use crate::session::runtime;
+use crate::shell::Shell;
+use crate::theme::*;
+
+/// Field indices in the sync form / focus pool.
+pub(crate) const SYNC_FIELD_SERVER: usize = 0;
+pub(crate) const SYNC_FIELD_EMAIL: usize = 1;
+pub(crate) const SYNC_FIELD_ACCOUNT_PW: usize = 2;
+pub(crate) const SYNC_FIELD_DEVICE: usize = 3;
+pub(crate) const SYNC_FIELD_MASTER_PW: usize = 4;
+pub(crate) const SYNC_FIELD_TEAM_NAME: usize = 5;
+pub(crate) const SYNC_FIELD_INVITE_EMAIL: usize = 6;
+pub(crate) const SYNC_FIELDS: usize = 7;
+
+pub(crate) enum SyncTaskResult {
+    SignIn {
+        baseline: VaultData,
+        data: VaultData,
+        outcome: Result<SignInOutcome, SyncFailure>,
+    },
+    Sync {
+        baseline: VaultData,
+        data: VaultData,
+        outcome: Result<SyncReport, SyncFailure>,
+    },
+    Adopt {
+        outcome: Result<Box<UnlockedVault>, String>,
+    },
+    Devices {
+        outcome: Result<Vec<DeviceInfo>, SyncFailure>,
+    },
+    Revoke {
+        device_id: Uuid,
+        outcome: Result<(), SyncFailure>,
+    },
+    SignOut {
+        baseline: VaultData,
+        data: VaultData,
+    },
+    /// Passkey list refresh / enroll / delete (issue #3); the string
+    /// is an optional success notice.
+    Passkeys {
+        outcome: Result<(Vec<PasskeyInfo>, Option<String>), SyncFailure>,
+    },
+    /// Any team-vault operation (create/invite/accept/role/remove/
+    /// share/refresh); the string is the success notice.
+    Team {
+        baseline: VaultData,
+        data: VaultData,
+        outcome: Result<String, SyncFailure>,
+    },
+}
+
+#[derive(Clone)]
+pub(crate) struct SyncFailure {
+    pub message: String,
+    pub offline: bool,
+    pub session_expired: bool,
+}
+
+impl From<SyncError> for SyncFailure {
+    fn from(e: SyncError) -> Self {
+        let offline = matches!(
+            e,
+            SyncError::Client(veyhost_store::sync::ClientError::Offline(_))
+        );
+        let session_expired = matches!(e, SyncError::SessionExpired);
+        Self {
+            message: e.to_string(),
+            offline,
+            session_expired,
+        }
+    }
+}
+
+pub(crate) struct SyncUi {
+    pub mode_register: bool,
+    pub server_url: String,
+    pub email: String,
+    pub account_password: String,
+    pub device_name: String,
+    pub master_password: String,
+    pub cursors: [usize; SYNC_FIELDS],
+    pub show_account_password: bool,
+    pub show_master_password: bool,
+    pub busy: bool,
+    pub busy_label: &'static str,
+    pub error: Option<String>,
+    pub offline: bool,
+    pub notice: Option<String>,
+    pub devices: Vec<DeviceInfo>,
+    /// Enrolled passkeys for the signed-in account (issue #3).
+    pub passkeys: Vec<PasskeyInfo>,
+    pub confirm_delete_passkey: Option<String>,
+    /// The account already syncs a different vault; adoption pending.
+    pub remote_vault: Option<VaultInfo>,
+    pub confirm_adopt: bool,
+    pub confirm_revoke: Option<Uuid>,
+    // Team vaults (#24) form + confirmation state.
+    pub team_name: String,
+    pub invite_email: String,
+    pub invite_role: TeamRole,
+    pub selected_team: Option<Uuid>,
+    pub share_host_pick: Option<Uuid>,
+    /// (team vault, host, host name) awaiting share confirmation.
+    pub confirm_share: Option<(Uuid, Uuid, String)>,
+    /// (team vault, account, email) awaiting removal confirmation.
+    pub confirm_remove_member: Option<(Uuid, Uuid, String)>,
+    /// (team vault, account, new role, email) awaiting confirmation.
+    pub confirm_role_change: Option<(Uuid, Uuid, TeamRole, String)>,
+    /// (team vault, account, email) awaiting invite-cancel confirm.
+    pub confirm_cancel_invite: Option<(Uuid, Uuid, String)>,
+    pub last_attempt: Option<Instant>,
+    pub tx: mpsc::Sender<SyncTaskResult>,
+    pub rx: mpsc::Receiver<SyncTaskResult>,
+}
+
+impl Default for SyncUi {
+    fn default() -> Self {
+        let (tx, rx) = mpsc::channel();
+        Self {
+            mode_register: false,
+            server_url: veyhost_store::DEFAULT_SERVER_URL.to_string(),
+            email: String::new(),
+            account_password: String::new(),
+            device_name: String::new(),
+            master_password: String::new(),
+            cursors: [0; SYNC_FIELDS],
+            show_account_password: false,
+            show_master_password: false,
+            busy: false,
+            busy_label: "",
+            error: None,
+            offline: false,
+            notice: None,
+            devices: Vec::new(),
+            passkeys: Vec::new(),
+            confirm_delete_passkey: None,
+            remote_vault: None,
+            confirm_adopt: false,
+            confirm_revoke: None,
+            team_name: String::new(),
+            invite_email: String::new(),
+            invite_role: TeamRole::Viewer,
+            selected_team: None,
+            share_host_pick: None,
+            confirm_share: None,
+            confirm_remove_member: None,
+            confirm_role_change: None,
+            confirm_cancel_invite: None,
+            last_attempt: None,
+            tx,
+            rx,
+        }
+    }
+}
+
+impl SyncUi {
+    pub fn field_mut(&mut self, index: usize) -> (&mut String, &mut usize) {
+        let buf = match index {
+            SYNC_FIELD_SERVER => &mut self.server_url,
+            SYNC_FIELD_EMAIL => &mut self.email,
+            SYNC_FIELD_ACCOUNT_PW => &mut self.account_password,
+            SYNC_FIELD_DEVICE => &mut self.device_name,
+            SYNC_FIELD_TEAM_NAME => &mut self.team_name,
+            SYNC_FIELD_INVITE_EMAIL => &mut self.invite_email,
+            _ => &mut self.master_password,
+        };
+        (buf, &mut self.cursors[index])
+    }
+
+    /// Lock: secrets and account-derived lists leave memory.
+    pub fn reset_on_lock(&mut self) {
+        self.account_password.zeroize();
+        self.master_password.zeroize();
+        self.show_account_password = false;
+        self.show_master_password = false;
+        self.devices.clear();
+        self.passkeys.clear();
+        self.confirm_delete_passkey = None;
+        self.remote_vault = None;
+        self.confirm_adopt = false;
+        self.confirm_revoke = None;
+        self.selected_team = None;
+        self.share_host_pick = None;
+        self.confirm_share = None;
+        self.confirm_remove_member = None;
+        self.confirm_role_change = None;
+        self.confirm_cancel_invite = None;
+        self.error = None;
+        self.notice = None;
+        self.offline = false;
+    }
+}
+
+impl Shell {
+    /// Status-bar sync label + dot colour. Honest states only:
+    /// signed out, syncing, conflict, offline/error with pending
+    /// count, pending, or last synced time.
+    pub fn sync_status(&self) -> (String, u32) {
+        let Some(vault) = &self.vault else {
+            return ("Sync locked".into(), text_faint());
+        };
+        let state = &vault.data.sync;
+        if !state.signed_in() {
+            return ("Not signed in · sync in Settings".into(), text_faint());
+        }
+        if self.sync_ui.busy {
+            return (format!("{}…", self.sync_ui.busy_label), info());
+        }
+        let conflicts = state.conflicts.len();
+        if conflicts > 0 {
+            return (
+                format!("Sync conflict · {conflicts} to resolve in Settings"),
+                warning(),
+            );
+        }
+        let pending = pending_count(&vault.data);
+        if self.sync_ui.offline {
+            return (format!("Sync offline · {pending} pending"), warning());
+        }
+        if self.sync_ui.error.is_some() {
+            return (format!("Sync error · {pending} pending"), danger());
+        }
+        if pending > 0 {
+            return (format!("Sync pending · {pending}"), warning());
+        }
+        match state.last_synced_at {
+            Some(at) => (
+                format!(
+                    "Synced {}",
+                    at.with_timezone(&chrono::Local).format("%H:%M")
+                ),
+                success(),
+            ),
+            None => ("Sync ready".into(), success()),
+        }
+    }
+
+    /// Prefill the form from the vault's sync state after unlock.
+    pub fn sync_prefill(&mut self) {
+        if let Some(vault) = &self.vault {
+            let state = &vault.data.sync;
+            self.sync_ui.server_url = state.server_url.clone();
+            self.sync_ui.email = state.email.clone().unwrap_or_default();
+            self.sync_ui.device_name = if state.device_name.is_empty() {
+                veyhost_store::sync::default_device_name()
+            } else {
+                state.device_name.clone()
+            };
+            for (i, value) in [
+                self.sync_ui.server_url.clone(),
+                self.sync_ui.email.clone(),
+                String::new(),
+                self.sync_ui.device_name.clone(),
+                String::new(),
+                self.sync_ui.team_name.clone(),
+                self.sync_ui.invite_email.clone(),
+            ]
+            .iter()
+            .enumerate()
+            {
+                self.sync_ui.cursors[i] = value.len();
+            }
+        }
+    }
+
+    fn sync_signed_in(&self) -> bool {
+        self.vault.as_ref().is_some_and(|v| v.data.sync.signed_in())
+    }
+
+    /// Start a background delta sync when signed in. `force` bypasses
+    /// the pending/throttle checks (manual button, unlock, periodic).
+    pub fn sync_schedule(&mut self, force: bool) {
+        if self.sync_ui.busy || !self.sync_signed_in() {
+            return;
+        }
+        if !force {
+            let pending = self
+                .vault
+                .as_ref()
+                .map(|v| pending_count(&v.data))
+                .unwrap_or(0);
+            if pending == 0 {
+                return;
+            }
+            if self
+                .sync_ui
+                .last_attempt
+                .is_some_and(|t| t.elapsed() < Duration::from_secs(3))
+            {
+                return;
+            }
+        }
+        let Some(vault) = &self.vault else { return };
+        let baseline = vault.data.clone();
+        let mut snapshot = SyncSnapshot::new(vault);
+        self.sync_ui.busy = true;
+        self.sync_ui.busy_label = "Syncing";
+        self.sync_ui.last_attempt = Some(Instant::now());
+        let tx = self.sync_ui.tx.clone();
+        runtime().spawn(async move {
+            let outcome = snapshot.sync_now().await.map_err(SyncFailure::from);
+            let _ = tx.send(SyncTaskResult::Sync {
+                baseline,
+                data: snapshot.data,
+                outcome,
+            });
+        });
+    }
+
+    pub fn sync_sign_in(&mut self) {
+        if self.sync_ui.busy {
+            return;
+        }
+        let Some(vault) = &self.vault else {
+            self.sync_ui.error = Some("Unlock your vault first.".into());
+            return;
+        };
+        let register = self.sync_ui.mode_register;
+        let server_url = self.sync_ui.server_url.trim().to_string();
+        let email = self.sync_ui.email.trim().to_string();
+        let device_name = self.sync_ui.device_name.trim().to_string();
+        let account_password = std::mem::take(&mut self.sync_ui.account_password);
+        self.sync_ui.show_account_password = false;
+        if email.is_empty() || account_password.is_empty() {
+            self.sync_ui.error = Some("Enter your email and account password.".into());
+            return;
+        }
+        if register && account_password.chars().count() < 10 {
+            self.sync_ui.error = Some("Account password must be at least 10 characters.".into());
+            return;
+        }
+        let baseline = vault.data.clone();
+        let mut snapshot = SyncSnapshot::new(vault);
+        self.sync_ui.busy = true;
+        self.sync_ui.busy_label = if register {
+            "Creating account"
+        } else {
+            "Signing in"
+        };
+        self.sync_ui.error = None;
+        self.sync_ui.notice = None;
+        self.sync_ui.last_attempt = Some(Instant::now());
+        let tx = self.sync_ui.tx.clone();
+        runtime().spawn(async move {
+            let outcome = snapshot
+                .sign_in(
+                    register,
+                    &server_url,
+                    &email,
+                    &account_password,
+                    &device_name,
+                )
+                .await
+                .map_err(SyncFailure::from);
+            let _ = tx.send(SyncTaskResult::SignIn {
+                baseline,
+                data: snapshot.data,
+                outcome,
+            });
+        });
+    }
+
+    pub fn sync_sign_out(&mut self) {
+        if self.sync_ui.busy {
+            return;
+        }
+        let Some(vault) = &self.vault else { return };
+        let baseline = vault.data.clone();
+        let mut snapshot = SyncSnapshot::new(vault);
+        self.sync_ui.busy = true;
+        self.sync_ui.busy_label = "Signing out";
+        let tx = self.sync_ui.tx.clone();
+        runtime().spawn(async move {
+            snapshot.sign_out().await;
+            let _ = tx.send(SyncTaskResult::SignOut {
+                baseline,
+                data: snapshot.data,
+            });
+        });
+    }
+
+    /// Passkey sign-in (issue #3): the ceremony runs in the system
+    /// browser on the sync server's origin; this polls in the
+    /// background and lands in the same SignIn result as password
+    /// sign-in. Password sign-in above remains the fallback.
+    pub fn sync_passkey_sign_in(&mut self) {
+        if self.sync_ui.busy {
+            return;
+        }
+        let Some(vault) = &self.vault else {
+            self.sync_ui.error = Some("Unlock your vault first.".into());
+            return;
+        };
+        let server_url = self.sync_ui.server_url.trim().to_string();
+        let device_name = self.sync_ui.device_name.trim().to_string();
+        let baseline = vault.data.clone();
+        let mut snapshot = SyncSnapshot::new(vault);
+        self.sync_ui.busy = true;
+        self.sync_ui.busy_label = "Waiting for passkey in browser";
+        self.sync_ui.error = None;
+        self.sync_ui.notice = Some(
+            "Your browser should open the sync server's passkey page. Confirm there, then return here."
+                .into(),
+        );
+        self.sync_ui.last_attempt = Some(Instant::now());
+        let tx = self.sync_ui.tx.clone();
+        runtime().spawn(async move {
+            let outcome = snapshot
+                .sign_in_with_passkey(&server_url, &device_name, open_in_browser)
+                .await
+                .map_err(SyncFailure::from);
+            let _ = tx.send(SyncTaskResult::SignIn {
+                baseline,
+                data: snapshot.data,
+                outcome,
+            });
+        });
+    }
+
+    /// Enroll a passkey for the signed-in account (browser ceremony,
+    /// then refresh the list).
+    pub fn sync_enroll_passkey(&mut self) {
+        if self.sync_ui.busy || !self.sync_signed_in() {
+            return;
+        }
+        let Some(vault) = &self.vault else { return };
+        let label = if self.sync_ui.device_name.trim().is_empty() {
+            "This device".to_string()
+        } else {
+            self.sync_ui.device_name.trim().to_string()
+        };
+        let snapshot = SyncSnapshot::new(vault);
+        self.sync_ui.busy = true;
+        self.sync_ui.busy_label = "Waiting for passkey in browser";
+        self.sync_ui.error = None;
+        self.sync_ui.notice = Some(
+            "Your browser should open the sync server's passkey page. Create the passkey there, then return here."
+                .into(),
+        );
+        let tx = self.sync_ui.tx.clone();
+        runtime().spawn(async move {
+            let outcome = async {
+                snapshot.enroll_passkey(&label, open_in_browser).await?;
+                let passkeys = snapshot.list_passkeys().await?;
+                Ok::<_, SyncError>((
+                    passkeys,
+                    Some("Passkey enrolled. You can now sign in with it.".to_string()),
+                ))
+            }
+            .await
+            .map_err(SyncFailure::from);
+            let _ = tx.send(SyncTaskResult::Passkeys { outcome });
+        });
+    }
+
+    pub fn sync_refresh_passkeys(&mut self) {
+        if self.sync_ui.busy || !self.sync_signed_in() {
+            return;
+        }
+        let Some(vault) = &self.vault else { return };
+        let snapshot = SyncSnapshot::new(vault);
+        self.sync_ui.busy = true;
+        self.sync_ui.busy_label = "Loading passkeys";
+        let tx = self.sync_ui.tx.clone();
+        runtime().spawn(async move {
+            let outcome = snapshot
+                .list_passkeys()
+                .await
+                .map(|passkeys| (passkeys, None))
+                .map_err(SyncFailure::from);
+            let _ = tx.send(SyncTaskResult::Passkeys { outcome });
+        });
+    }
+
+    pub fn sync_delete_passkey(&mut self, credential_id: String) {
+        if self.sync_ui.busy || !self.sync_signed_in() {
+            return;
+        }
+        let Some(vault) = &self.vault else { return };
+        let snapshot = SyncSnapshot::new(vault);
+        self.sync_ui.busy = true;
+        self.sync_ui.busy_label = "Deleting passkey";
+        let tx = self.sync_ui.tx.clone();
+        runtime().spawn(async move {
+            let outcome = async {
+                snapshot.delete_passkey(&credential_id).await?;
+                let passkeys = snapshot.list_passkeys().await?;
+                Ok::<_, SyncError>((passkeys, Some("Passkey deleted.".to_string())))
+            }
+            .await
+            .map_err(SyncFailure::from);
+            let _ = tx.send(SyncTaskResult::Passkeys { outcome });
+        });
+    }
+
+    pub fn sync_refresh_devices(&mut self) {
+        if self.sync_ui.busy || !self.sync_signed_in() {
+            return;
+        }
+        let Some(vault) = &self.vault else { return };
+        let snapshot = SyncSnapshot::new(vault);
+        self.sync_ui.busy = true;
+        self.sync_ui.busy_label = "Loading devices";
+        let tx = self.sync_ui.tx.clone();
+        runtime().spawn(async move {
+            let outcome = snapshot.list_devices().await.map_err(SyncFailure::from);
+            let _ = tx.send(SyncTaskResult::Devices { outcome });
+        });
+    }
+
+    pub fn sync_revoke(&mut self, device_id: Uuid) {
+        if self.sync_ui.busy {
+            return;
+        }
+        let Some(vault) = &self.vault else { return };
+        let snapshot = SyncSnapshot::new(vault);
+        self.sync_ui.busy = true;
+        self.sync_ui.busy_label = "Revoking device";
+        self.sync_ui.confirm_revoke = None;
+        let tx = self.sync_ui.tx.clone();
+        runtime().spawn(async move {
+            let outcome = snapshot
+                .revoke_device(device_id)
+                .await
+                .map_err(SyncFailure::from);
+            let _ = tx.send(SyncTaskResult::Revoke { device_id, outcome });
+        });
+    }
+
+    /// Adopt the account's remote vault, replacing this device's
+    /// local vault file. Only reachable after the inline confirm.
+    pub fn sync_adopt(&mut self) {
+        if self.sync_ui.busy {
+            return;
+        }
+        let (Some(vault), Some(remote)) = (&self.vault, self.sync_ui.remote_vault.clone()) else {
+            return;
+        };
+        let state = &vault.data.sync;
+        let (Some(account_id), Some(token), Some(device_id)) =
+            (state.account_id, state.token.clone(), state.device_id)
+        else {
+            self.sync_ui.error = Some("Sign in again before adopting the vault.".into());
+            return;
+        };
+        let master_password = std::mem::take(&mut self.sync_ui.master_password);
+        self.sync_ui.show_master_password = false;
+        if master_password.is_empty() {
+            self.sync_ui.error = Some(
+                "Enter the master password from the device that created the synced vault.".into(),
+            );
+            return;
+        }
+        let path = self.vault_path.clone();
+        let server_url = state.server_url.clone();
+        let email = state.email.clone().unwrap_or_default();
+        let device_name = state.device_name.clone();
+        self.sync_ui.busy = true;
+        self.sync_ui.busy_label = "Downloading vault";
+        self.sync_ui.error = None;
+        let tx = self.sync_ui.tx.clone();
+        runtime().spawn(async move {
+            let outcome = adopt_remote_vault(AdoptRequest {
+                path: &path,
+                server_url: &server_url,
+                email: &email,
+                account_id,
+                token: &token,
+                device_id,
+                device_name: &device_name,
+                remote: &remote,
+                master_password: &master_password,
+            })
+            .await
+            .map(Box::new)
+            .map_err(|e| match e {
+                veyhost_store::StoreError::WrongPassword => {
+                    "That master password does not unlock the synced vault.".to_string()
+                }
+                other => other.to_string(),
+            });
+            let _ = tx.send(SyncTaskResult::Adopt { outcome });
+        });
+    }
+
+    pub fn sync_resolve(&mut self, id: Uuid, keep_mine: bool) {
+        if let Some(vault) = &mut self.vault
+            && resolve_conflict(&mut vault.data, id, keep_mine)
+        {
+            if let Err(e) = vault.save() {
+                self.status_message = Some(format!("Could not save vault: {e}"));
+            }
+            self.sync_ui.notice = Some(if keep_mine {
+                "Kept your version; it will sync next.".into()
+            } else {
+                "Took the other device's version; it will sync next.".into()
+            });
+            self.sync_schedule(true);
+        }
+    }
+
+    fn apply_sync_data(&mut self, baseline: VaultData, data: VaultData) {
+        if let Some(vault) = &mut self.vault {
+            vault.data = merge_snapshot_data(&baseline, &vault.data, data);
+            if let Err(e) = vault.save() {
+                self.status_message = Some(format!("Could not save vault: {e}"));
+            }
+        }
+    }
+
+    fn handle_sync_failure(&mut self, failure: SyncFailure) {
+        self.sync_ui.offline = failure.offline;
+        if failure.session_expired {
+            // Token dead (expired/revoked): sign out locally so the
+            // status and card tell the truth.
+            if let Some(vault) = &mut self.vault {
+                vault.data.sync.token = None;
+                vault.data.sync.account_id = None;
+                let _ = vault.save();
+            }
+            self.sync_ui.devices.clear();
+            self.sync_ui.error =
+                Some("Session expired or this device was revoked. Sign in again.".into());
+        } else {
+            self.sync_ui.error = Some(failure.message);
+        }
+    }
+
+    /// Drain finished background sync work. Called from the ticker;
+    /// returns true when anything changed (repaint).
+    pub fn sync_drain_results(&mut self) -> bool {
+        let mut changed = false;
+        while let Ok(result) = self.sync_ui.rx.try_recv() {
+            changed = true;
+            self.sync_ui.busy = false;
+            if self.vault.is_none() {
+                // Locked while work ran: never resurrect a vault.
+                continue;
+            }
+            match result {
+                SyncTaskResult::SignIn {
+                    baseline,
+                    data,
+                    outcome,
+                } => match outcome {
+                    Ok(SignInOutcome::Synced(report)) => {
+                        self.apply_sync_data(baseline, data);
+                        self.sync_ui.error = None;
+                        self.sync_ui.offline = false;
+                        self.sync_ui.remote_vault = None;
+                        self.sync_ui.notice = Some(format!(
+                            "Signed in and synced ({} pushed, {} pulled).",
+                            report.pushed, report.pulled
+                        ));
+                        self.status_message = Some("Sync signed in".into());
+                        self.sync_refresh_devices();
+                    }
+                    Ok(SignInOutcome::RemoteVaultExists(remote)) => {
+                        self.apply_sync_data(baseline, data);
+                        self.sync_ui.error = None;
+                        self.sync_ui.offline = false;
+                        self.sync_ui.remote_vault = Some(remote);
+                        self.sync_ui.notice =
+                            Some("This account already syncs a vault from another device.".into());
+                    }
+                    Err(failure) => {
+                        // Keep any token/device the attempt established
+                        // only on success paths; on failure the local
+                        // state stays as it was before the attempt.
+                        let _ = (baseline, data);
+                        self.handle_sync_failure(failure);
+                    }
+                },
+                SyncTaskResult::Sync {
+                    baseline,
+                    data,
+                    outcome,
+                } => match outcome {
+                    Ok(report) => {
+                        self.apply_sync_data(baseline, data);
+                        self.sync_ui.error = None;
+                        self.sync_ui.offline = false;
+                        if let Some(team_error) = &report.team_error {
+                            self.sync_ui.error =
+                                Some(format!("Team vaults did not sync: {team_error}"));
+                        } else if !report.team_notices.is_empty() {
+                            self.sync_ui.notice = Some(report.team_notices.join(" "));
+                        }
+                        if report.conflicts > 0 {
+                            self.sync_ui.notice = Some(format!(
+                                "{} sync conflict(s) need your decision below.",
+                                report.conflicts
+                            ));
+                        }
+                        // Edits made during sync stay pending: push now.
+                        if self
+                            .vault
+                            .as_ref()
+                            .is_some_and(|v| pending_count(&v.data) > 0)
+                        {
+                            self.sync_schedule(true);
+                        } else if self.sync_ui.devices.is_empty() {
+                            self.sync_refresh_devices();
+                        }
+                    }
+                    Err(failure) => {
+                        // A failed pull/push may still have merged
+                        // pulled records into the snapshot; keep them.
+                        self.apply_sync_data(baseline, data);
+                        self.handle_sync_failure(failure);
+                    }
+                },
+                SyncTaskResult::Adopt { outcome } => match outcome {
+                    Ok(vault) => {
+                        self.vault = Some(vault);
+                        self.sync_ui.remote_vault = None;
+                        self.sync_ui.confirm_adopt = false;
+                        self.sync_ui.error = None;
+                        self.sync_ui.offline = false;
+                        self.sync_ui.notice =
+                            Some("Synced vault downloaded to this device.".into());
+                        self.status_message = Some("Synced vault adopted".into());
+                        self.host = 0;
+                        self.sync_prefill();
+                        self.sync_refresh_devices();
+                    }
+                    Err(message) => {
+                        self.sync_ui.error = Some(message);
+                    }
+                },
+                SyncTaskResult::Devices { outcome } => match outcome {
+                    Ok(devices) => {
+                        self.sync_ui.devices = devices;
+                        // Keep the passkey list current alongside devices.
+                        if self.sync_signed_in() {
+                            self.sync_refresh_passkeys();
+                        }
+                    }
+                    Err(failure) => self.handle_sync_failure(failure),
+                },
+                SyncTaskResult::Revoke { device_id, outcome } => match outcome {
+                    Ok(()) => {
+                        let self_revoked = self
+                            .vault
+                            .as_ref()
+                            .is_some_and(|v| v.data.sync.device_id == Some(device_id));
+                        self.sync_ui.notice = Some("Device revoked.".into());
+                        if self_revoked {
+                            if let Some(vault) = &mut self.vault {
+                                vault.data.sync.token = None;
+                                vault.data.sync.account_id = None;
+                                vault.data.sync.device_id = None;
+                                let _ = vault.save();
+                            }
+                            self.sync_ui.devices.clear();
+                        } else {
+                            self.sync_refresh_devices();
+                        }
+                    }
+                    Err(failure) => self.handle_sync_failure(failure),
+                },
+                SyncTaskResult::Team {
+                    baseline,
+                    data,
+                    outcome,
+                } => {
+                    // Apply even on failure: a half-finished team
+                    // operation may have created local state (e.g.
+                    // the vault exists but its meta push failed)
+                    // that must not be lost.
+                    self.apply_sync_data(baseline, data);
+                    match outcome {
+                        Ok(notice) => {
+                            self.sync_ui.error = None;
+                            self.sync_ui.offline = false;
+                            self.sync_ui.notice = Some(notice);
+                            // Converge personal + team state (a
+                            // newly created sharing identity record
+                            // still needs pushing, members refresh).
+                            self.sync_schedule(true);
+                        }
+                        Err(failure) => self.handle_sync_failure(failure),
+                    }
+                }
+                SyncTaskResult::Passkeys { outcome } => match outcome {
+                    Ok((passkeys, notice)) => {
+                        self.sync_ui.passkeys = passkeys;
+                        self.sync_ui.confirm_delete_passkey = None;
+                        if let Some(notice) = notice {
+                            self.sync_ui.notice = Some(notice);
+                            self.sync_ui.error = None;
+                        }
+                    }
+                    Err(failure) => self.handle_sync_failure(failure),
+                },
+                SyncTaskResult::SignOut { baseline, data } => {
+                    self.apply_sync_data(baseline, data);
+                    self.sync_ui.devices.clear();
+                    self.sync_ui.passkeys.clear();
+                    self.sync_ui.remote_vault = None;
+                    self.sync_ui.error = None;
+                    self.sync_ui.offline = false;
+                    self.sync_ui.notice = Some("Signed out of sync on this device.".into());
+                }
+            }
+        }
+        changed
+    }
+}
+
+// ---------- Settings sync card ----------
+
+fn masked_value(value: &veyhost_store::sync::JsonValue) -> String {
+    match value {
+        veyhost_store::sync::JsonValue::String(s) => {
+            if s.chars().count() > 60 {
+                format!("{}…", s.chars().take(60).collect::<String>())
+            } else {
+                s.clone()
+            }
+        }
+        other => {
+            let text = other.to_string();
+            if text.chars().count() > 60 {
+                format!("{}…", text.chars().take(60).collect::<String>())
+            } else {
+                text
+            }
+        }
+    }
+}
+
+fn conflict_value_text(field: &str, value: &Option<veyhost_store::sync::JsonValue>) -> String {
+    let secret = ["password", "key_pem", "passphrase", "certificate"]
+        .iter()
+        .any(|needle| field.contains(needle));
+    match value {
+        None => "(deleted / empty)".into(),
+        Some(_) if secret => "•••••• (secret, hidden)".into(),
+        Some(v) => masked_value(v),
+    }
+}
+
+impl Shell {
+    fn sync_text_field(
+        &self,
+        index: usize,
+        label: &'static str,
+        placeholder: &'static str,
+        masked: bool,
+        shown: bool,
+    ) -> Div {
+        let value = match index {
+            SYNC_FIELD_SERVER => &self.sync_ui.server_url,
+            SYNC_FIELD_EMAIL => &self.sync_ui.email,
+            SYNC_FIELD_ACCOUNT_PW => &self.sync_ui.account_password,
+            SYNC_FIELD_DEVICE => &self.sync_ui.device_name,
+            SYNC_FIELD_TEAM_NAME => &self.sync_ui.team_name,
+            SYNC_FIELD_INVITE_EMAIL => &self.sync_ui.invite_email,
+            _ => &self.sync_ui.master_password,
+        };
+        let key = [
+            "sync-server",
+            "sync-email",
+            "sync-account-pw",
+            "sync-device",
+            "sync-master-pw",
+            "team-name",
+            "team-invite-email",
+        ][index];
+        let caret = self.input_caret(key, value, self.sync_ui.cursors[index]);
+        let field = focus_ring(
+            form_field(
+                ("sync-field", index),
+                label,
+                value,
+                placeholder,
+                caret.is_some(),
+                masked && !shown,
+                caret,
+            ),
+            &self.sync_focus[index],
+        );
+        div().flex_1().min_w(px(0.)).child(field)
+    }
+
+    pub(crate) fn sync_settings_card(&self, cx: &mut Context<Self>) -> Div {
+        let mut card = card()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .p_4()
+            .max_w(px(820.))
+            .child(caption("Sync"));
+        let Some(vault) = &self.vault else {
+            return card.child(
+                div()
+                    .text_size(px(type_scale::META))
+                    .text_color(rgb(text_muted()))
+                    .child("Unlock your vault to manage sync."),
+            );
+        };
+        let state = &vault.data.sync;
+        let signed_in = state.signed_in();
+        let (status_label, status_color) = self.sync_status();
+
+        card = card
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(dot(status_color, 8.))
+                    .child(
+                        div()
+                            .text_size(px(type_scale::BODY))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(status_label),
+                    )
+                    .when(signed_in, |el| {
+                        el.child(chip(state.email.clone().unwrap_or_default(), info()))
+                    }),
+            )
+            .child(
+                div()
+                    .text_size(px(type_scale::META))
+                    .text_color(rgb(text_muted()))
+                    .child(
+                        "Hosts, identities, snippets, known hosts and settings sync \
+                         end-to-end encrypted: records are encrypted on this device and \
+                         the server only stores ciphertext. Your master password never \
+                         leaves this device; the account password below only signs in \
+                         to the sync server.",
+                    ),
+            );
+
+        if let Some(error) = &self.sync_ui.error {
+            card = card.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .px_3()
+                    .py_2()
+                    .rounded(px(radius::CONTROL))
+                    .bg(tint(danger(), 0.14))
+                    .text_size(px(type_scale::META))
+                    .text_color(rgb(danger()))
+                    .child(icon(IconName::CircleAlert, 14., danger()))
+                    .child(error.clone()),
+            );
+        }
+        if let Some(notice) = &self.sync_ui.notice {
+            card = card.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .px_3()
+                    .py_2()
+                    .rounded(px(radius::CONTROL))
+                    .bg(tint(success(), 0.12))
+                    .text_size(px(type_scale::META))
+                    .text_color(rgb(text_secondary()))
+                    .child(icon(IconName::Check, 14., success()))
+                    .child(notice.clone()),
+            );
+        }
+
+        if !signed_in {
+            // Sign-in / register form.
+            let mode_chip = |label: &'static str, register: bool, cx: &mut Context<Self>| {
+                let active = self.sync_ui.mode_register == register;
+                div()
+                    .id(("sync-mode", register as usize))
+                    .role(Role::Button)
+                    .aria_label(label)
+                    .px(px(12.))
+                    .py(px(6.))
+                    .rounded(px(radius::CONTROL))
+                    .cursor_pointer()
+                    .text_size(px(12.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .when(active, |el| {
+                        el.bg(rgb(accent_deep())).text_color(rgb(on_accent()))
+                    })
+                    .when(!active, |el| {
+                        el.bg(rgb(surface()))
+                            .border_1()
+                            .border_color(stroke())
+                            .text_color(rgb(text_secondary()))
+                    })
+                    .hover(|el| el.bg(rgb(raised())))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.sync_ui.mode_register = register;
+                        this.sync_ui.error = None;
+                        cx.notify();
+                    }))
+                    .child(label)
+            };
+            card = card
+                .child(
+                    div()
+                        .flex()
+                        .gap_2()
+                        .child(mode_chip("Sign in", false, cx))
+                        .child(mode_chip("Create account", true, cx)),
+                )
+                .child(self.sync_text_field(
+                    SYNC_FIELD_SERVER,
+                    "Sync server",
+                    veyhost_store::DEFAULT_SERVER_URL,
+                    false,
+                    true,
+                ))
+                .child(
+                    div()
+                        .text_size(px(type_scale::META))
+                        .text_color(rgb(text_muted()))
+                        .child(
+                            "Default is the hosted server. Point this at your own \
+                             veyhost-server for self-hosting; use https on untrusted \
+                             networks (http is fine on localhost/LAN — records stay \
+                             encrypted either way).",
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .gap_3()
+                        .child(self.sync_text_field(
+                            SYNC_FIELD_EMAIL,
+                            "Email",
+                            "you@example.com",
+                            false,
+                            true,
+                        ))
+                        .child(self.sync_text_field(
+                            SYNC_FIELD_DEVICE,
+                            "Device name",
+                            "This device",
+                            false,
+                            true,
+                        )),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_end()
+                        .gap_2()
+                        .child(self.sync_text_field(
+                            SYNC_FIELD_ACCOUNT_PW,
+                            "Account password",
+                            "At least 10 characters",
+                            true,
+                            self.sync_ui.show_account_password,
+                        ))
+                        .child(
+                            visibility_toggle(
+                                "sync-account-pw-visibility",
+                                self.sync_ui.show_account_password,
+                                "account password",
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.sync_ui.show_account_password =
+                                    !this.sync_ui.show_account_password;
+                                cx.notify();
+                            })),
+                        ),
+                )
+                .child(
+                    div().flex().child(
+                        action_button(
+                            "sync-sign-in",
+                            IconName::RefreshCw,
+                            if self.sync_ui.busy {
+                                "Working…"
+                            } else if self.sync_ui.mode_register {
+                                "Create account and sync"
+                            } else {
+                                "Sign in and sync"
+                            },
+                            ButtonVariant::Primary,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.sync_sign_in();
+                            cx.notify();
+                        })),
+                    ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            action_button(
+                                "sync-passkey-sign-in",
+                                IconName::KeyRound,
+                                if self.sync_ui.busy {
+                                    "Waiting for passkey…"
+                                } else {
+                                    "Sign in with passkey"
+                                },
+                                ButtonVariant::Secondary,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.sync_passkey_sign_in();
+                                cx.notify();
+                            })),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .text_size(px(type_scale::META))
+                                .text_color(rgb(text_muted()))
+                                .child(
+                                    "Opens your browser on the sync server to confirm with                                      fingerprint, face, PIN or a security key. Needs an https                                      server (or localhost) and a passkey enrolled for this                                      account; password sign-in stays available.",
+                                ),
+                        ),
+                );
+            return card;
+        }
+
+        // Signed in: actions, server, devices, conflicts.
+        let pending = pending_count(&vault.data);
+        card = card
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .child(
+                        action_button(
+                            "sync-now",
+                            IconName::RefreshCw,
+                            if self.sync_ui.busy {
+                                "Syncing…"
+                            } else {
+                                "Sync now"
+                            },
+                            ButtonVariant::Primary,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.sync_schedule(true);
+                            cx.notify();
+                        })),
+                    )
+                    .child(
+                        action_button(
+                            "sync-refresh-devices",
+                            IconName::Laptop,
+                            "Refresh devices",
+                            ButtonVariant::Secondary,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.sync_refresh_devices();
+                            cx.notify();
+                        })),
+                    )
+                    .child(
+                        action_button(
+                            "sync-sign-out",
+                            IconName::X,
+                            "Sign out",
+                            ButtonVariant::Secondary,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.sync_sign_out();
+                            cx.notify();
+                        })),
+                    ),
+            )
+            .child(
+                div()
+                    .text_size(px(type_scale::META))
+                    .text_color(rgb(text_muted()))
+                    .child(format!(
+                        "Server {} · device {} · revision {} · {} pending{}",
+                        state.server_url,
+                        if state.device_name.is_empty() {
+                            "this device"
+                        } else {
+                            &state.device_name
+                        },
+                        state.last_revision,
+                        pending,
+                        match state.last_synced_at {
+                            Some(at) => format!(
+                                " · last synced {}",
+                                at.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M")
+                            ),
+                            None => String::new(),
+                        }
+                    )),
+            );
+
+        // Adopt remote vault (second-device flow).
+        if self.sync_ui.remote_vault.is_some() {
+            let mut adopt = div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .p_3()
+                .rounded(px(radius::CONTROL))
+                .border_1()
+                .border_color(tint(warning(), 0.55))
+                .bg(tint(warning(), 0.08))
+                .child(
+                    div()
+                        .text_size(px(type_scale::BODY))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child("This account already syncs a vault"),
+                )
+                .child(
+                    div()
+                        .text_size(px(type_scale::META))
+                        .text_color(rgb(text_secondary()))
+                        .child(
+                            "Download that vault to this device instead of syncing the \
+                             local one. This replaces the local vault file — hosts only \
+                             in the local vault will be lost. You will need the master \
+                             password from the device that created the synced vault; it \
+                             is checked locally and never sent to the server.",
+                        ),
+                );
+            if !self.sync_ui.confirm_adopt {
+                adopt = adopt.child(
+                    div().flex().child(
+                        action_button(
+                            "sync-adopt-start",
+                            IconName::Download,
+                            "Replace this vault with the synced one…",
+                            ButtonVariant::Danger,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.sync_ui.confirm_adopt = true;
+                            cx.notify();
+                        })),
+                    ),
+                );
+            } else {
+                adopt = adopt
+                    .child(
+                        div()
+                            .flex()
+                            .items_end()
+                            .gap_2()
+                            .child(self.sync_text_field(
+                                SYNC_FIELD_MASTER_PW,
+                                "Master password of the synced vault",
+                                "Master password",
+                                true,
+                                self.sync_ui.show_master_password,
+                            ))
+                            .child(
+                                visibility_toggle(
+                                    "sync-master-pw-visibility",
+                                    self.sync_ui.show_master_password,
+                                    "master password",
+                                )
+                                .on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        this.sync_ui.show_master_password =
+                                            !this.sync_ui.show_master_password;
+                                        cx.notify();
+                                    },
+                                )),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .gap_2()
+                            .child(
+                                action_button(
+                                    "sync-adopt-confirm",
+                                    IconName::Download,
+                                    if self.sync_ui.busy {
+                                        "Downloading…"
+                                    } else {
+                                        "Replace local vault and download"
+                                    },
+                                    ButtonVariant::Danger,
+                                )
+                                .on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        this.sync_adopt();
+                                        cx.notify();
+                                    },
+                                )),
+                            )
+                            .child(
+                                action_button(
+                                    "sync-adopt-cancel",
+                                    IconName::X,
+                                    "Cancel",
+                                    ButtonVariant::Secondary,
+                                )
+                                .on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        this.sync_ui.confirm_adopt = false;
+                                        this.sync_ui.master_password.zeroize();
+                                        cx.notify();
+                                    },
+                                )),
+                            ),
+                    );
+            }
+            card = card.child(adopt);
+        }
+
+        // Conflicts needing a decision.
+        for (index, conflict) in state.conflicts.iter().enumerate() {
+            let conflict_id = conflict.id;
+            let mut box_ = div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .p_3()
+                .rounded(px(radius::CONTROL))
+                .border_1()
+                .border_color(tint(warning(), 0.55))
+                .bg(tint(warning(), 0.08))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(icon(IconName::TriangleAlert, 15., warning()))
+                        .child(
+                            div()
+                                .text_size(px(type_scale::BODY))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(format!("Sync conflict — {}", conflict.label)),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_size(px(type_scale::META))
+                        .text_color(rgb(text_secondary()))
+                        .child(
+                            "Changed on this device and another device. Other fields \
+                             already merged; choose which value wins for these:",
+                        ),
+                );
+            for field in &conflict.fields {
+                box_ = box_.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .px_3()
+                        .py_2()
+                        .rounded(px(radius::CONTROL))
+                        .bg(rgb(inset()))
+                        .child(caption(&field.field))
+                        .child(div().text_size(px(type_scale::META)).child(format!(
+                            "Mine: {}",
+                            conflict_value_text(&field.field, &field.local)
+                        )))
+                        .child(
+                            div()
+                                .text_size(px(type_scale::META))
+                                .text_color(rgb(text_secondary()))
+                                .child(format!(
+                                    "Theirs: {}",
+                                    conflict_value_text(&field.field, &field.remote)
+                                )),
+                        ),
+                );
+            }
+            box_ = box_.child(
+                div()
+                    .flex()
+                    .gap_2()
+                    .child(
+                        action_button(
+                            ("sync-conflict-mine", index),
+                            IconName::Check,
+                            "Keep mine",
+                            ButtonVariant::Primary,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.sync_resolve(conflict_id, true);
+                            cx.notify();
+                        })),
+                    )
+                    .child(
+                        action_button(
+                            ("sync-conflict-theirs", index),
+                            IconName::Download,
+                            "Use theirs",
+                            ButtonVariant::Secondary,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.sync_resolve(conflict_id, false);
+                            cx.notify();
+                        })),
+                    ),
+            );
+            card = card.child(box_);
+        }
+
+        // Devices.
+        if !self.sync_ui.devices.is_empty() {
+            card = card.child(caption("Devices"));
+            for (index, device) in self.sync_ui.devices.iter().enumerate() {
+                let is_self = state.device_id == Some(device.device_id);
+                let device_id = device.device_id;
+                let confirming = self.sync_ui.confirm_revoke == Some(device_id);
+                let mut row = div()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .px_3()
+                    .py_2()
+                    .rounded(px(radius::CONTROL))
+                    .bg(rgb(inset()))
+                    .child(icon(IconName::Laptop, 16., text_muted()))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .text_size(px(type_scale::BODY))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(device.name.clone()),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(type_scale::META))
+                                    .text_color(rgb(text_muted()))
+                                    .child(format!(
+                                        "Added {}{}",
+                                        device
+                                            .created_at
+                                            .with_timezone(&chrono::Local)
+                                            .format("%Y-%m-%d"),
+                                        match device.last_seen_at {
+                                            Some(at) => format!(
+                                                " · last seen {}",
+                                                at.with_timezone(&chrono::Local)
+                                                    .format("%Y-%m-%d %H:%M")
+                                            ),
+                                            None => String::new(),
+                                        }
+                                    )),
+                            ),
+                    );
+                if device.revoked {
+                    row = row.child(chip("Revoked", danger()));
+                } else if is_self {
+                    row = row.child(chip("This device", success()));
+                }
+                if !device.revoked && !confirming {
+                    row = row.child(
+                        action_button(
+                            ("sync-device-revoke", index),
+                            IconName::X,
+                            "Revoke",
+                            ButtonVariant::Danger,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.sync_ui.confirm_revoke = Some(device_id);
+                            cx.notify();
+                        })),
+                    );
+                }
+                if confirming {
+                    row = row
+                        .child(
+                            div()
+                                .text_size(px(type_scale::META))
+                                .text_color(rgb(danger()))
+                                .child(if is_self {
+                                    "Revoke this device? It will be signed out."
+                                } else {
+                                    "Revoke? That device stops syncing immediately."
+                                }),
+                        )
+                        .child(
+                            action_button(
+                                ("sync-device-revoke-confirm", index),
+                                IconName::TriangleAlert,
+                                "Revoke device",
+                                ButtonVariant::Danger,
+                            )
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    this.sync_revoke(device_id);
+                                    cx.notify();
+                                },
+                            )),
+                        )
+                        .child(
+                            action_button(
+                                ("sync-device-revoke-cancel", index),
+                                IconName::X,
+                                "Cancel",
+                                ButtonVariant::Secondary,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.sync_ui.confirm_revoke = None;
+                                cx.notify();
+                            })),
+                        );
+                }
+                card = card.child(row);
+            }
+        }
+
+        // Passkeys (issue #3): enroll in the browser, list, delete.
+        card = card
+            .child(caption("Passkeys"))
+            .child(
+                div()
+                    .text_size(px(type_scale::META))
+                    .text_color(rgb(text_muted()))
+                    .child(
+                        "Sign in to sync without the account password. Enrollment and                          sign-in run in your browser on the sync server (https or                          localhost); the master password is never involved.",
+                    ),
+            );
+        for (index, passkey) in self.sync_ui.passkeys.iter().enumerate() {
+            let cred_id = passkey.id.clone();
+            let confirming = self.sync_ui.confirm_delete_passkey.as_deref() == Some(&cred_id);
+            let mut row = div()
+                .flex()
+                .items_center()
+                .gap_3()
+                .px_3()
+                .py_2()
+                .rounded(px(radius::CONTROL))
+                .bg(rgb(inset()))
+                .child(icon(IconName::KeyRound, 16., text_muted()))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .flex()
+                        .flex_col()
+                        .child(
+                            div()
+                                .text_size(px(type_scale::BODY))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(if passkey.label.is_empty() {
+                                    "Passkey".to_string()
+                                } else {
+                                    passkey.label.clone()
+                                }),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(type_scale::META))
+                                .text_color(rgb(text_muted()))
+                                .child(format!(
+                                    "Added {}{}",
+                                    passkey
+                                        .created_at
+                                        .with_timezone(&chrono::Local)
+                                        .format("%Y-%m-%d"),
+                                    match passkey.last_used_at {
+                                        Some(at) => format!(
+                                            " · last used {}",
+                                            at.with_timezone(&chrono::Local)
+                                                .format("%Y-%m-%d %H:%M")
+                                        ),
+                                        None => " · never used".to_string(),
+                                    }
+                                )),
+                        ),
+                );
+            if confirming {
+                row = row
+                    .child(
+                        div()
+                            .text_size(px(type_scale::META))
+                            .text_color(rgb(danger()))
+                            .child("Delete this passkey? It will no longer sign in."),
+                    )
+                    .child(
+                        action_button(
+                            ("sync-passkey-delete-confirm", index),
+                            IconName::TriangleAlert,
+                            "Delete passkey",
+                            ButtonVariant::Danger,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.sync_delete_passkey(cred_id.clone());
+                            cx.notify();
+                        })),
+                    )
+                    .child(
+                        action_button(
+                            ("sync-passkey-delete-cancel", index),
+                            IconName::X,
+                            "Cancel",
+                            ButtonVariant::Secondary,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.sync_ui.confirm_delete_passkey = None;
+                            cx.notify();
+                        })),
+                    );
+            } else {
+                row = row.child(
+                    action_button(
+                        ("sync-passkey-delete", index),
+                        IconName::Trash,
+                        "Delete",
+                        ButtonVariant::Danger,
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.sync_ui.confirm_delete_passkey = Some(cred_id.clone());
+                        cx.notify();
+                    })),
+                );
+            }
+            card = card.child(row);
+        }
+        card = card.child(
+            div().flex().child(
+                action_button(
+                    "sync-passkey-enroll",
+                    IconName::KeyRound,
+                    if self.sync_ui.busy {
+                        "Waiting for passkey…"
+                    } else {
+                        "Add a passkey"
+                    },
+                    ButtonVariant::Secondary,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.sync_enroll_passkey();
+                    cx.notify();
+                })),
+            ),
+        );
+        card
+    }
+}
+
+// ---------- Team vaults (issue #24) ----------
+
+impl Shell {
+    /// Run one team operation on the Tokio runtime through the
+    /// shared sync channel. The closure receives the snapshot and
+    /// returns it with a success notice or failure.
+    fn team_task<F>(&mut self, label: &'static str, make: impl FnOnce(SyncSnapshot) -> F)
+    where
+        F: std::future::Future<Output = (SyncSnapshot, Result<String, SyncFailure>)>
+            + Send
+            + 'static,
+    {
+        if self.sync_ui.busy {
+            return;
+        }
+        let Some(vault) = &self.vault else {
+            self.sync_ui.error = Some("Unlock your vault first.".into());
+            return;
+        };
+        if !vault.data.sync.signed_in() {
+            self.sync_ui.error =
+                Some("Sign in to sync first — team vaults belong to your sync account.".into());
+            return;
+        }
+        let baseline = vault.data.clone();
+        let snapshot = SyncSnapshot::new(vault);
+        self.sync_ui.busy = true;
+        self.sync_ui.busy_label = label;
+        self.sync_ui.error = None;
+        self.sync_ui.notice = None;
+        self.sync_ui.last_attempt = Some(Instant::now());
+        let tx = self.sync_ui.tx.clone();
+        let future = make(snapshot);
+        runtime().spawn(async move {
+            let (snapshot, outcome) = future.await;
+            let _ = tx.send(SyncTaskResult::Team {
+                baseline,
+                data: snapshot.data,
+                outcome,
+            });
+        });
+    }
+
+    pub fn team_create(&mut self) {
+        let name = self.sync_ui.team_name.trim().to_string();
+        if name.is_empty() {
+            self.sync_ui.error = Some("Name the team vault first.".into());
+            return;
+        }
+        self.sync_ui.team_name.clear();
+        self.sync_ui.cursors[SYNC_FIELD_TEAM_NAME] = 0;
+        self.team_task("Creating team vault", move |mut snapshot| async move {
+            let outcome = snapshot
+                .create_team_vault(&name)
+                .await
+                .map(|_| {
+                    format!(
+                        "Team vault “{name}” created. Share a host into it, then invite members by email."
+                    )
+                })
+                .map_err(SyncFailure::from);
+            (snapshot, outcome)
+        });
+    }
+
+    pub fn team_invite(&mut self, vault_id: Uuid) {
+        let email = self.sync_ui.invite_email.trim().to_string();
+        let role = self.sync_ui.invite_role;
+        if email.is_empty() {
+            self.sync_ui.error = Some("Enter the invitee's account email.".into());
+            return;
+        }
+        self.team_task("Inviting member", move |mut snapshot| async move {
+            let outcome = snapshot
+                .invite_member(vault_id, &email, role)
+                .await
+                .map(|()| {
+                    format!(
+                        "Invited {email} as {}. They get access only after accepting the invite.",
+                        role.label()
+                    )
+                })
+                .map_err(SyncFailure::from);
+            (snapshot, outcome)
+        });
+        self.sync_ui.invite_email.clear();
+        self.sync_ui.cursors[SYNC_FIELD_INVITE_EMAIL] = 0;
+    }
+
+    pub fn team_accept_invite(&mut self, vault_id: Uuid) {
+        self.team_task("Accepting invite", move |mut snapshot| async move {
+            let outcome = snapshot
+                .accept_invite(vault_id)
+                .await
+                .map(|()| "Invite accepted — the shared vault is syncing to this device.".into())
+                .map_err(SyncFailure::from);
+            (snapshot, outcome)
+        });
+    }
+
+    pub fn team_decline_invite(&mut self, vault_id: Uuid) {
+        self.team_task("Declining invite", move |mut snapshot| async move {
+            let outcome = snapshot
+                .decline_invite(vault_id)
+                .await
+                .map(|()| "Invite declined.".into())
+                .map_err(SyncFailure::from);
+            (snapshot, outcome)
+        });
+    }
+
+    pub fn team_change_role(
+        &mut self,
+        vault_id: Uuid,
+        account_id: Uuid,
+        role: TeamRole,
+        email: String,
+    ) {
+        self.sync_ui.confirm_role_change = None;
+        self.team_task("Changing role", move |mut snapshot| async move {
+            let outcome = snapshot
+                .change_member_role(vault_id, account_id, role)
+                .await
+                .map(|()| format!("{email} is now {}.", role.label()))
+                .map_err(SyncFailure::from);
+            (snapshot, outcome)
+        });
+    }
+
+    pub fn team_remove_member(&mut self, vault_id: Uuid, account_id: Uuid, email: String) {
+        self.sync_ui.confirm_remove_member = None;
+        self.team_task(
+            "Removing member and rotating key",
+            move |mut snapshot| async move {
+                let outcome = snapshot
+                    .remove_member(vault_id, account_id)
+                    .await
+                    .map(|()| {
+                        format!(
+                            "{email} removed. The vault key was rotated and every record \
+                             re-encrypted, so their old key cannot decrypt new records."
+                        )
+                    })
+                    .map_err(SyncFailure::from);
+                (snapshot, outcome)
+            },
+        );
+    }
+
+    pub fn team_cancel_invite(&mut self, vault_id: Uuid, account_id: Uuid, email: String) {
+        self.sync_ui.confirm_cancel_invite = None;
+        self.team_task("Cancelling invite", move |mut snapshot| async move {
+            let outcome = snapshot
+                .cancel_invite(vault_id, account_id)
+                .await
+                .map(|()| format!("Invite for {email} cancelled."))
+                .map_err(SyncFailure::from);
+            (snapshot, outcome)
+        });
+    }
+
+    pub fn team_share_host(&mut self, vault_id: Uuid, host_id: Uuid, host_name: String) {
+        self.sync_ui.confirm_share = None;
+        self.sync_ui.share_host_pick = None;
+        self.team_task("Sharing host", move |mut snapshot| async move {
+            let outcome = snapshot
+                .share_host(vault_id, host_id)
+                .await
+                .map(|_| {
+                    format!(
+                        "“{host_name}” copied into the team vault. Members can now connect with its identity."
+                    )
+                })
+                .map_err(SyncFailure::from);
+            (snapshot, outcome)
+        });
+    }
+
+    pub fn team_refresh(&mut self) {
+        self.team_task("Refreshing team vaults", move |mut snapshot| async move {
+            let outcome = snapshot
+                .refresh_team()
+                .await
+                .map(|notices| {
+                    if notices.is_empty() {
+                        "Team vaults are up to date.".to_string()
+                    } else {
+                        notices.join(" ")
+                    }
+                })
+                .map_err(SyncFailure::from);
+            (snapshot, outcome)
+        });
+    }
+
+    pub fn team_resolve_conflict(&mut self, vault_id: Uuid, id: Uuid, keep_mine: bool) {
+        if let Some(vault) = &mut self.vault
+            && resolve_team_conflict(&mut vault.data, vault_id, id, keep_mine)
+        {
+            if let Err(e) = vault.save() {
+                self.status_message = Some(format!("Could not save vault: {e}"));
+            }
+            self.sync_ui.notice = Some(if keep_mine {
+                "Kept your version; it will sync next.".into()
+            } else {
+                "Took the other member's version; it will sync next.".into()
+            });
+            self.sync_schedule(true);
+        }
+    }
+
+    /// The team vault currently shown in detail: the selected one,
+    /// or the first membership.
+    pub(crate) fn selected_team_vault(&self) -> Option<Uuid> {
+        let vault = self.vault.as_ref()?;
+        if let Some(selected) = self.sync_ui.selected_team
+            && vault.data.team_vault(selected).is_some()
+        {
+            return Some(selected);
+        }
+        vault.data.team_vaults.first().map(|v| v.vault_id)
+    }
+
+    pub(crate) fn team_settings_card(&self, cx: &mut Context<Self>) -> Div {
+        let mut card = card()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .p_4()
+            .max_w(px(820.))
+            .child(caption("Team vaults"));
+        let Some(vault) = &self.vault else {
+            return card.child(
+                div()
+                    .text_size(px(type_scale::META))
+                    .text_color(rgb(text_muted()))
+                    .child("Unlock your vault to manage team vaults."),
+            );
+        };
+        let data = &vault.data;
+        card = card.child(
+            div()
+                .text_size(px(type_scale::META))
+                .text_color(rgb(text_muted()))
+                .child(
+                    "Share hosts and identities with a team, still end-to-end encrypted: \
+                     each team vault has its own key, wrapped for every member with \
+                     their X25519 sharing key. The server stores only ciphertext, \
+                     member emails and roles — never the vault name, hosts or secrets. \
+                     Owner and Admin manage members, Editor changes records, Viewer \
+                     is read-only (enforced here and on the server). Removing a member \
+                     rotates the key and re-encrypts every record.",
+                ),
+        );
+        if !data.sync.signed_in() {
+            return card.child(
+                div()
+                    .text_size(px(type_scale::META))
+                    .text_color(rgb(text_secondary()))
+                    .child(
+                        "Sign in to sync above first. Signing in publishes your sharing \
+                         public key, which is how teammates wrap team keys for you — \
+                         invitees must have signed in once before they can be invited.",
+                    ),
+            );
+        }
+
+        // Pending invites for this account.
+        for (index, invite) in data.team_invites.iter().enumerate() {
+            let vault_id = invite.vault_id;
+            card = card.child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .px_3()
+                    .py_2()
+                    .rounded(px(radius::CONTROL))
+                    .border_1()
+                    .border_color(tint(info(), 0.5))
+                    .bg(tint(info(), 0.08))
+                    .child(icon(IconName::Users, 15., info()))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .text_size(px(type_scale::BODY))
+                            .child(format!(
+                                "Invitation{} to a team vault as {}. The vault name and \
+                                 contents stay encrypted until you accept.",
+                                invite
+                                    .invited_by_email
+                                    .as_ref()
+                                    .map(|email| format!(" from {email}"))
+                                    .unwrap_or_default(),
+                                invite.role.label()
+                            )),
+                    )
+                    .child(
+                        action_button(
+                            ("team-invite-accept", index),
+                            IconName::Check,
+                            "Accept",
+                            ButtonVariant::Primary,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.team_accept_invite(vault_id);
+                            cx.notify();
+                        })),
+                    )
+                    .child(
+                        action_button(
+                            ("team-invite-decline", index),
+                            IconName::X,
+                            "Decline",
+                            ButtonVariant::Secondary,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.team_decline_invite(vault_id);
+                            cx.notify();
+                        })),
+                    ),
+            );
+        }
+
+        // Create + refresh.
+        card = card.child(
+            div()
+                .flex()
+                .items_end()
+                .gap_2()
+                .child(self.sync_text_field(
+                    SYNC_FIELD_TEAM_NAME,
+                    "New team vault",
+                    "e.g. Production servers",
+                    false,
+                    true,
+                ))
+                .child(
+                    action_button(
+                        "team-create",
+                        IconName::Plus,
+                        if self.sync_ui.busy {
+                            "Working…"
+                        } else {
+                            "Create team vault"
+                        },
+                        ButtonVariant::Primary,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.team_create();
+                        cx.notify();
+                    })),
+                )
+                .child(
+                    action_button(
+                        "team-refresh",
+                        IconName::RefreshCw,
+                        "Refresh",
+                        ButtonVariant::Secondary,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.team_refresh();
+                        cx.notify();
+                    })),
+                ),
+        );
+
+        if data.team_vaults.is_empty() {
+            return card.child(
+                div()
+                    .text_size(px(type_scale::META))
+                    .text_color(rgb(text_muted()))
+                    .child(
+                        "No team vaults yet. Create one, share a host into it, and invite \
+                         members by their account email.",
+                    ),
+            );
+        }
+
+        // Vault selector.
+        let selected = self.selected_team_vault();
+        let mut selector = div().flex().flex_wrap().gap_2();
+        for (index, state) in data.team_vaults.iter().enumerate() {
+            let vault_id = state.vault_id;
+            let active = selected == Some(vault_id);
+            selector = selector.child(
+                div()
+                    .id(("team-vault-chip", index))
+                    .role(Role::Button)
+                    .aria_label(SharedString::from(format!(
+                        "Team vault {} as {}",
+                        state.name,
+                        state.role.label()
+                    )))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .px(px(12.))
+                    .py(px(6.))
+                    .rounded(px(radius::CONTROL))
+                    .cursor_pointer()
+                    .text_size(px(12.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .when(active, |el| {
+                        el.bg(rgb(accent_deep())).text_color(rgb(on_accent()))
+                    })
+                    .when(!active, |el| {
+                        el.bg(rgb(surface()))
+                            .border_1()
+                            .border_color(stroke())
+                            .text_color(rgb(text_secondary()))
+                    })
+                    .hover(|el| el.bg(rgb(raised())))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.sync_ui.selected_team = Some(vault_id);
+                        this.sync_ui.confirm_remove_member = None;
+                        this.sync_ui.confirm_role_change = None;
+                        this.sync_ui.confirm_cancel_invite = None;
+                        this.sync_ui.confirm_share = None;
+                        cx.notify();
+                    }))
+                    .child(icon(
+                        IconName::Users,
+                        14.,
+                        if active { on_accent() } else { text_muted() },
+                    ))
+                    .child(format!(
+                        "{} · {} · {} member{}",
+                        state.name,
+                        state.role.label(),
+                        state.members.len(),
+                        if state.members.len() == 1 { "" } else { "s" }
+                    )),
+            );
+        }
+        card = card.child(selector);
+
+        let Some(selected) = selected else {
+            return card;
+        };
+        let Some(state) = data.team_vault(selected) else {
+            return card;
+        };
+        let my_account = data.sync.account_id;
+        card = card.child(
+            div()
+                .text_size(px(type_scale::META))
+                .text_color(rgb(text_muted()))
+                .child(format!(
+                    "You are {} · key epoch {} · {} shared host{}",
+                    state.role.label(),
+                    state.key_epoch,
+                    data.team_hosts(selected).len(),
+                    if data.team_hosts(selected).len() == 1 {
+                        ""
+                    } else {
+                        "s"
+                    }
+                )),
+        );
+        if let Some(blocked) = &state.push_blocked {
+            card = card.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .px_3()
+                    .py_2()
+                    .rounded(px(radius::CONTROL))
+                    .bg(tint(warning(), 0.14))
+                    .text_size(px(type_scale::META))
+                    .text_color(rgb(text_secondary()))
+                    .child(icon(IconName::TriangleAlert, 14., warning()))
+                    .child(blocked.clone()),
+            );
+        }
+
+        // Conflicts in this vault.
+        for (index, conflict) in state.conflicts.iter().enumerate() {
+            let conflict_id = conflict.id;
+            let mut box_ = div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .p_3()
+                .rounded(px(radius::CONTROL))
+                .border_1()
+                .border_color(tint(warning(), 0.55))
+                .bg(tint(warning(), 0.08))
+                .child(
+                    div()
+                        .text_size(px(type_scale::BODY))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(format!("Sync conflict — {}", conflict.label)),
+                )
+                .child(
+                    div()
+                        .text_size(px(type_scale::META))
+                        .text_color(rgb(text_secondary()))
+                        .child(
+                            "Changed by you and another member. Other fields already \
+                             merged; choose which version wins:",
+                        ),
+                );
+            for field in &conflict.fields {
+                box_ = box_.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .px_3()
+                        .py_2()
+                        .rounded(px(radius::CONTROL))
+                        .bg(rgb(inset()))
+                        .child(caption(&field.field))
+                        .child(div().text_size(px(type_scale::META)).child(format!(
+                            "Mine: {}",
+                            conflict_value_text(&field.field, &field.local)
+                        )))
+                        .child(
+                            div()
+                                .text_size(px(type_scale::META))
+                                .text_color(rgb(text_secondary()))
+                                .child(format!(
+                                    "Theirs: {}",
+                                    conflict_value_text(&field.field, &field.remote)
+                                )),
+                        ),
+                );
+            }
+            box_ = box_.child(
+                div()
+                    .flex()
+                    .gap_2()
+                    .child(
+                        action_button(
+                            ("team-conflict-mine", index),
+                            IconName::Check,
+                            "Keep mine",
+                            ButtonVariant::Primary,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.team_resolve_conflict(selected, conflict_id, true);
+                            cx.notify();
+                        })),
+                    )
+                    .child(
+                        action_button(
+                            ("team-conflict-theirs", index),
+                            IconName::Download,
+                            "Use theirs",
+                            ButtonVariant::Secondary,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.team_resolve_conflict(selected, conflict_id, false);
+                            cx.notify();
+                        })),
+                    ),
+            );
+            card = card.child(box_);
+        }
+
+        // Shared hosts.
+        card = card.child(caption("Shared hosts"));
+        let team_hosts = data.team_hosts(selected);
+        if team_hosts.is_empty() {
+            card = card.child(
+                div()
+                    .text_size(px(type_scale::META))
+                    .text_color(rgb(text_muted()))
+                    .child("No hosts shared into this vault yet."),
+            );
+        }
+        for host in &team_hosts {
+            card = card.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .px_3()
+                    .py_2()
+                    .rounded(px(radius::CONTROL))
+                    .bg(rgb(inset()))
+                    .child(icon(IconName::Server, 15., text_muted()))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .text_size(px(type_scale::BODY))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(host.name.clone()),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(type_scale::META))
+                                    .text_color(rgb(text_muted()))
+                                    .child(format!(
+                                        "{}:{} · connect from the Hosts page{}",
+                                        host.hostname,
+                                        host.port,
+                                        if state.role.can_edit() {
+                                            ""
+                                        } else {
+                                            " · read-only for you"
+                                        }
+                                    )),
+                            ),
+                    )
+                    .child(chip(state.role.label(), info())),
+            );
+        }
+
+        // Share a personal host in (Editor and above).
+        if state.role.can_edit() {
+            let personal_hosts: Vec<_> = data
+                .hosts
+                .iter()
+                .filter(|h| h.vault_id == data.vault.id)
+                .collect();
+            card = card.child(caption("Share a host from your personal vault"));
+            if personal_hosts.is_empty() {
+                card = card.child(
+                    div()
+                        .text_size(px(type_scale::META))
+                        .text_color(rgb(text_muted()))
+                        .child("Add a host to your personal vault first, then share a copy here."),
+                );
+            } else {
+                let mut chips = div().flex().flex_wrap().gap_1();
+                for host in &personal_hosts {
+                    let host_id = host.id;
+                    let picked = self.sync_ui.share_host_pick == Some(host_id);
+                    chips = chips.child(
+                        div()
+                            .id(SharedString::from(format!("team-share-pick-{host_id}")))
+                            .role(Role::Button)
+                            .aria_label(SharedString::from(format!("Share host {}", host.name)))
+                            .px(px(10.))
+                            .py(px(5.))
+                            .rounded(px(radius::CONTROL))
+                            .cursor_pointer()
+                            .text_size(px(12.5))
+                            .when(picked, |el| {
+                                el.bg(rgb(accent_deep()))
+                                    .text_color(rgb(on_accent()))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                            })
+                            .when(!picked, |el| {
+                                el.bg(rgb(surface()))
+                                    .border_1()
+                                    .border_color(stroke())
+                                    .text_color(rgb(text_secondary()))
+                            })
+                            .hover(|el| el.bg(rgb(raised())))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.sync_ui.share_host_pick = Some(host_id);
+                                this.sync_ui.confirm_share = None;
+                                cx.notify();
+                            }))
+                            .child(host.name.clone()),
+                    );
+                }
+                card = card.child(chips);
+                if let Some(picked_id) = self.sync_ui.share_host_pick
+                    && let Some(host) = data.host(picked_id)
+                {
+                    let host_name = host.name.clone();
+                    if self.sync_ui.confirm_share.as_ref().map(|(_, id, _)| *id) == Some(picked_id)
+                    {
+                        card =
+                            card.child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_2()
+                                    .p_3()
+                                    .rounded(px(radius::CONTROL))
+                                    .border_1()
+                                    .border_color(tint(warning(), 0.55))
+                                    .bg(tint(warning(), 0.08))
+                                    .child(div().text_size(px(type_scale::META)).child(format!(
+                                        "Copy “{host_name}” with its identity into “{}”? Every \
+                                     member will be able to connect with that identity, \
+                                     including Viewers. Your personal original stays \
+                                     private and the two copies diverge from here.",
+                                        state.name
+                                    )))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .gap_2()
+                                            .child(
+                                                action_button(
+                                                    "team-share-confirm",
+                                                    IconName::Upload,
+                                                    "Share copy",
+                                                    ButtonVariant::Primary,
+                                                )
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.team_share_host(
+                                                        selected,
+                                                        picked_id,
+                                                        host_name.clone(),
+                                                    );
+                                                    cx.notify();
+                                                })),
+                                            )
+                                            .child(
+                                                action_button(
+                                                    "team-share-cancel",
+                                                    IconName::X,
+                                                    "Cancel",
+                                                    ButtonVariant::Secondary,
+                                                )
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.sync_ui.confirm_share = None;
+                                                    cx.notify();
+                                                })),
+                                            ),
+                                    ),
+                            );
+                    } else {
+                        card = card.child(
+                            div().flex().child(
+                                action_button(
+                                    "team-share-start",
+                                    IconName::Upload,
+                                    "Share selected host…",
+                                    ButtonVariant::Secondary,
+                                )
+                                .on_click(cx.listener(
+                                    move |this, _, _, cx| {
+                                        this.sync_ui.confirm_share =
+                                            Some((selected, picked_id, host_name.clone()));
+                                        cx.notify();
+                                    },
+                                )),
+                            ),
+                        );
+                    }
+                }
+            }
+        }
+
+        // Members.
+        card = card.child(caption("Members"));
+        for (index, member) in state.members.iter().enumerate() {
+            let account_id = member.account_id;
+            let email = member.email.clone();
+            let is_me = my_account == Some(account_id);
+            let mut row = div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_2()
+                .px_3()
+                .py_2()
+                .rounded(px(radius::CONTROL))
+                .bg(rgb(inset()))
+                .child(icon(IconName::Users, 15., text_muted()))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .text_size(px(type_scale::BODY))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(if is_me {
+                            format!("{email} (you)")
+                        } else {
+                            email.clone()
+                        }),
+                )
+                .child(chip(
+                    member.role.label(),
+                    match member.role {
+                        TeamRole::Owner => success(),
+                        TeamRole::Admin => info(),
+                        TeamRole::Editor => info(),
+                        TeamRole::Viewer => warning(),
+                    },
+                ));
+            if member.status == MemberStatus::Invited {
+                row = row.child(chip("Invited", warning()));
+            }
+            // Role change buttons for every role the actor may
+            // assign to this member (confirm before applying).
+            if !is_me {
+                for role in [TeamRole::Viewer, TeamRole::Editor, TeamRole::Admin] {
+                    if role != member.role && state.role.can_assign(Some(member.role), role) {
+                        let email = email.clone();
+                        row = row.child(
+                            action_button(
+                                ("team-member-role", index * 4 + role as usize),
+                                IconName::ShieldCheck,
+                                &format!("Make {}", role.label()),
+                                ButtonVariant::Secondary,
+                            )
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    this.sync_ui.confirm_role_change =
+                                        Some((selected, account_id, role, email.clone()));
+                                    this.sync_ui.confirm_remove_member = None;
+                                    this.sync_ui.confirm_cancel_invite = None;
+                                    cx.notify();
+                                },
+                            )),
+                        );
+                    }
+                }
+                if member.status == MemberStatus::Active && state.role.can_remove(member.role) {
+                    let email = email.clone();
+                    row = row.child(
+                        action_button(
+                            ("team-member-remove", index),
+                            IconName::Trash,
+                            "Remove",
+                            ButtonVariant::Danger,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.sync_ui.confirm_remove_member =
+                                Some((selected, account_id, email.clone()));
+                            this.sync_ui.confirm_role_change = None;
+                            this.sync_ui.confirm_cancel_invite = None;
+                            cx.notify();
+                        })),
+                    );
+                }
+                if member.status == MemberStatus::Invited && state.role.can_remove(member.role) {
+                    let email = email.clone();
+                    row = row.child(
+                        action_button(
+                            ("team-member-cancel-invite", index),
+                            IconName::X,
+                            "Cancel invite",
+                            ButtonVariant::Danger,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.sync_ui.confirm_cancel_invite =
+                                Some((selected, account_id, email.clone()));
+                            this.sync_ui.confirm_remove_member = None;
+                            this.sync_ui.confirm_role_change = None;
+                            cx.notify();
+                        })),
+                    );
+                }
+            }
+            card = card.child(row);
+
+            // Inline confirmations under the member row.
+            if let Some((vault_id, target, new_role, target_email)) =
+                &self.sync_ui.confirm_role_change
+                && *vault_id == selected
+                && *target == account_id
+            {
+                let new_role = *new_role;
+                let target_email = target_email.clone();
+                card = card.child(confirm_box(
+                    SharedString::from(format!("team-role-cancel-{index}")),
+                    format!(
+                        "Change {target_email} from {} to {}?{}",
+                        member.role.label(),
+                        new_role.label(),
+                        if new_role == TeamRole::Viewer {
+                            " They keep read access and can still connect to shared \
+                             hosts, but can no longer change records."
+                        } else if new_role.can_manage_members() {
+                            " They will be able to invite and manage Editors and Viewers."
+                        } else {
+                            " They will be able to change shared records."
+                        }
+                    ),
+                    action_button(
+                        ("team-role-confirm", index),
+                        IconName::Check,
+                        &format!("Make {}", new_role.label()),
+                        ButtonVariant::Primary,
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.team_change_role(selected, account_id, new_role, target_email.clone());
+                        cx.notify();
+                    })),
+                    cx,
+                ));
+            }
+            if let Some((vault_id, target, target_email)) = &self.sync_ui.confirm_remove_member
+                && *vault_id == selected
+                && *target == account_id
+            {
+                let target_email = target_email.clone();
+                card = card.child(confirm_box(
+                    SharedString::from(format!("team-remove-cancel-{index}")),
+                    format!(
+                        "Remove {target_email} from “{}” and rotate the vault key? Every \
+                         record is re-encrypted under a fresh key wrapped for the \
+                         remaining members, so their old key cannot decrypt anything \
+                         written after removal. Secrets they already copied cannot be \
+                         taken back — rotate those credentials too if that matters.",
+                        state.name
+                    ),
+                    action_button(
+                        ("team-remove-confirm", index),
+                        IconName::Trash,
+                        "Remove and rotate key",
+                        ButtonVariant::Danger,
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.team_remove_member(selected, account_id, target_email.clone());
+                        cx.notify();
+                    })),
+                    cx,
+                ));
+            }
+            if let Some((vault_id, target, target_email)) = &self.sync_ui.confirm_cancel_invite
+                && *vault_id == selected
+                && *target == account_id
+            {
+                let target_email = target_email.clone();
+                card = card.child(confirm_box(
+                    SharedString::from(format!("team-cancel-invite-cancel-{index}")),
+                    format!(
+                        "Cancel the invite for {target_email}? They never received the \
+                         vault key, so no rotation is needed."
+                    ),
+                    action_button(
+                        ("team-cancel-invite-confirm", index),
+                        IconName::X,
+                        "Cancel invite",
+                        ButtonVariant::Danger,
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.team_cancel_invite(selected, account_id, target_email.clone());
+                        cx.notify();
+                    })),
+                    cx,
+                ));
+            }
+        }
+
+        // Invite form (Owner/Admin).
+        if state.role.can_manage_members() {
+            card = card.child(caption("Invite by account email"));
+            let mut role_chips = div().flex().gap_2();
+            for (index, role) in [TeamRole::Viewer, TeamRole::Editor, TeamRole::Admin]
+                .into_iter()
+                .enumerate()
+            {
+                if !state.role.can_assign(None, role) {
+                    continue;
+                }
+                let active = self.sync_ui.invite_role == role;
+                role_chips = role_chips.child(
+                    div()
+                        .id(("team-invite-role", index))
+                        .role(Role::Button)
+                        .aria_label(SharedString::from(format!("Invite as {}", role.label())))
+                        .px(px(12.))
+                        .py(px(6.))
+                        .rounded(px(radius::CONTROL))
+                        .cursor_pointer()
+                        .text_size(px(12.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .when(active, |el| {
+                            el.bg(rgb(accent_deep())).text_color(rgb(on_accent()))
+                        })
+                        .when(!active, |el| {
+                            el.bg(rgb(surface()))
+                                .border_1()
+                                .border_color(stroke())
+                                .text_color(rgb(text_secondary()))
+                        })
+                        .hover(|el| el.bg(rgb(raised())))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.sync_ui.invite_role = role;
+                            cx.notify();
+                        }))
+                        .child(role.label()),
+                );
+            }
+            card = card
+                .child(role_chips)
+                .child(
+                    div()
+                        .flex()
+                        .items_end()
+                        .gap_2()
+                        .child(self.sync_text_field(
+                            SYNC_FIELD_INVITE_EMAIL,
+                            "Account email",
+                            "teammate@example.com",
+                            false,
+                            true,
+                        ))
+                        .child(
+                            action_button(
+                                "team-invite",
+                                IconName::Plus,
+                                if self.sync_ui.busy {
+                                    "Working…"
+                                } else {
+                                    "Invite"
+                                },
+                                ButtonVariant::Primary,
+                            )
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    this.team_invite(selected);
+                                    cx.notify();
+                                },
+                            )),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_size(px(type_scale::META))
+                        .text_color(rgb(text_muted()))
+                        .child(
+                            "They must have a sync account on this server and have signed \
+                             in once (that publishes their sharing key). The invite stays \
+                             pending until they accept; no records or keys are released \
+                             before that.",
+                        ),
+                );
+        } else {
+            card = card.child(
+                div()
+                    .text_size(px(type_scale::META))
+                    .text_color(rgb(text_muted()))
+                    .child("Only the Owner and Admins can invite members or change roles."),
+            );
+        }
+        card
+    }
+}
+
+/// Inline confirmation box: the exact consequence, a confirm
+/// button naming the action, and Cancel. Used for role change,
+/// member removal (key rotation) and invite cancellation.
+fn confirm_box(
+    cancel_id: SharedString,
+    text: String,
+    confirm: gpui::Stateful<Div>,
+    cx: &mut Context<Shell>,
+) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .p_3()
+        .rounded(px(radius::CONTROL))
+        .border_1()
+        .border_color(tint(warning(), 0.55))
+        .bg(tint(warning(), 0.08))
+        .child(div().text_size(px(type_scale::META)).child(text))
+        .child(div().flex().gap_2().child(confirm).child(
+            action_button(cancel_id, IconName::X, "Cancel", ButtonVariant::Secondary).on_click(
+                cx.listener(|this, _, _, cx| {
+                    this.sync_ui.confirm_remove_member = None;
+                    this.sync_ui.confirm_role_change = None;
+                    this.sync_ui.confirm_cancel_invite = None;
+                    cx.notify();
+                }),
+            ),
+        ))
+}
+
+/// Open a URL in the system browser (passkey ceremony, issue #3).
+/// The URL is built from the user-entered sync server address plus a
+/// server-issued ticket path; it is passed as one argument, never
+/// through a shell.
+fn open_in_browser(url: &str) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    let (program, args): (&str, Vec<&str>) = ("cmd", vec!["/C", "start", ""]);
+    #[cfg(target_os = "macos")]
+    let (program, args): (&str, Vec<&str>) = ("open", vec![]);
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    let (program, args): (&str, Vec<&str>) = ("xdg-open", vec![]);
+    std::process::Command::new(program)
+        .args(&args)
+        .arg(url)
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| {
+            format!("Could not open your browser ({e}). Open this address manually: {url}")
+        })
+}

@@ -145,6 +145,20 @@ pub enum AuthMethod {
         certificate: String,
         passphrase: Option<String>,
     },
+    /// FIDO2 security key (`sk-ecdsa-sha2-nistp256@openssh.com` or
+    /// `sk-ssh-ed25519@openssh.com`, issue #3). `key_pem` is the
+    /// OpenSSH security-key handle file (`id_ed25519_sk`): it holds
+    /// only the public key, application string and key handle — the
+    /// private key never leaves the authenticator. Signing is
+    /// delegated to the local ssh-agent (which drives the device and
+    /// its touch/PIN prompt); see `veyhost-ssh`. `certificate` is the
+    /// optional OpenSSH user certificate for the security key.
+    SecurityKey {
+        key_pem: String,
+        passphrase: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        certificate: Option<String>,
+    },
     /// Use the local ssh-agent / Pageant; no secret stored.
     Agent,
     /// Ask the user at connect time; nothing stored.

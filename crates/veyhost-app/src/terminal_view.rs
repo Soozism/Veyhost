@@ -1,6 +1,13 @@
 //! Real terminal rendering: alacritty grid snapshot painted on a GPUI
 //! canvas, colors resolved through the theme token contract.
 //!
+//! Stage 4 (issue #5): every visible pane paints through here with
+//! its own geometry/snapshot cache and focus handle (pool index =
+//! leaf order — sharing one handle across panes is the issue #33
+//! crash). Search highlights, the broadcast border and the replay
+//! canvas also live here; layout/toolbar/state are in
+//! `terminal_workspace.rs`.
+//!
 //! The terminal surface stays dark in both themes (terminal
 //! convention); the ANSI palette, cursor and selection are tokens in
 //! `theme.rs`. Painting groups cells into same-style runs, draws
@@ -34,6 +41,8 @@ const TERM_PADDING: f32 = 10.0;
 pub(crate) struct TermGeometry {
     pub origin_x: f32,
     pub origin_y: f32,
+    pub width: f32,
+    pub height: f32,
     pub cell_w: f32,
     pub cell_h: f32,
     pub cols: usize,
@@ -178,6 +187,8 @@ fn paint_terminal(
     *geometry.borrow_mut() = Some(TermGeometry {
         origin_x: bounds.origin.x.as_f32(),
         origin_y: bounds.origin.y.as_f32(),
+        width: bounds.size.width.as_f32(),
+        height: bounds.size.height.as_f32(),
         cell_w,
         cell_h,
         cols,
@@ -214,7 +225,11 @@ fn paint_terminal(
             let mut span = 1;
             while col + span < row.len() {
                 let next = &row[col + span];
-                if colors[row_index][col + span].1 == bg && next.selected == cell.selected {
+                if colors[row_index][col + span].1 == bg
+                    && next.selected == cell.selected
+                    && next.search_match == cell.search_match
+                    && next.search_current == cell.search_current
+                {
                     span += 1;
                 } else {
                     break;
@@ -225,6 +240,19 @@ fn paint_terminal(
             }
             if cell.selected {
                 window.paint_quad(fill(cell_rect(col, row_index, span), terminal_selection()));
+            }
+            // Scrollback-search highlights (issue #5): every match
+            // amber, the current one stronger orange.
+            if cell.search_current {
+                window.paint_quad(fill(
+                    cell_rect(col, row_index, span),
+                    terminal_search_current(),
+                ));
+            } else if cell.search_match {
+                window.paint_quad(fill(
+                    cell_rect(col, row_index, span),
+                    terminal_search_match(),
+                ));
             }
             col += span;
         }
@@ -404,15 +432,33 @@ fn paint_terminal(
 }
 
 impl Shell {
-    /// The terminal surface for the active session, with mouse wiring.
+    /// Per-pane geometry cell, created on first paint.
+    pub(crate) fn pane_geometry_cell(&self, id: u64) -> Rc<RefCell<Option<TermGeometry>>> {
+        self.term_geometries
+            .borrow_mut()
+            .entry(id)
+            .or_insert_with(|| Rc::new(RefCell::new(None)))
+            .clone()
+    }
+
+    /// The terminal surface for one visible pane, with mouse wiring.
+    /// `pane_index` is the leaf order (focus-handle pool index);
+    /// `focused` is the active pane; the footer renders only for a
+    /// single pane (its element ids/focus handles are singular, and
+    /// split panes carry headers + the toolbar instead).
     pub(crate) fn terminal_pane(
         &self,
         cx: &mut Context<Self>,
         session: &TermSession,
+        pane_index: usize,
+        focused: bool,
+        show_footer: bool,
     ) -> Stateful<Div> {
+        let session_id = session.id;
         let snapshot = {
-            let mut cache = self.term_snapshot.borrow_mut();
-            let mut rc = cache.take().unwrap_or_default();
+            let mut cache = self.term_snapshots.borrow_mut();
+            let entry = cache.entry(session_id).or_insert(None);
+            let mut rc = entry.take().unwrap_or_default();
             match Rc::get_mut(&mut rc) {
                 Some(buffer) => session.term.snapshot_into(buffer),
                 None => {
@@ -421,13 +467,13 @@ impl Shell {
                     rc = Rc::new(fresh);
                 }
             }
-            *cache = Some(rc.clone());
+            *entry = Some(rc.clone());
             rc
         };
-        let geometry = self.term_geometry.clone();
-        let focused = self.term_focused;
+        let geometry = self.pane_geometry_cell(session_id);
+        let broadcast_target = self.broadcast_on && self.broadcast_targets.contains(&session_id);
         div()
-            .id("terminal-pane")
+            .id(("terminal-pane", session_id as usize))
             .role(Role::TextInput)
             .aria_label(SharedString::from(format!(
                 "Terminal for {}",
@@ -438,40 +484,53 @@ impl Shell {
             .flex_col()
             .flex_1()
             .min_h(px(0.))
+            .min_w(px(0.))
             .rounded(px(radius::PANEL))
             .overflow_hidden()
             .cursor_text()
             .bg(rgb(terminal()))
             .border_1()
-            .border_color(if focused {
+            .border_color(if broadcast_target {
+                // Broadcast recipients carry a danger border in
+                // addition to the banner/badges (never color alone:
+                // the pane header and tab marks say it in text).
+                rgb(danger())
+            } else if focused && self.term_focused {
                 rgb(focus_ring_color())
-            } else {
+            } else if focused {
                 stroke_strong()
+            } else {
+                stroke()
             })
-            .track_focus(&self.term_focus)
+            // pane_index < MAX_PANES by the split cap; never clamp
+            // (clamping would share one handle across panes).
+            .track_focus(&self.term_pane_focus[pane_index])
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|this, event: &gpui::MouseDownEvent, window, cx| {
-                    this.term_mouse_down(event, window, cx);
+                cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
+                    this.term_mouse_down(session_id, event, window, cx);
                 }),
             )
             .on_mouse_down(
                 MouseButton::Middle,
-                cx.listener(|this, _, window, cx| {
+                cx.listener(move |this, _, window, cx| {
+                    this.show_session(session_id);
                     this.term_paste_clipboard(window, cx);
                 }),
             )
-            .on_mouse_move(cx.listener(|this, event: &gpui::MouseMoveEvent, _, cx| {
-                this.term_mouse_move(event, cx);
-            }))
-            .on_mouse_up(
-                MouseButton::Left,
-                cx.listener(|this, event: &gpui::MouseUpEvent, _, cx| {
-                    this.term_mouse_up(event, cx);
+            .on_mouse_move(
+                cx.listener(move |this, event: &gpui::MouseMoveEvent, _, cx| {
+                    this.term_mouse_move(session_id, event, cx);
                 }),
             )
-            .on_scroll(cx.listener(|this, event: &gpui::ScrollEvent, _, cx| {
-                this.term_scroll_wheel(event, cx);
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(move |this, event: &gpui::MouseUpEvent, _, cx| {
+                    this.term_mouse_up(session_id, event, cx);
+                }),
+            )
+            .on_scroll(cx.listener(move |this, event: &gpui::ScrollEvent, _, cx| {
+                this.term_scroll_wheel(session_id, event, cx);
             }))
             .child(
                 canvas(
@@ -489,9 +548,42 @@ impl Shell {
             // Returning from another focus view repaints this
             // surface at the focus size, and the shell geometry
             // watcher resizes the PTY to the new grid.
-            .when(!self.focus_active(), |el| {
+            .when(show_footer && !self.focus_active(), |el| {
                 el.child(self.terminal_footer(cx, session))
             })
+    }
+
+    /// Replay canvas: the cast player's terminal, painted exactly
+    /// like a live pane (no input — replay is read-only).
+    pub(crate) fn replay_canvas(&self) -> Div {
+        let snapshot = self
+            .replay
+            .as_ref()
+            .map(|player| Rc::new(player.term().snapshot()))
+            .unwrap_or_default();
+        let geometry = Rc::new(RefCell::new(None));
+        div()
+            .relative()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h(px(0.))
+            .min_w(px(0.))
+            .rounded(px(radius::PANEL))
+            .overflow_hidden()
+            .bg(rgb(terminal()))
+            .border_1()
+            .border_color(stroke_strong())
+            .child(
+                canvas(
+                    |_, _, _| (),
+                    move |bounds, _, window, cx| {
+                        paint_terminal(bounds, &snapshot, false, &geometry, window, cx);
+                    },
+                )
+                .flex_1()
+                .min_h(px(0.)),
+            )
     }
 
     fn terminal_footer(&self, cx: &mut Context<Self>, session: &TermSession) -> Div {
@@ -501,7 +593,8 @@ impl Shell {
             SessionState::Connected => (
                 success(),
                 format!(
-                    "SSH · {} · {}×{} · xterm-256color · UTF-8",
+                    "{} · {} · {}×{} · xterm-256color · UTF-8",
+                    if session.is_local() { "Local" } else { "SSH" },
                     session.address_label,
                     session.term.cols(),
                     session.term.rows()
@@ -546,7 +639,7 @@ impl Shell {
                     div()
                         .text_size(px(11.))
                         .text_color(rgb(text_faint()))
-                        .child("F11 focus · Ctrl+Shift+C copy · Ctrl+Shift+V paste · Ctrl+Shift+K search"),
+                        .child("F11 focus · Ctrl+Shift+S search · Ctrl+Shift+→ split · Alt+←→↑↓ panes · Ctrl+Shift+B broadcast"),
                 )
             })
             .child(focus_ring(

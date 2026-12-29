@@ -33,7 +33,7 @@
 //! is not a sidebar page),
 //! `VEYHOST_SIDEBAR=collapsed|expanded` (override the persisted
 //! left-sidebar state),
-//! `VEYHOST_OPEN=add-host|add-identity`,
+//! `VEYHOST_OPEN=add-host|add-identity|add-identity-certificate|add-identity-security-key`,
 //! `VEYHOST_DEV_CONNECT=<host name>` (auto-connect after unlock),
 //! `VEYHOST_DEV_TRUST_HOST_KEY=1` (auto-trust + pin the host key),
 //! `VEYHOST_DEV_SEND=<text>` (send after connect; `\n` = Enter),
@@ -45,7 +45,13 @@
 //! the hosts quick-connect field),
 //! `VEYHOST_DOCKER_INSPECTOR=1` / `VEYHOST_DOCKER_LOGS=1` (start
 //! the Docker details pane / logs drawer open; both start
-//! closed for a calm table, issue 3).
+//! closed for a calm table, issue 3),
+//! `VEYHOST_DEV_LOCAL=1` (open a local terminal after unlock),
+//! `VEYHOST_DEV_SPLIT=right|down`, `VEYHOST_DEV_BROADCAST=1`,
+//! `VEYHOST_DEV_SEARCH=<query>`, `VEYHOST_DEV_RECORD=1`,
+//! `VEYHOST_DEV_REPLAY=<cast path>` (Stage 4 terminal setup),
+//! `VEYHOST_PORTABLE=1` (data dir beside the exe), `VEYHOST_UPDATE_MANIFEST_URL` /
+//! `VEYHOST_UPDATE_PUBKEY` (self-hosted update channel; Stage 5).
 //! A panic writes `crash.log` next to the vault file (message,
 //! location, backtrace); the next launch shows a banner naming it
 //! until dismissed. The DEV_* affordances are for screenshot
@@ -68,8 +74,11 @@ mod session;
 mod settings;
 mod shell;
 mod snippets;
+mod sync_ui;
 mod terminal_view;
+mod terminal_workspace;
 mod theme;
+mod update_ui;
 mod workspace;
 
 use gpui::{App, Bounds, KeyBinding, WindowBounds, WindowOptions, actions, prelude::*, px, size};
@@ -87,8 +96,10 @@ gpui_kit_assets::icon_assets!(
         Boxes,
         Check,
         ChevronDown,
+        ChevronUp,
         ChevronRight,
         CircleAlert,
+        Circle,
         ClipboardPaste,
         Clock,
         Columns2,
@@ -126,7 +137,9 @@ gpui_kit_assets::icon_assets!(
         Play,
         Plus,
         Power,
+        Radio,
         RefreshCw,
+        Rewind,
         RotateCw,
         Rows2,
         ScrollText,
@@ -212,6 +225,11 @@ fn main() {
     // log file (and the next-launch banner) is the only evidence.
     if let Some(data_dir) = veyhost_store::vault_path().parent() {
         crash::install_panic_hook(data_dir.to_path_buf());
+    }
+    // This build runs, so the previous version's rollback copy
+    // from the last update can go (Stage 5).
+    if let Ok(exe) = veyhost_update::update_target_exe() {
+        veyhost_update::cleanup_backup(&exe);
     }
     application().with_assets(AppAssets).run(|cx: &mut App| {
         // Keyboard is a first-class citizen: Tab order is explicit on every

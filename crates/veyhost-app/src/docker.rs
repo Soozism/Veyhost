@@ -1505,12 +1505,11 @@ impl Shell {
             rows,
         );
         self.term_sessions.push(session);
-        self.active_session = Some(id);
         self.tab = Tab::Terminal;
         self.nav = 0;
+        self.show_session(id);
         self.status_message = Some(format!("Opening shell in {container_name}…"));
-        let handle = self.term_focus.clone();
-        window.focus(&handle, cx);
+        self.focus_terminal_pane(window, cx);
     }
 }
 

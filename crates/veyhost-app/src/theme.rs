@@ -113,6 +113,12 @@ pub struct TerminalPalette {
     pub ansi: [u32; 16],
     pub cursor: u32,
     pub selection: u32,
+    /// Scrollback-search highlights (issue #5), RGBA like
+    /// `selection`: every match, and the current match stronger.
+    /// Amber/orange in every scheme — the one hue family no ANSI
+    /// syntax theme uses for plain text, so matches read at a glance.
+    pub search_match: u32,
+    pub search_current: u32,
 }
 
 impl TerminalScheme {
@@ -362,6 +368,8 @@ pub static ONE_DARK: TerminalPalette = TerminalPalette {
     ansi: TERMINAL_ANSI,
     cursor: 0x6ccb5f,
     selection: 0x4cc2ff59,
+    search_match: 0xe5c07b66,
+    search_current: 0xff9f438c,
 };
 
 pub static SOLARIZED_DARK: TerminalPalette = TerminalPalette {
@@ -375,6 +383,8 @@ pub static SOLARIZED_DARK: TerminalPalette = TerminalPalette {
     ],
     cursor: 0x93a1a1,
     selection: 0x268bd259,
+    search_match: 0xb5890066,
+    search_current: 0xcb4b168c,
 };
 
 pub static GRUVBOX_DARK: TerminalPalette = TerminalPalette {
@@ -390,6 +400,8 @@ pub static GRUVBOX_DARK: TerminalPalette = TerminalPalette {
     ],
     cursor: 0xebdbb2,
     selection: 0x83a59859,
+    search_match: 0xfabd2f66,
+    search_current: 0xfe80198c,
 };
 
 pub static TOKYO_NIGHT: TerminalPalette = TerminalPalette {
@@ -403,6 +415,8 @@ pub static TOKYO_NIGHT: TerminalPalette = TerminalPalette {
     ],
     cursor: 0xc0caf5,
     selection: 0x7aa2f759,
+    search_match: 0xe0af6866,
+    search_current: 0xff9e648c,
 };
 
 thread_local! {
@@ -622,6 +636,14 @@ pub fn terminal_cursor() -> u32 {
 
 pub fn terminal_selection() -> Rgba {
     rgba(current_terminal().selection)
+}
+
+pub fn terminal_search_match() -> Rgba {
+    rgba(current_terminal().search_match)
+}
+
+pub fn terminal_search_current() -> Rgba {
+    rgba(current_terminal().search_current)
 }
 
 pub fn pressed() -> Rgba {

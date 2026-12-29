@@ -25,6 +25,13 @@
 //! exec channel the shell can stop; nothing here installs or writes
 //! anything on the server.
 //!
+//! Local terminal (Stage 4, issue #5): the system shell in a real
+//! PTY (`veyhost_terminal::local`, ConPTY on Windows). It uses the
+//! same session/tab/pane machinery as SSH shells — input, resize,
+//! splits, broadcast, search and recording all work identically —
+//! but has no host, no connection and no monitor/files/docker
+//! channels; `host_id` is `Uuid::nil()` and never matches a host.
+//!
 //! Monitoring (Stage C, issues #11/#12) rides the same connection:
 //! the shell asks one live session per host to start the agentless
 //! collector on a separate exec channel (`exec sh`, script on stdin,
@@ -585,6 +592,8 @@ pub enum SessionKind {
     /// `/bin/sh` inside a container, forwarded through the owner
     /// shell session's connection. Never an owner itself.
     ContainerExec,
+    /// The system shell in a local PTY. No host, no connection.
+    Local,
 }
 
 /// One terminal session as the UI owns it. The emulator state lives
@@ -759,6 +768,10 @@ impl TermSession {
         self.kind == SessionKind::Shell
     }
 
+    pub fn is_local(&self) -> bool {
+        self.kind == SessionKind::Local
+    }
+
     pub fn is_live(&self) -> bool {
         matches!(
             self.state,
@@ -797,7 +810,7 @@ impl HostKeyVerifier for UiVerifier {
     }
 }
 
-fn runtime() -> &'static tokio::runtime::Runtime {
+pub(crate) fn runtime() -> &'static tokio::runtime::Runtime {
     static RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
     RUNTIME.get_or_init(|| {
         tokio::runtime::Builder::new_multi_thread()
@@ -897,6 +910,105 @@ pub fn spawn_exec_session(
             }
         }
         let _ = owner_cmd_tx.unbounded_send(SessionCmd::DockerExecClose { exec_session: id });
+    });
+    session
+}
+
+/// Start a local terminal session: system shell in a PTY, output
+/// pumped by a blocking reader thread, input/resize/close handled
+/// on the session runtime like every other session. A spawn failure
+/// lands as a `Failed` event on the tab (honest state, content
+/// preserved), never a panic or a silent dead tab.
+pub fn spawn_local_session(
+    id: u64,
+    cols: u32,
+    rows: u32,
+    event_tx: mpsc::UnboundedSender<SessionEvent>,
+) -> TermSession {
+    let (cmd_tx, mut cmd_rx) = mpsc::unbounded::<SessionCmd>();
+    let (_, shell_name) = veyhost_terminal::local::default_shell();
+    let session = TermSession {
+        kind: SessionKind::Local,
+        id,
+        host_id: Uuid::nil(),
+        host_name: "Local terminal".to_string(),
+        address_label: format!("local · {shell_name}"),
+        state: SessionState::Connecting,
+        term: Terminal::new(cols as usize, rows as usize),
+        title: None,
+        exit_status: None,
+        connected_at: None,
+        cmd_tx,
+    };
+    runtime().spawn(async move {
+        use futures::StreamExt as _;
+        use std::io::{Read as _, Write as _};
+        let mut pty = match veyhost_terminal::local::spawn_local_shell(cols, rows) {
+            Ok(pty) => pty,
+            Err(message) => {
+                let _ = event_tx.unbounded_send(SessionEvent::Failed { id, message });
+                return;
+            }
+        };
+        let _ = event_tx.unbounded_send(SessionEvent::Connected { id });
+        // Blocking PTY reads live on their own thread; the runtime
+        // task only forwards commands and the EOF/exit signal.
+        let (output_tx, mut output_rx) = mpsc::unbounded::<Vec<u8>>();
+        let mut reader = std::mem::replace(
+            &mut pty.reader,
+            Box::new(std::io::empty()) as Box<dyn std::io::Read + Send>,
+        );
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 8192];
+            loop {
+                match reader.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        if output_tx.unbounded_send(buf[..n].to_vec()).is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+        let mut writer = std::mem::replace(
+            &mut pty.writer,
+            Box::new(std::io::sink()) as Box<dyn std::io::Write + Send>,
+        );
+        let reason = loop {
+            tokio::select! {
+                output = output_rx.next() => match output {
+                    Some(bytes) => {
+                        if event_tx
+                            .unbounded_send(SessionEvent::Output { id, bytes })
+                            .is_err()
+                        {
+                            break None;
+                        }
+                    }
+                    None => break Some("Local shell exited.".to_string()),
+                },
+                cmd = cmd_rx.next() => match cmd {
+                    Some(SessionCmd::Input(bytes)) => {
+                        if writer.write_all(&bytes).is_err() || writer.flush().is_err() {
+                            break Some("Local shell exited.".to_string());
+                        }
+                    }
+                    Some(SessionCmd::Resize(cols, rows)) => pty.resize(cols, rows),
+                    Some(SessionCmd::Close) | None => break None,
+                    // Monitor/files/docker/ops commands never target a
+                    // local session (no host); ignore defensively.
+                    Some(_) => {}
+                },
+            }
+        };
+        pty.kill();
+        if let Some(reason) = reason {
+            let _ = event_tx.unbounded_send(SessionEvent::Closed {
+                id,
+                reason: Some(reason),
+            });
+        }
     });
     session
 }

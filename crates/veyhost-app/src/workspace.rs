@@ -12,6 +12,26 @@ impl Shell {
     // ---------- workspace ----------
 
     pub(crate) fn workspace(&self, cx: &mut Context<Self>) -> Div {
+        // Terminal panes (incl. a local terminal) render even with
+        // no host selected — the layout is session-based, not
+        // host-based (issue #5).
+        if self.tab == Tab::Terminal
+            && (!self.layout_leaves().is_empty() || self.replay.is_some())
+            && (self.host().is_none()
+                || self
+                    .active_session()
+                    .is_some_and(|session| session.is_local()))
+        {
+            return div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_w(px(0.))
+                .h_full()
+                .bg(canvas_bg())
+                .pt_3()
+                .child(self.terminal_workspace_view(cx, self.focus_active()));
+        }
         let Some(host) = self.host() else {
             // One clear empty composition with next actions. No
             // sample data exists to preview.
@@ -58,6 +78,17 @@ impl Shell {
                                     this.open_add_host();
                                     cx.notify();
                                 })),
+                        )
+                        .child(
+                            action_button(
+                                "empty-local-terminal",
+                                IconName::SquareTerminal,
+                                "Local terminal",
+                                ButtonVariant::Secondary,
+                            )
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open_local_terminal(window, cx);
+                            })),
                         )
                         .child(
                             action_button("empty-import-ssh-config", 
@@ -234,55 +265,16 @@ impl Shell {
             )
     }
 
-    /// Failure/disconnect banner (when present) above the
-    /// preserved terminal. `focus` tightens the padding so the
-    /// terminal surface is almost fullscreen.
+    /// Terminal view content: toolbar, banners and the split
+    /// layout (or replay viewer) from `terminal_workspace.rs`.
+    /// `focus` tightens padding so the surface is almost fullscreen.
     fn terminal_with_banner(
         &self,
         cx: &mut Context<Self>,
-        session: &crate::session::TermSession,
+        _session: &crate::session::TermSession,
         focus: bool,
     ) -> Div {
-        let mut wrap = div().flex().flex_col().flex_1().min_h(px(0.));
-        let banner = match &session.state {
-            crate::session::SessionState::Failed(message) => Some((message.clone(), danger())),
-            crate::session::SessionState::Disconnected(Some(reason)) => {
-                Some((reason.clone(), warning()))
-            }
-            _ => None,
-        };
-        if let Some((message, color)) = banner {
-            wrap = wrap.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .mx(if focus { px(8.) } else { px(20.) })
-                    .mt(if focus { px(8.) } else { px(0.) })
-                    .mb_2()
-                    .px_4()
-                    .py_2()
-                    .rounded(px(radius::CONTROL))
-                    .bg(tint(color, 0.12))
-                    .border_1()
-                    .border_color(tint(color, 0.4))
-                    .text_size(px(type_scale::BODY))
-                    .text_color(rgb(text()))
-                    .child(icon(IconName::TriangleAlert, 15., color))
-                    .child(message),
-            );
-        }
-        wrap.child(
-            div()
-                .flex()
-                .flex_col()
-                .flex_1()
-                .min_h(px(0.))
-                .px(if focus { px(8.) } else { px(20.) })
-                .pt(if focus { px(8.) } else { px(0.) })
-                .pb(if focus { px(8.) } else { px(20.) })
-                .child(self.terminal_pane(cx, session)),
-        )
+        self.terminal_workspace_view(cx, focus)
     }
 
     /// Real host page: Terminal and Monitor tabs over the same SSH
@@ -326,6 +318,9 @@ impl Shell {
             return match self.tab {
                 Tab::Terminal => match active {
                     Some(session) => page.child(self.terminal_with_banner(cx, session, true)),
+                    None if !self.layout_leaves().is_empty() || self.replay.is_some() => {
+                        page.child(self.terminal_workspace_view(cx, true))
+                    }
                     // No session: details + Connect full-area, so
                     // the switcher never lands on a dead view.
                     None => page
@@ -642,6 +637,9 @@ impl Shell {
         // that used to sit here is gone).
         if let Some(session) = active {
             return page.child(self.terminal_with_banner(cx, session, false));
+        }
+        if !self.layout_leaves().is_empty() || self.replay.is_some() {
+            return page.child(self.terminal_workspace_view(cx, false));
         }
 
         page.child(self.terminal_details(cx, host))

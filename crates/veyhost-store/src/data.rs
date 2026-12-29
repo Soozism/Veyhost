@@ -12,7 +12,70 @@ use veyhost_core::{
     normalize_snippet_tags,
 };
 
+use crate::sync::{RecordSyncState, SyncConflict};
 use crate::{Result, StoreError};
+pub use veyhost_sync::{MemberInfo, MemberStatus, Role};
+
+/// The account's X25519 sharing keypair (issue #24). The secret
+/// lives only inside the encrypted personal vault and syncs between
+/// the account's own devices as a personal-vault record; the public
+/// half is published to the sync server so teammates can wrap team
+/// vault keys for this account. `Debug` redacts the secret.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TeamIdentity {
+    pub secret_b64: String,
+    pub public_key_b64: String,
+}
+
+impl std::fmt::Debug for TeamIdentity {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TeamIdentity")
+            .field("secret_b64", &"[redacted]")
+            .field("public_key_b64", &self.public_key_b64)
+            .finish()
+    }
+}
+
+/// Local cache + sync bookkeeping for one team vault this account
+/// is an active member of. The vault's records themselves live in
+/// the main host/group/tag/identity/snippet lists with
+/// `vault_id` = the team vault, encrypted on the server with the
+/// team key; this state is device-local (never a sync record) and
+/// is rebuilt from the server list on sign-in. `name` comes from
+/// the encrypted VaultMeta record — the server never sees it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TeamVaultState {
+    pub vault_id: Uuid,
+    pub name: String,
+    #[serde(default = "chrono::Utc::now")]
+    pub created_at: chrono::DateTime<chrono::Utc>,
+    pub role: Role,
+    pub key_epoch: u64,
+    #[serde(default)]
+    pub last_revision: u64,
+    #[serde(default)]
+    pub members: Vec<MemberInfo>,
+    #[serde(default)]
+    pub records: std::collections::BTreeMap<Uuid, RecordSyncState>,
+    #[serde(default)]
+    pub conflicts: Vec<SyncConflict>,
+    /// Why local changes cannot be pushed right now (role
+    /// downgraded to Viewer with edits pending, key rotated).
+    /// Shown in the UI; changes are kept, never silently dropped.
+    #[serde(default)]
+    pub push_blocked: Option<String>,
+}
+
+/// A pending team-vault invite for this account. The vault name is
+/// inside the encrypted meta record and unknown until acceptance;
+/// the inviter and offered role are what the decision is made on.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TeamInvite {
+    pub vault_id: Uuid,
+    pub invited_by_email: Option<String>,
+    pub role: Role,
+    pub key_epoch: u64,
+}
 
 /// How the hosts page lays hosts out (grid cards or list rows).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -57,7 +120,7 @@ impl Default for VaultSettings {
 
 /// Everything in one personal vault. This is the plaintext that gets
 /// encrypted as a single payload record in the local vault file; sync
-/// (issue #10) will later split it into per-record envelopes.
+/// (issue #10) splits it into per-record envelopes (see `crate::sync`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct VaultData {
     pub vault: Vault,
@@ -77,6 +140,23 @@ pub struct VaultData {
     pub snippets: Vec<Snippet>,
     #[serde(default)]
     pub settings: VaultSettings,
+    /// Sync account + delta state (issue #10), inside the encrypted
+    /// payload like everything else. Serde-defaulted so vaults
+    /// written before sync existed open signed-out.
+    #[serde(default)]
+    pub sync: crate::sync::SyncState,
+    /// X25519 sharing keypair for team vaults (issue #24); created
+    /// on first sign-in and synced as a personal record so every
+    /// device of the account can unwrap team keys.
+    #[serde(default)]
+    pub team_identity: Option<TeamIdentity>,
+    /// Team vaults this account belongs to (local cache/bookkeeping;
+    /// records live in the main lists with the team `vault_id`).
+    #[serde(default)]
+    pub team_vaults: Vec<TeamVaultState>,
+    /// Pending team invites, refreshed from the server on sync.
+    #[serde(default)]
+    pub team_invites: Vec<TeamInvite>,
 }
 
 impl VaultData {
@@ -92,6 +172,10 @@ impl VaultData {
             known_hosts: Vec::new(),
             snippets: Vec::new(),
             settings: VaultSettings::default(),
+            sync: crate::sync::SyncState::default(),
+            team_identity: None,
+            team_vaults: Vec::new(),
+            team_invites: Vec::new(),
         }
     }
 
@@ -123,6 +207,127 @@ impl VaultData {
             .iter()
             .filter(|h| h.identity_id == Some(identity_id))
             .count()
+    }
+
+    // ---------- team vaults (issue #24) ----------
+
+    pub fn team_vault(&self, vault_id: Uuid) -> Option<&TeamVaultState> {
+        self.team_vaults.iter().find(|v| v.vault_id == vault_id)
+    }
+
+    /// This account's role in `vault_id`, or `None` for the
+    /// personal vault (always fully editable by its owner).
+    pub fn role_in_vault(&self, vault_id: Uuid) -> Option<Role> {
+        if vault_id == self.vault.id {
+            None
+        } else {
+            self.team_vault(vault_id).map(|v| v.role)
+        }
+    }
+
+    /// Client-side role enforcement: a Viewer (or a vault this
+    /// device no longer belongs to) cannot mutate its records.
+    /// The server enforces the same rule on push; this guard keeps
+    /// the UI honest and prevents dirty state that can never sync.
+    pub fn ensure_can_edit_vault(&self, vault_id: Uuid) -> Result<()> {
+        if vault_id == self.vault.id {
+            return Ok(());
+        }
+        match self.team_vault(vault_id) {
+            Some(state) if state.role.can_edit() => Ok(()),
+            Some(state) => Err(StoreError::Validation(format!(
+                "“{}” is shared with you as {} — read-only, so this change                  cannot be made. Ask an owner or admin for Editor access.",
+                state.name,
+                state.role.label()
+            ))),
+            None => Err(StoreError::Validation(
+                "this record belongs to a team vault you are not a member of".into(),
+            )),
+        }
+    }
+
+    pub fn can_edit_vault(&self, vault_id: Uuid) -> bool {
+        self.ensure_can_edit_vault(vault_id).is_ok()
+    }
+
+    /// Display label for a record's vault: `None` personal,
+    /// `Some("Team name · Viewer")` for team records.
+    pub fn team_badge(&self, vault_id: Uuid) -> Option<String> {
+        self.team_vault(vault_id)
+            .map(|state| format!("{} · {}", state.name, state.role.label()))
+    }
+
+    pub fn team_hosts(&self, vault_id: Uuid) -> Vec<&Host> {
+        self.hosts
+            .iter()
+            .filter(|h| h.vault_id == vault_id)
+            .collect()
+    }
+
+    /// Copy a personal host (with its identity, group and tags,
+    /// remapped to fresh ids) into a team vault the account can
+    /// edit. Copy, not move: the personal original stays private
+    /// and the two diverge from here. Jump-host references are not
+    /// shared (they point at personal hosts); the proxy, startup
+    /// command and environment travel with the host.
+    pub fn share_host_to_team(&mut self, team_vault_id: Uuid, host_id: Uuid) -> Result<Uuid> {
+        self.ensure_can_edit_vault(team_vault_id)?;
+        if self.team_vault(team_vault_id).is_none() {
+            return Err(StoreError::Validation(
+                "choose a team vault you belong to".into(),
+            ));
+        }
+        let host = self
+            .host(host_id)
+            .cloned()
+            .ok_or(StoreError::NotFound("host"))?;
+        if host.vault_id != self.vault.id {
+            return Err(StoreError::Validation(
+                "only hosts from your personal vault can be shared into a team vault".into(),
+            ));
+        }
+        let group_id = match host.group_id.and_then(|id| {
+            self.groups
+                .iter()
+                .find(|g| g.id == id)
+                .map(|g| g.name.clone())
+        }) {
+            Some(name) => self.group_id_for_name_in(team_vault_id, &name),
+            None => None,
+        };
+        let tag_ids: Vec<Uuid> = self
+            .tag_names(&host)
+            .iter()
+            .filter_map(|name| self.tag_id_for_name_in(team_vault_id, name))
+            .collect();
+        let identity_id = match host
+            .identity_id
+            .and_then(|id| self.identity(Some(id)).cloned())
+        {
+            Some(identity) => {
+                let mut copy = identity;
+                copy.id = Uuid::new_v4();
+                copy.vault_id = team_vault_id;
+                let id = copy.id;
+                self.identities.push(copy);
+                Some(id)
+            }
+            None => None,
+        };
+        let mut copy = host;
+        copy.id = Uuid::new_v4();
+        copy.vault_id = team_vault_id;
+        copy.group_id = group_id;
+        copy.tag_ids = tag_ids;
+        copy.identity_id = identity_id;
+        copy.jump_host_ids = Vec::new();
+        copy.last_connected_at = None;
+        copy.distro = None;
+        copy.created_at = chrono::Utc::now();
+        copy.updated_at = chrono::Utc::now();
+        let id = copy.id;
+        self.hosts.push(copy);
+        Ok(id)
     }
 
     /// Hosts matching a free-text query over name, address, user, group and
@@ -173,6 +378,14 @@ impl VaultData {
     /// recents). Returns false for an unknown host id; the caller
     /// persists with the usual vault save.
     pub fn record_connection(&mut self, host_id: Uuid, at: chrono::DateTime<chrono::Utc>) -> bool {
+        // Connection history is a record edit: a Viewer connecting
+        // to a shared host must not dirty a record they cannot push.
+        if self
+            .host(host_id)
+            .is_some_and(|h| !self.can_edit_vault(h.vault_id))
+        {
+            return false;
+        }
         match self.hosts.iter_mut().find(|h| h.id == host_id) {
             Some(host) => {
                 host.last_connected_at = Some(at);
@@ -189,6 +402,12 @@ impl VaultData {
     /// known distro.
     pub fn record_distro(&mut self, host_id: Uuid, distro: veyhost_core::DistroInfo) -> bool {
         if distro.is_empty() {
+            return false;
+        }
+        if self
+            .host(host_id)
+            .is_some_and(|h| !self.can_edit_vault(h.vault_id))
+        {
             return false;
         }
         match self.hosts.iter_mut().find(|h| h.id == host_id) {
@@ -249,6 +468,13 @@ impl VaultData {
     /// takes a group *name* so typing a new one just works; existing names
     /// are offered as chips in the UI.
     pub fn group_id_for_name(&mut self, name: &str) -> Option<Uuid> {
+        self.group_id_for_name_in(self.vault.id, name)
+    }
+
+    /// Group lookup/creation scoped to one vault, so editing a
+    /// team host never creates or references a personal group the
+    /// other members cannot see.
+    pub fn group_id_for_name_in(&mut self, vault_id: Uuid, name: &str) -> Option<Uuid> {
         let name = name.trim();
         if name.is_empty() {
             return None;
@@ -256,11 +482,11 @@ impl VaultData {
         if let Some(g) = self
             .groups
             .iter()
-            .find(|g| g.name.eq_ignore_ascii_case(name))
+            .find(|g| g.vault_id == vault_id && g.name.eq_ignore_ascii_case(name))
         {
             return Some(g.id);
         }
-        let group = Group::new(self.vault.id, None, name).ok()?;
+        let group = Group::new(vault_id, None, name).ok()?;
         let id = group.id;
         self.groups.push(group);
         Some(id)
@@ -268,7 +494,10 @@ impl VaultData {
 
     /// Delete a group: its hosts become ungrouped, child groups move to the
     /// top level. Hosts are never deleted with a group.
-    pub fn delete_group(&mut self, id: Uuid) {
+    pub fn delete_group(&mut self, id: Uuid) -> Result<()> {
+        if let Some(group) = self.groups.iter().find(|g| g.id == id) {
+            self.ensure_can_edit_vault(group.vault_id)?;
+        }
         self.groups.retain(|g| g.id != id);
         for host in &mut self.hosts {
             if host.group_id == Some(id) {
@@ -280,17 +509,22 @@ impl VaultData {
                 group.parent_id = None;
             }
         }
+        Ok(())
     }
 
-    fn tag_id_for_name(&mut self, name: &str) -> Option<Uuid> {
+    fn tag_id_for_name_in(&mut self, vault_id: Uuid, name: &str) -> Option<Uuid> {
         let name = name.trim();
         if name.is_empty() {
             return None;
         }
-        if let Some(t) = self.tags.iter().find(|t| t.name.eq_ignore_ascii_case(name)) {
+        if let Some(t) = self
+            .tags
+            .iter()
+            .find(|t| t.vault_id == vault_id && t.name.eq_ignore_ascii_case(name))
+        {
             return Some(t.id);
         }
-        let tag = Tag::new(self.vault.id, name).ok()?;
+        let tag = Tag::new(vault_id, name).ok()?;
         let id = tag.id;
         self.tags.push(tag);
         Some(id)
@@ -299,14 +533,25 @@ impl VaultData {
     // ---------- hosts ----------
 
     pub fn add_host(&mut self, draft: &HostDraft) -> Result<Uuid> {
-        let host = self.host_from_draft(None, draft)?;
+        self.add_host_to_vault(self.vault.id, draft)
+    }
+
+    /// Add a host directly to a team vault (Editor and above).
+    pub fn add_host_to_vault(&mut self, vault_id: Uuid, draft: &HostDraft) -> Result<Uuid> {
+        self.ensure_can_edit_vault(vault_id)?;
+        let host = self.host_from_draft(vault_id, None, draft)?;
         let id = host.id;
         self.hosts.push(host);
         Ok(id)
     }
 
     pub fn update_host(&mut self, id: Uuid, draft: &HostDraft) -> Result<()> {
-        let updated = self.host_from_draft(Some(id), draft)?;
+        let vault_id = self
+            .host(id)
+            .map(|h| h.vault_id)
+            .ok_or(StoreError::NotFound("host"))?;
+        self.ensure_can_edit_vault(vault_id)?;
+        let updated = self.host_from_draft(vault_id, Some(id), draft)?;
         let slot = self
             .hosts
             .iter_mut()
@@ -333,6 +578,9 @@ impl VaultData {
     }
 
     pub fn delete_host(&mut self, id: Uuid) -> Result<()> {
+        if let Some(host) = self.host(id) {
+            self.ensure_can_edit_vault(host.vault_id)?;
+        }
         let before = self.hosts.len();
         self.hosts.retain(|h| h.id != id);
         if self.hosts.len() == before {
@@ -341,7 +589,12 @@ impl VaultData {
         Ok(())
     }
 
-    fn host_from_draft(&mut self, existing: Option<Uuid>, draft: &HostDraft) -> Result<Host> {
+    fn host_from_draft(
+        &mut self,
+        vault_id: Uuid,
+        existing: Option<Uuid>,
+        draft: &HostDraft,
+    ) -> Result<Host> {
         let name = draft.name.trim();
         let hostname = draft.hostname.trim();
         if name.is_empty() {
@@ -366,21 +619,33 @@ impl VaultData {
                 "port must be a number from 1 to 65535".into(),
             ));
         }
-        if let Some(identity_id) = draft.identity_id
-            && !self.identities.iter().any(|i| i.id == identity_id)
-        {
-            return Err(StoreError::Validation(
-                "the chosen identity no longer exists".into(),
-            ));
+        if let Some(identity_id) = draft.identity_id {
+            match self.identities.iter().find(|i| i.id == identity_id) {
+                None => {
+                    return Err(StoreError::Validation(
+                        "the chosen identity no longer exists".into(),
+                    ));
+                }
+                // A team host pointing at a personal identity would
+                // share the reference but not the secret: other
+                // members could not connect. Identities stay in
+                // the host's vault.
+                Some(identity) if identity.vault_id != vault_id => {
+                    return Err(StoreError::Validation(
+                        "the chosen identity belongs to a different vault than the host".into(),
+                    ));
+                }
+                Some(_) => {}
+            }
         }
         // Resolve group/tags last so a rejected draft creates nothing.
-        let group_id = self.group_id_for_name(&draft.group);
+        let group_id = self.group_id_for_name_in(vault_id, &draft.group);
         let tag_ids: Vec<Uuid> = draft
             .tags
             .split(',')
-            .filter_map(|t| self.tag_id_for_name(t))
+            .filter_map(|t| self.tag_id_for_name_in(vault_id, t))
             .collect();
-        let mut host = Host::new(self.vault.id, name, hostname, port)
+        let mut host = Host::new(vault_id, name, hostname, port)
             .map_err(|e| StoreError::Validation(e.to_string()))?;
         if let Some(id) = existing {
             host.id = id;
@@ -403,14 +668,24 @@ impl VaultData {
     // ---------- identities ----------
 
     pub fn add_identity(&mut self, draft: &IdentityDraft) -> Result<Uuid> {
-        let identity = self.identity_from_draft(None, draft)?;
+        self.add_identity_to_vault(self.vault.id, draft)
+    }
+
+    pub fn add_identity_to_vault(&mut self, vault_id: Uuid, draft: &IdentityDraft) -> Result<Uuid> {
+        self.ensure_can_edit_vault(vault_id)?;
+        let identity = self.identity_from_draft(vault_id, None, draft)?;
         let id = identity.id;
         self.identities.push(identity);
         Ok(id)
     }
 
     pub fn update_identity(&mut self, id: Uuid, draft: &IdentityDraft) -> Result<()> {
-        let updated = self.identity_from_draft(Some(id), draft)?;
+        let vault_id = self
+            .identity(Some(id))
+            .map(|i| i.vault_id)
+            .ok_or(StoreError::NotFound("identity"))?;
+        self.ensure_can_edit_vault(vault_id)?;
+        let updated = self.identity_from_draft(vault_id, Some(id), draft)?;
         let slot = self
             .identities
             .iter_mut()
@@ -423,6 +698,9 @@ impl VaultData {
     /// Delete an identity and detach it from every host using it, so no
     /// host is left pointing at a missing login.
     pub fn delete_identity(&mut self, id: Uuid) -> Result<()> {
+        if let Some(identity) = self.identity(Some(id)) {
+            self.ensure_can_edit_vault(identity.vault_id)?;
+        }
         let before = self.identities.len();
         self.identities.retain(|i| i.id != id);
         if self.identities.len() == before {
@@ -451,6 +729,7 @@ impl VaultData {
     /// identity instead of storing the same secret twice.
     pub fn find_reusable_password_identity(
         &self,
+        vault_id: Uuid,
         username: &str,
         password: &str,
         exclude: Option<Uuid>,
@@ -461,7 +740,8 @@ impl VaultData {
         self.identities
             .iter()
             .find(|identity| {
-                Some(identity.id) != exclude
+                identity.vault_id == vault_id
+                    && Some(identity.id) != exclude
                     && identity.username == username.trim()
                     && matches!(&identity.auth, AuthMethod::Password { password: stored } if stored == password)
             })
@@ -483,14 +763,21 @@ impl VaultData {
     /// `(identity_id, forked)`.
     pub fn upsert_host_credential(
         &mut self,
+        vault_id: Uuid,
         current: Option<Uuid>,
         host_id: Option<Uuid>,
         suggested_name: &str,
         username: &str,
         auth: IdentityAuthDraft,
     ) -> Result<(Uuid, bool)> {
+        // Inline credentials land in the host's vault: editing a
+        // team host as Editor creates/updates a team identity the
+        // other members receive; as Viewer it is refused here.
+        self.ensure_can_edit_vault(vault_id)?;
         if let Some(current_id) = current
-            && self.identity(Some(current_id)).is_some()
+            && self
+                .identity(Some(current_id))
+                .is_some_and(|i| i.vault_id == vault_id)
             && self.identity_used_by_others(current_id, host_id) == 0
         {
             let name = self
@@ -524,11 +811,14 @@ impl VaultData {
             }
             other => other,
         };
-        let id = self.add_identity(&IdentityDraft {
-            name: suggested_name.to_string(),
-            username: username.to_string(),
-            auth,
-        })?;
+        let id = self.add_identity_to_vault(
+            vault_id,
+            &IdentityDraft {
+                name: suggested_name.to_string(),
+                username: username.to_string(),
+                auth,
+            },
+        )?;
         Ok((id, forked))
     }
 
@@ -539,14 +829,24 @@ impl VaultData {
     }
 
     pub fn add_snippet(&mut self, draft: &SnippetDraft) -> Result<Uuid> {
-        let snippet = self.snippet_from_draft(None, draft)?;
+        self.add_snippet_to_vault(self.vault.id, draft)
+    }
+
+    pub fn add_snippet_to_vault(&mut self, vault_id: Uuid, draft: &SnippetDraft) -> Result<Uuid> {
+        self.ensure_can_edit_vault(vault_id)?;
+        let snippet = self.snippet_from_draft(vault_id, None, draft)?;
         let id = snippet.id;
         self.snippets.push(snippet);
         Ok(id)
     }
 
     pub fn update_snippet(&mut self, id: Uuid, draft: &SnippetDraft) -> Result<()> {
-        let updated = self.snippet_from_draft(Some(id), draft)?;
+        let vault_id = self
+            .snippet(id)
+            .map(|s| s.vault_id)
+            .ok_or(StoreError::NotFound("snippet"))?;
+        self.ensure_can_edit_vault(vault_id)?;
+        let updated = self.snippet_from_draft(vault_id, Some(id), draft)?;
         let slot = self
             .snippets
             .iter_mut()
@@ -560,6 +860,9 @@ impl VaultData {
     }
 
     pub fn delete_snippet(&mut self, id: Uuid) -> Result<()> {
+        if let Some(snippet) = self.snippet(id) {
+            self.ensure_can_edit_vault(snippet.vault_id)?;
+        }
         let before = self.snippets.len();
         self.snippets.retain(|s| s.id != id);
         if self.snippets.len() == before {
@@ -587,11 +890,16 @@ impl VaultData {
         out
     }
 
-    fn snippet_from_draft(&self, existing: Option<Uuid>, draft: &SnippetDraft) -> Result<Snippet> {
+    fn snippet_from_draft(
+        &self,
+        vault_id: Uuid,
+        existing: Option<Uuid>,
+        draft: &SnippetDraft,
+    ) -> Result<Snippet> {
         // Snippet::new validates name/command and the placeholder
         // grammar, so a malformed {{variable}} is rejected at save
         // time, not when the user tries to run it.
-        let mut snippet = Snippet::new(self.vault.id, draft.name.trim(), draft.command.trim())
+        let mut snippet = Snippet::new(vault_id, draft.name.trim(), draft.command.trim())
             .map_err(|e| StoreError::Validation(e.to_string()))?;
         if let Some(id) = existing {
             snippet.id = id;
@@ -661,6 +969,7 @@ impl VaultData {
 
     fn identity_from_draft(
         &self,
+        vault_id: Uuid,
         existing: Option<Uuid>,
         draft: &IdentityDraft,
     ) -> Result<Identity> {
@@ -704,10 +1013,50 @@ impl VaultData {
                     passphrase: passphrase.clone().filter(|p| !p.is_empty()),
                 }
             }
+            IdentityAuthDraft::Certificate {
+                key_pem,
+                certificate,
+                passphrase,
+            } => {
+                let passphrase = passphrase.clone().filter(|p| !p.is_empty());
+                crate::keys::validate_certificate_identity(
+                    key_pem,
+                    passphrase.as_deref(),
+                    certificate,
+                    chrono::Utc::now().timestamp().max(0) as u64,
+                )?;
+                AuthMethod::Certificate {
+                    key_pem: key_pem.clone(),
+                    certificate: certificate.trim().to_string(),
+                    passphrase,
+                }
+            }
+            IdentityAuthDraft::SecurityKey {
+                key_pem,
+                passphrase,
+                certificate,
+            } => {
+                let passphrase = passphrase.clone().filter(|p| !p.is_empty());
+                let certificate = certificate
+                    .clone()
+                    .filter(|c| !c.trim().is_empty())
+                    .map(|c| c.trim().to_string());
+                crate::keys::validate_security_key_identity(
+                    key_pem,
+                    passphrase.as_deref(),
+                    certificate.as_deref(),
+                    chrono::Utc::now().timestamp().max(0) as u64,
+                )?;
+                AuthMethod::SecurityKey {
+                    key_pem: key_pem.clone(),
+                    passphrase,
+                    certificate,
+                }
+            }
             IdentityAuthDraft::Agent => AuthMethod::Agent,
             IdentityAuthDraft::Interactive => AuthMethod::Interactive,
         };
-        let mut identity = Identity::new(self.vault.id, name, username, auth)
+        let mut identity = Identity::new(vault_id, name, username, auth)
             .map_err(|e| StoreError::Validation(e.to_string()))?;
         if let Some(id) = existing {
             identity.id = id;
@@ -938,6 +1287,20 @@ pub enum IdentityAuthDraft {
     PrivateKey {
         key_pem: String,
         passphrase: Option<String>,
+    },
+    /// Private key + OpenSSH user certificate text (issue #3);
+    /// validated (key match, user cert, validity) before saving.
+    Certificate {
+        key_pem: String,
+        certificate: String,
+        passphrase: Option<String>,
+    },
+    /// FIDO2 security-key handle file (+ optional certificate);
+    /// validated to really be an `sk-` key before saving.
+    SecurityKey {
+        key_pem: String,
+        passphrase: Option<String>,
+        certificate: Option<String>,
     },
     Agent,
     Interactive,
@@ -1237,6 +1600,7 @@ mod tests {
         // behind the scenes (no Keys visit first).
         let (identity_id, forked) = data
             .upsert_host_credential(
+                data.vault.id,
                 None,
                 None,
                 "deploy@api-01",
@@ -1255,6 +1619,7 @@ mod tests {
         // credential in place.
         let (same_id, forked) = data
             .upsert_host_credential(
+                data.vault.id,
                 Some(identity_id),
                 Some(host_id),
                 "deploy@api-01",
@@ -1274,15 +1639,20 @@ mod tests {
         // Reuse hint: the same login typed for another host finds
         // this identity; a different password does not.
         assert_eq!(
-            data.find_reusable_password_identity("deploy", "hunter3", None),
+            data.find_reusable_password_identity(data.vault.id, "deploy", "hunter3", None),
             Some(identity_id)
         );
         assert_eq!(
-            data.find_reusable_password_identity("deploy", "wrong", None),
+            data.find_reusable_password_identity(data.vault.id, "deploy", "wrong", None),
             None
         );
         assert_eq!(
-            data.find_reusable_password_identity("deploy", "hunter3", Some(identity_id)),
+            data.find_reusable_password_identity(
+                data.vault.id,
+                "deploy",
+                "hunter3",
+                Some(identity_id)
+            ),
             None
         );
 
@@ -1295,6 +1665,7 @@ mod tests {
         assert_eq!(data.identity_used_by_others(identity_id, Some(host_id)), 1);
         let (forked_id, forked) = data
             .upsert_host_credential(
+                data.vault.id,
                 Some(identity_id),
                 Some(host_id),
                 "deploy@api-01",
@@ -1530,7 +1901,7 @@ mod tests {
         let mut data = VaultData::new_personal();
         let host_id = data.add_host(&host_draft("api-01")).unwrap();
         let group_id = data.groups[0].id;
-        data.delete_group(group_id);
+        data.delete_group(group_id).unwrap();
         assert!(data.groups.is_empty());
         assert_eq!(data.host(host_id).unwrap().group_id, None);
     }

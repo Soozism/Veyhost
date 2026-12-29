@@ -11,7 +11,9 @@
 use gpui::{Context, Div, ElementId, FontWeight, Role, SharedString, div, prelude::*, px, rgb};
 use gpui_kit_assets::IconName;
 use uuid::Uuid;
-use veyhost_store::{auth_label, identity_public_key};
+use veyhost_store::{
+    auth_label, identity_certificate_info, identity_public_key, identity_security_key_info,
+};
 
 use crate::components::*;
 use crate::shell::{Confirm, Shell};
@@ -153,16 +155,20 @@ pub(crate) struct ConnectPrompt {
 pub(crate) enum IdentityKind {
     Password,
     KeyFile,
+    /// Private key + OpenSSH user certificate (issue #3).
+    Certificate,
+    /// FIDO2 security-key handle file, optional certificate (#3).
+    SecurityKey,
     Generate,
 }
 
 /// Identity add/edit form state.
 /// Fields: name, username, secret (password or passphrase), key file path,
-/// key comment (generation only).
+/// key comment (generation only), certificate file path (issue #3).
 pub(crate) struct IdentityForm {
     pub editing: Option<Uuid>,
     pub kind: IdentityKind,
-    pub fields: [String; 5],
+    pub fields: [String; 6],
     pub active: usize,
     pub cursor: usize,
     pub cursor_field: usize,
@@ -193,6 +199,8 @@ impl IdentityForm {
         match self.kind {
             IdentityKind::Password => &[0, 1, 2],
             IdentityKind::KeyFile => &[0, 1, 3, 2],
+            IdentityKind::Certificate => &[0, 1, 3, 5, 2],
+            IdentityKind::SecurityKey => &[0, 1, 3, 5, 2],
             IdentityKind::Generate => &[0, 1, 4, 2],
         }
     }
@@ -1050,11 +1058,21 @@ impl Shell {
 
     /// The Authentication section: inline password, inline private
     /// key (import file / paste / generate), an existing identity,
-    /// or none (ask at connect). Certificate/FIDO2/SSH ID passkeys
-    /// are named as issue #3, never fake fields.
+    /// or none (ask at connect). Certificate and FIDO2 security-key
+    /// logins are saved identities from Keys (issue #3), picked here
+    /// as existing identities; passkey sync sign-in is in Settings.
     fn host_auth_section(&self, cx: &mut Context<Self>) -> Div {
         let form = self.host_form.as_ref().expect("host form open");
         let vault = self.vault.as_ref();
+        // Identities are scoped to the host's vault (#24): a team
+        // host only offers team identities, a personal host only
+        // personal ones.
+        let form_vault_id = vault.map(|v| {
+            form.editing
+                .and_then(|id| v.data.host(id))
+                .map(|host| host.vault_id)
+                .unwrap_or(v.data.vault.id)
+        });
         let current = vault.and_then(|v| v.data.identity(form.original_identity_id));
         let shared_others = match (vault, form.original_identity_id) {
             (Some(v), Some(id)) => v.data.identity_used_by_others(id, form.editing),
@@ -1141,6 +1159,7 @@ impl Shell {
                 // of storing the secret twice.
                 if let Some(vault) = vault
                     && let Some(reuse_id) = vault.data.find_reusable_password_identity(
+                        form_vault_id.unwrap_or(vault.data.vault.id),
                         &form.fields[3],
                         &form.password,
                         form.original_identity_id,
@@ -1231,7 +1250,8 @@ impl Shell {
                         .identities
                         .iter()
                         .filter(|i| {
-                            matches!(i.auth, veyhost_core::AuthMethod::PrivateKey { .. })
+                            Some(i.vault_id) == form_vault_id
+                                && matches!(i.auth, veyhost_core::AuthMethod::PrivateKey { .. })
                         })
                         .collect();
                     if !key_identities.is_empty() {
@@ -1337,7 +1357,12 @@ impl Shell {
                 let mut chips = div().flex().flex_wrap().gap_1();
                 let mut any = false;
                 if let Some(vault) = vault {
-                    for identity in &vault.data.identities {
+                    for identity in vault
+                        .data
+                        .identities
+                        .iter()
+                        .filter(|i| Some(i.vault_id) == form_vault_id)
+                    {
                         any = true;
                         let id = identity.id;
                         chips = chips.child(
@@ -1399,7 +1424,7 @@ impl Shell {
                 .text_size(px(type_scale::CAPTION))
                 .text_color(rgb(text_faint()))
                 .child(icon(IconName::Info, 12., text_faint()))
-                .child("Certificate, FIDO2 / security-key and SSH ID passkey authentication arrive with issue #3."),
+                .child("Certificate and FIDO2 security-key logins: add them under Keys, then pick the saved identity here. Passkey sign-in for sync lives in Settings."),
         )
     }
 
@@ -1574,9 +1599,11 @@ impl Shell {
         let kinds = [
             (IdentityKind::Password, "Password"),
             (IdentityKind::KeyFile, "Private key file"),
+            (IdentityKind::Certificate, "Certificate"),
+            (IdentityKind::SecurityKey, "Security key"),
             (IdentityKind::Generate, "Generate Ed25519"),
         ];
-        let mut kind_chips = div().flex().gap_1();
+        let mut kind_chips = div().flex().flex_wrap().gap_1();
         for (index, (kind, label)) in kinds.into_iter().enumerate() {
             kind_chips = kind_chips.child(
                 choice_chip(("identity-kind", index), label.into(), form.kind == kind).on_click(
@@ -1638,6 +1665,55 @@ impl Shell {
                         .text_color(rgb(text_muted()))
                         .child(
                             "The key is imported into the encrypted vault; the file on disk is not referenced afterwards.",
+                        ),
+                ),
+            IdentityKind::Certificate => body
+                .child(self.identity_field(cx, 3, "Private key file path", "~/.ssh/id_ed25519"))
+                .child(self.identity_field(
+                    cx,
+                    5,
+                    "Certificate file path",
+                    "~/.ssh/id_ed25519-cert.pub",
+                ))
+                .child(self.identity_field(
+                    cx,
+                    2,
+                    "Key passphrase (if the key has one)",
+                    "Passphrase",
+                ))
+                .child(
+                    div()
+                        .text_size(px(type_scale::META))
+                        .text_color(rgb(text_muted()))
+                        .child(
+                            "OpenSSH user certificate: key, certificate and passphrase are                              imported into the encrypted vault. The certificate must belong                              to the key and be inside its validity window; its key ID,                              principals and validity are shown under Keys.",
+                        ),
+                ),
+            IdentityKind::SecurityKey => body
+                .child(self.identity_field(
+                    cx,
+                    3,
+                    "Security-key file path",
+                    "~/.ssh/id_ed25519_sk",
+                ))
+                .child(self.identity_field(
+                    cx,
+                    5,
+                    "Certificate file path (optional)",
+                    "~/.ssh/id_ed25519_sk-cert.pub",
+                ))
+                .child(self.identity_field(
+                    cx,
+                    2,
+                    "Key passphrase (if the file has one)",
+                    "Passphrase",
+                ))
+                .child(
+                    div()
+                        .text_size(px(type_scale::META))
+                        .text_color(rgb(warning()))
+                        .child(
+                            "FIDO2 (sk-ssh-ed25519 / sk-ecdsa): the private key stays on the                              authenticator. Signing goes through your local ssh-agent — load                              the key with ssh-add and touch the device when it blinks.                              Hardware sign-in is pending verification on a real authenticator.",
                         ),
                 ),
             IdentityKind::Generate => body
@@ -1814,8 +1890,11 @@ impl Shell {
     // ---------- Keys page ----------
 
     pub(crate) fn keys_page(&self, cx: &mut Context<Self>) -> Div {
+        // min_w(0): long unbreakable public-key lines must truncate
+        // inside the pane, never push the page past the window edge.
         let page = div()
             .flex_1()
+            .min_w(px(0.))
             .flex()
             .flex_col()
             .gap_4()
@@ -1882,7 +1961,7 @@ impl Shell {
                             .text_size(px(type_scale::BODY))
                             .text_color(rgb(text_muted()))
                             .child(
-                                "Add a password, import a private key file, or generate an Ed25519 keypair.",
+                                "Add a password, import a private key or certificate, use a FIDO2 security key, or generate an Ed25519 keypair.",
                             ),
                     ),
             );
@@ -1892,6 +1971,7 @@ impl Shell {
             .id("identity-list")
             .flex()
             .flex_col()
+            .min_w(px(0.))
             .gap_2()
             .overflow_y_scroll();
         for identity in &vault.data.identities {
@@ -1932,7 +2012,13 @@ impl Shell {
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .child(identity.name.clone()),
                                 )
-                                .child(chip(auth_label(identity), info())),
+                                .child(chip(auth_label(identity), info()))
+                                .children(
+                                    vault
+                                        .data
+                                        .team_badge(identity.vault_id)
+                                        .map(|badge| chip(badge, warning())),
+                                ),
                         )
                         .child(
                             div()
@@ -1946,7 +2032,28 @@ impl Shell {
                                         identity.username,
                                         if used_by == 1 { "" } else { "s" }
                                     ),
-                                }),
+                                })
+                                .children(identity_certificate_info(identity).map(|info| {
+                                    div()
+                                        .text_size(px(12.))
+                                        .text_color(rgb(text_muted()))
+                                        .truncate()
+                                        .child(format!(
+                                            "{} · CA {}",
+                                            info.summary(),
+                                            info.ca_fingerprint
+                                        ))
+                                }))
+                                .children(identity_security_key_info(identity).map(|info| {
+                                    div()
+                                        .text_size(px(12.))
+                                        .text_color(rgb(warning()))
+                                        .truncate()
+                                        .child(format!(
+                                            "{} · signs via ssh-agent + touch (hardware pending)",
+                                            info.summary()
+                                        ))
+                                })),
                         ),
                 );
             if let Some(public) = public {
@@ -1964,35 +2071,38 @@ impl Shell {
                     })),
                 );
             }
-            row = row
-                .child(
-                    row_action(
-                        SharedString::from(format!("identity-edit-{id}")),
-                        IconName::Pencil,
-                        "Edit identity",
-                        false,
+            if vault.data.can_edit_vault(identity.vault_id) {
+                row = row
+                    .child(
+                        row_action(
+                            SharedString::from(format!("identity-edit-{id}")),
+                            IconName::Pencil,
+                            "Edit identity",
+                            false,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.open_edit_identity(id);
+                            cx.notify();
+                        })),
                     )
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.open_edit_identity(id);
-                        cx.notify();
-                    })),
-                )
-                .child(
-                    row_action(
-                        SharedString::from(format!("identity-delete-{id}")),
-                        IconName::Trash,
-                        "Delete identity",
-                        true,
-                    )
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if let Some(vault) = &this.vault
-                            && let Some(identity) = vault.data.identity(Some(id))
-                        {
-                            this.confirm = Some(Confirm::DeleteIdentity(id, identity.name.clone()));
-                        }
-                        cx.notify();
-                    })),
-                );
+                    .child(
+                        row_action(
+                            SharedString::from(format!("identity-delete-{id}")),
+                            IconName::Trash,
+                            "Delete identity",
+                            true,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if let Some(vault) = &this.vault
+                                && let Some(identity) = vault.data.identity(Some(id))
+                            {
+                                this.confirm =
+                                    Some(Confirm::DeleteIdentity(id, identity.name.clone()));
+                            }
+                            cx.notify();
+                        })),
+                    );
+            }
             list = list.child(row);
         }
         page.child(list)
