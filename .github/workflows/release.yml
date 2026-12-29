@@ -8,7 +8,8 @@
 #                             never marked latest
 #   PR merged into main    -> stable release v<version>+build.<run_id>
 #   push tag v<version>    -> stable release for that tag
-#   pull_request           -> build/test artifacts only, no release
+#   (PR opened/synchronize runs removed: the dev push that updates
+#    a PR already builds it; duplicate runs only queued 4x)
 #   workflow_dispatch      -> dry run, artifacts only, no release
 #
 # Optional repository configuration:
@@ -29,8 +30,8 @@ on:
     branches: [dev]
     tags: ["v*"]
   pull_request:
-    branches: [dev, main]
-    types: [opened, synchronize, reopened, closed]
+    branches: [main]
+    types: [closed]
   workflow_dispatch:
     inputs:
       version:
@@ -40,10 +41,12 @@ on:
 permissions:
   contents: read
 
-# Superseded PR runs are cancelled; release-producing runs never are.
+# One run per event+ref. Only manual dry runs may be cancelled by a
+# newer one; publishing runs (dev prerelease, tag, merged PR) never
+# are, they queue instead.
 concurrency:
   group: release-${{ github.event_name }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' && github.event.action != 'closed' }}
+  cancel-in-progress: ${{ github.event_name == 'workflow_dispatch' }}
 
 env:
   CARGO_TERM_COLOR: always
@@ -53,8 +56,9 @@ env:
 jobs:
   build:
     name: Build (${{ matrix.name }})
-    # A closed-but-unmerged PR publishes nothing; skip the builds too.
-    if: github.event_name != 'pull_request' || github.event.action != 'closed' || github.event.pull_request.merged
+    # Only merged PRs to main reach here (closed type only); an
+    # unmerged close publishes nothing, skip the builds too.
+    if: github.event_name != 'pull_request' || github.event.pull_request.merged
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
     strategy:
@@ -66,9 +70,9 @@ jobs:
           - name: windows-x86_64
             os: windows-latest
           - name: macos-aarch64
-            os: macos-14
+            os: macos-15 # arm64; macos-14 image retired 2026-11-02
           - name: macos-x86_64
-            os: macos-13
+            os: macos-26-intel # x86_64; macos-13 image retired
     steps:
       - uses: actions/checkout@v4
         with:
