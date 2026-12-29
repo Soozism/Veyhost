@@ -3,7 +3,7 @@
   WiX v4 installer definition for Veyhost (per-user MSI).
 
   Build (on Windows, or any OS with the WiX toolset):
-    dotnet tool install --global wix
+    dotnet tool install global wix (use double dash before global)
     wix build packaging/windows/veyhost.wxs -arch x64 ^
       -d Version=0.1.0 -d SourceDir=target\release ^
       -o dist\veyhost-0.1.0-windows-x86_64.msi
