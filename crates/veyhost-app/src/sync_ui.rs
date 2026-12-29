@@ -22,8 +22,9 @@ use gpui_kit_assets::IconName;
 use uuid::Uuid;
 use veyhost_store::sync::{AdoptRequest, adopt_remote_vault, pending_count, resolve_conflict};
 use veyhost_store::{
-    DeviceInfo, MemberStatus, PasskeyInfo, Role as TeamRole, SignInOutcome, SyncError, SyncReport,
-    SyncSnapshot, UnlockedVault, VaultData, VaultInfo, merge_snapshot_data, resolve_team_conflict,
+    DeviceInfo, MemberKeyCheck, MemberStatus, PasskeyInfo, PinStatus, Role as TeamRole,
+    SignInOutcome, SyncError, SyncReport, SyncSnapshot, UnlockedVault, VaultData, VaultInfo,
+    merge_snapshot_data, resolve_team_conflict, sharing_key_fingerprint,
 };
 use zeroize::Zeroize;
 
@@ -73,12 +74,36 @@ pub(crate) enum SyncTaskResult {
     Passkeys {
         outcome: Result<(Vec<PasskeyInfo>, Option<String>), SyncFailure>,
     },
+    /// A sharing-key fingerprint check (issue #44) ready for the
+    /// user's explicit confirmation before invite/accept/pin.
+    KeyCheck {
+        baseline: VaultData,
+        data: VaultData,
+        outcome: Result<(KeyConfirmKind, MemberKeyCheck), SyncFailure>,
+    },
     /// Any team-vault operation (create/invite/accept/role/remove/
     /// share/refresh); the string is the success notice.
     Team {
         baseline: VaultData,
         data: VaultData,
         outcome: Result<String, SyncFailure>,
+    },
+}
+
+/// What a confirmed fingerprint will authorize (issue #44).
+#[derive(Clone)]
+pub(crate) enum KeyConfirmKind {
+    Invite {
+        vault_id: Uuid,
+        email: String,
+        role: TeamRole,
+    },
+    Accept {
+        vault_id: Uuid,
+    },
+    PinMember {
+        vault_id: Uuid,
+        account_id: Uuid,
     },
 }
 
@@ -141,6 +166,11 @@ pub(crate) struct SyncUi {
     pub confirm_role_change: Option<(Uuid, Uuid, TeamRole, String)>,
     /// (team vault, account, email) awaiting invite-cancel confirm.
     pub confirm_cancel_invite: Option<(Uuid, Uuid, String)>,
+    /// Sharing-key fingerprint awaiting explicit confirmation
+    /// before an invite/accept/pin wraps or trusts anything (#44).
+    pub confirm_key: Option<(KeyConfirmKind, MemberKeyCheck)>,
+    /// (account, email) awaiting forget-pin confirmation (#44).
+    pub confirm_forget_pin: Option<(Uuid, String)>,
     pub last_attempt: Option<Instant>,
     pub tx: mpsc::Sender<SyncTaskResult>,
     pub rx: mpsc::Receiver<SyncTaskResult>,
@@ -179,6 +209,8 @@ impl Default for SyncUi {
             confirm_remove_member: None,
             confirm_role_change: None,
             confirm_cancel_invite: None,
+            confirm_key: None,
+            confirm_forget_pin: None,
             last_attempt: None,
             tx,
             rx,
@@ -218,6 +250,8 @@ impl SyncUi {
         self.confirm_remove_member = None;
         self.confirm_role_change = None;
         self.confirm_cancel_invite = None;
+        self.confirm_key = None;
+        self.confirm_forget_pin = None;
         self.error = None;
         self.notice = None;
         self.offline = false;
@@ -792,6 +826,21 @@ impl Shell {
                     }
                     Err(failure) => self.handle_sync_failure(failure),
                 },
+                SyncTaskResult::KeyCheck {
+                    baseline,
+                    data,
+                    outcome,
+                } => {
+                    self.apply_sync_data(baseline, data);
+                    match outcome {
+                        Ok(pending) => {
+                            self.sync_ui.error = None;
+                            self.sync_ui.offline = false;
+                            self.sync_ui.confirm_key = Some(pending);
+                        }
+                        Err(failure) => self.handle_sync_failure(failure),
+                    }
+                }
                 SyncTaskResult::Team {
                     baseline,
                     data,
@@ -1742,6 +1791,54 @@ impl Shell {
         });
     }
 
+    /// Fetch a sharing key's fingerprint for confirmation (#44).
+    /// The result lands in `confirm_key`; nothing is wrapped or
+    /// accepted until the user confirms the fingerprint there.
+    fn key_check_task<F>(
+        &mut self,
+        label: &'static str,
+        kind: KeyConfirmKind,
+        make: impl FnOnce(SyncSnapshot) -> F,
+    ) where
+        F: std::future::Future<Output = (SyncSnapshot, Result<MemberKeyCheck, SyncFailure>)>
+            + Send
+            + 'static,
+    {
+        if self.sync_ui.busy {
+            return;
+        }
+        let Some(vault) = &self.vault else {
+            self.sync_ui.error = Some("Unlock your vault first.".into());
+            return;
+        };
+        if !vault.data.sync.signed_in() {
+            self.sync_ui.error =
+                Some("Sign in to sync first — team vaults belong to your sync account.".into());
+            return;
+        }
+        let baseline = vault.data.clone();
+        let snapshot = SyncSnapshot::new(vault);
+        self.sync_ui.busy = true;
+        self.sync_ui.busy_label = label;
+        self.sync_ui.error = None;
+        self.sync_ui.notice = None;
+        self.sync_ui.confirm_key = None;
+        self.sync_ui.last_attempt = Some(Instant::now());
+        let tx = self.sync_ui.tx.clone();
+        let future = make(snapshot);
+        runtime().spawn(async move {
+            let (snapshot, outcome) = future.await;
+            let _ = tx.send(SyncTaskResult::KeyCheck {
+                baseline,
+                data: snapshot.data,
+                outcome: outcome.map(|check| (kind, check)),
+            });
+        });
+    }
+
+    /// Invite step 1: show the invitee's key fingerprint. The
+    /// actual invite (and wrapping) happens in
+    /// `team_confirm_key` after explicit confirmation.
     pub fn team_invite(&mut self, vault_id: Uuid) {
         let email = self.sync_ui.invite_email.trim().to_string();
         let role = self.sync_ui.invite_role;
@@ -1749,32 +1846,141 @@ impl Shell {
             self.sync_ui.error = Some("Enter the invitee's account email.".into());
             return;
         }
-        self.team_task("Inviting member", move |mut snapshot| async move {
-            let outcome = snapshot
-                .invite_member(vault_id, &email, role)
-                .await
-                .map(|()| {
-                    format!(
-                        "Invited {email} as {}. They get access only after accepting the invite.",
-                        role.label()
-                    )
-                })
-                .map_err(SyncFailure::from);
-            (snapshot, outcome)
-        });
-        self.sync_ui.invite_email.clear();
-        self.sync_ui.cursors[SYNC_FIELD_INVITE_EMAIL] = 0;
+        let kind = KeyConfirmKind::Invite {
+            vault_id,
+            email: email.clone(),
+            role,
+        };
+        self.key_check_task(
+            "Checking member key",
+            kind,
+            move |mut snapshot| async move {
+                let outcome = snapshot
+                    .prepare_invite(vault_id, &email, role)
+                    .await
+                    .map_err(SyncFailure::from);
+                (snapshot, outcome)
+            },
+        );
     }
 
+    /// Accept step 1: show the inviter's key fingerprint.
     pub fn team_accept_invite(&mut self, vault_id: Uuid) {
-        self.team_task("Accepting invite", move |mut snapshot| async move {
-            let outcome = snapshot
-                .accept_invite(vault_id)
-                .await
-                .map(|()| "Invite accepted — the shared vault is syncing to this device.".into())
-                .map_err(SyncFailure::from);
-            (snapshot, outcome)
-        });
+        let kind = KeyConfirmKind::Accept { vault_id };
+        self.key_check_task(
+            "Checking inviter key",
+            kind,
+            move |mut snapshot| async move {
+                let outcome = snapshot
+                    .prepare_accept_invite(vault_id)
+                    .await
+                    .map_err(SyncFailure::from);
+                (snapshot, outcome)
+            },
+        );
+    }
+
+    /// Pin step 1 for an existing member (needed before rotation
+    /// can wrap for someone this device did not invite).
+    pub fn team_pin_member(&mut self, vault_id: Uuid, account_id: Uuid) {
+        let kind = KeyConfirmKind::PinMember {
+            vault_id,
+            account_id,
+        };
+        self.key_check_task(
+            "Checking member key",
+            kind,
+            move |mut snapshot| async move {
+                let outcome = snapshot
+                    .prepare_pin_member_key(vault_id, account_id)
+                    .await
+                    .map_err(SyncFailure::from);
+                (snapshot, outcome)
+            },
+        );
+    }
+
+    /// The user confirmed the fingerprint matches what the key
+    /// owner read to them out-of-band: run the authorized action
+    /// with exactly that fingerprint. The store re-fetches the key
+    /// and refuses if the server presents a different one now.
+    pub fn team_confirm_key(&mut self) {
+        let Some((kind, check)) = self.sync_ui.confirm_key.take() else {
+            return;
+        };
+        let fingerprint = check.fingerprint.clone();
+        let email = check.email.clone();
+        match kind {
+            KeyConfirmKind::Invite {
+                vault_id,
+                email: invite_email,
+                role,
+            } => {
+                self.sync_ui.invite_email.clear();
+                self.sync_ui.cursors[SYNC_FIELD_INVITE_EMAIL] = 0;
+                self.team_task("Inviting member", move |mut snapshot| async move {
+                    let outcome = snapshot
+                        .invite_member(vault_id, &invite_email, role, &fingerprint)
+                        .await
+                        .map(|()| {
+                            format!(
+                                "Invited {invite_email} as {} and pinned their key. \
+                                 They get access only after accepting the invite.",
+                                role.label()
+                            )
+                        })
+                        .map_err(SyncFailure::from);
+                    (snapshot, outcome)
+                });
+            }
+            KeyConfirmKind::Accept { vault_id } => {
+                self.team_task("Accepting invite", move |mut snapshot| async move {
+                    let outcome = snapshot
+                        .accept_invite(vault_id, &fingerprint)
+                        .await
+                        .map(|()| {
+                            "Invite accepted and the inviter's key pinned — the \
+                             shared vault is syncing to this device."
+                                .into()
+                        })
+                        .map_err(SyncFailure::from);
+                    (snapshot, outcome)
+                });
+            }
+            KeyConfirmKind::PinMember {
+                vault_id,
+                account_id,
+            } => {
+                self.team_task("Pinning member key", move |mut snapshot| async move {
+                    let outcome = snapshot
+                        .pin_member_key(vault_id, account_id, &fingerprint)
+                        .await
+                        .map(|()| format!("Pinned {email}'s sharing key on this device."))
+                        .map_err(SyncFailure::from);
+                    (snapshot, outcome)
+                });
+            }
+        }
+    }
+
+    /// Forget a pin after its own confirmation (#44): the only
+    /// way past a key-change block, and the next use of that
+    /// account's key goes through fingerprint confirmation again.
+    pub fn team_forget_pin(&mut self, account_id: Uuid, email: String) {
+        self.sync_ui.confirm_forget_pin = None;
+        if let Some(vault) = &mut self.vault
+            && vault.data.forget_team_key_pin(account_id)
+        {
+            if let Err(e) = vault.save() {
+                self.status_message = Some(format!("Could not save vault: {e}"));
+                return;
+            }
+            self.sync_ui.notice = Some(format!(
+                "Forgot the pinned key for {email}. Verify their new \
+                 fingerprint out-of-band and pin it again before inviting \
+                 them or rotating a vault they belong to."
+            ));
+        }
     }
 
     pub fn team_decline_invite(&mut self, vault_id: Uuid) {
@@ -1942,6 +2148,137 @@ impl Shell {
                          invitees must have signed in once before they can be invited.",
                     ),
             );
+        }
+
+        // Own fingerprint, so teammates can verify this account
+        // before wrapping a team key for it (issue #44).
+        if let Some(identity) = &data.team_identity
+            && let Ok(fingerprint) = sharing_key_fingerprint(&identity.public_key_b64)
+        {
+            card = card.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(caption("Your sharing key fingerprint"))
+                    .child(
+                        div()
+                            .font_family(MONO_FONT)
+                            .text_size(px(type_scale::META))
+                            .text_color(rgb(text_secondary()))
+                            .child(fingerprint),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(type_scale::META))
+                            .text_color(rgb(text_muted()))
+                            .child(
+                                "Read this to a teammate when they invite you; they \
+                                 compare it before the vault key is wrapped for you.",
+                            ),
+                    ),
+            );
+        }
+
+        // Fingerprint confirmation (issue #44): the gate before an
+        // invite wraps the team key, an accept trusts the inviter,
+        // or a member key is pinned. A changed key offers no
+        // confirm button at all — only the forget-pin path.
+        if let Some((kind, check)) = &self.sync_ui.confirm_key {
+            let (title, confirm_label) = match kind {
+                KeyConfirmKind::Invite { role, .. } => (
+                    format!(
+                        "Verify {}'s key before inviting as {}",
+                        check.email,
+                        role.label()
+                    ),
+                    "Fingerprint matches — invite and pin",
+                ),
+                KeyConfirmKind::Accept { .. } => (
+                    format!("Verify {}'s key before accepting", check.email),
+                    "Fingerprint matches — accept and pin",
+                ),
+                KeyConfirmKind::PinMember { .. } => (
+                    format!("Verify {}'s key before pinning", check.email),
+                    "Fingerprint matches — pin key",
+                ),
+            };
+            let changed = matches!(check.pin_status, PinStatus::Changed { .. });
+            let mut confirm = div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .p_3()
+                .rounded(px(radius::CONTROL))
+                .border_1()
+                .border_color(tint(if changed { danger() } else { warning() }, 0.55))
+                .bg(tint(if changed { danger() } else { warning() }, 0.08))
+                .child(
+                    div()
+                        .text_size(px(type_scale::BODY))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(title),
+                )
+                .child(
+                    div()
+                        .font_family(MONO_FONT)
+                        .text_size(px(type_scale::META))
+                        .child(check.fingerprint.clone()),
+                );
+            confirm = match &check.pin_status {
+                PinStatus::New => confirm.child(div().text_size(px(type_scale::META)).child(
+                    "First time this device sees this key. Ask the owner to read \
+                     their fingerprint to you through a channel the sync server \
+                     does not control (in person, a call, another messenger) and \
+                     compare every group. The server hands out these keys, so \
+                     confirming a substituted key would hand it the vault key.",
+                )),
+                PinStatus::Pinned => {
+                    confirm.child(div().text_size(px(type_scale::META)).child(
+                        "This matches the key already pinned on this device for this account.",
+                    ))
+                }
+                PinStatus::Changed { pinned_fingerprint } => confirm.child(
+                    div()
+                        .text_size(px(type_scale::META))
+                        .text_color(rgb(danger()))
+                        .child(format!(
+                            "Key changed — blocked. This device pinned \
+                                 {pinned_fingerprint}. Nothing will be wrapped or \
+                                 accepted for the new key. If the change is \
+                                 legitimate, verify it out-of-band, forget the old \
+                                 pin under Members, and start again."
+                        )),
+                ),
+            };
+            let mut buttons = div().flex().gap_2();
+            if !changed {
+                buttons = buttons.child(
+                    action_button(
+                        "team-key-confirm",
+                        IconName::ShieldCheck,
+                        confirm_label,
+                        ButtonVariant::Primary,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.team_confirm_key();
+                        cx.notify();
+                    })),
+                );
+            }
+            buttons = buttons.child(
+                action_button(
+                    "team-key-cancel",
+                    IconName::X,
+                    "Cancel",
+                    ButtonVariant::Secondary,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.sync_ui.confirm_key = None;
+                    cx.notify();
+                })),
+            );
+            card = card.child(confirm.child(buttons));
         }
 
         // Pending invites for this account.
@@ -2467,6 +2804,52 @@ impl Shell {
             if member.status == MemberStatus::Invited {
                 row = row.child(chip("Invited", warning()));
             }
+            // Pin status for this member's sharing key (#44).
+            let pin = data.team_key_pin(account_id);
+            if !is_me {
+                match (pin, &member.public_key_b64) {
+                    (Some(pin), Some(public_key)) if &pin.public_key_b64 == public_key => {
+                        row = row.child(chip("Key pinned", success()));
+                    }
+                    (Some(_), _) => {
+                        row = row.child(chip("Key changed — blocked", danger()));
+                    }
+                    (None, Some(_)) => {
+                        row = row.child(chip("Key not pinned", warning()));
+                    }
+                    (None, None) => {}
+                }
+            }
+            if !is_me && member.public_key_b64.is_some() {
+                if pin.is_none() {
+                    row = row.child(
+                        action_button(
+                            ("team-member-pin", index),
+                            IconName::ShieldCheck,
+                            "Verify & pin key",
+                            ButtonVariant::Secondary,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.team_pin_member(selected, account_id);
+                            cx.notify();
+                        })),
+                    );
+                } else {
+                    let email = email.clone();
+                    row = row.child(
+                        action_button(
+                            ("team-member-forget-pin", index),
+                            IconName::KeyRound,
+                            "Forget pin",
+                            ButtonVariant::Secondary,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.sync_ui.confirm_forget_pin = Some((account_id, email.clone()));
+                            cx.notify();
+                        })),
+                    );
+                }
+            }
             // Role change buttons for every role the actor may
             // assign to this member (confirm before applying).
             if !is_me {
@@ -2531,6 +2914,73 @@ impl Shell {
             }
             card = card.child(row);
 
+            if let Some(public_key) = &member.public_key_b64
+                && let Ok(fingerprint) = sharing_key_fingerprint(public_key)
+            {
+                card = card.child(
+                    div()
+                        .px_3()
+                        .font_family(MONO_FONT)
+                        .text_size(px(type_scale::META))
+                        .text_color(rgb(text_muted()))
+                        .child(format!("{email} key {fingerprint}")),
+                );
+            }
+            if let Some((target, target_email)) = &self.sync_ui.confirm_forget_pin
+                && *target == account_id
+            {
+                let target_email = target_email.clone();
+                card = card.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .p_3()
+                        .rounded(px(radius::CONTROL))
+                        .border_1()
+                        .border_color(tint(danger(), 0.55))
+                        .bg(tint(danger(), 0.08))
+                        .child(div().text_size(px(type_scale::META)).child(format!(
+                            "Forget the pinned key for {target_email}? Only do this \
+                             after verifying their new fingerprint out-of-band — \
+                             afterwards this device will trust the next key you \
+                             confirm for them."
+                        )))
+                        .child(
+                            div()
+                                .flex()
+                                .gap_2()
+                                .child(
+                                    action_button(
+                                        ("team-forget-pin-confirm", index),
+                                        IconName::KeyRound,
+                                        "Forget pin",
+                                        ButtonVariant::Danger,
+                                    )
+                                    .on_click(cx.listener(
+                                        move |this, _, _, cx| {
+                                            this.team_forget_pin(account_id, target_email.clone());
+                                            cx.notify();
+                                        },
+                                    )),
+                                )
+                                .child(
+                                    action_button(
+                                        ("team-forget-pin-cancel", index),
+                                        IconName::X,
+                                        "Cancel",
+                                        ButtonVariant::Secondary,
+                                    )
+                                    .on_click(cx.listener(
+                                        |this, _, _, cx| {
+                                            this.sync_ui.confirm_forget_pin = None;
+                                            cx.notify();
+                                        },
+                                    )),
+                                ),
+                        ),
+                );
+            }
             // Inline confirmations under the member row.
             if let Some((vault_id, target, new_role, target_email)) =
                 &self.sync_ui.confirm_role_change

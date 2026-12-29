@@ -11,10 +11,22 @@ protocol reference; `docs/design.md` records the product decisions.
 - Each vault has a random 256-bit **vault key**. Every record
   (vault meta, groups, tags, identities incl. passwords/keys, hosts,
   known hosts, snippets, settings) is encrypted on the device with
-  XChaCha20-Poly1305 under the vault key, with AAD bound to
-  `veyhost/record/v1/<vault-id>/<record-id>`, so ciphertext cannot be
-  transplanted between records. Record names and hostnames are
-  inside the ciphertext.
+  XChaCha20-Poly1305 under the vault key. Record format **v2**
+  (issue #45) binds vault (scope), record id, kind, deleted flag
+  and `base_revision` into the AEAD AAD
+  (`veyhost/record/v2/<vault>/<id>/<kind>/<deleted>/base-<rev>`)
+  and repeats them inside the encrypted wrapper, which the client
+  checks field by field; tombstones are encrypted wrappers with a
+  null body. A malicious server therefore cannot forge a delete,
+  transplant a record between kinds/ids/vaults (personal-only
+  kinds such as known-host pins are refused inside team vaults),
+  or replay an old version: per-record revisions are monotonic on
+  the client and the authenticated `base_revision` chain rejects
+  resurrected credentials/pins and rollbacks however the server
+  inflates revision numbers. (The server-assigned revision itself
+  cannot be in the AAD — it does not exist when the client
+  encrypts — so `base_revision` is the authenticated link.) Record
+  names and hostnames are inside the ciphertext.
 - The vault key is uploaded only **wrapped**: encrypted under a KEK
   derived from the master password with Argon2id, plus a second slot
   wrapped by the recovery key. The **master password and vault key
@@ -49,7 +61,15 @@ local work is never blocked.
 Per record the client keeps the server `revision` and the
 last-synced JSON ("base") inside the encrypted payload. A record is
 dirty when its JSON differs from base; deleting a synced record
-pushes a **tombstone**. One sync round is pull → merge → push dirty
+pushes an authenticated **tombstone**. Legacy format-v1 records
+(AAD bound only vault+id, unauthenticated tombstones) are never
+silently accepted: each vault gets one migration audit pull from
+revision 0, v1 records identical to the locally trusted base are
+re-pushed as v2, and any other v1 record is refused with
+instructions to sync from a device that already has the vault
+first (the server likewise rejects new v1 pushes; an old server
+that drops the v2 fields fails closed on the client). One sync
+round is pull → merge → push dirty
 → pull again (to catch interleaved pushes), looping while merges
 produce new dirty records.
 
@@ -141,8 +161,21 @@ silently dropped or pushed.
 Inviting needs the invitee's sharing public key, looked up by
 account email (`GET /v1/accounts/sharing-key?email=…`, authenticated;
 unknown email and no-key-yet return the same 404). The invitee must
-have signed in once so a key exists. The inviter wraps the current
-team key for the invitee client-side; the server stores the blob
+have signed in once so a key exists. Because the key comes from
+the server, it is **pinned before anything is wrapped for it**
+(issue #44): the inviter is shown the key's SHA-256 fingerprint
+(`SHA256:AB12 CD34 …`), compares it with the invitee out-of-band,
+and explicitly confirms; only then does the client re-fetch the
+key, refuse if it differs from the confirmed/pinned one, wrap the
+current team key for it, and store the pin in the encrypted vault
+(device-local, never synced — a synced pin store could be rolled
+back, and each device confirming once is the point). Accepting an
+invite is symmetric: the inviter's fingerprint is shown, confirmed
+and pinned before acceptance. A different key for a pinned account
+afterwards is a hard block at invite, accept, rotation and sync;
+the only way past it is explicitly forgetting the pin (Members →
+Forget pin) after out-of-band verification, then confirming the
+new fingerprint from scratch. The server stores the blob
 with `status=invited` and releases **neither the wrapped key nor
 any record** until the invitee accepts. The invite shows the
 inviter and offered role; the vault name stays encrypted until
@@ -157,7 +190,10 @@ syncs first (pending edits/conflicts abort the removal), generates
 a fresh team key, re-encrypts **every live record** under it (each
 with `base_revision` = the revision it replaces, so a concurrent
 edit aborts instead of being clobbered), wraps the new key for
-every remaining member (invited members included), and the server
+every remaining member (invited members included) — only for keys
+pinned on the remover's device (issue #44; an unpinned or changed
+member key blocks the rotation until it is verified and pinned
+under Members), and the server
 verifies the record set is exactly the live set and the wraps cover
 exactly the remaining members before writing anything. Then, in one
 transaction: re-encrypted records with new revisions, epoch + 1,

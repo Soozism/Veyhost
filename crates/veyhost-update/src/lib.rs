@@ -11,11 +11,15 @@
 //!    [`Manifest::canonical_bytes`]).
 //! 2. The client verifies the signature against a pinned release
 //!    public key before trusting *any* field: the public key is
-//!    injected at build time (`VEYHOST_UPDATE_PUBKEY`, base64) by the
-//!    release workflow, or supplied at runtime
-//!    (`VEYHOST_UPDATE_PUBKEY` env / Settings) for self-hosted
-//!    channels. A build with no key pinned refuses to check — it
-//!    never silently trusts an unsigned manifest.
+//!    injected at build time only (`VEYHOST_UPDATE_PUBKEY`, base64,
+//!    read via `option_env!` by the release workflow). There is
+//!    deliberately no runtime override — no environment variable,
+//!    settings file entry or UI field can replace it (audit #46
+//!    item 4: write access to the data directory must not become
+//!    a trusted-manifest / RCE path). A self-hosted channel pins
+//!    its own key by building with it. A build with no key pinned
+//!    refuses to check — it never silently trusts an unsigned
+//!    manifest.
 //! 3. The artifact for this platform is downloaded to a staging file
 //!    and verified against the manifest's SHA-256 and size before it
 //!    is applied. A mismatch deletes the staging file.
@@ -57,7 +61,7 @@ pub const MAX_ARTIFACT_BYTES: u64 = 512 * 1024 * 1024;
 #[derive(Debug, thiserror::Error)]
 pub enum UpdateError {
     #[error(
-        "no update public key is pinned in this build; set VEYHOST_UPDATE_PUBKEY or use a release build"
+        "no update public key is pinned in this build; use a release build (the key is compile-time only and cannot be set at runtime)"
     )]
     NoPublicKey,
     #[error("invalid update public key: {0}")]
@@ -295,16 +299,17 @@ pub fn signing_key_base64(key: &SigningKey) -> String {
 }
 
 /// The release public key pinned into this build, if any.
-/// Precedence: `VEYHOST_UPDATE_PUBKEY` at runtime (self-hosted
-/// channels), else the build-time value injected by the release
-/// workflow. `None` = this build cannot verify updates and must
-/// refuse to check.
+///
+/// Compile-time only (audit #46 item 4): the value is read with
+/// `option_env!` from the build environment, so it is baked into
+/// the binary by the release workflow. The runtime environment,
+/// the plaintext `update.settings` file and the Settings UI have
+/// no way to supply or replace it — an attacker who can write the
+/// data directory (but does not have the master password or the
+/// release signing key) cannot point the client at a manifest
+/// signed with their own key. `None` = this build cannot verify
+/// updates and must refuse to check.
 pub fn pinned_public_key() -> Result<Option<VerifyingKey>> {
-    if let Ok(runtime) = std::env::var("VEYHOST_UPDATE_PUBKEY")
-        && !runtime.trim().is_empty()
-    {
-        return parse_public_key(&runtime).map(Some);
-    }
     match option_env!("VEYHOST_UPDATE_PUBKEY") {
         Some(baked) if !baked.trim().is_empty() => parse_public_key(baked).map(Some),
         _ => Ok(None),
@@ -826,9 +831,11 @@ pub struct UpdateSettings {
     /// Check in the background shortly after launch. Download and
     /// apply always need an explicit click — never silent.
     pub auto_check: bool,
-    /// Runtime public-key override for self-hosted channels
-    /// (base64). Empty = pinned build key.
-    pub public_key: String,
+    // NOTE: no public-key field, by design (audit #46 item 4).
+    // The verification key is compile-time pinned only
+    // (`pinned_public_key`); a `public_key = …` line left in an
+    // old or attacker-written settings file is ignored on parse
+    // and dropped on the next save.
 }
 
 impl Default for UpdateSettings {
@@ -837,7 +844,6 @@ impl Default for UpdateSettings {
             manifest_url: String::new(),
             channel: "stable".to_string(),
             auto_check: true,
-            public_key: String::new(),
         }
     }
 }
@@ -856,13 +862,6 @@ impl UpdateSettings {
         baked_manifest_url().map(str::to_string)
     }
 
-    pub fn effective_public_key(&self) -> Result<Option<VerifyingKey>> {
-        if !self.public_key.trim().is_empty() {
-            return parse_public_key(&self.public_key).map(Some);
-        }
-        pinned_public_key()
-    }
-
     pub fn parse(text: &str) -> Self {
         let mut settings = Self::default();
         for line in text.lines() {
@@ -878,7 +877,9 @@ impl UpdateSettings {
                 "manifest_url" => settings.manifest_url = value.to_string(),
                 "channel" if !value.is_empty() => settings.channel = value.to_string(),
                 "auto_check" => settings.auto_check = matches!(value, "on" | "true" | "1" | "yes"),
-                "public_key" => settings.public_key = value.to_string(),
+                // `public_key` (and anything unknown) is ignored:
+                // the pinned key cannot be overridden from this
+                // plaintext file (audit #46 item 4).
                 _ => {}
             }
         }
@@ -890,15 +891,13 @@ impl UpdateSettings {
             "# Veyhost update settings. Safe to hand-edit.\n\
              # manifest_url: signed update manifest to check (empty = build default).\n\
              # channel: stable | beta. auto_check: check on launch (never auto-installs).\n\
-             # public_key: base64 Ed25519 key for a self-hosted channel (empty = pinned release key).\n\
+             # The verification public key is pinned at build time and cannot be set here.\n\
              manifest_url = {}\n\
              channel = {}\n\
-             auto_check = {}\n\
-             public_key = {}\n",
+             auto_check = {}\n",
             self.manifest_url,
             self.channel,
             if self.auto_check { "on" } else { "off" },
-            self.public_key,
         )
     }
 
@@ -1164,7 +1163,6 @@ mod tests {
             manifest_url: "https://example.com/manifest.json".into(),
             channel: "beta".into(),
             auto_check: false,
-            public_key: "abc=".into(),
         };
         assert_eq!(UpdateSettings::parse(&settings.serialize()), settings);
         assert_eq!(UpdateSettings::parse(""), UpdateSettings::default());
@@ -1172,6 +1170,67 @@ mod tests {
             UpdateSettings::parse("junk line\nchannel =\n").channel,
             "stable"
         );
+    }
+
+    /// Audit #46 item 4, adversarial: neither the plaintext
+    /// settings file nor the runtime environment can replace the
+    /// compile-time pinned key. An attacker who writes the data
+    /// directory (or sets env vars for the process) and serves a
+    /// manifest signed with their own key must still be refused:
+    /// verification keeps using exactly the pinned key (or, in a
+    /// build with none pinned, keeps refusing to check).
+    #[test]
+    fn runtime_public_key_override_is_ignored() {
+        let attacker = generate_signing_key();
+        let attacker_b64 = public_key_base64(&attacker.verifying_key());
+        let pinned_before = pinned_public_key().unwrap().map(|key| key.to_bytes());
+
+        // 1. Settings-file override: parsed, ignored, and dropped
+        //    on re-serialize (so it cannot linger or take effect).
+        let settings = UpdateSettings::parse(&format!(
+            "manifest_url = https://evil.example.com/manifest.json\n\
+             public_key = {attacker_b64}\n"
+        ));
+        assert_eq!(
+            settings.manifest_url,
+            "https://evil.example.com/manifest.json"
+        );
+        assert!(
+            !settings.serialize().contains(&attacker_b64),
+            "attacker key must not round-trip through settings"
+        );
+        assert!(!settings.serialize().contains("public_key ="));
+
+        // 2. Runtime env override: same name as the build-time
+        //    variable must have no effect at runtime.
+        // SAFETY: this test only sets/removes a variable that no
+        // code path reads at runtime any more; parallel tests in
+        // this binary do not consult it either.
+        unsafe { std::env::set_var("VEYHOST_UPDATE_PUBKEY", &attacker_b64) };
+        let pinned_after = pinned_public_key().unwrap().map(|key| key.to_bytes());
+        unsafe { std::env::remove_var("VEYHOST_UPDATE_PUBKEY") };
+        assert_eq!(
+            pinned_after, pinned_before,
+            "runtime env must not change the pinned key"
+        );
+        assert_ne!(
+            pinned_after,
+            Some(attacker.verifying_key().to_bytes()),
+            "attacker key must never become the pinned key"
+        );
+
+        // 3. A manifest signed by the attacker key does not verify
+        //    against the pinned key (when this build has one); with
+        //    none pinned there is nothing to verify against and
+        //    the client refuses to check at all.
+        let signed = SignedManifest::sign(test_manifest(), &attacker);
+        match pinned_public_key().unwrap() {
+            Some(pinned) => assert!(matches!(
+                signed.verify(&pinned),
+                Err(UpdateError::BadSignature)
+            )),
+            None => assert!(pinned_before.is_none()),
+        }
     }
 
     #[test]

@@ -159,6 +159,8 @@ pub fn open_db_with(path: &str, allow_registration: bool) -> Result<AppState, Se
             ciphertext_b64 TEXT NOT NULL,
             updated_at TEXT NOT NULL,
             updated_by_device TEXT NOT NULL,
+            format_version INTEGER NOT NULL DEFAULT 1,
+            base_revision INTEGER NOT NULL DEFAULT 0,
             PRIMARY KEY (vault_id, id)
         );
         CREATE INDEX IF NOT EXISTS idx_records_revision
@@ -203,6 +205,24 @@ pub fn open_db_with(path: &str, allow_registration: bool) -> Result<AppState, Se
     add_column_if_missing(&conn, "accounts", "sharing_public_key", "TEXT")?;
     add_column_if_missing(&conn, "vaults", "kind", "TEXT NOT NULL DEFAULT 'personal'")?;
     add_column_if_missing(&conn, "vaults", "key_epoch", "INTEGER NOT NULL DEFAULT 1")?;
+    // Record format v2 (issue #45): rows written before this are
+    // legacy v1 (default 1, base unknown) and clients migrate them
+    // by re-pushing v2; the server stores and returns both fields
+    // so the authenticated base_revision link survives the round
+    // trip (a server that alters them only breaks AEAD, which the
+    // client refuses).
+    add_column_if_missing(
+        &conn,
+        "records",
+        "format_version",
+        "INTEGER NOT NULL DEFAULT 1",
+    )?;
+    add_column_if_missing(
+        &conn,
+        "records",
+        "base_revision",
+        "INTEGER NOT NULL DEFAULT 0",
+    )?;
     let dummy_hash = hash_password(&BASE64.encode(random_bytes()))?;
     Ok(AppState {
         db: Arc::new(Mutex::new(conn)),
@@ -1013,8 +1033,18 @@ fn members_of(db: &Connection, vault_id: Uuid) -> Result<Vec<MemberInfo>, Server
 /// The team vault as this account may see it. Pending invites see
 /// only the offer (inviter + role); the wrapped key and member list
 /// are released on accept.
-/// (role, status, wrapped_key, key_epoch, revision, inviter email)
-type TeamVaultRow = (String, String, Option<String>, i64, i64, Option<String>);
+/// (role, status, wrapped_key, key_epoch, revision, inviter email,
+/// inviter account id, inviter sharing public key)
+type TeamVaultRow = (
+    String,
+    String,
+    Option<String>,
+    i64,
+    i64,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+);
 
 fn team_vault_info(
     db: &Connection,
@@ -1024,7 +1054,9 @@ fn team_vault_info(
     let row: Option<TeamVaultRow> = db
         .query_row(
             "SELECT m.role, m.status, m.wrapped_key, v.key_epoch, v.revision,
-                    (SELECT email FROM accounts WHERE id = m.invited_by)
+                    (SELECT email FROM accounts WHERE id = m.invited_by),
+                    m.invited_by,
+                    (SELECT sharing_public_key FROM accounts WHERE id = m.invited_by)
              FROM vault_members m JOIN vaults v ON v.id = m.vault_id
              WHERE m.vault_id = ?1 AND m.account_id = ?2 AND v.kind = 'team'",
             params![vault_id.to_string(), account_id.to_string()],
@@ -1036,11 +1068,23 @@ fn team_vault_info(
                     r.get(3)?,
                     r.get(4)?,
                     r.get(5)?,
+                    r.get(6)?,
+                    r.get(7)?,
                 ))
             },
         )
         .optional()?;
-    let Some((role, status, wrapped_key, key_epoch, revision, invited_by_email)) = row else {
+    let Some((
+        role,
+        status,
+        wrapped_key,
+        key_epoch,
+        revision,
+        invited_by_email,
+        invited_by,
+        invited_by_key,
+    )) = row
+    else {
         return Ok(None);
     };
     let active = status == "active";
@@ -1065,6 +1109,14 @@ fn team_vault_info(
             Vec::new()
         },
         invited_by_email: if active { None } else { invited_by_email },
+        // The invitee pins the inviter's key before accepting
+        // (issue #44); active members see the member list instead.
+        invited_by_account_id: if active {
+            None
+        } else {
+            invited_by.and_then(|id| Uuid::parse_str(&id).ok())
+        },
+        invited_by_public_key_b64: if active { None } else { invited_by_key },
     }))
 }
 
@@ -1522,7 +1574,7 @@ async fn remove_member(
     }
     for record in &req.records {
         if record.vault_id != vault_id
-            || record.deleted
+            || record.format_version != veyhost_sync::RECORD_FORMAT_CURRENT
             || record.updated_by_device != device_id
             || record.ciphertext_b64.len() > MAX_CIPHERTEXT_B64
             || record.ciphertext_b64.is_empty()
@@ -1530,7 +1582,7 @@ async fn remove_member(
         {
             return Err(error(
                 StatusCode::BAD_REQUEST,
-                "rotation records must be live records of this vault from this device",
+                "rotation records must be records of this vault from this device",
             ));
         }
     }
@@ -1588,13 +1640,15 @@ async fn remove_member(
             "wrapped keys must cover exactly the remaining members",
         ));
     }
-    // Records must be exactly the live set, each based on its
-    // current revision (a concurrent edit aborts the rotation).
-    let live: Vec<(String, String, i64)> = {
+    // Records must be exactly the stored set — live records and
+    // authenticated tombstones alike, so every record ends up
+    // under the new key (issue #45) — each based on its current
+    // revision (a concurrent edit aborts the rotation).
+    let live: Vec<(String, String, i64, i64)> = {
         let mut stmt = db
             .prepare(
-                "SELECT id, kind, revision FROM records
-                 WHERE vault_id = ?1 AND deleted = 0",
+                "SELECT id, kind, revision, deleted FROM records
+                 WHERE vault_id = ?1",
             )
             .map_err(|e| internal(ServerError::Db(e)))?;
         stmt.query_map(params![vault_id.to_string()], |r| {
@@ -1602,6 +1656,7 @@ async fn remove_member(
                 r.get::<_, String>(0)?,
                 r.get::<_, String>(1)?,
                 r.get::<_, i64>(2)?,
+                r.get::<_, i64>(3)?,
             ))
         })
         .map_err(|e| internal(ServerError::Db(e)))?
@@ -1619,10 +1674,11 @@ async fn remove_member(
             .ok()
             .and_then(|v| v.as_str().map(str::to_string))
             .unwrap_or_default();
-        let matches = live.iter().any(|(id, live_kind, revision)| {
+        let matches = live.iter().any(|(id, live_kind, revision, deleted)| {
             *id == record.id.to_string()
                 && *live_kind == kind
                 && *revision == record.base_revision as i64
+                && (*deleted != 0) == record.deleted
         });
         if !matches {
             return Err(error(
@@ -1637,14 +1693,17 @@ async fn remove_member(
         vault_revision += 1;
         tx.execute(
             "UPDATE records SET revision = ?1, nonce_b64 = ?2, ciphertext_b64 = ?3,
-                    updated_at = ?4, updated_by_device = ?5
-             WHERE vault_id = ?6 AND id = ?7",
+                    updated_at = ?4, updated_by_device = ?5,
+                    format_version = ?6, base_revision = ?7
+             WHERE vault_id = ?8 AND id = ?9",
             params![
                 vault_revision,
                 record.nonce_b64,
                 record.ciphertext_b64,
                 record.updated_at.to_rfc3339(),
                 record.updated_by_device.to_string(),
+                record.format_version as i64,
+                record.base_revision as i64,
                 vault_id.to_string(),
                 record.id.to_string(),
             ],
@@ -1691,7 +1750,7 @@ fn load_record(
     let row = db
         .query_row(
             "SELECT kind, revision, deleted, nonce_b64, ciphertext_b64,
-                    updated_at, updated_by_device
+                    updated_at, updated_by_device, format_version, base_revision
              FROM records WHERE vault_id = ?1 AND id = ?2",
             params![vault_id.to_string(), id.to_string()],
             |r| {
@@ -1703,18 +1762,37 @@ fn load_record(
                     r.get::<_, String>(4)?,
                     r.get::<_, String>(5)?,
                     r.get::<_, String>(6)?,
+                    r.get::<_, i64>(7)?,
+                    r.get::<_, i64>(8)?,
                 ))
             },
         )
         .optional()?;
     Ok(row.map(
-        |(kind, revision, deleted, nonce, ciphertext, updated_at, device)| RecordEnvelope {
+        |(
+            kind,
+            revision,
+            deleted,
+            nonce,
+            ciphertext,
+            updated_at,
+            device,
+            format_version,
+            base_revision,
+        )| RecordEnvelope {
             id,
             vault_id,
             kind: serde_json::from_value(serde_json::Value::String(kind))
                 .unwrap_or(RecordKind::Settings),
+            format_version: format_version.max(1) as u32,
             revision: revision as u64,
-            base_revision: revision as u64,
+            // Legacy v1 rows never stored their base; report the
+            // revision itself (clients refuse v1 changes anyway).
+            base_revision: if format_version >= 2 {
+                base_revision.max(0) as u64
+            } else {
+                revision as u64
+            },
             deleted: deleted != 0,
             nonce_b64: nonce,
             ciphertext_b64: ciphertext,
@@ -1751,9 +1829,20 @@ async fn push(
                 "record updated_by_device does not match this device",
             ));
         }
+        if record.format_version != veyhost_sync::RECORD_FORMAT_CURRENT {
+            // v1 tombstones/kind/deleted are unauthenticated
+            // (issue #45); accepting new v1 writes would re-open
+            // the forgery/rollback hole. Existing v1 rows stay
+            // readable for client-side migration re-push.
+            return Err(error(
+                StatusCode::BAD_REQUEST,
+                "record format v1 is no longer accepted; update the client",
+            ));
+        }
         if record.ciphertext_b64.len() > MAX_CIPHERTEXT_B64
             || record.nonce_b64.len() > 128
-            || (!record.deleted && record.ciphertext_b64.is_empty())
+            || record.nonce_b64.is_empty()
+            || record.ciphertext_b64.is_empty()
         {
             return Err(error(
                 StatusCode::PAYLOAD_TOO_LARGE,
@@ -1794,6 +1883,7 @@ async fn push(
                 id: record.id,
                 vault_id: req.vault_id,
                 kind: record.kind,
+                format_version: veyhost_sync::RECORD_FORMAT_CURRENT,
                 revision: 0,
                 base_revision: 0,
                 deleted: true,
@@ -1816,14 +1906,16 @@ async fn push(
         tx.execute(
             "INSERT INTO records (vault_id, id, kind, revision, deleted,
                                   nonce_b64, ciphertext_b64, updated_at,
-                                  updated_by_device)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                                  updated_by_device, format_version, base_revision)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
              ON CONFLICT(vault_id, id) DO UPDATE SET
                 kind = excluded.kind, revision = excluded.revision,
                 deleted = excluded.deleted, nonce_b64 = excluded.nonce_b64,
                 ciphertext_b64 = excluded.ciphertext_b64,
                 updated_at = excluded.updated_at,
-                updated_by_device = excluded.updated_by_device",
+                updated_by_device = excluded.updated_by_device,
+                format_version = excluded.format_version,
+                base_revision = excluded.base_revision",
             params![
                 req.vault_id.to_string(),
                 record.id.to_string(),
@@ -1834,6 +1926,8 @@ async fn push(
                 record.ciphertext_b64,
                 record.updated_at.to_rfc3339(),
                 record.updated_by_device.to_string(),
+                record.format_version as i64,
+                record.base_revision as i64,
             ],
         )
         .map_err(|e| internal(ServerError::Db(e)))?;
@@ -1946,6 +2040,7 @@ mod tests {
             "id": record_id,
             "vault_id": vault_id,
             "kind": "host",
+            "format_version": 2,
             "revision": 0,
             "base_revision": base,
             "deleted": false,

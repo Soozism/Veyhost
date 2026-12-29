@@ -14,8 +14,8 @@ use std::time::{Duration, Instant};
 use futures::channel::{mpsc, oneshot};
 
 use gpui::{
-    Context, Div, FocusHandle, FontWeight, KeyDownEvent, Role, SharedString, Task, Window,
-    WindowAppearance, div, prelude::*, px, rgb,
+    Context, Decorations, Div, FocusHandle, FontWeight, KeyDownEvent, Role, SharedString, Task,
+    Window, WindowAppearance, div, prelude::*, px, rgb,
 };
 use gpui_kit_assets::IconName;
 
@@ -43,6 +43,42 @@ use crate::{
     FocusNext, FocusPrev, FocusSearch, FocusSearchAlt, NewTab, Quit, TabDocker, TabFiles, TabLogs,
     TabMonitor, TabNetwork, TabServices, TabTerminal, ToggleTheme,
 };
+
+/// Dev/screenshot hooks (`VEYHOST_DEV_*`, audit #46 item 3) exist
+/// only in debug-assertions builds. Every env-name literal and
+/// every use below is `#[cfg(debug_assertions)]`, so a release
+/// binary contains neither the names nor the code paths: setting
+/// the variables against a release build does nothing at all
+/// (in particular it cannot unlock a vault, auto-trust a changed
+/// host key, auto-connect, or inject terminal input).
+#[cfg(debug_assertions)]
+fn dev_trust_host_key_env() -> bool {
+    std::env::var("VEYHOST_DEV_TRUST_HOST_KEY").as_deref() == Ok("1")
+}
+
+#[cfg(debug_assertions)]
+fn dev_send_env() -> Option<String> {
+    std::env::var("VEYHOST_DEV_SEND")
+        .ok()
+        .map(|text| text.replace("\\n", "\n").replace("\\r", "\r"))
+}
+
+#[cfg(debug_assertions)]
+fn dev_unlock_password_env() -> Option<String> {
+    std::env::var("VEYHOST_DEV_UNLOCK_PASSWORD")
+        .ok()
+        .filter(|password| !password.is_empty())
+}
+
+#[cfg(debug_assertions)]
+fn dev_connect_name() -> Option<String> {
+    std::env::var("VEYHOST_DEV_CONNECT").ok()
+}
+
+#[cfg(not(debug_assertions))]
+fn dev_connect_name() -> Option<String> {
+    None
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Tab {
@@ -440,9 +476,13 @@ pub(crate) struct Shell {
     /// Session whose pane is mouse-selecting, if any.
     pub term_selecting: Option<u64>,
     /// Dev/screenshot affordances (see main.rs): auto-trust host keys,
-    /// auto-send text after connect. Never set for a real vault.
+    /// auto-send text after connect. Debug builds only (audit #46
+    /// item 3); the fields do not exist in release.
+    #[cfg(debug_assertions)]
     pub dev_trust_host_key: bool,
+    #[cfg(debug_assertions)]
     pub dev_send: Option<String>,
+    #[cfg(debug_assertions)]
     pub dev_send_at: Option<Instant>,
     // Focus handles, in tab order.
     pub root_focus: FocusHandle,
@@ -626,6 +666,7 @@ impl Shell {
                     // Wait for every session to connect first, so a
                     // dev split/broadcast screenshot shows the text
                     // landing in all panes, not just the fastest.
+                    #[cfg(debug_assertions)]
                     if this.dev_send_at.is_some_and(|at| Instant::now() >= at)
                         && this
                             .term_sessions
@@ -634,6 +675,7 @@ impl Shell {
                     {
                         this.dev_send_at = Some(Instant::now() + Duration::from_millis(500));
                     }
+                    #[cfg(debug_assertions)]
                     if let (Some(at), Some(text)) = (this.dev_send_at, this.dev_send.clone())
                         && Instant::now() >= at
                     {
@@ -955,10 +997,11 @@ impl Shell {
             term_geometries: RefCell::new(HashMap::new()),
             term_snapshots: RefCell::new(HashMap::new()),
             term_selecting: None,
-            dev_trust_host_key: std::env::var("VEYHOST_DEV_TRUST_HOST_KEY").as_deref() == Ok("1"),
-            dev_send: std::env::var("VEYHOST_DEV_SEND")
-                .ok()
-                .map(|text| text.replace("\\n", "\n").replace("\\r", "\r")),
+            #[cfg(debug_assertions)]
+            dev_trust_host_key: dev_trust_host_key_env(),
+            #[cfg(debug_assertions)]
+            dev_send: dev_send_env(),
+            #[cfg(debug_assertions)]
             dev_send_at: None,
             window_active: true,
             _ticker: ticker,
@@ -999,9 +1042,9 @@ impl Shell {
         // Dev/screenshot affordance only: unlock a throwaway vault without
         // typing. Never set this for a real vault; the password is read
         // from the environment the user themselves launched with.
+        #[cfg(debug_assertions)]
         if shell.vault_exists
-            && let Ok(password) = std::env::var("VEYHOST_DEV_UNLOCK_PASSWORD")
-            && !password.is_empty()
+            && let Some(password) = dev_unlock_password_env()
         {
             shell.gate_password = password;
             shell.submit_gate(window, cx);
@@ -1566,7 +1609,7 @@ impl Shell {
         // about to take over the workspace.
         if self.main_view != MainView::NewTab
             && std::env::var("VEYHOST_VIEW").is_err()
-            && std::env::var("VEYHOST_DEV_CONNECT").is_err()
+            && dev_connect_name().is_none()
         {
             self.main_view = MainView::Hosts;
             self.prev_view = MainView::Hosts;
@@ -1597,9 +1640,10 @@ impl Shell {
         if self.vault.as_ref().is_some_and(|v| v.data.sync.signed_in()) {
             self.sync_schedule(true);
         }
-        // Dev/screenshot affordance: auto-connect a named host in a
-        // throwaway vault (VEYHOST_DEV_CONNECT=<host name>).
-        if let Ok(name) = std::env::var("VEYHOST_DEV_CONNECT")
+        // Dev/screenshot affordance (debug builds only): auto-connect
+        // a named host in a throwaway vault. In release
+        // `dev_connect_name()` is always `None`.
+        if let Some(name) = dev_connect_name()
             && let Some(host_id) = self
                 .vault
                 .as_ref()
@@ -2740,6 +2784,7 @@ impl Shell {
                     prompt,
                     reply,
                 });
+                #[cfg(debug_assertions)]
                 if self.dev_trust_host_key {
                     // Dev/screenshot only: same pinning path as a click.
                     self.decide_host_key(true);
@@ -2759,6 +2804,7 @@ impl Shell {
                     if self.active_session == Some(id) && self.tab == Tab::Terminal {
                         self.focus_terminal_pane(window, cx);
                     }
+                    #[cfg(debug_assertions)]
                     if self.dev_send.is_some() {
                         self.dev_send_at = Some(Instant::now() + Duration::from_millis(900));
                     }
@@ -3214,7 +3260,12 @@ impl Shell {
         if matches!(self.tab, Tab::Docker | Tab::Files) && self.vault.is_some() {
             return 250;
         }
+        #[cfg(debug_assertions)]
         if !self.monitors.is_empty() || self.dev_send_at.is_some() {
+            return 1_000;
+        }
+        #[cfg(not(debug_assertions))]
+        if !self.monitors.is_empty() {
             return 1_000;
         }
         5_000
@@ -4012,8 +4063,10 @@ impl Shell {
             }
         }
 
-        // Update form fields (Settings → Updates): manifest URL +
-        // channel public key; Enter checks, Escape leaves.
+        // Update form field (Settings → Updates): manifest URL
+        // only — the verification key is compile-time pinned and
+        // has no UI field (audit #46 item 4). Enter checks,
+        // Escape leaves.
         if self.nav == 3 && !modal_open {
             let update_field = (0..crate::update_ui::UPDATE_FIELDS)
                 .find(|i| self.update_focus[*i].is_focused(window));
@@ -5134,7 +5187,41 @@ impl Shell {
         )
     }
 
-    fn title_bar(&self, cx: &mut Context<Self>) -> Div {
+    /// True when the platform gives us no system header
+    /// (client-side decorations, e.g. GNOME Wayland): the shell
+    /// must draw working close/minimize/maximize controls.
+    /// `VEYHOST_FORCE_CLIENT_DECORATIONS=1` forces them for
+    /// screenshot verification under Xvfb.
+    fn client_decorations(window: &Window) -> bool {
+        std::env::var("VEYHOST_FORCE_CLIENT_DECORATIONS").as_deref() == Ok("1")
+            || matches!(window.window_decorations(), Decorations::Client { .. })
+    }
+
+    fn window_controls(&self, cx: &mut Context<Self>) -> Div {
+        div()
+            .flex()
+            .items_center()
+            .gap_1()
+            .child(
+                icon_button("window-minimize", IconName::Minus, "Minimize", 30.)
+                    .on_click(cx.listener(|_, _, window, _| window.minimize_window())),
+            )
+            .child(
+                icon_button(
+                    "window-maximize",
+                    IconName::Square,
+                    "Maximize / restore",
+                    30.,
+                )
+                .on_click(cx.listener(|_, _, window, _| window.zoom_window())),
+            )
+            .child(
+                icon_button("window-close", IconName::X, "Close", 30.)
+                    .on_click(cx.listener(|_, _, window, _| window.remove_window())),
+            )
+    }
+
+    fn title_bar(&self, window: &Window, cx: &mut Context<Self>) -> Div {
         let mut bar = div()
             .flex()
             .items_center()
@@ -5227,6 +5314,9 @@ impl Shell {
                     }),
                 ),
             )
+            .when(Self::client_decorations(window), |el| {
+                el.child(self.window_controls(cx))
+            })
     }
 
     // ---------- merged sidebar ----------
@@ -7058,8 +7148,6 @@ impl Render for Shell {
             Some("quick")
         } else if self.update_focus[crate::update_ui::UPDATE_FIELD_URL].is_focused(window) {
             Some("update-url")
-        } else if self.update_focus[crate::update_ui::UPDATE_FIELD_KEY].is_focused(window) {
-            Some("update-key")
         } else if self.sync_focus[crate::sync_ui::SYNC_FIELD_SERVER].is_focused(window) {
             Some("sync-server")
         } else if self.sync_focus[crate::sync_ui::SYNC_FIELD_EMAIL].is_focused(window) {
@@ -7235,7 +7323,20 @@ impl Render for Shell {
             .when(!glass(), |el| el.bg(canvas_bg()))
             .text_color(rgb(text()))
             .font_family(UI_FONT)
-            .when(gate, |el| el.child(self.vault_gate(cx)))
+            .when(gate, |el| {
+                el.when(Self::client_decorations(window), |el| {
+                    el.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_end()
+                            .h(px(40.))
+                            .px_3()
+                            .child(self.window_controls(cx)),
+                    )
+                })
+                .child(self.vault_gate(cx))
+            })
             .when(!gate && (focus || self.focus_new_tab()), |el| {
                 // Focus mode: slim bar + the current workspace
                 // view only. No sidebars, inspector, header,
@@ -7260,7 +7361,7 @@ impl Render for Shell {
                 )
             })
             .when(!gate && !focus && !self.focus_new_tab(), |el| {
-                el.child(self.title_bar(cx))
+                el.child(self.title_bar(window, cx))
                     .child(
                         div()
                             .flex()

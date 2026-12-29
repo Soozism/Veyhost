@@ -342,12 +342,20 @@ class TeamIdentity {
 }
 
 /// One encrypted record envelope as exchanged with the sync server.
+///
+/// Format v2 (issue #45): kind/id/vault/deleted/base_revision are
+/// bound into the AEAD AAD and repeated inside the encrypted
+/// wrapper; tombstones carry an authenticated wrapper with a null
+/// body. Legacy v1 envelopes (no `format_version`) are refused by
+/// the repository — a desktop sync re-uploads them as v2.
 class RecordEnvelope {
   const RecordEnvelope({
     required this.id,
     required this.vaultId,
     required this.kind,
+    this.formatVersion = 1,
     required this.revision,
+    this.baseRevision = 0,
     required this.deleted,
     required this.nonceB64,
     required this.ciphertextB64,
@@ -355,19 +363,26 @@ class RecordEnvelope {
   final String id;
   final String vaultId;
   final String kind;
+  final int formatVersion;
   final int revision;
+  final int baseRevision;
   final bool deleted;
   final String nonceB64;
   final String ciphertextB64;
 
-  /// AAD binding ciphertext to this record, matching `veyhost-sync`.
-  String get aad => 'veyhost/record/v1/$vaultId/$id';
+  /// AAD binding ciphertext to this envelope, matching
+  /// `veyhost-sync` (`RecordEnvelope::aad`).
+  String get aad => formatVersion >= 2
+      ? 'veyhost/record/v2/$vaultId/$id/$kind/${deleted ? 1 : 0}/base-$baseRevision'
+      : 'veyhost/record/v1/$vaultId/$id';
 
   factory RecordEnvelope.fromJson(Map<String, dynamic> j) => RecordEnvelope(
     id: _str(j, 'id'),
     vaultId: _str(j, 'vault_id'),
     kind: _str(j, 'kind'),
+    formatVersion: _int(j, 'format_version', 1),
     revision: _int(j, 'revision'),
+    baseRevision: _int(j, 'base_revision'),
     deleted: _bool(j, 'deleted'),
     nonceB64: _str(j, 'nonce_b64'),
     ciphertextB64: _str(j, 'ciphertext_b64'),
@@ -377,7 +392,9 @@ class RecordEnvelope {
     'id': id,
     'vault_id': vaultId,
     'kind': kind,
+    'format_version': formatVersion,
     'revision': revision,
+    'base_revision': baseRevision,
     'deleted': deleted,
     'nonce_b64': nonceB64,
     'ciphertext_b64': ciphertextB64,

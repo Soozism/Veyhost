@@ -9,6 +9,22 @@
 //! monotonic `revision` assigned by the server on push, plus the
 //! `base_revision` the client edited from, which is how conflicts are
 //! detected. Deletions are tombstones so they propagate to every device.
+//!
+//! Record format v2 (issue #45) authenticates the envelope itself:
+//! kind, id, vault (scope), deleted flag and `base_revision` are
+//! bound into the AEAD AAD *and* repeated inside the encrypted
+//! wrapper the client checks field by field, and tombstones carry
+//! an encrypted wrapper instead of empty ciphertext. A malicious
+//! server therefore cannot forge a delete, transplant a record to
+//! another kind/id/vault, or replay an old version as a newer one
+//! (the authenticated `base_revision` chain plus the client's
+//! per-record monotonic revision check reject rollbacks). The
+//! server-assigned `revision` cannot be in the AAD — it does not
+//! exist yet when the client encrypts — so `base_revision`, the
+//! revision the edit is based on, is the authenticated revision
+//! link. Legacy v1 records (AAD bound only vault+id, tombstones
+//! unauthenticated) are never silently accepted: see the migration
+//! rules in `veyhost-store`'s sync engine.
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -47,17 +63,34 @@ pub enum RecordKind {
     TeamIdentity,
 }
 
+/// Current record format. v1 bound only vault+id in the AAD and
+/// left tombstones unauthenticated; v2 binds kind/id/vault/
+/// deleted/base_revision and encrypts tombstones (issue #45).
+pub const RECORD_FORMAT_CURRENT: u32 = 2;
+
+fn default_record_format_version() -> u32 {
+    // Envelopes from before versioning existed are v1 by definition.
+    1
+}
+
 /// One encrypted record as stored on the server and exchanged in deltas.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RecordEnvelope {
     pub id: Uuid,
     pub vault_id: Uuid,
     pub kind: RecordKind,
+    /// Record format version; absent (pre-versioning peers/rows)
+    /// means legacy v1, which clients must not silently accept.
+    #[serde(default = "default_record_format_version")]
+    pub format_version: u32,
     /// Server-assigned revision within the vault; 0 means not yet pushed.
     pub revision: u64,
     /// Revision the client based this edit on; used for conflict detection.
     pub base_revision: u64,
-    /// True when this record is a deletion tombstone. Ciphertext is empty.
+    /// True when this record is a deletion tombstone. In v2 the
+    /// ciphertext is an authenticated wrapper with a null body, so
+    /// a delete cannot be forged by flipping this flag; only
+    /// legacy v1 tombstones had empty ciphertext.
     pub deleted: bool,
     pub nonce_b64: String,
     pub ciphertext_b64: String,
@@ -66,10 +99,46 @@ pub struct RecordEnvelope {
     pub updated_by_device: Uuid,
 }
 
+impl RecordKind {
+    /// Stable wire label (the serde snake_case name), used in the
+    /// v2 AAD and the encrypted wrapper.
+    pub fn wire_name(self) -> &'static str {
+        match self {
+            RecordKind::VaultMeta => "vault_meta",
+            RecordKind::Host => "host",
+            RecordKind::Group => "group",
+            RecordKind::Tag => "tag",
+            RecordKind::Identity => "identity",
+            RecordKind::Snippet => "snippet",
+            RecordKind::TunnelRule => "tunnel_rule",
+            RecordKind::KnownHost => "known_host",
+            RecordKind::Workspace => "workspace",
+            RecordKind::Note => "note",
+            RecordKind::Settings => "settings",
+            RecordKind::TeamIdentity => "team_identity",
+        }
+    }
+}
+
 impl RecordEnvelope {
-    /// AAD binding ciphertext to this record, matching `veyhost-vault`.
+    /// AAD binding ciphertext to this envelope. v2 binds vault
+    /// (scope), id, kind, deleted flag and the authenticated
+    /// `base_revision` link; v1 (legacy, verification against a
+    /// locally known copy only) bound just vault+id.
     pub fn aad(&self) -> Vec<u8> {
-        format!("veyhost/record/v1/{}/{}", self.vault_id, self.id).into_bytes()
+        if self.format_version >= 2 {
+            format!(
+                "veyhost/record/v2/{}/{}/{}/{}/base-{}",
+                self.vault_id,
+                self.id,
+                self.kind.wire_name(),
+                u8::from(self.deleted),
+                self.base_revision
+            )
+            .into_bytes()
+        } else {
+            format!("veyhost/record/v1/{}/{}", self.vault_id, self.id).into_bytes()
+        }
     }
 }
 
@@ -409,6 +478,15 @@ pub struct TeamVaultInfo {
     pub members: Vec<MemberInfo>,
     #[serde(default)]
     pub invited_by_email: Option<String>,
+    /// Pending invites only: who invited this account and their
+    /// sharing public key, so the invitee can verify the inviter's
+    /// key fingerprint out-of-band and pin it before accepting
+    /// (issue #44). Absent from older servers; clients must refuse
+    /// to accept without it rather than skip the check.
+    #[serde(default)]
+    pub invited_by_account_id: Option<Uuid>,
+    #[serde(default)]
+    pub invited_by_public_key_b64: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -587,6 +665,7 @@ mod tests {
             id: Uuid::new_v4(),
             vault_id: Uuid::new_v4(),
             kind: RecordKind::Host,
+            format_version: RECORD_FORMAT_CURRENT,
             revision,
             base_revision,
             deleted: false,
@@ -612,7 +691,26 @@ mod tests {
         let json = serde_json::to_string(&env).unwrap();
         let back: RecordEnvelope = serde_json::from_str(&json).unwrap();
         assert_eq!(env, back);
-        assert!(env.aad().starts_with(b"veyhost/record/v1/"));
+        // v2 AAD binds scope/id/kind/deleted/base_revision (#45):
+        // changing any of them changes the AAD, so AEAD verification
+        // fails for a server that flips a field.
+        assert!(env.aad().starts_with(b"veyhost/record/v2/"));
+        let mut flipped = env.clone();
+        flipped.deleted = true;
+        assert_ne!(env.aad(), flipped.aad());
+        let mut rekinded = env.clone();
+        rekinded.kind = RecordKind::Identity;
+        assert_ne!(env.aad(), rekinded.aad());
+        let mut rebased = env.clone();
+        rebased.base_revision += 1;
+        assert_ne!(env.aad(), rebased.aad());
+        // A pre-versioning envelope (no format_version on the wire)
+        // deserializes as legacy v1, never as current.
+        let mut legacy = serde_json::to_value(&env).unwrap();
+        legacy.as_object_mut().unwrap().remove("format_version");
+        let legacy: RecordEnvelope = serde_json::from_value(legacy).unwrap();
+        assert_eq!(legacy.format_version, 1);
+        assert!(legacy.aad().starts_with(b"veyhost/record/v1/"));
     }
 
     #[test]

@@ -36,6 +36,29 @@ impl std::fmt::Debug for TeamIdentity {
     }
 }
 
+/// A pinned team sharing key (issue #44): the X25519 public key
+/// this device verified out-of-band for one account, recorded the
+/// first time the user explicitly confirmed its SHA-256
+/// fingerprint (invite, invite-accept, or pinning an existing
+/// member). Later, any different key the server presents for that
+/// account is a hard block — the team key is never wrapped for an
+/// unpinned or changed key, so a malicious sync server cannot
+/// substitute its own key at invite or rotation time.
+///
+/// Pins live only in this device's encrypted vault payload and are
+/// deliberately *not* a sync record: a synced pin store could be
+/// rolled back by the server, and each device confirming once is
+/// the point of the check. A new device therefore re-pins.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TeamKeyPin {
+    pub account_id: Uuid,
+    pub email: String,
+    pub public_key_b64: String,
+    /// `SHA256:…` fingerprint shown to and confirmed by the user.
+    pub fingerprint: String,
+    pub pinned_at: chrono::DateTime<chrono::Utc>,
+}
+
 /// Local cache + sync bookkeeping for one team vault this account
 /// is an active member of. The vault's records themselves live in
 /// the main host/group/tag/identity/snippet lists with
@@ -64,6 +87,10 @@ pub struct TeamVaultState {
     /// Shown in the UI; changes are kept, never silently dropped.
     #[serde(default)]
     pub push_blocked: Option<String>,
+    /// The one-time legacy-format audit pull has completed for
+    /// this team vault (issue #45); see `SyncState`.
+    #[serde(default)]
+    pub record_format_migrated: bool,
 }
 
 /// A pending team-vault invite for this account. The vault name is
@@ -75,6 +102,14 @@ pub struct TeamInvite {
     pub invited_by_email: Option<String>,
     pub role: Role,
     pub key_epoch: u64,
+    /// Inviter account + sharing public key as last reported by
+    /// the server, for the fingerprint check before accepting
+    /// (issue #44). Re-fetched and re-verified at accept time; this
+    /// cache only lets the UI show what will be checked.
+    #[serde(default)]
+    pub invited_by_account_id: Option<Uuid>,
+    #[serde(default)]
+    pub invited_by_public_key_b64: Option<String>,
 }
 
 /// How the hosts page lays hosts out (grid cards or list rows).
@@ -157,6 +192,10 @@ pub struct VaultData {
     /// Pending team invites, refreshed from the server on sync.
     #[serde(default)]
     pub team_invites: Vec<TeamInvite>,
+    /// Pinned sharing keys of teammates (issue #44), device-local
+    /// inside the encrypted payload; never a sync record.
+    #[serde(default)]
+    pub team_key_pins: Vec<TeamKeyPin>,
 }
 
 impl VaultData {
@@ -176,7 +215,25 @@ impl VaultData {
             team_identity: None,
             team_vaults: Vec::new(),
             team_invites: Vec::new(),
+            team_key_pins: Vec::new(),
         }
+    }
+
+    /// The pin for an account, if this device has verified one.
+    pub fn team_key_pin(&self, account_id: Uuid) -> Option<&TeamKeyPin> {
+        self.team_key_pins
+            .iter()
+            .find(|p| p.account_id == account_id)
+    }
+
+    /// Forget a pin (issue #44). The only way past a key-change
+    /// hard block, and deliberately a separate explicit action:
+    /// the next invite/accept/pin for this account goes through
+    /// fingerprint confirmation again from scratch.
+    pub fn forget_team_key_pin(&mut self, account_id: Uuid) -> bool {
+        let before = self.team_key_pins.len();
+        self.team_key_pins.retain(|p| p.account_id != account_id);
+        self.team_key_pins.len() != before
     }
 
     // ---------- lookups ----------

@@ -30,8 +30,11 @@
 //!   show                       print hosts/snippets/settings/sync state
 //!   team-create <name>         create a team vault (issue #24)
 //!   team-share <team> <host>   copy a personal host into the team vault
-//!   team-invite <team> <email> <viewer|editor|admin>
-//!   team-accept                accept the first pending invite
+//!   team-invite <team> <email> <viewer|editor|admin> [fingerprint]
+//!                              without a fingerprint: print the
+//!                              invitee's key fingerprint and stop
+//!                              (issue #44); with it: confirm + invite
+//!   team-accept [fingerprint]  same two-step for the inviter's key
 //!   team-decline               decline the first pending invite
 //!   team-role <team> <email> <viewer|editor|admin>
 //!   team-remove <team> <email> remove member + rotate key
@@ -342,12 +345,29 @@ fn main() {
                 .expect("team vault exists")
                 .vault_id;
             let mut snapshot = SyncSnapshot::new(&vault);
-            runtime
-                .block_on(snapshot.invite_member(team_id, &rest[1], parse_role(&rest[2])))
-                .expect("invite member");
-            vault.data = snapshot.data;
-            vault.save().expect("save");
-            println!("invited {} to {} as {}", rest[1], rest[0], rest[2]);
+            let check = runtime
+                .block_on(snapshot.prepare_invite(team_id, &rest[1], parse_role(&rest[2])))
+                .expect("prepare invite");
+            println!(
+                "invitee {} key {} pin={:?}",
+                check.email, check.fingerprint, check.pin_status
+            );
+            if rest.len() < 4 {
+                println!("verify out-of-band, then re-run with the fingerprint to invite");
+            } else {
+                let confirmed = rest[3..].join(" ");
+                runtime
+                    .block_on(snapshot.invite_member(
+                        team_id,
+                        &rest[1],
+                        parse_role(&rest[2]),
+                        &confirmed,
+                    ))
+                    .expect("invite member");
+                vault.data = snapshot.data;
+                vault.save().expect("save");
+                println!("invited {} to {} as {}", rest[1], rest[0], rest[2]);
+            }
         }
         "team-accept" | "team-decline" => {
             let mut snapshot = SyncSnapshot::new(&vault);
@@ -362,8 +382,22 @@ fn main() {
                 .expect("a pending invite")
                 .clone();
             if command == "team-accept" {
+                let check = runtime
+                    .block_on(snapshot.prepare_accept_invite(invite.vault_id))
+                    .expect("prepare accept");
+                println!(
+                    "inviter {} key {} pin={:?}",
+                    check.email, check.fingerprint, check.pin_status
+                );
+                if rest.is_empty() {
+                    println!("verify out-of-band, then re-run with the fingerprint to accept");
+                    vault.data = snapshot.data;
+                    vault.save().expect("save");
+                    return;
+                }
+                let confirmed = rest.join(" ");
                 runtime
-                    .block_on(snapshot.accept_invite(invite.vault_id))
+                    .block_on(snapshot.accept_invite(invite.vault_id, &confirmed))
                     .expect("accept invite");
                 println!(
                     "accepted invite from {:?} as {}",
@@ -462,6 +496,7 @@ fn main() {
                 id: uuid::Uuid::new_v4(),
                 vault_id: state.vault_id,
                 kind: veyhost_sync::RecordKind::Host,
+                format_version: veyhost_sync::RECORD_FORMAT_CURRENT,
                 revision: 0,
                 base_revision: 0,
                 deleted: false,

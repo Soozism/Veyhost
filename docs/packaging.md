@@ -78,11 +78,14 @@ process (or a self-hoster) publishes anywhere over HTTPS.
    order, sorted artifact keys, no whitespace).
 2. It verifies the signature against a **pinned release public
    key** before trusting any field. The key is injected at build
-   time (`VEYHOST_UPDATE_PUBKEY` env during `cargo build`, set by
-   the release workflow from `vars.VEYHOST_UPDATE_PUBKEY`) or
-   supplied by the user in Settings / `VEYHOST_UPDATE_PUBKEY` at
-   runtime for a self-hosted channel. **A build with no key pinned
-   refuses to check** and says so in the UI.
+   time only (`VEYHOST_UPDATE_PUBKEY` env during `cargo build`,
+   set by the release workflow from `vars.VEYHOST_UPDATE_PUBKEY`,
+   read via `option_env!`). There is no runtime override: no
+   Settings field, `update.settings` entry or runtime env var can
+   replace it (audit #46 item 4), so writing the data directory
+   cannot redirect trust to an attacker's manifest. A self-hosted
+   channel pins its own key by building with it. **A build with
+   no key pinned refuses to check** and says so in the UI.
 3. It picks the artifact for this platform (preferring the
    `portable`/`appimage` variant when running that way), downloads
    it to `<data dir>/updates/`, and verifies **size + SHA-256**
@@ -153,7 +156,12 @@ cargo run -p veyhost-update --bin veyhost-manifest -- \
 ```
 
 In CI the signing key comes from `secrets.VEYHOST_UPDATE_SIGNING_KEY`
-(`sign - …` reads the env var; it is never printed). Users point
+(`sign - …` reads the env var; it is never printed). The workflow
+builds the `veyhost-manifest` signer and the unsigned manifest in
+separate steps without the secret in their environment, so the key
+is never present while `cargo` (and dependency build scripts) or
+packaging scripts run; only the sign step, running the prebuilt
+signer binary, receives it. Users point
 Settings → Updates at the manifest URL (or it is baked in via
 `VEYHOST_UPDATE_MANIFEST_URL` at build time) and, for a self-hosted
 channel, paste the channel public key. Settings persist in
@@ -174,11 +182,21 @@ the portable binary, and a copy of the 0.1.0 binary updated itself.
 ## GitHub Actions release workflow
 
 `.github/workflows/release.yml`: pushing tag `v<version>` (must
-match `Cargo.toml`) builds on `ubuntu-22.04`, `windows-latest`,
-`macos-14` (arm64) and `macos-13` (x86_64), runs the test suite,
-packages per-OS artifacts with checksums, then a final job builds
-and **signs** `manifest.json` and publishes the GitHub Release.
+match `Cargo.toml`) first checks in a preflight job that the
+signing key is configured (missing key = immediate failure, nothing
+built or published), then builds on `ubuntu-22.04`,
+`windows-latest`, `macos-15` (arm64) and `macos-26-intel` (x86_64),
+runs the test suite, packages per-OS artifacts with checksums, then
+a final job builds and **signs** `manifest.json` and publishes the
+GitHub Release. Pushing to `main` never publishes a release.
 Manual dispatch is a dry run (artifacts only, no release).
+Pull requests and pushes to `main` run
+`.github/workflows/ci.yml` instead: one Linux job with
+`cargo fmt --check`, clippy (`-D warnings`, app excluded), the test
+suite, a `veyhost-app` compile check and packaging sanity checks
+(script syntax for every OS, XML well-formedness, required assets,
+a `make-manifest.py` smoke run). Per-OS installer packaging still
+only runs in the release workflow.
 
 Required repo configuration before the first real release:
 

@@ -7397,6 +7397,7 @@ dependencies = [
  "chrono",
  "rand 0.9.5",
  "rand_core 0.10.1",
+ "rusqlite",
  "serde",
  "serde_json",
  "ssh-key",

@@ -7,7 +7,7 @@
 //! entry is still listed and shown, operations on it may fail
 //! with a classified error instead of touching the wrong file).
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::UNIX_EPOCH;
 
 use crate::{EntryKind, FileEntry, Result, SftpError};
@@ -164,11 +164,6 @@ pub fn chmod_local(path: &str, mode: u32) -> Result<()> {
             detail: format!("chmod is not available for local files on this platform ({path})"),
         })
     }
-}
-
-/// Join a local directory and a name with the OS separator.
-pub(crate) fn join_local(dir: &str, name: &str) -> String {
-    PathBuf::from(dir).join(name).display().to_string()
 }
 
 #[cfg(test)]

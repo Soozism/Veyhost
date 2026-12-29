@@ -23,6 +23,8 @@ fn serve(files: Vec<(String, Vec<u8>)>) -> String {
     std::thread::spawn(move || {
         for stream in listener.incoming() {
             let Ok(mut stream) = stream else { break };
+            let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(10)));
+            let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(10)));
             let files = Arc::clone(&files);
             std::thread::spawn(move || {
                 let mut buf = [0u8; 4096];
@@ -90,6 +92,8 @@ async fn full_update_flow_against_local_server() {
         std::thread::spawn(move || {
             for stream in listener.incoming() {
                 let Ok(mut stream) = stream else { break };
+                let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(10)));
+                let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(10)));
                 let slot = Arc::clone(&slot);
                 std::thread::spawn(move || {
                     let mut buf = [0u8; 4096];

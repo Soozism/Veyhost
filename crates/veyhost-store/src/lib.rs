@@ -33,8 +33,8 @@ pub mod team;
 
 pub use data::{
     HostDraft, HostsView, IdentityAuthDraft, IdentityDraft, MemberInfo, MemberStatus, QuickConnect,
-    Role, SnippetDraft, TeamIdentity, TeamInvite, TeamVaultState, VaultData, VaultSettings,
-    parse_quick_connect,
+    Role, SnippetDraft, TeamIdentity, TeamInvite, TeamKeyPin, TeamVaultState, VaultData,
+    VaultSettings, parse_quick_connect,
 };
 pub use keys::{
     CertificateInfo, GeneratedKey, SecurityKeyInfo, auth_label, format_unix_utc, generate_ed25519,
@@ -46,10 +46,14 @@ pub use sync::{
     DEFAULT_SERVER_URL, FieldConflict, RecordSyncState, SignInOutcome, SyncConflict, SyncError,
     SyncReport, SyncSnapshot, SyncState, merge_snapshot_data, resolve_team_conflict,
 };
+pub use team::{MemberKeyCheck, PinStatus};
 /// The snippet record stored in [`VaultData::snippets`]; expansion
 /// lives in `veyhost-ops::snippets`.
 pub use veyhost_core::Snippet;
 pub use veyhost_sync::{DeviceInfo, PasskeyInfo, TeamVaultInfo, VaultInfo};
+/// SHA-256 fingerprint of a sharing public key (issue #44), for
+/// the confirmation UI.
+pub use veyhost_vault::sharing_key_fingerprint;
 
 use std::fs;
 use std::io::Write;

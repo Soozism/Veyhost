@@ -69,7 +69,18 @@ impl FsHandler {
     fn remote_name(&self, local: &std::path::Path) -> String {
         match local.strip_prefix(&self.root) {
             Ok(rel) if rel.as_os_str().is_empty() => "/".into(),
-            Ok(rel) => format!("/{}", rel.display()),
+            // Remote paths always use `/`, even when the test
+            // server runs on Windows.
+            Ok(rel) => format!(
+                "/{}",
+                rel.components()
+                    .filter_map(|c| match c {
+                        Component::Normal(part) => Some(part.to_string_lossy().into_owned()),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+                    .join("/")
+            ),
             Err(_) => "/".into(),
         }
     }
@@ -101,13 +112,24 @@ fn attrs_of(meta: &std::fs::Metadata) -> FileAttributes {
     }
     #[cfg(not(unix))]
     {
+        // No POSIX modes on Windows, but SFTP file type is carried
+        // in the permission bits; synthesize them so clients can
+        // tell files from directories (a real Windows SFTP server
+        // does the same).
+        let permissions = if meta.is_dir() {
+            0o40755
+        } else if meta.file_type().is_symlink() {
+            0o120777
+        } else {
+            0o100644
+        };
         FileAttributes {
             size: Some(meta.len()),
             uid: None,
             user: None,
             gid: None,
             group: None,
-            permissions: None,
+            permissions: Some(permissions),
             atime: None,
             mtime: None,
         }
@@ -616,8 +638,17 @@ async fn upload_download_rename_chmod_delete_round_trip() {
         .await
         .unwrap();
     let entry = client.lstat("/tree/nested/renamed.txt").await.unwrap();
-    assert_eq!(entry.mode.map(|m| m & 0o777), Some(0o640));
-    assert_eq!(entry.permissions_string(), "-rw-r-----");
+    #[cfg(unix)]
+    {
+        assert_eq!(entry.mode.map(|m| m & 0o777), Some(0o640));
+        assert_eq!(entry.permissions_string(), "-rw-r-----");
+    }
+    #[cfg(not(unix))]
+    {
+        // Windows has no POSIX modes; chmod is accepted and the
+        // synthesized file-type bits still identify a regular file.
+        assert_eq!(entry.mode.map(|m| m & 0o170000), Some(0o100000));
+    }
 
     // Recursive delete removes the tree and reports the count.
     let removed = client.remove_recursive("/tree").await.unwrap();
@@ -737,4 +768,80 @@ async fn conflict_skip_resume_and_cancel() {
     assert_eq!(outcome.files_done, 1, "errors: {:?}", outcome.errors);
     let remote_bytes = std::fs::read(root.join("big.bin")).unwrap();
     assert_eq!(checksum(&remote_bytes), checksum(&big));
+}
+
+/// Audit #46 item 5, adversarial server: a tree whose listing
+/// contains Windows-traversal names and a setuid file. The good
+/// file downloads (special bits stripped); the malicious names
+/// are per-file errors and nothing lands outside the destination.
+/// A pre-planted symlink at the destination is replaced, not
+/// followed.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn download_from_malicious_server_is_contained() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let root = temp_dir("evil-root");
+    let dest = temp_dir("evil-dest");
+    let outside = temp_dir("evil-outside");
+    let tree = root.join("tree");
+    std::fs::create_dir_all(&tree).unwrap();
+    std::fs::write(tree.join("good.txt"), b"good").unwrap();
+    std::fs::set_permissions(
+        tree.join("good.txt"),
+        std::fs::Permissions::from_mode(0o4755),
+    )
+    .unwrap();
+    // Names that are plain components on this Unix server but
+    // traversal / drive paths on Windows.
+    std::fs::write(tree.join("..\\..\\evil.txt"), b"evil").unwrap();
+    std::fs::write(tree.join("C:\\evil.txt"), b"evil").unwrap();
+    std::fs::write(tree.join("..\\evil2.txt"), b"evil").unwrap();
+
+    // Pre-planted symlink where good.txt will land.
+    let victim = outside.join("victim.txt");
+    std::fs::write(&victim, b"original").unwrap();
+    std::fs::create_dir_all(dest.join("tree")).unwrap();
+    std::os::unix::fs::symlink(&victim, dest.join("tree/good.txt")).unwrap();
+
+    let port = start_server(root.clone()).await;
+    let client = connect_client(port).await;
+    let outcome = run_transfer(
+        &client,
+        &TransferSpec {
+            direction: Direction::Download,
+            sources: vec!["/tree".into()],
+            dest_dir: dest.display().to_string(),
+        },
+        &TransferControl::new(),
+        &mut |_| {},
+        &mut resolver(ConflictDecision::Overwrite),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(outcome.files_done, 1, "errors: {:?}", outcome.errors);
+    assert_eq!(outcome.errors.len(), 3, "errors: {:?}", outcome.errors);
+    // Good file landed as a regular file, setuid stripped.
+    let landed = dest.join("tree/good.txt");
+    assert_eq!(std::fs::read(&landed).unwrap(), b"good");
+    assert!(
+        !std::fs::symlink_metadata(&landed)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    let mode = std::fs::metadata(&landed).unwrap().permissions().mode();
+    assert_eq!(mode & 0o7000, 0, "special bits must be stripped: {mode:o}");
+    assert_eq!(mode & 0o777, 0o755);
+    // Symlink target untouched; nothing escaped the destination.
+    assert_eq!(std::fs::read(&victim).unwrap(), b"original");
+    assert!(!dest.join("evil.txt").exists());
+    assert!(!dest.join("evil2.txt").exists());
+    assert!(!outside.join("evil.txt").exists());
+    let names: Vec<String> = std::fs::read_dir(dest.join("tree"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(names, ["good.txt"]);
 }

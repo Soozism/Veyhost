@@ -1,4 +1,5 @@
 //! Veyhost desktop shell (GPUI).
+#![windows_subsystem = "windows"]
 //!
 //! The UI follows the Argus / RustyFiles design language documented in
 //! `docs/design.md`: Windows 11 Fluent layering over a Mica-like backdrop,
@@ -50,8 +51,14 @@
 //! `VEYHOST_DEV_SPLIT=right|down`, `VEYHOST_DEV_BROADCAST=1`,
 //! `VEYHOST_DEV_SEARCH=<query>`, `VEYHOST_DEV_RECORD=1`,
 //! `VEYHOST_DEV_REPLAY=<cast path>` (Stage 4 terminal setup),
-//! `VEYHOST_PORTABLE=1` (data dir beside the exe), `VEYHOST_UPDATE_MANIFEST_URL` /
-//! `VEYHOST_UPDATE_PUBKEY` (self-hosted update channel; Stage 5).
+//! `VEYHOST_PORTABLE=1` (data dir beside the exe),
+//! `VEYHOST_UPDATE_MANIFEST_URL` (self-hosted update channel;
+//! Stage 5). The update verification key is compile-time pinned
+//! only (`VEYHOST_UPDATE_PUBKEY` at build time); no runtime env,
+//! settings file or UI field can override it (audit #46 item 4).
+//! All `VEYHOST_DEV_*` hooks are compiled only into
+//! debug-assertions builds (audit #46 item 3); a release binary
+//! ignores them entirely.
 //! A panic writes `crash.log` next to the vault file (message,
 //! location, backtrace); the next launch shows a banner naming it
 //! until dismissed. The DEV_* affordances are for screenshot
@@ -81,7 +88,10 @@ mod theme;
 mod update_ui;
 mod workspace;
 
-use gpui::{App, Bounds, KeyBinding, WindowBounds, WindowOptions, actions, prelude::*, px, size};
+use gpui::{
+    App, Bounds, KeyBinding, TitlebarOptions, WindowBounds, WindowDecorations, WindowOptions,
+    actions, prelude::*, px, size,
+};
 use gpui_platform::application;
 
 gpui_kit_assets::icon_assets!(
@@ -274,6 +284,15 @@ fn main() {
         };
         cx.open_window(
             WindowOptions {
+                titlebar: Some(TitlebarOptions {
+                    title: Some("Veyhost".into()),
+                    ..Default::default()
+                }),
+                // Linux: ask the compositor/WM for server-side
+                // decorations (header + close/min/max). Where the
+                // platform forces client decorations (GNOME
+                // Wayland), the shell draws its own controls.
+                window_decorations: Some(WindowDecorations::Server),
                 window_background: theme::glass_background_appearance(glass),
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 // Regions have minimums; below ~960px the inspector

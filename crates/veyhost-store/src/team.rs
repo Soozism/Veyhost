@@ -24,6 +24,17 @@
 //! every remaining member, one atomic server transaction. The
 //! removed member keeps the old key, which decrypts nothing
 //! written after the rotation.
+//!
+//! Sharing keys come from the server, so they are pinned before
+//! any team key is wrapped for them (issue #44): the first invite,
+//! invite-accept or member pin shows the key's SHA-256 fingerprint
+//! for explicit user confirmation (compared out-of-band with the
+//! owner) and records it in the encrypted vault
+//! ([`crate::data::TeamKeyPin`]). A different key for a pinned
+//! account afterwards is a hard block everywhere — invite, accept,
+//! rotation and sync — so a malicious server substituting its own
+//! key gets a refusal, never the team key. Rotation wraps only
+//! for pinned keys (and this account's own local key).
 
 use std::collections::BTreeMap;
 
@@ -36,13 +47,15 @@ use veyhost_sync::{
     member_wrap_context,
 };
 use veyhost_vault::{
-    SecretKey, SharingKeypair, unwrap_vault_key_for_member, wrap_vault_key_for_member,
+    SecretKey, SharingKeypair, sharing_key_fingerprint, unwrap_vault_key_for_member,
+    wrap_vault_key_for_member,
 };
 
-use crate::data::{TeamIdentity, TeamInvite, TeamVaultState};
+use crate::data::{TeamIdentity, TeamInvite, TeamKeyPin, TeamVaultState};
 use crate::sync::{
-    RecordScope, RecordSyncState, Result, SyncError, SyncSnapshot, decrypt_envelope,
-    dirty_records_in, encrypt_envelope_with, map_client_err, merge_remote_in, records_in_scope,
+    RecordScope, RecordSyncState, RemoteAction, Result, SyncError, SyncSnapshot,
+    apply_verified_remote, check_pull_page, dirty_records_in, encrypt_envelope_with,
+    envelope_error, map_client_err, merge_remote_in, records_in_scope, verify_remote,
 };
 
 /// Outcome of one team sync round, folded into `SyncReport`.
@@ -52,6 +65,38 @@ pub(crate) struct TeamSyncOutcome {
     pub pulled: usize,
     pub notices: Vec<String>,
     pub identity_created: bool,
+}
+
+/// Whether a presented sharing key matches this device's pin
+/// store (issue #44).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PinStatus {
+    /// Never verified on this device: the user must compare the
+    /// fingerprint with the key owner out-of-band and explicitly
+    /// confirm before anything is wrapped for this key.
+    New,
+    /// Matches the pinned key for this account.
+    Pinned,
+    /// A different key than the pinned one (or a different account
+    /// for a pinned email). Hard block: confirming the new
+    /// fingerprint does *not* override this; the pin must be
+    /// forgotten explicitly first, after out-of-band verification
+    /// that the change is legitimate.
+    Changed { pinned_fingerprint: String },
+}
+
+/// One sharing key as presented by the server, with its
+/// fingerprint and pin status, for the confirmation UI. The
+/// fingerprint in here is what the user confirms; the confirming
+/// call re-fetches the key and refuses if the server presents a
+/// different one by then.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MemberKeyCheck {
+    pub account_id: Uuid,
+    pub email: String,
+    pub public_key_b64: String,
+    pub fingerprint: String,
+    pub pin_status: PinStatus,
 }
 
 impl SyncSnapshot {
@@ -113,6 +158,120 @@ impl SyncSnapshot {
         })
     }
 
+    /// This account's own sharing-key fingerprint, to read to a
+    /// teammate who is about to invite this account (issue #44).
+    pub fn own_sharing_fingerprint(&self) -> Option<String> {
+        self.data
+            .team_identity
+            .as_ref()
+            .and_then(|identity| sharing_key_fingerprint(&identity.public_key_b64).ok())
+    }
+
+    /// Fingerprint + pin status for a server-presented key.
+    fn key_check(
+        &self,
+        account_id: Uuid,
+        email: &str,
+        public_key_b64: &str,
+    ) -> Result<MemberKeyCheck> {
+        let fingerprint = sharing_key_fingerprint(public_key_b64).map_err(|_| {
+            SyncError::Invalid(format!(
+                "the server presented a malformed sharing key for {email}; refusing"
+            ))
+        })?;
+        let pin_status = match self.data.team_key_pin(account_id) {
+            Some(pin) if pin.public_key_b64 == public_key_b64 => PinStatus::Pinned,
+            Some(pin) => PinStatus::Changed {
+                pinned_fingerprint: pin.fingerprint.clone(),
+            },
+            None => match self
+                .data
+                .team_key_pins
+                .iter()
+                .find(|pin| pin.email.eq_ignore_ascii_case(email))
+            {
+                // Same email, different account id than pinned:
+                // the server is pointing this email at another
+                // account. Treat exactly like a key change.
+                Some(pin) => PinStatus::Changed {
+                    pinned_fingerprint: pin.fingerprint.clone(),
+                },
+                None => PinStatus::New,
+            },
+        };
+        Ok(MemberKeyCheck {
+            account_id,
+            email: email.to_string(),
+            public_key_b64: public_key_b64.to_string(),
+            fingerprint,
+            pin_status,
+        })
+    }
+
+    /// The gate every wrap/accept goes through (issue #44): the
+    /// key the server presents *now* must be the exact key whose
+    /// fingerprint the user confirmed, and must not contradict an
+    /// existing pin. Returns the check to record as a pin once the
+    /// operation succeeds.
+    fn verify_confirmed_key(
+        &self,
+        account_id: Uuid,
+        email: &str,
+        public_key_b64: &str,
+        confirmed_fingerprint: &str,
+    ) -> Result<MemberKeyCheck> {
+        let check = self.key_check(account_id, email, public_key_b64)?;
+        if let PinStatus::Changed { pinned_fingerprint } = &check.pin_status {
+            return Err(SyncError::Invalid(format!(
+                "sharing key for {email} changed: this device pinned                  {pinned_fingerprint}, but the server now presents {}.                  Blocked — nothing was wrapped or accepted. If {email}                  legitimately replaced their key, verify the new                  fingerprint with them out-of-band, forget the old pin                  in Members, and try again. Otherwise the server may                  be substituting its own key.",
+                check.fingerprint
+            )));
+        }
+        if check.fingerprint != confirmed_fingerprint.trim() {
+            return Err(SyncError::Invalid(format!(
+                "sharing key for {email} changed since it was shown: you                  confirmed {confirmed_fingerprint}, but the server now                  presents {}. Blocked — nothing was wrapped or accepted.                  Verify the fingerprint with {email} out-of-band and                  try again.",
+                check.fingerprint
+            )));
+        }
+        Ok(check)
+    }
+
+    fn record_pin(&mut self, check: &MemberKeyCheck) {
+        if self.data.team_key_pin(check.account_id).is_none() {
+            self.data.team_key_pins.push(TeamKeyPin {
+                account_id: check.account_id,
+                email: check.email.clone(),
+                public_key_b64: check.public_key_b64.clone(),
+                fingerprint: check.fingerprint.clone(),
+                pinned_at: Utc::now(),
+            });
+        }
+    }
+
+    /// Rotation gate (issue #44): the rotated key is wrapped only
+    /// for keys this device has pinned. An unpinned member blocks
+    /// the rotation with instructions, a changed key blocks it as
+    /// a possible substitution.
+    fn require_pinned_key(
+        &self,
+        account_id: Uuid,
+        email: &str,
+        public_key_b64: &str,
+    ) -> Result<()> {
+        let check = self.key_check(account_id, email, public_key_b64)?;
+        match check.pin_status {
+            PinStatus::Pinned => Ok(()),
+            PinStatus::New => Err(SyncError::Invalid(format!(
+                "cannot rotate: {email}'s sharing key is not pinned on                  this device (fingerprint {}). Verify it with them                  out-of-band and pin it under Members first — the new                  vault key is only wrapped for verified keys.",
+                check.fingerprint
+            ))),
+            PinStatus::Changed { pinned_fingerprint } => Err(SyncError::Invalid(format!(
+                "cannot rotate: sharing key for {email} changed — pinned                  {pinned_fingerprint}, server now presents {}. Blocked;                  the server may be substituting its own key. Verify                  out-of-band before forgetting the old pin.",
+                check.fingerprint
+            ))),
+        }
+    }
+
     /// Refresh team vaults from the server and sync each active
     /// one: publish sharing key, update invites, purge vaults this
     /// account was removed from (local records deleted, with a
@@ -140,6 +299,8 @@ impl SyncSnapshot {
                 invited_by_email: info.invited_by_email.clone(),
                 role: info.role,
                 key_epoch: info.key_epoch,
+                invited_by_account_id: info.invited_by_account_id,
+                invited_by_public_key_b64: info.invited_by_public_key_b64.clone(),
             })
             .collect();
 
@@ -221,6 +382,30 @@ impl SyncSnapshot {
         let scope = RecordScope::Team(vault_id);
         let mut notices = Vec::new();
 
+        // A pinned member whose server-presented key changed
+        // blocks this vault entirely (issue #44): syncing on would
+        // normalize a possible key substitution, and a later
+        // rotation must never wrap for the new key. Unpinned
+        // members do not block sync — no key is wrapped for them
+        // here — but the UI marks them unverified.
+        for member in &info.members {
+            if Some(member.account_id) == self.data.sync.account_id {
+                continue;
+            }
+            if let Some(public_key) = &member.public_key_b64 {
+                let check = self.key_check(member.account_id, &member.email, public_key)?;
+                if let PinStatus::Changed { pinned_fingerprint } = check.pin_status {
+                    return Err(SyncError::Invalid(format!(
+                        "sharing key for {} changed — pinned {pinned_fingerprint}, \
+                         server now presents {}. This vault will not sync until \
+                         you verify the change with them out-of-band and forget \
+                         the old pin under Members.",
+                        member.email, check.fingerprint
+                    )));
+                }
+            }
+        }
+
         if self.data.team_vault(vault_id).is_none() {
             self.data.team_vaults.push(TeamVaultState {
                 vault_id,
@@ -234,6 +419,7 @@ impl SyncSnapshot {
                 records: BTreeMap::new(),
                 conflicts: Vec::new(),
                 push_blocked: None,
+                record_format_migrated: false,
             });
         }
         let epoch_changed = {
@@ -264,9 +450,19 @@ impl SyncSnapshot {
         for _round in 0..4 {
             // Pull everything newer than what we applied. After a
             // rotation every live record carries a fresh revision,
-            // so the delta contains the re-encrypted set.
+            // so the delta contains the re-encrypted set. Until
+            // the legacy-format audit completes (issue #45), pull
+            // from 0 so no v1 record hides behind `last_revision`.
+            let mut pull_since = {
+                let state = self.data.team_vault(vault_id).expect("state exists");
+                if state.record_format_migrated {
+                    state.last_revision
+                } else {
+                    0
+                }
+            };
             loop {
-                let since = self
+                let last_revision = self
                     .data
                     .team_vault(vault_id)
                     .map(|s| s.last_revision)
@@ -276,24 +472,24 @@ impl SyncSnapshot {
                         &token,
                         &PullRequest {
                             vault_id,
-                            since_revision: since,
+                            since_revision: pull_since,
                         },
                     )
                     .await
                     .map_err(map_client_err)?;
-                let mut highest = since;
+                let highest = check_pull_page(last_revision, pull.vault_revision, &pull.records)?;
+                if pull.records.iter().any(|r| r.revision <= pull_since) {
+                    return Err(envelope_error(
+                        "sync server replayed already-applied records; refusing to sync".into(),
+                    ));
+                }
                 for envelope in &pull.records {
-                    highest = highest.max(envelope.revision);
-                    let remote = decrypt_envelope(&key, envelope)?;
-                    let conflict = merge_remote_in(
-                        &mut self.data,
-                        scope,
-                        envelope.id,
-                        envelope.kind,
-                        remote,
-                        envelope.revision,
-                    );
-                    if !conflict && envelope.updated_by_device != device_id {
+                    let action = verify_remote(&self.data, scope, &key, envelope)?;
+                    let applied = matches!(action, RemoteAction::Apply(_));
+                    let conflict = apply_verified_remote(&mut self.data, scope, envelope, action);
+                    if conflict {
+                        // merge_remote_in recorded it; count via notices below.
+                    } else if applied && envelope.updated_by_device != device_id {
                         pulled += 1;
                     }
                 }
@@ -303,11 +499,18 @@ impl SyncSnapshot {
                     .iter_mut()
                     .find(|v| v.vault_id == vault_id)
                     .expect("state exists");
-                state.last_revision = if pull.has_more {
-                    highest
+                if pull.has_more {
+                    if highest <= pull_since {
+                        return Err(envelope_error(
+                            "sync server pull made no progress; refusing to sync".into(),
+                        ));
+                    }
+                    pull_since = highest;
+                    state.last_revision = state.last_revision.max(highest);
                 } else {
-                    pull.vault_revision.max(highest)
-                };
+                    state.last_revision = pull.vault_revision;
+                    state.record_format_migrated = true;
+                }
                 if !pull.has_more {
                     break;
                 }
@@ -412,9 +615,43 @@ impl SyncSnapshot {
                     }
                     Err(e) => return Err(map_client_err(e)),
                 };
+                let last_revision = self
+                    .data
+                    .team_vault(vault_id)
+                    .map(|s| s.last_revision)
+                    .unwrap_or(0);
+                if response.vault_revision < last_revision {
+                    return Err(envelope_error(
+                        "sync server rolled this vault back during push; refusing".into(),
+                    ));
+                }
+                let mut seen_outcomes = std::collections::BTreeSet::new();
                 for outcome in response.outcomes {
+                    let outcome_id = match &outcome {
+                        PushOutcome::Accepted { id, .. } => *id,
+                        PushOutcome::Conflict { id, .. } => *id,
+                    };
+                    if !kinds.contains_key(&outcome_id) || !seen_outcomes.insert(outcome_id) {
+                        return Err(envelope_error(
+                            "sync server answered for a record that was not pushed; \
+                             refusing"
+                                .into(),
+                        ));
+                    }
                     match outcome {
                         PushOutcome::Accepted { id, revision } => {
+                            let known_revision = self
+                                .data
+                                .team_vault(vault_id)
+                                .and_then(|s| s.records.get(&id))
+                                .map(|r| r.revision)
+                                .unwrap_or(0);
+                            if revision <= known_revision || revision > response.vault_revision {
+                                return Err(envelope_error(format!(
+                                    "sync server assigned an impossible revision \
+                                     ({revision}) to a pushed record; refusing"
+                                )));
+                            }
                             pushed += 1;
                             if let Some(state) = self
                                 .data
@@ -428,22 +665,41 @@ impl SyncSnapshot {
                                         kind: kinds[&id],
                                         revision,
                                         base: pushed_json[&id].clone(),
+                                        needs_reencrypt: false,
                                     },
                                 );
                                 state.push_blocked = None;
                             }
                         }
                         PushOutcome::Conflict { id, server } => {
-                            let remote = decrypt_envelope(&key, &server)?;
-                            if !merge_remote_in(
-                                &mut self.data,
-                                scope,
-                                id,
-                                kinds[&id],
-                                remote,
-                                server.revision,
-                            ) {
-                                merged_conflict = true;
+                            if server.id != id {
+                                return Err(envelope_error(
+                                    "sync server conflict answer names a different \
+                                     record; refusing"
+                                        .into(),
+                                ));
+                            }
+                            let action = verify_remote(&self.data, scope, &key, &server)?;
+                            match action {
+                                RemoteAction::Apply(json) => {
+                                    if !merge_remote_in(
+                                        &mut self.data,
+                                        scope,
+                                        id,
+                                        kinds[&id],
+                                        json,
+                                        server.revision,
+                                    ) {
+                                        merged_conflict = true;
+                                    }
+                                }
+                                _ => {
+                                    return Err(envelope_error(
+                                        "sync server reported a conflict with the \
+                                         record this device already has; refusing"
+                                            .into(),
+                                    ));
+                                }
                             }
                         }
                     }
@@ -495,20 +751,14 @@ impl SyncSnapshot {
             records: BTreeMap::new(),
             conflicts: Vec::new(),
             push_blocked: None,
+            record_format_migrated: false,
         });
         // Push the meta record (and anything already shared in).
         self.sync_one_team_vault(&keypair, &info).await?;
         Ok(vault_id)
     }
 
-    /// Invite an account by email. The current team key is wrapped
-    /// for the invitee's sharing public key here; the server holds
-    /// the blob until they accept.
-    pub async fn invite_member(&mut self, vault_id: Uuid, email: &str, role: Role) -> Result<()> {
-        let email = email.trim().to_lowercase();
-        if email.is_empty() {
-            return Err(SyncError::Invalid("invite email is required".into()));
-        }
+    fn check_can_invite(&self, vault_id: Uuid, role: Role) -> Result<()> {
         let state = self
             .data
             .team_vault(vault_id)
@@ -520,6 +770,52 @@ impl SyncSnapshot {
                 role.label()
             )));
         }
+        Ok(())
+    }
+
+    /// Step 1 of inviting (issue #44): fetch the invitee's sharing
+    /// key from the server and return its fingerprint + pin status
+    /// for explicit user confirmation. Nothing is wrapped yet; a
+    /// malicious server can present any key here, which is exactly
+    /// why the user compares the fingerprint out-of-band.
+    pub async fn prepare_invite(
+        &mut self,
+        vault_id: Uuid,
+        email: &str,
+        role: Role,
+    ) -> Result<MemberKeyCheck> {
+        let email = email.trim().to_lowercase();
+        if email.is_empty() {
+            return Err(SyncError::Invalid("invite email is required".into()));
+        }
+        self.check_can_invite(vault_id, role)?;
+        let token = self.token()?;
+        let client = self.client()?;
+        let _ = self.ensure_sharing_key_published().await?;
+        let invitee = client
+            .sharing_key_for_email(&token, &email)
+            .await
+            .map_err(map_client_err)?;
+        self.key_check(invitee.account_id, &email, &invitee.public_key_b64)
+    }
+
+    /// Step 2 of inviting: re-fetch the invitee's key, refuse
+    /// unless it is exactly the key whose fingerprint the user
+    /// confirmed (and matches any existing pin), then wrap the
+    /// current team key for it and pin it. The server holds the
+    /// wrapped blob until the invitee accepts.
+    pub async fn invite_member(
+        &mut self,
+        vault_id: Uuid,
+        email: &str,
+        role: Role,
+        confirmed_fingerprint: &str,
+    ) -> Result<()> {
+        let email = email.trim().to_lowercase();
+        if email.is_empty() {
+            return Err(SyncError::Invalid("invite email is required".into()));
+        }
+        self.check_can_invite(vault_id, role)?;
         let token = self.token()?;
         let client = self.client()?;
         let (keypair, _created) = self.ensure_sharing_key_published().await?;
@@ -527,6 +823,13 @@ impl SyncSnapshot {
             .sharing_key_for_email(&token, &email)
             .await
             .map_err(map_client_err)?;
+        // Hard gate before any wrapping (issue #44).
+        let check = self.verify_confirmed_key(
+            invitee.account_id,
+            &email,
+            &invitee.public_key_b64,
+            confirmed_fingerprint,
+        )?;
         let info = client
             .team_vault(&token, vault_id)
             .await
@@ -547,7 +850,53 @@ impl SyncSnapshot {
             )
             .await
             .map_err(map_client_err)?;
+        self.record_pin(&check);
         self.update_members_cache(&info);
+        Ok(())
+    }
+
+    /// Step 1 of pinning an existing member (issue #44): their
+    /// server-presented key + fingerprint, for confirmation.
+    /// Needed before a rotation can wrap for a member this device
+    /// did not invite itself.
+    pub async fn prepare_pin_member_key(
+        &mut self,
+        vault_id: Uuid,
+        account_id: Uuid,
+    ) -> Result<MemberKeyCheck> {
+        let token = self.token()?;
+        let client = self.client()?;
+        let info = client
+            .team_vault(&token, vault_id)
+            .await
+            .map_err(map_client_err)?;
+        let member = info
+            .members
+            .iter()
+            .find(|m| m.account_id == account_id)
+            .ok_or_else(|| SyncError::Invalid("member not found".into()))?;
+        let public_key = member.public_key_b64.as_deref().ok_or_else(|| {
+            SyncError::Invalid(format!("{} has no sharing key published", member.email))
+        })?;
+        self.key_check(member.account_id, &member.email, public_key)
+    }
+
+    /// Step 2 of pinning an existing member: re-fetch and pin only
+    /// the exact confirmed key.
+    pub async fn pin_member_key(
+        &mut self,
+        vault_id: Uuid,
+        account_id: Uuid,
+        confirmed_fingerprint: &str,
+    ) -> Result<()> {
+        let check = self.prepare_pin_member_key(vault_id, account_id).await?;
+        let verified = self.verify_confirmed_key(
+            check.account_id,
+            &check.email,
+            &check.public_key_b64,
+            confirmed_fingerprint,
+        )?;
+        self.record_pin(&verified);
         Ok(())
     }
 
@@ -564,14 +913,58 @@ impl SyncSnapshot {
         }
     }
 
-    /// Accept a pending invite, then pull the vault's records.
-    pub async fn accept_invite(&mut self, vault_id: Uuid) -> Result<()> {
+    /// Step 1 of accepting an invite (issue #44): the inviter's
+    /// server-presented sharing key + fingerprint, for explicit
+    /// confirmation against what the inviter reads out-of-band.
+    /// Refuses when the server does not identify the inviter's key
+    /// (older server) instead of skipping the check.
+    pub async fn prepare_accept_invite(&mut self, vault_id: Uuid) -> Result<MemberKeyCheck> {
+        let token = self.token()?;
+        let client = self.client()?;
+        let list = client
+            .list_team_vaults(&token)
+            .await
+            .map_err(map_client_err)?;
+        let info = list
+            .vaults
+            .iter()
+            .find(|info| info.vault_id == vault_id && info.status == MemberStatus::Invited)
+            .ok_or_else(|| SyncError::Invalid("no pending invite for this vault".into()))?;
+        let (Some(account_id), Some(public_key), Some(email)) = (
+            info.invited_by_account_id,
+            info.invited_by_public_key_b64.as_deref(),
+            info.invited_by_email.as_deref(),
+        ) else {
+            return Err(SyncError::Invalid(
+                "the server did not identify the inviter's sharing key, so it                  cannot be verified. Refusing to accept — the sync server                  may need updating."
+                    .into(),
+            ));
+        };
+        self.key_check(account_id, email, public_key)
+    }
+
+    /// Step 2 of accepting: re-fetch the inviter's key, refuse
+    /// unless it is exactly the confirmed/pinned key, pin it, then
+    /// accept and pull the vault's records.
+    pub async fn accept_invite(
+        &mut self,
+        vault_id: Uuid,
+        confirmed_fingerprint: &str,
+    ) -> Result<()> {
+        let check = self.prepare_accept_invite(vault_id).await?;
+        let verified = self.verify_confirmed_key(
+            check.account_id,
+            &check.email,
+            &check.public_key_b64,
+            confirmed_fingerprint,
+        )?;
         let token = self.token()?;
         let client = self.client()?;
         client
             .accept_invite(&token, vault_id)
             .await
             .map_err(map_client_err)?;
+        self.record_pin(&verified);
         self.data.team_invites.retain(|i| i.vault_id != vault_id);
         self.sync_team().await?;
         Ok(())
@@ -705,7 +1098,7 @@ impl SyncSnapshot {
         let new_key = SecretKey::generate();
 
         let state = self.data.team_vault(vault_id).expect("state checked above");
-        let records: Vec<RecordEnvelope> = records_in_scope(&self.data, scope)
+        let mut records: Vec<RecordEnvelope> = records_in_scope(&self.data, scope)
             .into_iter()
             .map(|(id, kind, json)| {
                 let base_revision = state.records.get(&id).map(|r| r.revision).unwrap_or(0);
@@ -720,6 +1113,24 @@ impl SyncSnapshot {
                 )
             })
             .collect();
+        // Authenticated tombstones rotate too (issue #45): left
+        // under the old key, nobody could verify the delete after
+        // rotation. The server requires the exact stored set.
+        for (id, record_state) in &state.records {
+            if record_state.base.is_none() && !records.iter().any(|r| r.id == *id) {
+                records.push(encrypt_envelope_with(
+                    &new_key,
+                    vault_id,
+                    *id,
+                    record_state.kind,
+                    None,
+                    record_state.revision,
+                    device_id,
+                ));
+            }
+        }
+        let rotation_bases: BTreeMap<Uuid, u64> =
+            records.iter().map(|r| (r.id, r.base_revision)).collect();
         let mut wrapped_keys = Vec::new();
         for member in info.members.iter().filter(|m| m.account_id != account_id) {
             let public_key = member.public_key_b64.as_deref().ok_or_else(|| {
@@ -729,10 +1140,26 @@ impl SyncSnapshot {
                     member.email
                 ))
             })?;
+            // Only pinned keys receive the rotated key (issue
+            // #44). Our own copy wraps for the local identity,
+            // never for whatever key the server lists for us.
+            let wrap_for = if member.account_id == self.account_id()? {
+                if public_key != keypair.public_key_b64() {
+                    return Err(SyncError::Invalid(
+                        "the server lists a different sharing key for your own \
+                         account than this device holds; rotation blocked"
+                            .into(),
+                    ));
+                }
+                keypair.public_key_b64()
+            } else {
+                self.require_pinned_key(member.account_id, &member.email, public_key)?;
+                public_key.to_string()
+            };
             let context = member_wrap_context(vault_id, new_epoch, member.account_id);
             wrapped_keys.push(MemberKeyWrap {
                 account_id: member.account_id,
-                wrapped_key: wrap_vault_key_for_member(&new_key, public_key, &context)
+                wrapped_key: wrap_vault_key_for_member(&new_key, &wrap_for, &context)
                     .map_err(|e| SyncError::Invalid(e.to_string()))?,
             });
         }
@@ -749,6 +1176,29 @@ impl SyncSnapshot {
             )
             .await
             .map_err(map_client_err)?;
+        // The server's answer must describe exactly the rotation
+        // we sent (issue #45): right epoch, no rollback, one new
+        // revision per record, each newer than its base.
+        let last_revision = self
+            .data
+            .team_vault(vault_id)
+            .map(|s| s.last_revision)
+            .unwrap_or(0);
+        if response.key_epoch != new_epoch
+            || response.vault_revision < last_revision
+            || response.revisions.len() != rotation_bases.len()
+            || response.revisions.iter().any(|revision| {
+                rotation_bases
+                    .get(&revision.id)
+                    .is_none_or(|base| revision.revision <= *base)
+                    || revision.revision > response.vault_revision
+            })
+        {
+            return Err(envelope_error(
+                "sync server answered the key rotation inconsistently;                  refresh before trusting this vault"
+                    .into(),
+            ));
+        }
         // Local bookkeeping follows the rotation: same plaintext
         // bases, new revisions and epoch, member gone.
         if let Some(state) = self
@@ -792,7 +1242,7 @@ impl SyncSnapshot {
 mod tests {
     use super::*;
     use crate::data::{HostDraft, IdentityAuthDraft, IdentityDraft};
-    use crate::sync::{AdoptRequest, SignInOutcome, adopt_remote_vault};
+    use crate::sync::{AdoptRequest, SignInOutcome, adopt_remote_vault, decrypt_envelope};
     use crate::{UnlockedVault, create_vault};
     use std::path::{Path, PathBuf};
     use veyhost_sync::client::SyncClient;
@@ -850,6 +1300,49 @@ mod tests {
         assert!(report.team_error.is_none(), "{report:?}");
         apply(vault, snapshot);
         report
+    }
+
+    /// Invite the way the UI does (issue #44): prepare, show the
+    /// fingerprint, confirm exactly that fingerprint.
+    async fn invite_confirmed(
+        snapshot: &mut SyncSnapshot,
+        vault_id: Uuid,
+        email: &str,
+        role: Role,
+    ) -> MemberKeyCheck {
+        let check = snapshot
+            .prepare_invite(vault_id, email, role)
+            .await
+            .unwrap();
+        snapshot
+            .invite_member(vault_id, email, role, &check.fingerprint)
+            .await
+            .unwrap();
+        check
+    }
+
+    async fn accept_confirmed(snapshot: &mut SyncSnapshot, vault_id: Uuid) -> MemberKeyCheck {
+        let check = snapshot.prepare_accept_invite(vault_id).await.unwrap();
+        snapshot
+            .accept_invite(vault_id, &check.fingerprint)
+            .await
+            .unwrap();
+        check
+    }
+
+    /// Rewrite an account's published sharing key directly in the
+    /// server DB: a malicious/compromised server substituting its
+    /// own key (issue #44 adversarial fixture).
+    fn tamper_sharing_key(db_path: &Path, email: &str, public_key_b64: &str) {
+        let conn = rusqlite::Connection::open(db_path).unwrap();
+        conn.execute_batch("PRAGMA busy_timeout = 5000").unwrap();
+        let changed = conn
+            .execute(
+                "UPDATE accounts SET sharing_public_key = ?1 WHERE email = ?2",
+                rusqlite::params![public_key_b64, email],
+            )
+            .unwrap();
+        assert_eq!(changed, 1, "tamper target {email} not found");
     }
 
     /// The account's current team key, unwrapped the way the
@@ -927,12 +1420,12 @@ mod tests {
             .await
             .unwrap();
         let shared_host_id = snapshot.share_host(team_id, host_id).await.unwrap();
-        snapshot
-            .invite_member(team_id, "member@example.com", Role::Viewer)
-            .await
-            .unwrap();
+        invite_confirmed(&mut snapshot, team_id, "member@example.com", Role::Viewer).await;
         apply(&mut owner, snapshot);
         assert_eq!(owner.data.team_hosts(team_id).len(), 1);
+        // The confirmed invite pinned the member's key (#44).
+        assert_eq!(owner.data.team_key_pins.len(), 1);
+        assert_eq!(owner.data.team_key_pins[0].email, "member@example.com");
         // Personal original is untouched and still personal.
         assert_eq!(
             owner.data.host(host_id).unwrap().vault_id,
@@ -968,8 +1461,11 @@ mod tests {
 
         // Accept: shared host + identity appear, name decrypts.
         let mut snapshot = SyncSnapshot::new(&member);
-        snapshot.accept_invite(team_id).await.unwrap();
+        accept_confirmed(&mut snapshot, team_id).await;
         apply(&mut member, snapshot);
+        // Accepting pinned the inviter's key (#44).
+        assert_eq!(member.data.team_key_pins.len(), 1);
+        assert_eq!(member.data.team_key_pins[0].email, "owner@example.com");
         let state = member.data.team_vault(team_id).unwrap();
         assert_eq!(state.name, "Production servers");
         assert_eq!(state.role, Role::Viewer);
@@ -997,6 +1493,7 @@ mod tests {
             id: Uuid::new_v4(),
             vault_id: team_id,
             kind: RecordKind::Host,
+            format_version: veyhost_sync::RECORD_FORMAT_CURRENT,
             revision: 0,
             base_revision: 0,
             deleted: false,
@@ -1122,23 +1619,29 @@ mod tests {
         assert_eq!(pull.key_epoch, Some(2));
         for envelope in pull.records.iter().filter(|r| !r.deleted) {
             assert!(
-                decrypt_envelope(&old_key, envelope).is_err(),
+                decrypt_envelope(&old_key, RecordScope::Team(team_id), &owner.data, envelope)
+                    .is_err(),
                 "old key decrypted a post-rotation record ({:?})",
                 envelope.kind
             );
         }
         let new_key = current_team_key(&owner, &url, team_id).await;
         let new_envelope = pull.records.iter().find(|r| r.id == new_host_id).unwrap();
-        let json = decrypt_envelope(&new_key, new_envelope).unwrap().unwrap();
+        let json = decrypt_envelope(
+            &new_key,
+            RecordScope::Team(team_id),
+            &owner.data,
+            new_envelope,
+        )
+        .unwrap()
+        .json
+        .unwrap();
         assert_eq!(json["hostname"], "db-secret.example.internal");
 
         // Re-invite + decline needs no rotation; re-invite +
         // cancel likewise. Epoch stays 2.
         let mut snapshot = SyncSnapshot::new(&owner);
-        snapshot
-            .invite_member(team_id, "member@example.com", Role::Viewer)
-            .await
-            .unwrap();
+        invite_confirmed(&mut snapshot, team_id, "member@example.com", Role::Viewer).await;
         apply(&mut owner, snapshot);
         sync(&mut member).await;
         assert_eq!(member.data.team_invites.len(), 1);
@@ -1148,10 +1651,7 @@ mod tests {
         assert!(member.data.team_invites.is_empty());
 
         let mut snapshot = SyncSnapshot::new(&owner);
-        snapshot
-            .invite_member(team_id, "member@example.com", Role::Editor)
-            .await
-            .unwrap();
+        invite_confirmed(&mut snapshot, team_id, "member@example.com", Role::Editor).await;
         snapshot
             .cancel_invite(team_id, member_account)
             .await
@@ -1228,6 +1728,210 @@ mod tests {
                 "server DB leaked plaintext: {secret}"
             );
         }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    /// Issue #44 adversarial: a malicious server substituting its
+    /// own sharing key — between fingerprint display and confirm,
+    /// after pinning, at accept time, and at rotation — must get a
+    /// refusal every time, never a wrapped team key.
+    #[tokio::test]
+    async fn server_substituted_sharing_key_is_refused_everywhere() {
+        let dir = temp_dir("key-substitution");
+        let server_db = dir.join("server.db");
+        let url = spawn_server(&server_db).await;
+        let attacker = SharingKeypair::generate();
+
+        let (mut owner, _r) = create_vault(&dir.join("owner/vault.json"), OWNER_MASTER).unwrap();
+        owner.save().unwrap();
+        sign_in(&mut owner, &url, "owner@example.com", "owner-laptop").await;
+        let (mut member, _r) = create_vault(&dir.join("member/vault.json"), MEMBER_MASTER).unwrap();
+        member.save().unwrap();
+        sign_in(&mut member, &url, "member@example.com", "member-laptop").await;
+        let (mut third, _r) =
+            create_vault(&dir.join("third/vault.json"), "third-master-1").unwrap();
+        third.save().unwrap();
+        sign_in(&mut third, &url, "third@example.com", "third-laptop").await;
+
+        let member_key = member
+            .data
+            .team_identity
+            .as_ref()
+            .unwrap()
+            .public_key_b64
+            .clone();
+        let owner_key = owner
+            .data
+            .team_identity
+            .as_ref()
+            .unwrap()
+            .public_key_b64
+            .clone();
+        let third_key = third
+            .data
+            .team_identity
+            .as_ref()
+            .unwrap()
+            .public_key_b64
+            .clone();
+
+        let mut snapshot = SyncSnapshot::new(&owner);
+        let team_id = snapshot.create_team_vault("Ops").await.unwrap();
+
+        // 1. Substitution between prepare (fingerprint shown) and
+        // confirm: wrap refused, no invite, no pin.
+        let check = snapshot
+            .prepare_invite(team_id, "member@example.com", Role::Editor)
+            .await
+            .unwrap();
+        assert_eq!(check.pin_status, PinStatus::New);
+        tamper_sharing_key(&server_db, "member@example.com", &attacker.public_key_b64());
+        let err = snapshot
+            .invite_member(
+                team_id,
+                "member@example.com",
+                Role::Editor,
+                &check.fingerprint,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("changed since it was shown"),
+            "{err}"
+        );
+        assert!(snapshot.data.team_key_pins.is_empty());
+        sync(&mut member).await;
+        assert!(
+            member.data.team_invites.is_empty(),
+            "substituted invite must not exist"
+        );
+
+        // Honest key restored: same confirmed fingerprint invites + pins.
+        tamper_sharing_key(&server_db, "member@example.com", &member_key);
+        snapshot
+            .invite_member(
+                team_id,
+                "member@example.com",
+                Role::Editor,
+                &check.fingerprint,
+            )
+            .await
+            .unwrap();
+        assert_eq!(snapshot.data.team_key_pins.len(), 1);
+        apply(&mut owner, snapshot);
+
+        // 2. Substitution of the inviter's key at accept time.
+        sync(&mut member).await;
+        assert_eq!(member.data.team_invites.len(), 1);
+        let mut snapshot = SyncSnapshot::new(&member);
+        let check = snapshot.prepare_accept_invite(team_id).await.unwrap();
+        assert_eq!(check.email, "owner@example.com");
+        tamper_sharing_key(&server_db, "owner@example.com", &attacker.public_key_b64());
+        let err = snapshot
+            .accept_invite(team_id, &check.fingerprint)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("changed since it was shown"),
+            "{err}"
+        );
+        tamper_sharing_key(&server_db, "owner@example.com", &owner_key);
+        snapshot
+            .accept_invite(team_id, &check.fingerprint)
+            .await
+            .unwrap();
+        apply(&mut member, snapshot);
+        assert_eq!(member.data.team_key_pins.len(), 1);
+
+        // Third member joins honestly (owner pins them at invite).
+        let mut snapshot = SyncSnapshot::new(&owner);
+        invite_confirmed(&mut snapshot, team_id, "third@example.com", Role::Viewer).await;
+        apply(&mut owner, snapshot);
+        sync(&mut third).await;
+        let mut snapshot = SyncSnapshot::new(&third);
+        accept_confirmed(&mut snapshot, team_id).await;
+        apply(&mut third, snapshot);
+
+        let member_account = owner.data.team_key_pins[0].account_id;
+        let third_account = owner
+            .data
+            .team_key_pins
+            .iter()
+            .find(|p| p.email == "third@example.com")
+            .unwrap()
+            .account_id;
+
+        // 3. Key change for a pinned member: confirming even the
+        // *new* fingerprint is a hard block while the pin stands.
+        tamper_sharing_key(&server_db, "member@example.com", &attacker.public_key_b64());
+        let mut snapshot = SyncSnapshot::new(&owner);
+        let check = snapshot
+            .prepare_invite(team_id, "member@example.com", Role::Editor)
+            .await
+            .unwrap();
+        assert!(
+            matches!(check.pin_status, PinStatus::Changed { .. }),
+            "{check:?}"
+        );
+        let err = snapshot
+            .invite_member(
+                team_id,
+                "member@example.com",
+                Role::Editor,
+                &check.fingerprint,
+            )
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("pinned"), "{err}");
+        // Sync also refuses this vault while the key is substituted.
+        let report = snapshot.sync_now().await.unwrap();
+        assert!(
+            report
+                .team_notices
+                .iter()
+                .any(|n| n.contains("sharing key for member@example.com changed")),
+            "{report:?}"
+        );
+        tamper_sharing_key(&server_db, "member@example.com", &member_key);
+        apply(&mut owner, snapshot);
+
+        // 4. Rotation wraps only for pinned keys: unpinned third
+        // blocks removal; substituted third blocks it too; honest
+        // pinned third lets it through.
+        owner.data.forget_team_key_pin(third_account);
+        owner.save().unwrap();
+        let mut snapshot = SyncSnapshot::new(&owner);
+        let err = snapshot
+            .remove_member(team_id, member_account)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("not pinned"), "{err}");
+        // Pin third again through the explicit confirm flow.
+        let check = snapshot
+            .prepare_pin_member_key(team_id, third_account)
+            .await
+            .unwrap();
+        snapshot
+            .pin_member_key(team_id, third_account, &check.fingerprint)
+            .await
+            .unwrap();
+        tamper_sharing_key(&server_db, "third@example.com", &attacker.public_key_b64());
+        let err = snapshot
+            .remove_member(team_id, member_account)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("changed"), "{err}");
+        assert_eq!(snapshot.data.team_vault(team_id).unwrap().key_epoch, 1);
+        tamper_sharing_key(&server_db, "third@example.com", &third_key);
+        snapshot
+            .remove_member(team_id, member_account)
+            .await
+            .unwrap();
+        apply(&mut owner, snapshot);
+        assert_eq!(owner.data.team_vault(team_id).unwrap().key_epoch, 2);
+        // Third still unwraps + syncs after the honest rotation.
+        sync(&mut third).await;
+        assert_eq!(third.data.team_vault(team_id).unwrap().key_epoch, 2);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

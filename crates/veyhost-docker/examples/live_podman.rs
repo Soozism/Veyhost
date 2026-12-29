@@ -11,16 +11,30 @@
 //! (a daemon with no registry access will report that honestly
 //! through the progress stream instead of succeeding).
 
+#[cfg(unix)]
 use std::future::Future;
+#[cfg(unix)]
 use std::pin::Pin;
+#[cfg(unix)]
 use std::sync::Arc;
 
+#[cfg(unix)]
 use veyhost_docker::{
     BoxStream, DockerError, SocketCandidate, StreamFactory, discover, group_compose_projects,
     image_prune_preview, mark_image_usage, mark_network_usage, mark_volume_usage,
     network_prune_preview, volume_prune_preview,
 };
 
+/// The daemon socket is a Unix socket; on Windows there is
+/// nothing to connect to directly (the app reaches Docker over
+/// SSH `direct-streamlocal` instead).
+#[cfg(not(unix))]
+fn main() {
+    eprintln!("live_podman requires a Unix daemon socket; not supported on this platform");
+    std::process::exit(2);
+}
+
+#[cfg(unix)]
 #[tokio::main]
 async fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
