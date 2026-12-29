@@ -1,0 +1,165 @@
+# Release pipeline (Stage 5): builds Veyhost for Windows, macOS and
+# Linux, packages installers + portable builds, signs the update
+# manifest, and publishes a GitHub Release.
+#
+# Trigger: push a tag `v<version>` matching the workspace version in
+# Cargo.toml (e.g. v0.2.0), or run manually with a version input
+# (dry run: artifacts only, no release published).
+#
+# Required repository configuration:
+#   secrets.VEYHOST_UPDATE_SIGNING_KEY  base64 Ed25519 private key
+#     (`veyhost-manifest keygen`); never commit it.
+#   vars.VEYHOST_UPDATE_PUBKEY          matching public key, pinned
+#     into every build so the client can verify the manifest.
+# Optional:
+#   vars.VEYHOST_UPDATE_MANIFEST_URL    default manifest URL pinned
+#     into builds; defaults to this repo's latest-release manifest.
+#   Code-signing secrets are NOT wired yet (no certificates): the
+#   Windows/macOS artifacts are unsigned/ad-hoc and will trigger
+#   SmartScreen/Gatekeeper. See docs/packaging.md for what to add.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version to build (must match Cargo.toml), dry run only"
+        required: true
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+  VEYHOST_UPDATE_PUBKEY: ${{ vars.VEYHOST_UPDATE_PUBKEY }}
+  VEYHOST_UPDATE_MANIFEST_URL: ${{ vars.VEYHOST_UPDATE_MANIFEST_URL }}
+
+jobs:
+  build:
+    name: Build (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux-x86_64
+            os: ubuntu-22.04
+          - name: windows-x86_64
+            os: windows-latest
+          - name: macos-aarch64
+            os: macos-14
+          - name: macos-x86_64
+            os: macos-13
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve version
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "push" ]; then
+            VERSION="${GITHUB_REF_NAME#v}"
+          else
+            VERSION="${{ inputs.version }}"
+          fi
+          CARGO_VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
+          if [ "$VERSION" != "$CARGO_VERSION" ]; then
+            echo "version $VERSION does not match Cargo.toml $CARGO_VERSION" >&2
+            exit 1
+          fi
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+          if [ -z "$VEYHOST_UPDATE_MANIFEST_URL" ]; then
+            echo "VEYHOST_UPDATE_MANIFEST_URL=https://github.com/${{ github.repository }}/releases/latest/download/manifest.json" >> "$GITHUB_ENV"
+          fi
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Linux GUI dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev zip
+
+      - name: Test (default workspace)
+        run: cargo test --locked
+
+      - name: Build app (release)
+        run: cargo build --locked --release -p veyhost-app -p veyhost-update
+
+      - name: Package (Linux)
+        if: runner.os == 'Linux'
+        run: packaging/linux/build-linux.sh target/release/veyhost-app dist
+
+      - name: Package (macOS)
+        if: runner.os == 'macOS'
+        run: packaging/macos/build-macos.sh target/release/veyhost-app dist
+
+      - name: Install WiX + NSIS (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          dotnet tool install --global wix
+          choco install nsis -y --no-progress
+          "$env:USERPROFILE\.dotnet\tools" >> $env:GITHUB_PATH
+          "C:\Program Files (x86)\NSIS" >> $env:GITHUB_PATH
+
+      - name: Package (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: packaging\windows\build-windows.ps1 -Bin target\release\veyhost-app.exe -Out dist
+
+      - name: Checksums
+        shell: bash
+        run: |
+          cd dist
+          # The .app bundle directory is not a release asset.
+          rm -rf Veyhost.app
+          if command -v sha256sum >/dev/null; then sha256sum * > SHA256SUMS-${{ matrix.name }}.txt;
+          else shasum -a 256 * > SHA256SUMS-${{ matrix.name }}.txt; fi
+          ls -lh
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: veyhost-${{ matrix.name }}
+          path: dist/*
+          if-no-files-found: error
+
+  release:
+    name: Sign manifest + publish
+    needs: build
+    if: github.event_name == 'push'
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Build + sign update manifest
+        env:
+          VEYHOST_UPDATE_SIGNING_KEY: ${{ secrets.VEYHOST_UPDATE_SIGNING_KEY }}
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          if [ -z "$VEYHOST_UPDATE_SIGNING_KEY" ]; then
+            echo "secrets.VEYHOST_UPDATE_SIGNING_KEY is not set; refusing to publish an unsigned update channel" >&2
+            exit 1
+          fi
+          python3 packaging/make-manifest.py \
+            --version "$VERSION" --channel stable \
+            --base-url "https://github.com/${{ github.repository }}/releases/download/${GITHUB_REF_NAME}" \
+            --notes-url "https://github.com/${{ github.repository }}/releases/tag/${GITHUB_REF_NAME}" \
+            --out manifest.unsigned.json dist/*
+          cargo run --locked --release -p veyhost-update --bin veyhost-manifest -- \
+            sign - manifest.unsigned.json dist/manifest.json
+          cargo run --locked --release -p veyhost-update --bin veyhost-manifest -- \
+            verify "$VEYHOST_UPDATE_PUBKEY" dist/manifest.json
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
+          generate_release_notes: true
+          fail_on_unmatched_files: true
