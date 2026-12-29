@@ -7,6 +7,12 @@
 //! russh server splicing to a Unix socket), including through a
 //! jump host. The app is additionally verified against a real
 //! Podman daemon over OpenSSH (docs/design.md, Stages E/F).
+//!
+//! Unix-only: the fake daemon listens on a Unix socket
+//! (`tokio::net::UnixListener`), which does not exist on
+//! Windows. The client code under test is platform-independent
+//! and is exercised on Windows through the app itself.
+#![cfg(unix)]
 
 use std::collections::BTreeMap;
 use std::future::Future;
