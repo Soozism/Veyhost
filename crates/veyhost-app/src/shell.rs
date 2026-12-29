@@ -14,8 +14,8 @@ use std::time::{Duration, Instant};
 use futures::channel::{mpsc, oneshot};
 
 use gpui::{
-    Context, Div, FocusHandle, FontWeight, KeyDownEvent, Role, SharedString, Task, Window,
-    WindowAppearance, div, prelude::*, px, rgb,
+    Context, Decorations, Div, FocusHandle, FontWeight, KeyDownEvent, Role, SharedString, Task,
+    Window, WindowAppearance, div, prelude::*, px, rgb,
 };
 use gpui_kit_assets::IconName;
 
@@ -5134,7 +5134,41 @@ impl Shell {
         )
     }
 
-    fn title_bar(&self, cx: &mut Context<Self>) -> Div {
+    /// True when the platform gives us no system header
+    /// (client-side decorations, e.g. GNOME Wayland): the shell
+    /// must draw working close/minimize/maximize controls.
+    /// `VEYHOST_FORCE_CLIENT_DECORATIONS=1` forces them for
+    /// screenshot verification under Xvfb.
+    fn client_decorations(window: &Window) -> bool {
+        std::env::var("VEYHOST_FORCE_CLIENT_DECORATIONS").as_deref() == Ok("1")
+            || matches!(window.window_decorations(), Decorations::Client { .. })
+    }
+
+    fn window_controls(&self, cx: &mut Context<Self>) -> Div {
+        div()
+            .flex()
+            .items_center()
+            .gap_1()
+            .child(
+                icon_button("window-minimize", IconName::Minus, "Minimize", 30.)
+                    .on_click(cx.listener(|_, _, window, _| window.minimize_window())),
+            )
+            .child(
+                icon_button(
+                    "window-maximize",
+                    IconName::Square,
+                    "Maximize / restore",
+                    30.,
+                )
+                .on_click(cx.listener(|_, _, window, _| window.zoom_window())),
+            )
+            .child(
+                icon_button("window-close", IconName::X, "Close", 30.)
+                    .on_click(cx.listener(|_, _, window, _| window.remove_window())),
+            )
+    }
+
+    fn title_bar(&self, window: &Window, cx: &mut Context<Self>) -> Div {
         let mut bar = div()
             .flex()
             .items_center()
@@ -5227,6 +5261,9 @@ impl Shell {
                     }),
                 ),
             )
+            .when(Self::client_decorations(window), |el| {
+                el.child(self.window_controls(cx))
+            })
     }
 
     // ---------- merged sidebar ----------
@@ -7235,7 +7272,20 @@ impl Render for Shell {
             .when(!glass(), |el| el.bg(canvas_bg()))
             .text_color(rgb(text()))
             .font_family(UI_FONT)
-            .when(gate, |el| el.child(self.vault_gate(cx)))
+            .when(gate, |el| {
+                el.when(Self::client_decorations(window), |el| {
+                    el.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_end()
+                            .h(px(40.))
+                            .px_3()
+                            .child(self.window_controls(cx)),
+                    )
+                })
+                .child(self.vault_gate(cx))
+            })
             .when(!gate && (focus || self.focus_new_tab()), |el| {
                 // Focus mode: slim bar + the current workspace
                 // view only. No sidebars, inspector, header,
@@ -7260,7 +7310,7 @@ impl Render for Shell {
                 )
             })
             .when(!gate && !focus && !self.focus_new_tab(), |el| {
-                el.child(self.title_bar(cx))
+                el.child(self.title_bar(window, cx))
                     .child(
                         div()
                             .flex()

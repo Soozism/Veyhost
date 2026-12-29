@@ -1,4 +1,5 @@
 //! Veyhost desktop shell (GPUI).
+#![windows_subsystem = "windows"]
 //!
 //! The UI follows the Argus / RustyFiles design language documented in
 //! `docs/design.md`: Windows 11 Fluent layering over a Mica-like backdrop,
@@ -81,7 +82,10 @@ mod theme;
 mod update_ui;
 mod workspace;
 
-use gpui::{App, Bounds, KeyBinding, WindowBounds, WindowOptions, actions, prelude::*, px, size};
+use gpui::{
+    App, Bounds, KeyBinding, TitlebarOptions, WindowBounds, WindowDecorations, WindowOptions,
+    actions, prelude::*, px, size,
+};
 use gpui_platform::application;
 
 gpui_kit_assets::icon_assets!(
@@ -274,6 +278,15 @@ fn main() {
         };
         cx.open_window(
             WindowOptions {
+                titlebar: Some(TitlebarOptions {
+                    title: Some("Veyhost".into()),
+                    ..Default::default()
+                }),
+                // Linux: ask the compositor/WM for server-side
+                // decorations (header + close/min/max). Where the
+                // platform forces client decorations (GNOME
+                // Wayland), the shell draws its own controls.
+                window_decorations: Some(WindowDecorations::Server),
                 window_background: theme::glass_background_appearance(glass),
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 // Regions have minimums; below ~960px the inspector
