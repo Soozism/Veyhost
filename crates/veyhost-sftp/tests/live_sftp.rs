@@ -69,7 +69,18 @@ impl FsHandler {
     fn remote_name(&self, local: &std::path::Path) -> String {
         match local.strip_prefix(&self.root) {
             Ok(rel) if rel.as_os_str().is_empty() => "/".into(),
-            Ok(rel) => format!("/{}", rel.display()),
+            // Remote paths always use `/`, even when the test
+            // server runs on Windows.
+            Ok(rel) => format!(
+                "/{}",
+                rel.components()
+                    .filter_map(|c| match c {
+                        Component::Normal(part) => Some(part.to_string_lossy().into_owned()),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+                    .join("/")
+            ),
             Err(_) => "/".into(),
         }
     }
@@ -101,13 +112,24 @@ fn attrs_of(meta: &std::fs::Metadata) -> FileAttributes {
     }
     #[cfg(not(unix))]
     {
+        // No POSIX modes on Windows, but SFTP file type is carried
+        // in the permission bits; synthesize them so clients can
+        // tell files from directories (a real Windows SFTP server
+        // does the same).
+        let permissions = if meta.is_dir() {
+            0o40755
+        } else if meta.file_type().is_symlink() {
+            0o120777
+        } else {
+            0o100644
+        };
         FileAttributes {
             size: Some(meta.len()),
             uid: None,
             user: None,
             gid: None,
             group: None,
-            permissions: None,
+            permissions: Some(permissions),
             atime: None,
             mtime: None,
         }
@@ -616,8 +638,17 @@ async fn upload_download_rename_chmod_delete_round_trip() {
         .await
         .unwrap();
     let entry = client.lstat("/tree/nested/renamed.txt").await.unwrap();
-    assert_eq!(entry.mode.map(|m| m & 0o777), Some(0o640));
-    assert_eq!(entry.permissions_string(), "-rw-r-----");
+    #[cfg(unix)]
+    {
+        assert_eq!(entry.mode.map(|m| m & 0o777), Some(0o640));
+        assert_eq!(entry.permissions_string(), "-rw-r-----");
+    }
+    #[cfg(not(unix))]
+    {
+        // Windows has no POSIX modes; chmod is accepted and the
+        // synthesized file-type bits still identify a regular file.
+        assert_eq!(entry.mode.map(|m| m & 0o170000), Some(0o100000));
+    }
 
     // Recursive delete removes the tree and reports the count.
     let removed = client.remove_recursive("/tree").await.unwrap();
