@@ -24,9 +24,9 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use veyhost_docker::{
     BoxStream, ComposeAction, ContainerAction, ContainerState, DockerError, EngineKind, LogOptions,
-    LogStreamKind, SocketCandidate, StreamFactory, discover, group_compose_projects,
-    image_prune_preview, mark_image_usage, mark_network_usage, mark_volume_usage,
-    network_prune_preview, volume_prune_preview,
+    LogStreamKind, SocketCandidate, StreamFactory, discover, discover_cached,
+    group_compose_projects, image_prune_preview, mark_image_usage, mark_network_usage,
+    mark_volume_usage, network_prune_preview, volume_prune_preview,
 };
 
 #[derive(Clone)]
@@ -1160,6 +1160,151 @@ async fn discovery_classifies_missing_and_denied() {
     .await
     .unwrap_err();
     assert!(matches!(refused, DockerError::ForwardingRefused { .. }));
+}
+
+// ---------- cached discovery (issue #120) ----------
+
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+fn candidate(path: &str) -> SocketCandidate {
+    SocketCandidate {
+        path: path.into(),
+        accessible: true,
+    }
+}
+
+#[tokio::test]
+async fn cached_socket_answers_without_probing() {
+    // The reconnect fast path: one /version to the remembered
+    // socket, the exec-channel probe never runs.
+    let (port, _state) = start_fake_tcp().await;
+    let probes = Arc::new(AtomicUsize::new(0));
+    let probe_count = probes.clone();
+    let found = discover_cached(
+        Some("/var/run/docker.sock"),
+        Duration::from_secs(5),
+        |_| tcp_factory(port),
+        || async move {
+            probe_count.fetch_add(1, Ordering::SeqCst);
+            Ok(vec![candidate("/run/podman/podman.sock")])
+        },
+    )
+    .await
+    .unwrap();
+    assert!(found.from_cache);
+    assert_eq!(found.socket_path, "/var/run/docker.sock");
+    assert_eq!(found.client.socket_path(), "/var/run/docker.sock");
+    // Engine identity is still read fresh from /version.
+    assert_eq!(found.client.engine().unwrap().api_version, "1.46");
+    assert_eq!(probes.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn stale_cached_socket_falls_back_to_probe_and_recaches() {
+    // Socket moved (rootless -> system): cached path refuses, the
+    // probe runs once and the new path is what gets persisted.
+    let (port, _state) = start_fake_tcp().await;
+    let probes = Arc::new(AtomicUsize::new(0));
+    let probe_count = probes.clone();
+    let found = discover_cached(
+        Some("/run/user/1000/docker.sock"),
+        Duration::from_secs(5),
+        |path| {
+            if path == "/var/run/docker.sock" {
+                tcp_factory(port)
+            } else {
+                tcp_factory(1) // nothing listening: refused
+            }
+        },
+        || async move {
+            probe_count.fetch_add(1, Ordering::SeqCst);
+            Ok(vec![candidate("/var/run/docker.sock")])
+        },
+    )
+    .await
+    .unwrap();
+    assert!(!found.from_cache);
+    assert_eq!(found.socket_path, "/var/run/docker.sock");
+    assert_eq!(probes.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn no_cache_probes_and_nothing_answering_clears_cache() {
+    let (port, _state) = start_fake_tcp().await;
+    // First ever connect: no cache, probe finds the socket.
+    let found = discover_cached(
+        None,
+        Duration::from_secs(5),
+        |_| tcp_factory(port),
+        || async { Ok(vec![candidate("/var/run/docker.sock")]) },
+    )
+    .await
+    .unwrap();
+    assert!(!found.from_cache);
+    assert_eq!(found.socket_path, "/var/run/docker.sock");
+
+    // Daemon uninstalled since caching: probe runs, finds no
+    // socket, and the stale cache must be cleared.
+    let failure = discover_cached(
+        Some("/var/run/docker.sock"),
+        Duration::from_secs(5),
+        |_| tcp_factory(1),
+        || async { Ok(Vec::new()) },
+    )
+    .await
+    .unwrap_err();
+    assert!(failure.clear_cached_path);
+    assert!(!failure.message.is_empty());
+}
+
+#[tokio::test]
+async fn probe_failure_keeps_the_cache() {
+    // The probe itself could not run (SSH hiccup): that says
+    // nothing about the socket, so the cache survives for the
+    // next reconnect instead of being thrown away.
+    let failure = discover_cached(
+        Some("/var/run/docker.sock"),
+        Duration::from_secs(5),
+        |_| tcp_factory(1),
+        || async { Err("Could not probe for a Docker socket on this server.".to_string()) },
+    )
+    .await
+    .unwrap_err();
+    assert!(!failure.clear_cached_path);
+    assert!(failure.message.contains("Could not probe"));
+}
+
+#[tokio::test]
+async fn hanging_cached_socket_times_out_into_rediscovery() {
+    // A socket that accepts but never answers must not stall the
+    // reconnect for a full request timeout.
+    let (port, _state) = start_fake_tcp().await;
+    let hang = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let hang_port = hang.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((stream, _)) = hang.accept().await {
+            held.push(stream); // accept, never answer
+        }
+    });
+    let started = std::time::Instant::now();
+    let found = discover_cached(
+        Some("/var/run/docker.sock"),
+        Duration::from_millis(150),
+        |path| {
+            if path == "/run/podman/podman.sock" {
+                tcp_factory(port)
+            } else {
+                tcp_factory(hang_port)
+            }
+        },
+        || async { Ok(vec![candidate("/run/podman/podman.sock")]) },
+    )
+    .await
+    .unwrap();
+    assert!(!found.from_cache);
+    assert_eq!(found.socket_path, "/run/podman/podman.sock");
+    assert!(started.elapsed() < Duration::from_secs(5));
 }
 
 // ---------- through real SSH streamlocal (and a jump host) ----------

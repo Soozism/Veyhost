@@ -122,6 +122,19 @@ impl SshError {
 
 pub type Result<T> = std::result::Result<T, SshError>;
 
+/// Sink for human-readable connection-progress lines (issue #119:
+/// the connecting screen's "Show logs" / error-state connection
+/// log). Lines name stages only — resolving, TCP, handshake, host
+/// key, authentication method — never secret material. `None`
+/// (the default entry points) costs one branch per stage.
+pub type ConnectLog = Arc<dyn Fn(String) + Send + Sync>;
+
+fn log_line(log: &Option<ConnectLog>, line: String) {
+    if let Some(log) = log {
+        log(line);
+    }
+}
+
 impl From<russh::Error> for SshError {
     fn from(e: russh::Error) -> Self {
         SshError::Transport(e.to_string())
@@ -211,6 +224,19 @@ pub enum SshAuth {
     },
 }
 
+impl SshAuth {
+    /// Short method name for the connection log; never the secret.
+    fn label(&self) -> &'static str {
+        match self {
+            SshAuth::Password(_) => "password",
+            SshAuth::PrivateKey { .. } => "private key",
+            SshAuth::Certificate { .. } => "certificate",
+            SshAuth::SecurityKey { .. } => "security key",
+            SshAuth::Agent { .. } => "ssh-agent",
+        }
+    }
+}
+
 /// Everything needed to open one SSH connection.
 pub struct ConnectParams {
     pub hostname: String,
@@ -294,6 +320,7 @@ struct Handler {
     /// True while the verifier future is pending; pauses the handshake
     /// timeout so reading a fingerprint never times the connection out.
     prompt_pending: Arc<AtomicBool>,
+    log: Option<ConnectLog>,
 }
 
 impl client::Handler for Handler {
@@ -314,9 +341,24 @@ impl client::Handler for Handler {
         if let Ok(mut slot) = self.presented.lock() {
             *slot = Some(prompt.clone());
         }
+        log_line(
+            &self.log,
+            format!(
+                "Host key presented: {} {}",
+                prompt.key_type, prompt.fingerprint_sha256
+            ),
+        );
         self.prompt_pending.store(true, Ordering::SeqCst);
         let trusted = self.verifier.verify(prompt).await;
         self.prompt_pending.store(false, Ordering::SeqCst);
+        log_line(
+            &self.log,
+            if trusted {
+                "Host key trusted".into()
+            } else {
+                "Host key rejected".into()
+            },
+        );
         Ok(trusted)
     }
 }
@@ -341,8 +383,17 @@ impl SshConnection {
         params: ConnectParams,
         verifier: Arc<dyn HostKeyVerifier>,
     ) -> Result<Self> {
-        let stream = tcp_connect(&params).await?;
-        Self::connect_over_stream(params, verifier, stream, None).await
+        Self::connect_with_log(params, verifier, None).await
+    }
+
+    /// [`Self::connect`] reporting each stage to `log` (issue #119).
+    pub async fn connect_with_log(
+        params: ConnectParams,
+        verifier: Arc<dyn HostKeyVerifier>,
+        log: Option<ConnectLog>,
+    ) -> Result<Self> {
+        let stream = tcp_connect(&params, &log).await?;
+        Self::connect_over_stream(params, verifier, stream, None, log).await
     }
 
     /// Connect through an already-authenticated jump host connection
@@ -354,6 +405,23 @@ impl SshConnection {
         params: ConnectParams,
         verifier: Arc<dyn HostKeyVerifier>,
     ) -> Result<Self> {
+        Self::connect_via_jump_with_log(jump, params, verifier, None).await
+    }
+
+    /// [`Self::connect_via_jump`] reporting each stage to `log`.
+    pub async fn connect_via_jump_with_log(
+        jump: SshConnection,
+        params: ConnectParams,
+        verifier: Arc<dyn HostKeyVerifier>,
+        log: Option<ConnectLog>,
+    ) -> Result<Self> {
+        log_line(
+            &log,
+            format!(
+                "Opening tunnel through jump host to {}:{}...",
+                params.hostname, params.port
+            ),
+        );
         let channel = jump
             .handle
             .channel_open_direct_tcpip(params.hostname.clone(), params.port as u32, "127.0.0.1", 0)
@@ -369,6 +437,7 @@ impl SshConnection {
             verifier,
             channel.into_stream(),
             Some(Box::new(jump)),
+            log,
         )
         .await
     }
@@ -378,6 +447,7 @@ impl SshConnection {
         verifier: Arc<dyn HostKeyVerifier>,
         stream: S,
         jump: Option<Box<SshConnection>>,
+        log: Option<ConnectLog>,
     ) -> Result<Self>
     where
         S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
@@ -397,7 +467,15 @@ impl SshConnection {
             verifier,
             presented: presented.clone(),
             prompt_pending: prompt_pending.clone(),
+            log: log.clone(),
         };
+        log_line(
+            &log,
+            format!(
+                "Starting SSH handshake with {}:{}...",
+                params.hostname, params.port
+            ),
+        );
 
         // Handshake with a timeout that pauses while the user is deciding
         // on a host key: a silent server times out, a slow reader doesn't.
@@ -426,6 +504,15 @@ impl SshConnection {
             }
         };
 
+        log_line(&log, "SSH handshake complete".into());
+        log_line(
+            &log,
+            format!(
+                "Authenticating as {} ({})...",
+                params.username,
+                params.auth.label()
+            ),
+        );
         let auth_fut = authenticate(&mut handle, &params);
         match tokio::time::timeout(params.auth_timeout, auth_fut).await {
             Ok(result) => result?,
@@ -436,6 +523,7 @@ impl SshConnection {
                 });
             }
         }
+        log_line(&log, "Authentication succeeded".into());
         Ok(Self {
             handle,
             _jump: jump,
@@ -631,7 +719,11 @@ fn exec_event(msg: ChannelMsg) -> Option<ExecEvent> {
 
 /// Resolve + TCP connect with classified errors, so "refused", "DNS" and
 /// "timeout" are never collapsed into one vague transport error.
-async fn tcp_connect(params: &ConnectParams) -> Result<tokio::net::TcpStream> {
+async fn tcp_connect(
+    params: &ConnectParams,
+    log: &Option<ConnectLog>,
+) -> Result<tokio::net::TcpStream> {
+    log_line(log, format!("Resolving {}...", params.hostname));
     let addrs: Vec<std::net::SocketAddr> =
         tokio::net::lookup_host((params.hostname.as_str(), params.port))
             .await
@@ -648,11 +740,13 @@ async fn tcp_connect(params: &ConnectParams) -> Result<tokio::net::TcpStream> {
     }
     let mut last_err: Option<std::io::Error> = None;
     for addr in addrs {
+        log_line(log, format!("Connecting to {addr}..."));
         match tokio::time::timeout(params.connect_timeout, tokio::net::TcpStream::connect(addr))
             .await
         {
             Ok(Ok(stream)) => {
                 let _ = stream.set_nodelay(true);
+                log_line(log, format!("TCP connection established to {addr}"));
                 return Ok(stream);
             }
             Ok(Err(e)) => last_err = Some(e),
@@ -1170,6 +1264,14 @@ mod tests {
         assert!(!verifier.verify(prompt("SHA256:xyz")).await);
         assert!(prompt("SHA256:xyz").is_changed());
         assert!(!prompt("SHA256:abc").is_changed());
+    }
+
+    #[test]
+    fn auth_labels_name_the_method_never_the_secret() {
+        let password = SshAuth::Password(Zeroizing::new("hunter2".into()));
+        assert_eq!(password.label(), "password");
+        assert!(!password.label().contains("hunter2"));
+        assert_eq!(SshAuth::Agent { agent_socket: None }.label(), "ssh-agent");
     }
 
     #[test]

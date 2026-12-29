@@ -476,6 +476,37 @@ impl VaultData {
         }
     }
 
+    /// Record the Docker/Podman socket path that answered on a
+    /// host (issue #120), or clear it (`None`) when re-discovery
+    /// found nothing answering. Returns true only when the stored
+    /// value actually changed, so the caller persists once per
+    /// change instead of on every reconnect. A malformed path is
+    /// refused outright — the cache is only ever written from a
+    /// verified discovery, and a bad value must not replace a good
+    /// one. Like distro recording, a Viewer of a shared host does
+    /// not dirty a record they cannot push; their reconnects just
+    /// re-discover.
+    pub fn record_docker_socket(&mut self, host_id: Uuid, path: Option<String>) -> bool {
+        if let Some(path) = &path
+            && !veyhost_core::valid_docker_socket_path(path)
+        {
+            return false;
+        }
+        if self
+            .host(host_id)
+            .is_some_and(|h| !self.can_edit_vault(h.vault_id))
+        {
+            return false;
+        }
+        match self.hosts.iter_mut().find(|h| h.id == host_id) {
+            Some(host) if host.docker_socket_path != path => {
+                host.docker_socket_path = path;
+                true
+            }
+            _ => false,
+        }
+    }
+
     /// Hosts connected to before, most recent first (ties by
     /// name), capped at `limit`. Hosts never connected to are
     /// absent — the new-tab page falls back to all hosts with an
@@ -629,6 +660,20 @@ impl VaultData {
         // detected distro (issue #35).
         updated.last_connected_at = slot.last_connected_at;
         updated.distro = slot.distro.clone();
+        // The cached Docker socket (issue #120) survives a rename,
+        // but not a change of server or login: a rootless socket
+        // path embeds the old user's runtime dir, and a different
+        // hostname is a different machine entirely. Dropping it
+        // costs one re-discovery on the next connect.
+        updated.docker_socket_path = if updated.hostname == slot.hostname
+            && updated.port == slot.port
+            && updated.username == slot.username
+            && updated.identity_id == slot.identity_id
+        {
+            slot.docker_socket_path.clone()
+        } else {
+            None
+        };
         updated.created_at = slot.created_at;
         *slot = updated;
         Ok(())
@@ -1545,6 +1590,47 @@ mod tests {
     }
 
     #[test]
+    fn docker_socket_cached_once_cleared_and_survives_rename_only() {
+        // Issue #120: record once, no vault save on repeats,
+        // malformed paths refused, explicit clear works.
+        let mut data = VaultData::new_personal();
+        let a = data.add_host(&host_draft("api-01")).unwrap();
+        assert_eq!(data.host(a).unwrap().docker_socket_path, None);
+        assert!(data.record_docker_socket(a, Some("/var/run/docker.sock".into())));
+        assert!(!data.record_docker_socket(a, Some("/var/run/docker.sock".into())));
+        assert!(!data.record_docker_socket(a, Some("relative.sock".into())));
+        assert!(!data.record_docker_socket(a, Some("/var/run/docker.sock\n".into())));
+        assert!(!data.record_docker_socket(Uuid::new_v4(), Some("/var/run/docker.sock".into())));
+        assert_eq!(
+            data.host(a).unwrap().docker_socket_path.as_deref(),
+            Some("/var/run/docker.sock")
+        );
+        // A rename keeps the cache…
+        data.update_host(a, &host_draft("api-01-renamed")).unwrap();
+        assert_eq!(
+            data.host(a).unwrap().docker_socket_path.as_deref(),
+            Some("/var/run/docker.sock")
+        );
+        // …but pointing the record at another server drops it.
+        let mut moved = host_draft("api-01-renamed");
+        moved.hostname = "other.example.com".into();
+        data.update_host(a, &moved).unwrap();
+        assert_eq!(data.host(a).unwrap().docker_socket_path, None);
+        // Re-cache, then a login change drops it too (rootless
+        // socket paths embed the old user's runtime dir).
+        assert!(data.record_docker_socket(a, Some("/run/user/1000/docker.sock".into())));
+        let mut relogin = moved.clone();
+        relogin.username = "root".into();
+        data.update_host(a, &relogin).unwrap();
+        assert_eq!(data.host(a).unwrap().docker_socket_path, None);
+        // Clearing an already-empty cache is not a change.
+        assert!(!data.record_docker_socket(a, None));
+        assert!(data.record_docker_socket(a, Some("/var/run/docker.sock".into())));
+        assert!(data.record_docker_socket(a, None));
+        assert_eq!(data.host(a).unwrap().docker_socket_path, None);
+    }
+
+    #[test]
     fn old_vault_payload_without_last_connected_still_opens() {
         // A payload written before `last_connected_at` existed:
         // strip the field from every host and re-read.
@@ -1554,11 +1640,13 @@ mod tests {
         for host in value["hosts"].as_array_mut().unwrap() {
             host.as_object_mut().unwrap().remove("last_connected_at");
             host.as_object_mut().unwrap().remove("distro");
+            host.as_object_mut().unwrap().remove("docker_socket_path");
         }
         let back: VaultData = serde_json::from_value(value).unwrap();
         assert_eq!(back.hosts.len(), 1);
         assert_eq!(back.hosts[0].last_connected_at, None);
         assert_eq!(back.hosts[0].distro, None);
+        assert_eq!(back.hosts[0].docker_socket_path, None);
         assert!(back.recent_hosts(8).is_empty());
     }
 

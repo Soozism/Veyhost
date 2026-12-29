@@ -403,6 +403,17 @@ pub struct Host {
     /// next successful connection detects the distro.
     #[serde(default)]
     pub distro: Option<DistroInfo>,
+    /// Docker/Podman socket path that last answered on this host
+    /// (issue #120), cached in the encrypted vault so a reconnect
+    /// can go straight to it instead of re-running the discovery
+    /// probe (an exec channel plus a candidate walk) every time.
+    /// It is only a hint: the app verifies it with `GET /version`
+    /// on each reconnect and re-discovers — updating or clearing
+    /// this — when it no longer answers. `serde(default)` so
+    /// vaults written before the cache existed still open; their
+    /// hosts simply discover once and then cache.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub docker_socket_path: Option<String>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -442,6 +453,7 @@ impl Host {
             inventory: HostInventory::default(),
             last_connected_at: None,
             distro: None,
+            docker_socket_path: None,
             created_at: ts,
             updated_at: ts,
         })
@@ -459,6 +471,22 @@ impl Host {
         }
         Ok(())
     }
+}
+
+/// Shape check for a cached [`Host::docker_socket_path`] before it
+/// is trusted (issue #120). The cache normally comes from our own
+/// discovery probe, but a host record can also arrive via sync from
+/// another device or a team member, so the value is never used
+/// unchecked: it must be a plain absolute path — no whitespace or
+/// control characters (nothing that could smuggle a second token
+/// into a channel request or a log line) and a sane length. This
+/// only checks shape; whether a daemon actually answers there is
+/// verified with `GET /version` at connect time.
+pub fn valid_docker_socket_path(path: &str) -> bool {
+    path.len() > 1
+        && path.len() <= 4096
+        && path.starts_with('/')
+        && !path.chars().any(|c| c.is_whitespace() || c.is_control())
 }
 
 /// A saved command. `{{name}}` / `{{name=default}}` placeholders are
@@ -747,6 +775,45 @@ mod tests {
         let back: Host = serde_json::from_value(value).unwrap();
         assert_eq!(back.last_connected_at, None);
         assert_eq!(back.name, "web");
+    }
+
+    #[test]
+    fn docker_socket_cache_round_trips_and_defaults_for_old_vaults() {
+        // Issue #120: the cached socket path survives serde, and a
+        // payload written before the field existed opens with no
+        // cache (discover once, then cache).
+        let mut host = Host::new(Uuid::new_v4(), "web", "example.com", 22).unwrap();
+        assert_eq!(host.docker_socket_path, None);
+        host.docker_socket_path = Some("/run/user/1000/podman/podman.sock".into());
+        let json = serde_json::to_string(&host).unwrap();
+        let back: Host = serde_json::from_str(&json).unwrap();
+        assert_eq!(
+            back.docker_socket_path.as_deref(),
+            Some("/run/user/1000/podman/podman.sock")
+        );
+        let mut value = serde_json::to_value(&host).unwrap();
+        value.as_object_mut().unwrap().remove("docker_socket_path");
+        let back: Host = serde_json::from_value(value).unwrap();
+        assert_eq!(back.docker_socket_path, None);
+    }
+
+    #[test]
+    fn docker_socket_path_shape_check() {
+        assert!(valid_docker_socket_path("/var/run/docker.sock"));
+        assert!(valid_docker_socket_path("/run/user/1000/docker.sock"));
+        for bad in [
+            "",
+            "/",
+            "var/run/docker.sock",
+            "./docker.sock",
+            "/var/run/docker.sock extra",
+            "/var/run/docker.sock\n/var/run/other.sock",
+            "/var/run/\u{0}docker.sock",
+            " /var/run/docker.sock",
+        ] {
+            assert!(!valid_docker_socket_path(bad), "accepted {bad:?}");
+        }
+        assert!(!valid_docker_socket_path(&format!("/{}", "a".repeat(4096))));
     }
 
     #[test]

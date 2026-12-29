@@ -1967,13 +1967,7 @@ impl Shell {
             );
         }
 
-        let mut list = div()
-            .id("identity-list")
-            .flex()
-            .flex_col()
-            .min_w(px(0.))
-            .gap_2()
-            .overflow_y_scroll();
+        let mut list = div().flex().flex_col().min_w(px(0.)).gap_2();
         for identity in &vault.data.identities {
             let id = identity.id;
             let public = identity_public_key(identity);
@@ -2105,6 +2099,10 @@ impl Shell {
             }
             list = list.child(row);
         }
-        page.child(list)
+        page.child(scroll_area(
+            &self.scroll_state("identity-list"),
+            div().flex_1().min_h(px(0.)).min_w(px(0.)),
+            list,
+        ))
     }
 }

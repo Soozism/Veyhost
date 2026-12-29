@@ -2126,14 +2126,7 @@ impl Shell {
 
         let cursor = pane.map(|p| p.cursor).unwrap_or(0);
         let selected: HashSet<String> = pane.map(|p| p.selected.clone()).unwrap_or_default();
-        let mut list = div()
-            .id(SharedString::from(format!("files-list-{side_key}")))
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_h(px(0.))
-            .overflow_y_scroll()
-            .py(px(4.));
+        let mut list = div().flex().flex_col().py(px(4.));
         if side == PaneSide::Remote && !connected {
             list = list.child(
                 div()
@@ -2345,7 +2338,17 @@ impl Shell {
                 });
             list = list.child(row);
         }
-        list
+        div()
+            .id(SharedString::from(format!("files-{side_key}-body")))
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h(px(0.))
+            .child(scroll_area(
+                &self.scroll_state(&format!("files-list-{side_key}")),
+                div().flex_1().min_h(px(0.)),
+                list,
+            ))
     }
 
     fn transfer_queue(&self, cx: &mut Context<Self>, host_id: Uuid) -> Div {

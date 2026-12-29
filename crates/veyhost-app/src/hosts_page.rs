@@ -224,7 +224,7 @@ impl Shell {
         cx.notify();
     }
 
-    pub(crate) fn new_tab_page(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+    pub(crate) fn new_tab_page(&self, cx: &mut Context<Self>) -> Div {
         let rows = self.new_tab_rows();
         let selected = self.new_tab_selected.min(rows.len().saturating_sub(1));
         let hosts_empty = self.hosts().is_empty();
@@ -546,22 +546,18 @@ impl Shell {
                 ),
         );
 
-        div()
-            .id("new-tab-page")
-            .flex_1()
-            .min_w(px(0.))
-            .overflow_y_scroll()
-            .bg(canvas_bg())
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .px_5()
-                    .pt(px(72.))
-                    .pb_5()
-                    .child(column),
-            )
+        scroll_area(
+            &self.scroll_state("new-tab-page"),
+            div().flex_1().min_w(px(0.)).min_h(px(0.)).bg(canvas_bg()),
+            div()
+                .flex()
+                .flex_col()
+                .items_center()
+                .px_5()
+                .pt(px(72.))
+                .pb_5()
+                .child(column),
+        )
     }
 }
 
@@ -1105,7 +1101,7 @@ impl Shell {
         card.child(footer)
     }
 
-    pub(crate) fn hosts_page(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+    pub(crate) fn hosts_page(&self, cx: &mut Context<Self>) -> Div {
         let filtered = self.hosts_page_filtered();
         let total = self.hosts().len();
         let list = self.hosts_view == veyhost_store::HostsView::List;
@@ -1130,162 +1126,146 @@ impl Shell {
             None
         };
 
-        let mut page = div()
-            .id("hosts-page")
-            .flex_1()
-            .min_w(px(0.))
-            .overflow_y_scroll()
-            .bg(canvas_bg())
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_3()
-                    .px_5()
-                    .pt_4()
-                    .pb_5()
-                    .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .items_center()
-                            .gap_3()
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(1.))
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap_2()
-                                            .child(
-                                                div()
-                                                    .text_size(px(type_scale::TITLE))
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                    .child("Hosts"),
-                                            )
-                                            .child(chip(format!("{total}"), info())),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(px(type_scale::META))
-                                            .text_color(rgb(text_muted()))
-                                            .child(
-                                                "Click selects · double-click or Enter connects",
-                                            ),
-                                    ),
-                            )
-                            .child(div().flex_1())
-                            .child(self.hosts_view_toggle(cx))
-                            .child(
-                                tool_button(
-                                    "hosts-serial-issue",
-                                    IconName::EthernetPort,
-                                    "Serial (#31)",
+        let mut page = div().flex().flex_col().child(
+            div()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .px_5()
+                .pt_4()
+                .pb_5()
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_3()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(1.))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .text_size(px(type_scale::TITLE))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .child("Hosts"),
+                                        )
+                                        .child(chip(format!("{total}"), info())),
                                 )
-                                .on_click(cx.listener(
-                                    |this, _, _, cx| {
-                                        this.status_message =
-                                            Some("Serial console arrives with issue #31".into());
-                                        cx.notify();
-                                    },
-                                )),
+                                .child(
+                                    div()
+                                        .text_size(px(type_scale::META))
+                                        .text_color(rgb(text_muted()))
+                                        .child("Click selects · double-click or Enter connects"),
+                                ),
+                        )
+                        .child(div().flex_1())
+                        .child(self.hosts_view_toggle(cx))
+                        .child(
+                            tool_button(
+                                "hosts-serial-issue",
+                                IconName::EthernetPort,
+                                "Serial (#31)",
                             )
-                            .child(
-                                action_button(
-                                    "hosts-new-host",
-                                    IconName::Plus,
-                                    "New host",
-                                    ButtonVariant::Secondary,
-                                )
-                                .on_click(cx.listener(
-                                    |this, _, _, cx| {
-                                        this.open_add_host();
-                                        cx.notify();
-                                    },
-                                )),
-                            ),
-                    )
-                    .child(
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.status_message =
+                                    Some("Serial console arrives with issue #31".into());
+                                cx.notify();
+                            })),
+                        )
+                        .child(
+                            action_button(
+                                "hosts-new-host",
+                                IconName::Plus,
+                                "New host",
+                                ButtonVariant::Secondary,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.open_add_host();
+                                cx.notify();
+                            })),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(focus_ring(
+                            div()
+                                .id("hosts-quick-connect")
+                                .role(Role::TextInput)
+                                .aria_label("Find a host or ssh user@hostname")
+                                .flex()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .items_center()
+                                .gap_2()
+                                .h(px(40.))
+                                .px_3()
+                                .rounded(px(radius::CARD))
+                                .bg(rgb(inset()))
+                                .border_1()
+                                .border_color(if self.quick_error.is_some() {
+                                    tint(danger(), 0.6)
+                                } else {
+                                    stroke_strong()
+                                })
+                                .text_size(px(13.5))
+                                .cursor_text()
+                                .child(icon(IconName::Search, 15., text_muted()))
+                                .child(div().flex_1().min_w(px(0.)).child(input_text(
+                                    &self.quick_query,
+                                    "Find a host or ssh user@hostname…",
+                                    self.input_caret("quick", &self.quick_query, self.quick_cursor),
+                                ))),
+                            &self.quick_focus,
+                        ))
+                        .child(
+                            action_button(
+                                "hosts-quick-connect-button",
+                                IconName::SquareTerminal,
+                                "Connect",
+                                ButtonVariant::Primary,
+                            )
+                            .on_click(cx.listener(
+                                |this, _, window, cx| {
+                                    this.submit_quick_connect(window, cx);
+                                },
+                            )),
+                        ),
+                )
+                .when_some(self.quick_error.clone(), |el, error| {
+                    el.child(
                         div()
                             .flex()
                             .items_center()
                             .gap_2()
-                            .child(focus_ring(
-                                div()
-                                    .id("hosts-quick-connect")
-                                    .role(Role::TextInput)
-                                    .aria_label("Find a host or ssh user@hostname")
-                                    .flex()
-                                    .flex_1()
-                                    .min_w(px(0.))
-                                    .items_center()
-                                    .gap_2()
-                                    .h(px(40.))
-                                    .px_3()
-                                    .rounded(px(radius::CARD))
-                                    .bg(rgb(inset()))
-                                    .border_1()
-                                    .border_color(if self.quick_error.is_some() {
-                                        tint(danger(), 0.6)
-                                    } else {
-                                        stroke_strong()
-                                    })
-                                    .text_size(px(13.5))
-                                    .cursor_text()
-                                    .child(icon(IconName::Search, 15., text_muted()))
-                                    .child(div().flex_1().min_w(px(0.)).child(input_text(
-                                        &self.quick_query,
-                                        "Find a host or ssh user@hostname…",
-                                        self.input_caret(
-                                            "quick",
-                                            &self.quick_query,
-                                            self.quick_cursor,
-                                        ),
-                                    ))),
-                                &self.quick_focus,
-                            ))
-                            .child(
-                                action_button(
-                                    "hosts-quick-connect-button",
-                                    IconName::SquareTerminal,
-                                    "Connect",
-                                    ButtonVariant::Primary,
-                                )
-                                .on_click(cx.listener(
-                                    |this, _, window, cx| {
-                                        this.submit_quick_connect(window, cx);
-                                    },
-                                )),
-                            ),
+                            .text_size(px(type_scale::META))
+                            .text_color(rgb(danger()))
+                            .child(icon(IconName::TriangleAlert, 14., danger()))
+                            .child(error),
                     )
-                    .when_some(self.quick_error.clone(), |el, error| {
-                        el.child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_2()
-                                .text_size(px(type_scale::META))
-                                .text_color(rgb(danger()))
-                                .child(icon(IconName::TriangleAlert, 14., danger()))
-                                .child(error),
-                        )
-                    })
-                    .when_some(hint, |el, hint| {
-                        el.child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_2()
-                                .text_size(px(type_scale::META))
-                                .text_color(rgb(text_muted()))
-                                .child(icon(IconName::Info, 14., info()))
-                                .child(hint),
-                        )
-                    }),
-            );
+                })
+                .when_some(hint, |el, hint| {
+                    el.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .text_size(px(type_scale::META))
+                            .text_color(rgb(text_muted()))
+                            .child(icon(IconName::Info, 14., info()))
+                            .child(hint),
+                    )
+                }),
+        );
 
         // Body: empty states are honest, with the next action.
         let body = if total == 0 {
@@ -1375,7 +1355,11 @@ impl Shell {
             div().flex().flex_col().child(grid)
         };
         page = page.child(body);
-        page
+        scroll_area(
+            &self.scroll_state("hosts-page"),
+            div().flex_1().min_w(px(0.)).min_h(px(0.)).bg(canvas_bg()),
+            page,
+        )
     }
 }
 

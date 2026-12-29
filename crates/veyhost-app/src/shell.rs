@@ -469,6 +469,13 @@ pub(crate) struct Shell {
     /// Per-pane painted geometry (issue #5 splits): each pane's
     /// PTY is resized to its own rect, never the whole surface.
     pub term_geometries: GeometryCache,
+    /// Scroll state per scrollable region, keyed by the region's
+    /// element id (issue #121). Render builders only hold `&self`,
+    /// so the registry is interior-mutable like the geometry
+    /// cache; `scroll_state` creates the entry on first render
+    /// and every later render of that region reuses it, keeping
+    /// scroll position across frames and tab switches.
+    pub scroll_states: RefCell<HashMap<String, ScrollState>>,
     /// Reused per-pane snapshot buffers (issue #38): the canvas
     /// closure holds an Rc clone for one frame; next render
     /// refills the same allocation when it is uniquely owned.
@@ -687,6 +694,16 @@ impl Shell {
                         this.send_terminal_bytes(text.as_bytes());
                     }
                     let replay_changed = this.replay_tick();
+                    // Connecting screen (issue #119): its progress
+                    // line animates while a shell attempt is live
+                    // on the terminal tab; reduced motion keeps
+                    // the static segment and no extra repaints.
+                    let connecting_animating = !this.reduced_motion
+                        && this.tab == Tab::Terminal
+                        && this
+                            .term_sessions
+                            .iter()
+                            .any(|s| s.is_shell() && s.state == SessionState::Connecting);
                     // Repaint for chart flow or a terminal resize;
                     // an idle live terminal does not re-render at 30fps,
                     // and nothing repaints while the window is inactive
@@ -698,6 +715,7 @@ impl Shell {
                             || docker_changed
                             || ops_changed
                             || replay_changed
+                            || connecting_animating
                             || !this.recordings.is_empty())
                     {
                         cx.notify();
@@ -995,6 +1013,7 @@ impl Shell {
             term_pane_focus,
             term_focused: false,
             term_geometries: RefCell::new(HashMap::new()),
+            scroll_states: RefCell::new(HashMap::new()),
             term_snapshots: RefCell::new(HashMap::new()),
             term_selecting: None,
             #[cfg(debug_assertions)]
@@ -2523,6 +2542,9 @@ impl Shell {
             })
             .unwrap_or_default();
         let address_label = format!("{}@{}:{}", username, target.hostname, target.port);
+        // Cached Docker socket for this host (issue #120): the
+        // session tries it before any discovery probe.
+        let docker_socket_path = target.docker_socket_path.clone();
         let (cols, rows) = self
             .active_session()
             .map(|s| (s.term.cols() as u32, s.term.rows() as u32))
@@ -2535,6 +2557,7 @@ impl Shell {
             host_name.clone(),
             address_label,
             hops,
+            docker_socket_path,
             cols,
             rows,
             self.session_event_tx.clone(),
@@ -2790,6 +2813,11 @@ impl Shell {
                     self.decide_host_key(true);
                 }
             }
+            SessionEvent::ConnectLog { id, line } => {
+                if let Some(session) = self.term_sessions.iter_mut().find(|t| t.id == id) {
+                    session.push_connect_log(&line);
+                }
+            }
             SessionEvent::Connected { id } => {
                 let host_id = self
                     .term_sessions
@@ -3038,6 +3066,17 @@ impl Shell {
             } => {
                 self.on_docker_snapshot(id, host_id, op, result);
             }
+            SessionEvent::DockerSocketPath { host_id, path } => {
+                // Persist the re-discovered (or cleared) Docker
+                // socket in the host record (issue #120) so the
+                // next reconnect skips the discovery probe. Saves
+                // only on an actual change, like distro recording.
+                if let Some(vault) = &mut self.vault
+                    && vault.data.record_docker_socket(host_id, path)
+                {
+                    self.save_vault();
+                }
+            }
             SessionEvent::DockerActionDone {
                 id,
                 host_id,
@@ -3253,6 +3292,16 @@ impl Shell {
         }
         if self.sync_ui.busy {
             return 250;
+        }
+        if !self.reduced_motion
+            && self.tab == Tab::Terminal
+            && self
+                .term_sessions
+                .iter()
+                .any(|t| t.is_shell() && t.state == SessionState::Connecting)
+        {
+            // Connecting-screen progress line (issue #119).
+            return 50;
         }
         if self.term_sessions.iter().any(|t| t.is_live()) {
             return 100;
@@ -4727,6 +4776,19 @@ impl Shell {
 }
 
 impl Shell {
+    /// The persistent scroll state for the region with element
+    /// id `id`, created on first render (issue #121). Pass the
+    /// result to `scroll_area`; the id must name one rendered
+    /// instance — regions rendered twice key by instance
+    /// (`files-list-local`/`-remote`, `snippet-output-{n}`).
+    pub(crate) fn scroll_state(&self, id: &str) -> ScrollState {
+        self.scroll_states
+            .borrow_mut()
+            .entry(id.to_string())
+            .or_insert_with(|| ScrollState::new(SharedString::from(id.to_string())))
+            .clone()
+    }
+
     // ---------- title / tab bar ----------
 
     /// The ONE session tab strip (Argus/RustyFiles title-bar
@@ -5483,17 +5545,14 @@ impl Shell {
         let hosts = self.hosts();
         let visible = self.sidebar_visible_hosts(&hosts);
         let mut list = div()
-            .id("host-rail-list")
+            .id("host-rail-list-content")
             .role(Role::List)
             .aria_label("Hosts")
             .flex()
             .flex_col()
             .items_center()
             .gap_1()
-            .w_full()
-            .flex_1()
-            .min_h(px(0.))
-            .overflow_y_scroll();
+            .w_full();
         for (i, host) in visible {
             let active = i == self.host;
             let label = format!(
@@ -5553,7 +5612,12 @@ impl Shell {
             });
         }
 
-        rail.child(list).child(self.sidebar_toggle(cx))
+        rail.child(scroll_area(
+            &self.scroll_state("host-rail-list"),
+            div().w_full().flex_1().min_h(px(0.)),
+            list,
+        ))
+        .child(self.sidebar_toggle(cx))
     }
 
     fn sidebar_expanded(&self, cx: &mut Context<Self>) -> Div {
@@ -5678,15 +5742,12 @@ impl Shell {
         }
 
         let mut list = div()
-            .id("host-list")
+            .id("host-list-content")
             .role(Role::List)
             .aria_label("Hosts")
             .flex()
             .flex_col()
-            .gap_1()
-            .flex_1()
-            .min_h(px(0.))
-            .overflow_y_scroll();
+            .gap_1();
         let mut last_group = String::new();
         for (i, host) in visible {
             if host.group != last_group {
@@ -5897,7 +5958,12 @@ impl Shell {
                 None => row,
             });
         }
-        side.child(list).child(self.sidebar_toggle(cx))
+        side.child(scroll_area(
+            &self.scroll_state("host-list"),
+            div().flex_1().min_h(px(0.)),
+            list,
+        ))
+        .child(self.sidebar_toggle(cx))
     }
 
     // ---------- placeholder pages (Keys / Tunnels / Settings) ----------
@@ -5939,7 +6005,7 @@ impl Shell {
             .into_any_element()
     }
 
-    fn settings_page(&self, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
+    fn settings_page(&self, cx: &mut Context<Self>) -> Div {
         let theme_btn = |label: &'static str, pref: ThemePref, cx: &mut Context<Self>| {
             let active = self.theme_pref == pref;
             div()
@@ -6242,16 +6308,11 @@ impl Shell {
         };
         let divider = || div().h(px(1.)).bg(stroke());
 
-        div()
-            .id("settings-scroll")
-            .flex_1()
-            .min_h(px(0.))
+        let page = div()
             .flex()
             .flex_col()
             .gap_4()
             .p_6()
-            .overflow_y_scroll()
-            .bg(canvas_bg())
             .child(
                 div()
                     .text_size(px(type_scale::TITLE))
@@ -6362,7 +6423,12 @@ impl Shell {
             .child(self.vault_settings_card(cx))
             .child(self.update_settings_card(cx))
             .child(self.sync_settings_card(cx))
-            .child(self.team_settings_card(cx))
+            .child(self.team_settings_card(cx));
+        scroll_area(
+            &self.scroll_state("settings-scroll"),
+            div().flex_1().min_h(px(0.)).bg(canvas_bg()),
+            page,
+        )
     }
 
     fn vault_settings_card(&self, cx: &mut Context<Self>) -> Div {
@@ -7201,14 +7267,23 @@ impl Render for Shell {
             .id("root")
             .track_focus(&self.root_focus)
             .on_action(cx.listener(|this, _: &FocusNext, window, cx| {
-                // Tab belongs to the remote shell while terminal focused.
-                if !this.term_focused {
-                    window.focus_next(cx);
+                // Tab is shell completion while the terminal is
+                // captured (issue #118): propagate so GPUI still
+                // delivers the keystroke to `on_key_down`, where
+                // terminal capture encodes it as `\t` for the PTY.
+                // A no-op handler would swallow it — a matched
+                // keybinding action stops propagation by default.
+                match tab_key_action(this.term_focused, false) {
+                    TabKeyAction::Terminal => cx.propagate(),
+                    _ => window.focus_next(cx),
                 }
             }))
             .on_action(cx.listener(|this, _: &FocusPrev, window, cx| {
-                if !this.term_focused {
-                    window.focus_prev(cx);
+                // Shift-Tab likewise: backtab (`ESC [ Z`) for the
+                // shell, focus traversal everywhere else.
+                match tab_key_action(this.term_focused, true) {
+                    TabKeyAction::Terminal => cx.propagate(),
+                    _ => window.focus_prev(cx),
                 }
             }))
             .on_action(cx.listener(|this, _: &FocusSearch, window, cx| {
@@ -7422,6 +7497,33 @@ pub(crate) fn escape_exits_focus(now: Instant, last_escape: Option<Instant>) -> 
     last_escape.is_some_and(|last| now.duration_since(last) <= DOUBLE_ESCAPE_WINDOW)
 }
 
+/// What the global Tab / Shift-Tab keybindings do (issue #118).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TabKeyAction {
+    FocusNext,
+    FocusPrev,
+    /// Hand the keystroke on to `on_key_down`: dialogs and forms
+    /// claim Tab there first, otherwise terminal capture sends
+    /// it to the PTY (`\t` / backtab) for shell completion.
+    Terminal,
+}
+
+/// Tab belongs to the remote shell while the terminal captures
+/// the keyboard; everywhere else it traverses focus. The action
+/// handler must propagate in the terminal case — GPUI stops
+/// propagation for a matched keybinding by default, so merely
+/// skipping `focus_next` swallows the keystroke before
+/// `on_key_down` (and shell completion) ever sees it.
+pub(crate) fn tab_key_action(term_focused: bool, prev: bool) -> TabKeyAction {
+    if term_focused {
+        TabKeyAction::Terminal
+    } else if prev {
+        TabKeyAction::FocusPrev
+    } else {
+        TabKeyAction::FocusNext
+    }
+}
+
 /// Next session id when cycling the session tabs, wrapping at both
 /// ends. `None` when there is nothing to switch to.
 pub(crate) fn cycle_index(ids: &[u64], active: Option<u64>, forward: bool) -> Option<u64> {
@@ -7451,7 +7553,8 @@ fn expand_home(path: &str) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::{
-        DOUBLE_ESCAPE_WINDOW, FOCUS_TABS, Tab, cycle_index, escape_exits_focus, is_focus_tab,
+        DOUBLE_ESCAPE_WINDOW, FOCUS_TABS, Tab, TabKeyAction, cycle_index, escape_exits_focus,
+        is_focus_tab, tab_key_action,
     };
     use std::time::{Duration, Instant};
 
@@ -7489,6 +7592,18 @@ mod tests {
             first + DOUBLE_ESCAPE_WINDOW,
             Some(first)
         ));
+    }
+
+    #[test]
+    fn tab_reaches_terminal_when_captured() {
+        // Issue #118: `cd au` + Tab must complete in the shell,
+        // so a captured terminal claims Tab and Shift-Tab
+        // instead of focus traversal swallowing them.
+        assert_eq!(tab_key_action(true, false), TabKeyAction::Terminal);
+        assert_eq!(tab_key_action(true, true), TabKeyAction::Terminal);
+        // Everywhere else Tab order is unchanged.
+        assert_eq!(tab_key_action(false, false), TabKeyAction::FocusNext);
+        assert_eq!(tab_key_action(false, true), TabKeyAction::FocusPrev);
     }
 
     #[test]

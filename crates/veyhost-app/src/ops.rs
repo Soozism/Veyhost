@@ -1125,13 +1125,7 @@ impl Shell {
                 ("Unit", 210.),
                 ("Message", 0.),
             ]));
-        let mut rows = div()
-            .id("logs-rows")
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_h(px(0.))
-            .overflow_y_scroll();
+        let mut rows = div().flex().flex_col();
         if matching.is_empty() {
             let (title, body) = if loading || (connected && !has_data) {
                 (
@@ -1222,7 +1216,11 @@ impl Shell {
                     ),
             );
         }
-        table = table.child(rows);
+        table = table.child(scroll_area(
+            &self.scroll_state("logs-rows"),
+            div().flex_1().min_h(px(0.)),
+            rows,
+        ));
         // Footer: counts and the storage cap, stated plainly.
         let mut footer = format!("{total} entries loaded · newest first");
         if matching.len() > shown {
@@ -1467,16 +1465,7 @@ impl Shell {
             toolbar = toolbar.child(chip(format!("⚠ {error}"), danger()));
         }
 
-        let mut body = div()
-            .id("network-body")
-            .flex()
-            .flex_col()
-            .gap_2()
-            .flex_1()
-            .min_h(px(0.))
-            .px_5()
-            .pb_4()
-            .overflow_y_scroll();
+        let mut body = div().flex().flex_col().gap_2().px_5().pb_4();
 
         // Firewall status cards.
         let mut firewalls = div().flex().flex_wrap().gap_2();
@@ -1747,7 +1736,11 @@ impl Shell {
             .flex_1()
             .min_h(px(0.))
             .child(toolbar)
-            .child(body)
+            .child(scroll_area(
+                &self.scroll_state("network-body"),
+                div().flex_1().min_h(px(0.)),
+                body,
+            ))
     }
 
     // ---------- Services page (issue #14) ----------
@@ -1901,13 +1894,7 @@ impl Shell {
                 ("Description", 0.),
                 ("Actions", 176.),
             ]));
-        let mut rows = div()
-            .id("services-rows")
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_h(px(0.))
-            .overflow_y_scroll();
+        let mut rows = div().flex().flex_col();
         if services.is_empty() {
             rows = rows.child(empty_row(if snapshot.services.is_empty() {
                 "No services reported by systemctl.".into()
@@ -1932,7 +1919,11 @@ impl Shell {
                 services.len()
             )));
         }
-        table = table.child(rows);
+        table = table.child(scroll_area(
+            &self.scroll_state("services-rows"),
+            div().flex_1().min_h(px(0.)),
+            rows,
+        ));
 
         let mut view = div()
             .flex()
@@ -1983,12 +1974,7 @@ impl Shell {
                     ("Left", 140.),
                     ("Last", 0.),
                 ]));
-            let mut timer_rows = div()
-                .id("services-timers")
-                .flex()
-                .flex_col()
-                .max_h(px(168.))
-                .overflow_y_scroll();
+            let mut timer_rows = div().flex().flex_col();
             if timers.is_empty() {
                 timer_rows = timer_rows.child(empty_row(format!(
                     "No timers match “{}”.",
@@ -2028,7 +2014,11 @@ impl Shell {
                         ),
                 );
             }
-            timers_card = timers_card.child(timer_rows);
+            timers_card = timers_card.child(scroll_area(
+                &self.scroll_state("services-timers"),
+                div().max_h(px(168.)),
+                timer_rows,
+            ));
             view = view.child(timers_card);
         } else {
             view = view.child(div().h(px(16.)));

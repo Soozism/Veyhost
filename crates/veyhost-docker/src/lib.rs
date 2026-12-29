@@ -277,6 +277,99 @@ where
     Err(last_refusal.expect("at least one accessible candidate was tried"))
 }
 
+/// A client from [`discover_cached`], with where its socket came
+/// from so the caller can persist a newly discovered path.
+#[derive(Debug)]
+pub struct CachedDiscovery {
+    pub client: DockerClient,
+    /// The socket path that answered; persist this per host.
+    pub socket_path: String,
+    /// True when the cached path answered and the probe never ran.
+    pub from_cache: bool,
+}
+
+/// Why [`discover_cached`] failed, and what the caller should do
+/// with its persisted cache.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiscoveryFailure {
+    /// User-facing message, already classified.
+    pub message: String,
+    /// True when the probe ran and no socket answered: the cached
+    /// path is stale (daemon removed, socket moved, permissions
+    /// changed) and should be cleared from the host record. False
+    /// when the probe itself could not run (SSH hiccup, timeout):
+    /// that says nothing about the socket, so the cache is kept
+    /// and the next reconnect tries it first again.
+    pub clear_cached_path: bool,
+}
+
+/// Discover with a per-host cached socket path (issue #120).
+///
+/// Reconnecting used to re-run the whole search — an exec-channel
+/// probe plus a `GET /version` per candidate — which is slow on
+/// high-latency servers. With a cache, the common case is a single
+/// `GET /version` straight to the remembered socket (still verified
+/// every time: engine kind and API version are read fresh, never
+/// cached). The full probe (`probe`, supplied by the caller because
+/// running [`discovery_script`] needs its SSH connection) runs only
+/// when there is no cache or the cached socket no longer answers —
+/// daemon restarted elsewhere, socket moved, permissions changed —
+/// and the path it finds replaces the cache.
+///
+/// `cached_path` must already be shape-checked by the caller (see
+/// `veyhost_core::valid_docker_socket_path`); it is only ever used
+/// as a streamlocal target. `cache_timeout` bounds the cached
+/// attempt so a socket that accepts but never answers cannot stall
+/// the reconnect for a full request timeout before re-discovery.
+pub async fn discover_cached<F, P, PF>(
+    cached_path: Option<&str>,
+    cache_timeout: Duration,
+    make_factory: F,
+    probe: P,
+) -> std::result::Result<CachedDiscovery, DiscoveryFailure>
+where
+    F: Fn(&str) -> Arc<dyn StreamFactory>,
+    P: FnOnce() -> PF,
+    PF: Future<Output = std::result::Result<Vec<SocketCandidate>, String>>,
+{
+    if let Some(path) = cached_path {
+        let candidate = [SocketCandidate {
+            path: path.to_string(),
+            accessible: true,
+        }];
+        // A refused channel open fails fast; the timeout only
+        // guards a daemon that accepts and then hangs.
+        if let Ok(Ok(client)) =
+            tokio::time::timeout(cache_timeout, discover(&candidate, &make_factory)).await
+        {
+            return Ok(CachedDiscovery {
+                client,
+                socket_path: path.to_string(),
+                from_cache: true,
+            });
+        }
+        // Cached socket is gone or not answering: fall through to
+        // the full probe instead of failing the reconnect.
+    }
+    let candidates = probe().await.map_err(|message| DiscoveryFailure {
+        message,
+        clear_cached_path: false,
+    })?;
+    match discover(&candidates, &make_factory).await {
+        Ok(client) => Ok(CachedDiscovery {
+            socket_path: client.socket_path().to_string(),
+            client,
+            from_cache: false,
+        }),
+        Err(e) => Err(DiscoveryFailure {
+            message: e.user_message(),
+            // The probe ran and nothing answered: whatever was
+            // cached no longer describes this host.
+            clear_cached_path: true,
+        }),
+    }
+}
+
 // ---------- container model ----------
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

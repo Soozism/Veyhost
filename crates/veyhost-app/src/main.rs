@@ -245,7 +245,10 @@ fn main() {
         // Keyboard is a first-class citizen: Tab order is explicit on every
         // interactive element, Ctrl+1..7 switch workspace tabs (Argus uses
         // Ctrl+1..9 for pages), Ctrl+K focuses search. Keyboard-initiated
-        // actions never animate.
+        // actions never animate. Tab/Shift-Tab are bound unconditionally;
+        // while the terminal captures the keyboard their handlers
+        // propagate instead of traversing, so the shell gets completion
+        // (issue #118, see `tab_key_action`).
         cx.bind_keys([
             KeyBinding::new("tab", FocusNext, None),
             KeyBinding::new("shift-tab", FocusPrev, None),

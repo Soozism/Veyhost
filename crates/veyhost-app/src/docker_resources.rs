@@ -533,13 +533,7 @@ impl Shell {
             .mx_5()
             .overflow_hidden()
             .child(table_header(&cols));
-        let mut rows = div()
-            .id("docker-image-rows")
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_h(px(0.))
-            .overflow_y_scroll();
+        let mut rows = div().flex().flex_col();
         if images.is_empty() {
             rows = rows.child(empty_row(if resources.images.is_empty() {
                 "No images on this daemon yet. Pull one above.".to_string()
@@ -550,7 +544,11 @@ impl Shell {
         for (index, image) in images {
             rows = rows.child(self.docker_image_row(cx, host_id, index, image, docker, wide));
         }
-        table = table.child(rows);
+        table = table.child(scroll_area(
+            &self.scroll_state("docker-image-rows"),
+            div().flex_1().min_h(px(0.)),
+            rows,
+        ));
         table
     }
 
@@ -729,13 +727,7 @@ impl Shell {
             .mx_5()
             .overflow_hidden()
             .child(table_header(&cols));
-        let mut rows = div()
-            .id("docker-volume-rows")
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_h(px(0.))
-            .overflow_y_scroll();
+        let mut rows = div().flex().flex_col();
         if volumes.is_empty() {
             rows = rows.child(empty_row(if resources.volumes.is_empty() {
                 "No volumes on this daemon yet.".to_string()
@@ -841,7 +833,11 @@ impl Shell {
                 ),
             );
         }
-        table = table.child(rows);
+        table = table.child(scroll_area(
+            &self.scroll_state("docker-volume-rows"),
+            div().flex_1().min_h(px(0.)),
+            rows,
+        ));
         table
     }
 
@@ -887,13 +883,7 @@ impl Shell {
             .mx_5()
             .overflow_hidden()
             .child(table_header(&cols));
-        let mut rows = div()
-            .id("docker-network-rows")
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_h(px(0.))
-            .overflow_y_scroll();
+        let mut rows = div().flex().flex_col();
         if networks.is_empty() {
             rows = rows.child(empty_row(if resources.networks.is_empty() {
                 "No networks reported by this daemon.".to_string()
@@ -1000,7 +990,11 @@ impl Shell {
             }
             rows = rows.child(row.child(actions));
         }
-        table = table.child(rows);
+        table = table.child(scroll_area(
+            &self.scroll_state("docker-network-rows"),
+            div().flex_1().min_h(px(0.)),
+            rows,
+        ));
         table
     }
 
@@ -1157,13 +1151,7 @@ impl Shell {
                             ),
                     ),
             );
-        let mut rows = div()
-            .id("docker-compose-rows")
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_h(px(0.))
-            .overflow_y_scroll();
+        let mut rows = div().flex().flex_col();
         if visible.is_empty() {
             rows = rows.child(empty_row(if projects.is_empty() {
                 "No Compose projects discovered. Containers created by Docker Compose carry com.docker.compose labels and appear here grouped by project.".to_string()
@@ -1310,7 +1298,11 @@ impl Shell {
                 action_index += 1;
             }
         }
-        table = table.child(rows);
+        table = table.child(scroll_area(
+            &self.scroll_state("docker-compose-rows"),
+            div().flex_1().min_h(px(0.)),
+            rows,
+        ));
         table
     }
 
@@ -1708,15 +1700,7 @@ impl Shell {
                             }
                         )),
                 );
-                let mut list = div()
-                    .id("docker-prune-preview-list")
-                    .flex()
-                    .flex_col()
-                    .overflow_y_scroll()
-                    .max_h(px(300.))
-                    .rounded(px(radius::CONTROL))
-                    .border_1()
-                    .border_color(stroke());
+                let mut list = div().flex().flex_col();
                 for item in &preview.items {
                     list = list.child(
                         div()
@@ -1748,7 +1732,15 @@ impl Shell {
                             }),
                     );
                 }
-                card = card.child(list);
+                card = card.child(scroll_area(
+                    &self.scroll_state("docker-prune-preview-list"),
+                    div()
+                        .max_h(px(300.))
+                        .rounded(px(radius::CONTROL))
+                        .border_1()
+                        .border_color(stroke()),
+                    list,
+                ));
                 if dialog.kind == PruneKind::Volumes {
                     card = card.child(
                         div()

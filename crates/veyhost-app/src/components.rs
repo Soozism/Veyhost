@@ -4,9 +4,13 @@
 //! re-drawing controls. One primary action per view; destructive actions
 //! use the danger variant and always confirm.
 
+use std::cell::Cell;
+use std::rc::Rc;
+
 use gpui::{
-    AnyView, App, Context, Div, ElementId, FocusHandle, FontWeight, Render, Role, SharedString,
-    Stateful, Window, div, prelude::*, px, rgb,
+    AnyView, App, Bounds, Context, Div, DragMoveEvent, ElementId, FocusHandle, FontWeight,
+    MouseButton, MouseDownEvent, Point, Render, Role, ScrollHandle, SharedString, Stateful,
+    Styled, Window, canvas, div, point, prelude::*, px, rgb, size,
 };
 use gpui_kit_assets::IconName;
 
@@ -470,9 +474,325 @@ pub(crate) fn cell(text_value: String, w: f32, color: u32) -> Div {
         .child(text_value)
 }
 
+// ---------- scroll areas + visible scrollbar (issue #121) ----------
+
+/// Persistent state for one scrollable region: the GPUI scroll
+/// handle plus scrollbar hover/drag bookkeeping. Owned by the
+/// shell in a registry keyed by the region's element id (see
+/// `Shell::scroll_state`), so scroll position survives re-renders
+/// and tab switches. Cheap to clone (the handle and cells are
+/// reference-counted); every clone drives the same region.
+///
+/// One state per rendered instance, never shared between two
+/// co-rendered regions — the same rule as focus handles
+/// (issue #33): two viewports tracking one handle fight over its
+/// bounds/offset. Regions that render twice (local/remote file
+/// panes, per-result snippet output) key their state by instance.
+#[derive(Clone)]
+pub(crate) struct ScrollState {
+    id: SharedString,
+    handle: ScrollHandle,
+    hovered: Rc<Cell<bool>>,
+    /// Pointer grab point inside the thumb (px from its top)
+    /// while a scrollbar drag is in flight.
+    grab: Rc<Cell<Option<f32>>>,
+}
+
+impl ScrollState {
+    pub(crate) fn new(id: impl Into<SharedString>) -> Self {
+        Self {
+            id: id.into(),
+            handle: ScrollHandle::new(),
+            hovered: Rc::new(Cell::new(false)),
+            grab: Rc::new(Cell::new(None)),
+        }
+    }
+}
+
+/// Drag payload for a scrollbar thumb. `on_drag_move` fires on
+/// every element that registered for the payload type, so the
+/// payload carries the region id and each track ignores drags
+/// that started on another region's scrollbar.
+struct ScrollbarDrag {
+    id: SharedString,
+}
+
+/// Empty drag ghost: the thumb itself is the visual, painted by
+/// the track canvas from the live scroll offset.
+struct ScrollbarGhost;
+
+impl Render for ScrollbarGhost {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+    }
+}
+
+/// Scrollbar track width (px). The thumb is painted inside it,
+/// narrower at rest and wider on hover/drag.
+const SCROLLBAR_TRACK_W: f32 = 12.0;
+/// Vertical inset of the thumb travel inside the track.
+const SCROLLBAR_INSET: f32 = 2.0;
+/// Smallest thumb: below this it stops being grabbable, so very
+/// long content gets a minimum-size thumb (position still maps
+/// the full scroll range).
+const SCROLLBAR_MIN_THUMB: f32 = 28.0;
+
+/// Thumb geometry for one frame, in track coordinates.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct ScrollbarGeometry {
+    pub thumb_top: f32,
+    pub thumb_height: f32,
+}
+
+/// Thumb size/position from the viewport height, the maximum
+/// scroll offset and the current offset (GPUI offsets are
+/// negative as content scrolls up; `max_offset` is the positive
+/// scrollable distance). `None` when the content fits — no
+/// scrollbar is painted then. The thumb height is the visible
+/// fraction of the content (`viewport / (viewport + max)` of
+/// the track), clamped to [`SCROLLBAR_MIN_THUMB`]; its top maps
+/// the offset linearly over the remaining travel.
+pub(crate) fn scrollbar_geometry(
+    track_height: f32,
+    viewport_height: f32,
+    max_offset: f32,
+    offset: f32,
+) -> Option<ScrollbarGeometry> {
+    if track_height <= SCROLLBAR_INSET * 2.0 || viewport_height <= 0.0 || max_offset <= 0.5 {
+        return None;
+    }
+    let usable = track_height - SCROLLBAR_INSET * 2.0;
+    let content_height = viewport_height + max_offset;
+    let thumb_height =
+        (usable * viewport_height / content_height).clamp(SCROLLBAR_MIN_THUMB.min(usable), usable);
+    let travel = usable - thumb_height;
+    let progress = (-offset).clamp(0.0, max_offset) / max_offset;
+    Some(ScrollbarGeometry {
+        thumb_top: SCROLLBAR_INSET + travel * progress,
+        thumb_height,
+    })
+}
+
+/// Inverse of [`scrollbar_geometry`]: the (negative) scroll
+/// offset that puts the thumb's top at `thumb_top` in track
+/// coordinates. Used by thumb drags and track clicks.
+pub(crate) fn scrollbar_offset_for_thumb_top(
+    track_height: f32,
+    viewport_height: f32,
+    max_offset: f32,
+    thumb_top: f32,
+) -> f32 {
+    let Some(geometry) = scrollbar_geometry(track_height, viewport_height, max_offset, 0.0) else {
+        return 0.0;
+    };
+    let usable = track_height - SCROLLBAR_INSET * 2.0;
+    let travel = usable - geometry.thumb_height;
+    if travel <= 0.0 {
+        return 0.0;
+    }
+    let progress = ((thumb_top - SCROLLBAR_INSET) / travel).clamp(0.0, 1.0);
+    -progress * max_offset
+}
+
+/// A vertically scrollable region with a visible scrollbar
+/// (issue #121). This is the one way scrollable content is
+/// built; a bare `overflow_y_scroll` div is a bug — it paints
+/// no scrollbar, and a flex-column one silently stops scrolling
+/// altogether when its section children (cards/tables with
+/// `overflow_hidden`) shrink to fit the viewport instead of
+/// overflowing it, which is exactly what broke the Network
+/// page's boxes.
+///
+/// Layout contract:
+/// - `frame` carries the region's place in its parent and its
+///   chrome: sizing (`flex_1` + `min_h(0)`, `max_h`, fixed
+///   width/height, margins), background, border, rounding. No
+///   padding, gap or children — those belong to `content`, so
+///   they scroll with it and the bottom padding is reachable.
+/// - `content` carries padding/gap/alignment/text styles and
+///   the actual children. It is laid out at its natural height
+///   (`flex_none` + `min_h_full`): sections keep their real
+///   height and overflow the viewport instead of shrinking,
+///   while short content still fills the viewport so empty
+///   states and `flex_1` children behave as before.
+///
+/// The scrollbar overlays the frame's right edge: thumb size is
+/// the visible fraction, thumb position is the scroll offset,
+/// both painted from the live handle in the same frame (canvas,
+/// not last frame's layout). Dragging the thumb scrolls;
+/// clicking the track jumps the thumb to the click. When the
+/// content fits, nothing is painted.
+pub(crate) fn scroll_area<E>(state: &ScrollState, frame: Div, content: E) -> Div
+where
+    E: Styled + IntoElement,
+{
+    let viewport = div()
+        .id(state.id.clone())
+        .flex()
+        .flex_col()
+        .flex_1()
+        .min_h(px(0.))
+        .min_w(px(0.))
+        .w_full()
+        .overflow_y_scroll()
+        .track_scroll(&state.handle)
+        .child(content.flex().flex_col().flex_none().min_h_full().w_full());
+
+    frame
+        .relative()
+        .flex()
+        .flex_col()
+        .child(viewport)
+        .child(scrollbar(state))
+}
+
+/// The overlay scrollbar track + thumb for [`scroll_area`].
+fn scrollbar(state: &ScrollState) -> Stateful<Div> {
+    let paint_handle = state.handle.clone();
+    let paint_hovered = state.hovered.clone();
+    let paint_grab = state.grab.clone();
+    let down_state = state.clone();
+    let up_state = state.clone();
+    let up_out_state = state.clone();
+    let drag_state = state.clone();
+    let hover_state = state.clone();
+    let drag_id = state.id.clone();
+
+    div()
+        .id((ElementId::from(state.id.clone()), "scrollbar"))
+        .role(Role::ScrollBar)
+        .aria_label("Scroll")
+        .absolute()
+        .top(px(0.))
+        .bottom(px(0.))
+        .right(px(0.))
+        .w(px(SCROLLBAR_TRACK_W))
+        .cursor_pointer()
+        .on_hover(move |hovered, window, _| {
+            hover_state.hovered.set(*hovered);
+            window.refresh();
+        })
+        .on_mouse_down(
+            MouseButton::Left,
+            move |event: &MouseDownEvent, window, _| {
+                let handle = &down_state.handle;
+                let bounds = handle.bounds();
+                let viewport = bounds.size.height.as_f32();
+                let max_offset = handle.max_offset().y.as_f32();
+                let Some(geometry) =
+                    scrollbar_geometry(viewport, viewport, max_offset, handle.offset().y.as_f32())
+                else {
+                    return;
+                };
+                // Track coordinates: the track spans the frame,
+                // which is the viewport's height.
+                let y = event.position.y.as_f32() - bounds.origin.y.as_f32();
+                let grab =
+                    if y >= geometry.thumb_top && y <= geometry.thumb_top + geometry.thumb_height {
+                        // Grabbed the thumb: keep the grab point.
+                        y - geometry.thumb_top
+                    } else {
+                        // Clicked the track: jump so the thumb
+                        // centers on the click, then drag from there.
+                        let thumb_top = y - geometry.thumb_height / 2.0;
+                        handle.set_offset(Point::new(
+                            handle.offset().x,
+                            px(scrollbar_offset_for_thumb_top(
+                                viewport, viewport, max_offset, thumb_top,
+                            )),
+                        ));
+                        geometry.thumb_height / 2.0
+                    };
+                down_state.grab.set(Some(grab));
+                window.refresh();
+            },
+        )
+        .on_mouse_up(MouseButton::Left, move |_, window, _| {
+            up_state.grab.set(None);
+            window.refresh();
+        })
+        .on_mouse_up_out(MouseButton::Left, move |_, window, _| {
+            up_out_state.grab.set(None);
+            window.refresh();
+        })
+        .on_drag(ScrollbarDrag { id: drag_id }, |_, _, _, cx| {
+            cx.new(|_| ScrollbarGhost)
+        })
+        .on_drag_move(move |event: &DragMoveEvent<ScrollbarDrag>, window, cx| {
+            if event.drag(cx).id != drag_state.id {
+                return;
+            }
+            let Some(grab) = drag_state.grab.get() else {
+                return;
+            };
+            let handle = &drag_state.handle;
+            let bounds = handle.bounds();
+            let viewport = bounds.size.height.as_f32();
+            let max_offset = handle.max_offset().y.as_f32();
+            let y = event.event.position.y.as_f32() - bounds.origin.y.as_f32();
+            handle.set_offset(Point::new(
+                handle.offset().x,
+                px(scrollbar_offset_for_thumb_top(
+                    viewport,
+                    viewport,
+                    max_offset,
+                    y - grab,
+                )),
+            ));
+            window.refresh();
+        })
+        .child(
+            canvas(
+                |_, _, _| (),
+                move |bounds: Bounds<gpui::Pixels>, _, window, _| {
+                    let viewport = paint_handle.bounds().size.height.as_f32();
+                    let Some(geometry) = scrollbar_geometry(
+                        bounds.size.height.as_f32(),
+                        viewport,
+                        paint_handle.max_offset().y.as_f32(),
+                        paint_handle.offset().y.as_f32(),
+                    ) else {
+                        return;
+                    };
+                    let active = paint_hovered.get() || paint_grab.get().is_some();
+                    // Track: a faint rail so the scrollable
+                    // extent reads even before the thumb is found.
+                    let rail_w = if active { 8.0 } else { 6.0 };
+                    let rail_x = bounds.origin.x + px((bounds.size.width.as_f32() - rail_w) / 2.0);
+                    window.paint_quad(gpui::quad(
+                        Bounds::new(
+                            point(rail_x, bounds.origin.y + px(SCROLLBAR_INSET)),
+                            size(px(rail_w), bounds.size.height - px(SCROLLBAR_INSET * 2.0)),
+                        ),
+                        px(rail_w / 2.0),
+                        tint(text_muted(), 0.14),
+                        px(0.),
+                        tint(text_muted(), 0.0),
+                        gpui::BorderStyle::Solid,
+                    ));
+                    window.paint_quad(gpui::quad(
+                        Bounds::new(
+                            point(rail_x, bounds.origin.y + px(geometry.thumb_top)),
+                            size(px(rail_w), px(geometry.thumb_height)),
+                        ),
+                        px(rail_w / 2.0),
+                        tint(text_muted(), if active { 0.75 } else { 0.5 }),
+                        px(0.),
+                        tint(text_muted(), 0.0),
+                        gpui::BorderStyle::Solid,
+                    ));
+                },
+            )
+            .size_full(),
+        )
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{clamp_cursor, field_caret, single_line, text_edit};
+    use super::{
+        clamp_cursor, field_caret, scrollbar_geometry, scrollbar_offset_for_thumb_top, single_line,
+        text_edit,
+    };
 
     #[test]
     fn single_line_collapses_newlines_and_cr() {
@@ -542,5 +862,72 @@ mod tests {
         assert_eq!(clamp_cursor("é", 1), 0);
         assert_eq!(field_caret(2, 0, 1, "hello"), 5);
         assert_eq!(field_caret(2, 1, 1, "hello"), 2);
+    }
+
+    #[test]
+    fn scrollbar_hidden_when_content_fits() {
+        // No scrollable distance (or no layout yet): no thumb.
+        assert_eq!(scrollbar_geometry(400., 400., 0., 0.), None);
+        assert_eq!(scrollbar_geometry(400., 0., 100., 0.), None);
+        assert_eq!(scrollbar_geometry(0., 400., 100., 0.), None);
+    }
+
+    #[test]
+    fn scrollbar_thumb_size_is_visible_fraction() {
+        // Viewport 400 of 800 content: thumb is half the usable
+        // track (400 - 2*2 inset), at the top when unscrolled.
+        let top = scrollbar_geometry(400., 400., 400., 0.).unwrap();
+        assert_eq!(top.thumb_height, 198.);
+        assert_eq!(top.thumb_top, 2.);
+        // Halfway (offset -200 of 400): thumb centered in travel.
+        let mid = scrollbar_geometry(400., 400., 400., -200.).unwrap();
+        assert_eq!(mid.thumb_top, 2. + (396. - 198.) / 2.);
+        // Fully scrolled: thumb bottom flush with the inset.
+        let bottom = scrollbar_geometry(400., 400., 400., -400.).unwrap();
+        assert_eq!(bottom.thumb_top + bottom.thumb_height, 398.);
+        // Overscroll clamps instead of leaving the track.
+        let over = scrollbar_geometry(400., 400., 400., -999.).unwrap();
+        assert_eq!(over, bottom);
+    }
+
+    #[test]
+    fn scrollbar_thumb_has_minimum_size() {
+        // 400 viewport over 40_000 content: fraction is ~4px,
+        // clamped to the 28px minimum; position still spans the
+        // full travel.
+        let top = scrollbar_geometry(400., 400., 39_600., 0.).unwrap();
+        assert_eq!(top.thumb_height, 28.);
+        assert_eq!(top.thumb_top, 2.);
+        let bottom = scrollbar_geometry(400., 400., 39_600., -39_600.).unwrap();
+        assert_eq!(bottom.thumb_top, 398. - 28.);
+    }
+
+    #[test]
+    fn scrollbar_drag_mapping_round_trips() {
+        // Offset -> thumb top -> offset is the identity across
+        // the range, including the minimum-thumb case.
+        for (viewport, max_offset) in [(400., 400.), (400., 39_600.), (168., 900.), (600., 40.)] {
+            for offset in [0., -max_offset / 3., -max_offset] {
+                let geometry = scrollbar_geometry(viewport, viewport, max_offset, offset).unwrap();
+                let back = scrollbar_offset_for_thumb_top(
+                    viewport,
+                    viewport,
+                    max_offset,
+                    geometry.thumb_top,
+                );
+                assert!(
+                    (back - offset).abs() < 0.01,
+                    "viewport {viewport} max {max_offset} offset {offset} -> {back}"
+                );
+            }
+        }
+        // Dragging past either end clamps to the scroll range.
+        assert_eq!(scrollbar_offset_for_thumb_top(400., 400., 400., -50.), 0.);
+        assert_eq!(
+            scrollbar_offset_for_thumb_top(400., 400., 400., 999.),
+            -400.
+        );
+        // Not scrollable: drags are no-ops.
+        assert_eq!(scrollbar_offset_for_thumb_top(400., 400., 0., 100.), 0.);
     }
 }

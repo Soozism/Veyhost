@@ -50,7 +50,7 @@ use uuid::Uuid;
 use veyhost_docker::{
     BoxStream, ComposeAction, ContainerAction, ContainerInspect, ContainerSummary, DockerClient,
     DockerError, EngineInfo, EngineVersion, ImageInspect, ImageSummary, LogOptions, NetworkSummary,
-    PrefixedLogLine, PullProgress, StreamFactory, VolumeSummary, discover, discovery_script,
+    PrefixedLogLine, PullProgress, StreamFactory, VolumeSummary, discover_cached, discovery_script,
     mark_image_usage, mark_network_usage, mark_volume_usage, parse_discovery,
 };
 use veyhost_monitor::{COLLECTOR_COMMAND, ParseError, Sample, collector_script_bytes};
@@ -62,8 +62,8 @@ use veyhost_sftp::{
     TransferControl, TransferOutcome, TransferProgress, TransferSpec,
 };
 use veyhost_ssh::{
-    ConnectParams, ExecEvent, ExecSession, HostKeyPrompt, HostKeyVerifier, PtyEvent, SshConnection,
-    SshError,
+    ConnectLog, ConnectParams, ExecEvent, ExecSession, HostKeyPrompt, HostKeyVerifier, PtyEvent,
+    SshConnection, SshError,
 };
 use veyhost_terminal::Terminal;
 
@@ -346,6 +346,12 @@ pub enum SessionEvent {
         prompt: HostKeyPrompt,
         reply: oneshot::Sender<bool>,
     },
+    /// One connection-progress line for the connecting screen's
+    /// log (issue #119). Stages only, never secrets.
+    ConnectLog {
+        id: u64,
+        line: String,
+    },
     Connected {
         id: u64,
     },
@@ -443,6 +449,17 @@ pub enum SessionEvent {
         host_id: Uuid,
         op: u64,
         result: Result<Box<DockerSnapshot>, String>,
+    },
+    /// The Docker socket path for this host changed (issue #120):
+    /// `Some(path)` after a re-discovery found a new socket,
+    /// `None` when re-discovery found nothing answering and the
+    /// cached path is stale. The shell records it in the encrypted
+    /// vault (saving only on an actual change) so the next
+    /// reconnect goes straight to the socket. Never sent when the
+    /// cached path simply answered again.
+    DockerSocketPath {
+        host_id: Uuid,
+        path: Option<String>,
     },
     DockerActionDone {
         id: u64,
@@ -611,10 +628,34 @@ pub struct TermSession {
     pub title: Option<String>,
     pub exit_status: Option<u32>,
     pub connected_at: Option<Instant>,
+    /// Connection-progress lines for the connecting screen
+    /// (issue #119), oldest first, elapsed-prefixed, capped.
+    pub connect_log: Vec<String>,
+    /// When this attempt started; drives the progress line and
+    /// the log's elapsed prefixes.
+    pub connect_started: Instant,
+    /// "Show logs" expanded on the connecting screen. The error
+    /// state always shows the log regardless.
+    pub show_connect_logs: bool,
     cmd_tx: mpsc::UnboundedSender<SessionCmd>,
 }
 
+/// Cap on stored connection-log lines: a handful of stages per
+/// hop is normal; the cap only guards a pathological server.
+pub(crate) const MAX_CONNECT_LOG_LINES: usize = 100;
+
 impl TermSession {
+    /// Append one connection-log line with its elapsed prefix,
+    /// dropping the oldest lines past the cap.
+    pub fn push_connect_log(&mut self, line: &str) {
+        let elapsed = self.connect_started.elapsed().as_secs_f32();
+        self.connect_log.push(format!("[{elapsed:>5.1}s] {line}"));
+        if self.connect_log.len() > MAX_CONNECT_LOG_LINES {
+            let excess = self.connect_log.len() - MAX_CONNECT_LOG_LINES;
+            self.connect_log.drain(..excess);
+        }
+    }
+
     pub fn send_input(&self, bytes: Vec<u8>) {
         let _ = self.cmd_tx.unbounded_send(SessionCmd::Input(bytes));
     }
@@ -823,7 +864,9 @@ pub(crate) fn runtime() -> &'static tokio::runtime::Runtime {
 }
 
 /// Start a session worker. `hops` is the connection chain: zero or more
-/// jump hosts first, the target last. Returns the UI-side session.
+/// jump hosts first, the target last. `docker_socket_path` is the
+/// host record's cached Docker/Podman socket (issue #120), tried
+/// before any discovery probe. Returns the UI-side session.
 #[allow(clippy::too_many_arguments)]
 pub fn spawn_session(
     id: u64,
@@ -831,25 +874,39 @@ pub fn spawn_session(
     host_name: String,
     address_label: String,
     hops: Vec<ConnectParams>,
+    docker_socket_path: Option<String>,
     cols: u32,
     rows: u32,
     event_tx: mpsc::UnboundedSender<SessionEvent>,
 ) -> TermSession {
     let (cmd_tx, cmd_rx) = mpsc::unbounded::<SessionCmd>();
-    let session = TermSession {
+    let mut session = TermSession {
         kind: SessionKind::Shell,
         id,
         host_id,
         host_name,
-        address_label,
+        address_label: address_label.clone(),
         state: SessionState::Connecting,
         term: Terminal::new(cols as usize, rows as usize),
         title: None,
         exit_status: None,
         connected_at: None,
+        connect_log: Vec::new(),
+        connect_started: Instant::now(),
+        show_connect_logs: false,
         cmd_tx,
     };
-    runtime().spawn(run_session(id, host_id, hops, cols, rows, cmd_rx, event_tx));
+    session.push_connect_log(&format!("Connecting to {address_label}..."));
+    runtime().spawn(run_session(
+        id,
+        host_id,
+        hops,
+        docker_socket_path,
+        cols,
+        rows,
+        cmd_rx,
+        event_tx,
+    ));
     session
 }
 
@@ -880,6 +937,9 @@ pub fn spawn_exec_session(
         title: Some(format!("{container_name} · sh")),
         exit_status: None,
         connected_at: None,
+        connect_log: Vec::new(),
+        connect_started: Instant::now(),
+        show_connect_logs: false,
         cmd_tx,
     };
     let _ = owner_cmd_tx.unbounded_send(SessionCmd::DockerExecOpen {
@@ -938,6 +998,9 @@ pub fn spawn_local_session(
         title: None,
         exit_status: None,
         connected_at: None,
+        connect_log: Vec::new(),
+        connect_started: Instant::now(),
+        show_connect_logs: false,
         cmd_tx,
     };
     runtime().spawn(async move {
@@ -1078,6 +1141,7 @@ async fn run_session(
     id: u64,
     host_id: Uuid,
     hops: Vec<ConnectParams>,
+    docker_socket_path: Option<String>,
     cols: u32,
     rows: u32,
     mut cmd_rx: mpsc::UnboundedReceiver<SessionCmd>,
@@ -1087,15 +1151,45 @@ async fn run_session(
         session_id: id,
         event_tx: event_tx.clone(),
     });
+    // Connection log (issue #119): stage lines from the SSH layer
+    // ride the same event channel, so ordering against Failed /
+    // Connected is exact.
+    let log_tx = event_tx.clone();
+    let connect_log: ConnectLog = Arc::new(move |line| {
+        let _ = log_tx.unbounded_send(SessionEvent::ConnectLog { id, line });
+    });
+    let log = |line: String| connect_log(line);
 
     // Connect hop by hop; each jump connection is kept alive inside the
     // next one by connect_via_jump.
+    let hop_total = hops.len();
     let mut connection: Option<SshConnection> = None;
     let mut connect_error: Option<SshError> = None;
-    for params in hops {
+    for (hop_index, params) in hops.into_iter().enumerate() {
+        if hop_total > 1 {
+            log(format!(
+                "Hop {}/{}: {}@{}:{}",
+                hop_index + 1,
+                hop_total,
+                params.username,
+                params.hostname,
+                params.port
+            ));
+        }
         let result = match connection.take() {
-            None => SshConnection::connect(params, verifier.clone()).await,
-            Some(jump) => SshConnection::connect_via_jump(jump, params, verifier.clone()).await,
+            None => {
+                SshConnection::connect_with_log(params, verifier.clone(), Some(connect_log.clone()))
+                    .await
+            }
+            Some(jump) => {
+                SshConnection::connect_via_jump_with_log(
+                    jump,
+                    params,
+                    verifier.clone(),
+                    Some(connect_log.clone()),
+                )
+                .await
+            }
         };
         match result {
             Ok(conn) => connection = Some(conn),
@@ -1108,17 +1202,15 @@ async fn run_session(
     let connection = match (connection, connect_error) {
         (Some(conn), _) => conn,
         (None, Some(e)) => {
-            let _ = event_tx.unbounded_send(SessionEvent::Failed {
-                id,
-                message: e.user_message(),
-            });
+            let message = e.user_message();
+            log(format!("Error: {message}"));
+            let _ = event_tx.unbounded_send(SessionEvent::Failed { id, message });
             return;
         }
         (None, None) => {
-            let _ = event_tx.unbounded_send(SessionEvent::Failed {
-                id,
-                message: "No connection parameters.".into(),
-            });
+            let message = "No connection parameters.".to_string();
+            log(format!("Error: {message}"));
+            let _ = event_tx.unbounded_send(SessionEvent::Failed { id, message });
             return;
         }
     };
@@ -1126,20 +1218,21 @@ async fn run_session(
     // Shared: docker tasks open streamlocal channels on the same
     // connection while the PTY/monitor/SFTP keep running.
     let connection = Arc::new(connection);
+    log("Opening shell channel...".into());
     let mut pty = match connection.open_pty(cols, rows).await {
         Ok(pty) => pty,
         Err(e) => {
-            let _ = event_tx.unbounded_send(SessionEvent::Failed {
-                id,
-                message: format!(
-                    "Connected, but the shell could not start: {}",
-                    e.user_message()
-                ),
-            });
+            let message = format!(
+                "Connected, but the shell could not start: {}",
+                e.user_message()
+            );
+            log(format!("Error: {message}"));
+            let _ = event_tx.unbounded_send(SessionEvent::Failed { id, message });
             let _ = connection.disconnect().await;
             return;
         }
     };
+    log("Shell ready".into());
     let _ = event_tx.unbounded_send(SessionEvent::Connected { id });
 
     use futures::StreamExt as _;
@@ -1152,11 +1245,19 @@ async fn run_session(
     let mut edit_tasks: std::collections::HashMap<u64, tokio::task::JoinHandle<()>> =
         std::collections::HashMap::new();
     // Docker client, discovered lazily on first Docker use and
-    // shared by refresh/action/inspect/logs/exec tasks. Cleared
-    // after a failed snapshot so the next refresh re-discovers
-    // (daemon restarted, socket moved, permissions fixed).
-    let docker_client: Arc<std::sync::Mutex<Option<DockerClient>>> =
-        Arc::new(std::sync::Mutex::new(None));
+    // shared by refresh/action/inspect/logs/exec tasks. The host
+    // record's cached socket path (issue #120) is tried first, so
+    // a reconnect normally skips the discovery probe entirely;
+    // the client is cleared after a failed snapshot so the next
+    // refresh re-verifies the cached socket and only re-discovers
+    // when it no longer answers (daemon restarted, socket moved,
+    // permissions fixed).
+    let docker_client: DockerSlot = Arc::new(std::sync::Mutex::new(DockerState {
+        client: None,
+        cached_socket_path: docker_socket_path,
+        host_id,
+        event_tx: event_tx.clone(),
+    }));
     let mut docker_tasks: Vec<tokio::task::JoinHandle<()>> = Vec::new();
     let mut docker_logs_task: Option<tokio::task::JoinHandle<()>> = None;
     // Ops fetches/actions/snippet runs, plus the one log-follow
@@ -1528,7 +1629,7 @@ async fn run_session(
                             // refresh above; if it never succeeds
                             // this task just ends.
                             for _ in 0..50 {
-                                let client = slot.lock().unwrap().clone();
+                                let client = slot.lock().unwrap().client.clone();
                                 if let Some(client) = client {
                                     if let Ok(mut events) = client.events().await {
                                         while let Some(event) = events.next_event().await {
@@ -2420,59 +2521,138 @@ fn ssh_docker_factory(
     })
 }
 
-/// Discover (once) and cache the Docker/Podman client for this
-/// connection: probe socket candidates over an exec channel, then
-/// verify with `/version` over streamlocal. Missing daemon,
+/// Per-connection Docker state shared by the refresh/action/
+/// inspect/logs/exec tasks. `cached_socket_path` starts as the
+/// host record's persisted path (issue #120) and tracks what the
+/// shell has been told to persist, so a change is reported exactly
+/// once; `client` is the verified client for this connection.
+struct DockerState {
+    client: Option<DockerClient>,
+    cached_socket_path: Option<String>,
+    host_id: Uuid,
+    event_tx: mpsc::UnboundedSender<SessionEvent>,
+}
+
+type DockerSlot = Arc<std::sync::Mutex<DockerState>>;
+
+impl DockerState {
+    /// Drop the verified client after a failed fetch. The cached
+    /// socket path is kept: the next `ensure_docker` re-verifies
+    /// it with one `/version` and only re-discovers if that fails.
+    fn invalidate_client(slot: &DockerSlot) {
+        slot.lock().unwrap().client = None;
+    }
+
+    /// Record a newly discovered (or cleared) socket path in
+    /// memory and tell the shell to persist it in the vault.
+    /// A no-op when nothing changed, so steady-state reconnects
+    /// never touch the vault.
+    fn report_socket_path(slot: &DockerSlot, path: Option<String>) {
+        let (event_tx, event) = {
+            let mut state = slot.lock().unwrap();
+            if state.cached_socket_path == path {
+                return;
+            }
+            state.cached_socket_path = path.clone();
+            (
+                state.event_tx.clone(),
+                SessionEvent::DockerSocketPath {
+                    host_id: state.host_id,
+                    path,
+                },
+            )
+        };
+        let _ = event_tx.unbounded_send(event);
+    }
+}
+
+/// Get the Docker/Podman client for this connection, discovering
+/// it on first use. The host's cached socket path (issue #120) is
+/// verified with one `/version` over streamlocal and normally
+/// answers, so a reconnect skips the exec-channel probe entirely;
+/// the probe runs only with no cache or when the cached socket no
+/// longer answers, and the path it finds (or its failure to find
+/// one) is reported to the shell for the vault. Missing daemon,
 /// permission denied and refused forwarding are distinct,
 /// user-facing errors from `veyhost-docker`.
 async fn ensure_docker(
     connection: &Arc<SshConnection>,
-    slot: &Arc<std::sync::Mutex<Option<DockerClient>>>,
+    slot: &DockerSlot,
 ) -> Result<DockerClient, String> {
-    if let Some(client) = slot.lock().unwrap().clone() {
-        return Ok(client);
-    }
-    let probe_output = async {
-        let mut exec = connection
-            .open_exec(&discovery_script())
-            .await
-            .map_err(|e| {
-                format!(
-                    "Could not probe for a Docker socket on this server: {}",
-                    e.user_message()
-                )
-            })?;
-        let _ = exec.eof().await;
-        let mut stdout = Vec::new();
-        while let Some(event) = exec.next_event().await {
-            match event {
-                ExecEvent::Data(bytes) => stdout.extend_from_slice(&bytes),
-                ExecEvent::Closed => break,
-                _ => {}
-            }
-            if stdout.len() > 64 * 1024 {
-                break;
-            }
+    let cached = {
+        let state = slot.lock().unwrap();
+        if let Some(client) = &state.client {
+            return Ok(client.clone());
         }
-        Ok::<_, String>(stdout)
+        state.cached_socket_path.clone()
     };
-    let probe_output = tokio::time::timeout(Duration::from_secs(10), probe_output)
-        .await
-        .map_err(|_| "Docker socket probe timed out on this server.".to_string())??;
-    let candidates = parse_discovery(&String::from_utf8_lossy(&probe_output));
-    let connection = connection.clone();
-    let client = discover(&candidates, |path| {
-        ssh_docker_factory(connection.clone(), path.to_string())
-    })
-    .await
-    .map_err(|e| e.user_message())?;
-    *slot.lock().unwrap() = Some(client.clone());
-    Ok(client)
+    // A cached value that is not even path-shaped (synced from
+    // another device, hand-edited record) is never dialled; it is
+    // treated as no cache and overwritten/cleared by the outcome.
+    let cached_valid = cached
+        .as_deref()
+        .filter(|path| veyhost_core::valid_docker_socket_path(path));
+    let probe_connection = connection.clone();
+    let factory_connection = connection.clone();
+    let outcome = discover_cached(
+        cached_valid,
+        Duration::from_secs(10),
+        |path| ssh_docker_factory(factory_connection.clone(), path.to_string()),
+        || async move {
+            let probe_output = async {
+                let mut exec = probe_connection
+                    .open_exec(&discovery_script())
+                    .await
+                    .map_err(|e| {
+                        format!(
+                            "Could not probe for a Docker socket on this server: {}",
+                            e.user_message()
+                        )
+                    })?;
+                let _ = exec.eof().await;
+                let mut stdout = Vec::new();
+                while let Some(event) = exec.next_event().await {
+                    match event {
+                        ExecEvent::Data(bytes) => stdout.extend_from_slice(&bytes),
+                        ExecEvent::Closed => break,
+                        _ => {}
+                    }
+                    if stdout.len() > 64 * 1024 {
+                        break;
+                    }
+                }
+                Ok::<_, String>(stdout)
+            };
+            let probe_output = tokio::time::timeout(Duration::from_secs(10), probe_output)
+                .await
+                .map_err(|_| "Docker socket probe timed out on this server.".to_string())??;
+            Ok(parse_discovery(&String::from_utf8_lossy(&probe_output)))
+        },
+    )
+    .await;
+    match outcome {
+        Ok(found) => {
+            if !found.from_cache {
+                DockerState::report_socket_path(slot, Some(found.socket_path.clone()));
+            }
+            slot.lock().unwrap().client = Some(found.client.clone());
+            Ok(found.client)
+        }
+        Err(failure) => {
+            // Clear the persisted cache when re-discovery proved
+            // it stale, or when it was malformed to begin with. A
+            // probe that could not run keeps a well-formed cache.
+            if failure.clear_cached_path || cached_valid.is_none() && cached.is_some() {
+                DockerState::report_socket_path(slot, None);
+            }
+            Err(failure.message)
+        }
+    }
 }
 
 async fn docker_snapshot(
     connection: &Arc<SshConnection>,
-    slot: &Arc<std::sync::Mutex<Option<DockerClient>>>,
+    slot: &DockerSlot,
 ) -> Result<Box<DockerSnapshot>, String> {
     let client = ensure_docker(connection, slot).await?;
     let result = async {
@@ -2499,9 +2679,9 @@ async fn docker_snapshot(
         })),
         Err(e) => {
             // Daemon may have restarted or the socket moved;
-            // re-discover on the next refresh instead of failing
-            // forever on a stale client.
-            *slot.lock().unwrap() = None;
+            // re-verify (and if needed re-discover) on the next
+            // refresh instead of failing forever on a stale client.
+            DockerState::invalidate_client(slot);
             Err(e.user_message())
         }
     }
@@ -2512,7 +2692,7 @@ async fn docker_snapshot(
 /// a half-marked list would misstate what prune would delete.
 async fn docker_resources(
     connection: &Arc<SshConnection>,
-    slot: &Arc<std::sync::Mutex<Option<DockerClient>>>,
+    slot: &DockerSlot,
 ) -> Result<Box<DockerResources>, String> {
     let client = ensure_docker(connection, slot).await?;
     let result = async {
@@ -2533,7 +2713,7 @@ async fn docker_resources(
     match result {
         Ok(resources) => Ok(resources),
         Err(e) => {
-            *slot.lock().unwrap() = None;
+            DockerState::invalidate_client(slot);
             Err(e.user_message())
         }
     }
@@ -2684,7 +2864,7 @@ async fn run_container_exec(
     cols: u32,
     rows: u32,
     connection: Arc<SshConnection>,
-    slot: Arc<std::sync::Mutex<Option<DockerClient>>>,
+    slot: DockerSlot,
     mut input_rx: mpsc::UnboundedReceiver<ExecInput>,
     event_tx: mpsc::UnboundedSender<SessionEvent>,
 ) {
@@ -3103,7 +3283,46 @@ pub fn run_local_files_op(
 
 #[cfg(test)]
 mod tests {
-    use super::sanitize_collector_stderr;
+    use super::{
+        MAX_CONNECT_LOG_LINES, SessionKind, SessionState, TermSession, sanitize_collector_stderr,
+    };
+    use std::time::Instant;
+
+    #[test]
+    fn connect_log_is_elapsed_prefixed_and_capped() {
+        let (cmd_tx, _cmd_rx) = futures::channel::mpsc::unbounded();
+        let mut session = TermSession {
+            kind: SessionKind::Shell,
+            id: 1,
+            host_id: uuid::Uuid::nil(),
+            host_name: "api-01".into(),
+            address_label: "deploy@api-01:22".into(),
+            state: SessionState::Connecting,
+            term: veyhost_terminal::Terminal::new(80, 24),
+            title: None,
+            exit_status: None,
+            connected_at: None,
+            connect_log: Vec::new(),
+            connect_started: Instant::now(),
+            show_connect_logs: false,
+            cmd_tx,
+        };
+        session.push_connect_log("Resolving api-01...");
+        assert!(session.connect_log[0].ends_with("Resolving api-01..."));
+        assert!(session.connect_log[0].starts_with('['));
+        for i in 0..MAX_CONNECT_LOG_LINES + 5 {
+            session.push_connect_log(&format!("line {i}"));
+        }
+        assert_eq!(session.connect_log.len(), MAX_CONNECT_LOG_LINES);
+        // Oldest dropped, newest kept.
+        assert!(
+            session
+                .connect_log
+                .last()
+                .unwrap()
+                .ends_with(&format!("line {}", MAX_CONNECT_LOG_LINES + 4))
+        );
+    }
 
     #[test]
     fn sanitize_strips_cr_and_controls_keeps_lines() {

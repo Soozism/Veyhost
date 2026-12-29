@@ -472,16 +472,7 @@ impl Shell {
         let stale = monitor.is_stale(now);
         let age = monitor.age(now).unwrap_or_default();
 
-        let mut page = div()
-            .id("real-monitor-scroll")
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_h(px(0.))
-            .overflow_y_scroll()
-            .gap_3()
-            .px_5()
-            .pb_5();
+        let mut page = div().flex().flex_col().gap_3().px_5().pb_5();
 
         // Status banner: stale / disconnected / collector error.
         let banner: Option<(String, u32, bool)> = match &monitor.state {
@@ -601,7 +592,12 @@ impl Shell {
                 ),
             );
         }
-        page.child(footer).into_any_element()
+        scroll_area(
+            &self.scroll_state("real-monitor-scroll"),
+            div().flex_1().min_h(px(0.)),
+            page.child(footer),
+        )
+        .into_any_element()
     }
 
     fn monitor_empty_state(
@@ -1229,13 +1225,7 @@ impl Shell {
         header = header.child(div().w(px(110.)).flex_shrink_0().child("State"));
         table = table.child(header);
 
-        let mut rows_div = div()
-            .id("real-process-rows")
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_h(px(0.))
-            .overflow_y_scroll();
+        let mut rows_div = div().flex().flex_col();
         if rows.is_empty() {
             rows_div = rows_div.child(
                 div()
@@ -1347,31 +1337,37 @@ impl Shell {
             rows_div = rows_div.child(row);
         }
 
-        table.child(rows_div).child(
-            div()
-                .flex()
-                .flex_shrink_0()
-                .items_center()
-                .justify_between()
-                .px_4()
-                .py_2()
-                .border_t_1()
-                .border_color(stroke())
-                .text_size(px(type_scale::CAPTION))
-                .text_color(rgb(text_faint()))
-                .child(format!(
-                    "Showing {} of {} processes · sorted by {}{}",
-                    total.min(MAX_PROCESS_ROWS),
-                    total,
-                    self.proc_sort.label(),
-                    if self.proc_sort_desc {
-                        " descending"
-                    } else {
-                        " ascending"
-                    }
-                ))
-                .child("Sort: click a header or press C / M / P · ↑↓ select"),
-        )
+        table
+            .child(scroll_area(
+                &self.scroll_state("real-process-rows"),
+                div().flex_1().min_h(px(0.)),
+                rows_div,
+            ))
+            .child(
+                div()
+                    .flex()
+                    .flex_shrink_0()
+                    .items_center()
+                    .justify_between()
+                    .px_4()
+                    .py_2()
+                    .border_t_1()
+                    .border_color(stroke())
+                    .text_size(px(type_scale::CAPTION))
+                    .text_color(rgb(text_faint()))
+                    .child(format!(
+                        "Showing {} of {} processes · sorted by {}{}",
+                        total.min(MAX_PROCESS_ROWS),
+                        total,
+                        self.proc_sort.label(),
+                        if self.proc_sort_desc {
+                            " descending"
+                        } else {
+                            " ascending"
+                        }
+                    ))
+                    .child("Sort: click a header or press C / M / P · ↑↓ select"),
+            )
     }
 
     /// Selected real process for the inspector, if still present.
