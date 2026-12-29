@@ -909,8 +909,22 @@ mod tests {
         child.stdin.as_mut().unwrap().write_all(script).unwrap();
         drop(child.stdin.take());
         let stdout = child.stdout.take().unwrap();
-        let mut lines = BufReader::new(stdout).lines();
-        let first = lines.next().expect("first sample line").unwrap();
+        // Bounded wait for the first line: a blocking read would
+        // hang CI forever if the collector wedged before printing.
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut lines = BufReader::new(stdout).lines();
+            let _ = tx.send(lines.next());
+            // Dropping `lines` here closes stdout, which is exactly
+            // the SIGPIPE shutdown exercised below.
+        });
+        let first = match rx.recv_timeout(Duration::from_secs(10)) {
+            Ok(Some(Ok(first))) => first,
+            other => {
+                let _ = child.kill();
+                panic!("no first sample line within 10s: {other:?}");
+            }
+        };
         let sample = parse_sample_line(&first).expect("parse first sample");
         assert!(sample.cpu.len() >= 2, "aggregate plus at least one core");
         assert!(sample.mem.total > 0);
@@ -919,9 +933,9 @@ mod tests {
             sample.procs.iter().any(|p| p.pid == std::process::id()),
             "collector sees this test process"
         );
-        // Closing stdout (dropping the reader) must end the collector
-        // via SIGPIPE within a sample interval or two.
-        drop(lines);
+        // The reader thread closed stdout after the first line;
+        // that must end the collector via SIGPIPE within a sample
+        // interval or two.
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
         let status = loop {
             if let Some(status) = child.try_wait().expect("poll collector") {
