@@ -120,7 +120,15 @@ On Windows, build the app with the MSVC toolchain:
 cargo run -p veyhost-app
 ```
 
+## Security
+
+Found a security problem? Please report it privately through
+GitHub Security Advisories, not as a public issue — see
+[`SECURITY.md`](SECURITY.md).
+
 ## License
 
-Licensing is undecided. This repository is private; no license is granted
-until the owner chooses one.
+Licensing is undecided and no license has been chosen yet. Until
+the owner adds one, no license is granted and all rights are
+reserved: this repository being publicly visible does not grant
+permission to use, copy, modify or distribute the code.

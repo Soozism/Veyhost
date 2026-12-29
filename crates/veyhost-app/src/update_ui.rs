@@ -5,9 +5,11 @@
 //! silently: check (optionally automatic on launch) → the user
 //! clicks Download → SHA-256-verified staging → the user clicks
 //! Restart/Run installer → staged apply with rollback (see
-//! `veyhost-update`). A build with no pinned release key and no
-//! user-supplied key refuses to check and says so — there is no
-//! fake/default update server.
+//! `veyhost-update`). The verification key is compile-time pinned
+//! only (audit #46 item 4): there is no Settings field, settings
+//! file entry or env var for it. A build with no pinned release
+//! key refuses to check and says so — there is no fake/default
+//! update server.
 
 use std::path::PathBuf;
 use std::sync::mpsc;
@@ -17,7 +19,7 @@ use gpui::{Context, Div, FontWeight, SharedString, div, prelude::*, px, rgb};
 use gpui_kit_assets::IconName;
 use veyhost_update::{
     Applied, AvailableUpdate, CheckOutcome, UpdateSettings, apply, check, current_platform,
-    download, preferred_kind, restart, settings_path, update_target_exe,
+    download, pinned_public_key, preferred_kind, restart, settings_path, update_target_exe,
 };
 
 use crate::components::*;
@@ -27,8 +29,7 @@ use crate::shell::Shell;
 use crate::theme::*;
 
 pub(crate) const UPDATE_FIELD_URL: usize = 0;
-pub(crate) const UPDATE_FIELD_KEY: usize = 1;
-pub(crate) const UPDATE_FIELDS: usize = 2;
+pub(crate) const UPDATE_FIELDS: usize = 1;
 
 pub(crate) enum UpdateTaskResult {
     Checked(Result<CheckOutcome, String>),
@@ -58,7 +59,6 @@ pub(crate) struct UpdateUi {
     pub settings: UpdateSettings,
     pub settings_file: PathBuf,
     pub url_input: String,
-    pub key_input: String,
     pub cursors: [usize; UPDATE_FIELDS],
     pub state: UpdateState,
     /// Download progress `(done, total)` while downloading.
@@ -83,8 +83,7 @@ impl UpdateUi {
         let (progress_tx, progress_rx) = mpsc::channel();
         Self {
             url_input: settings.manifest_url.clone(),
-            key_input: settings.public_key.clone(),
-            cursors: [settings.manifest_url.len(), settings.public_key.len()],
+            cursors: [settings.manifest_url.len()],
             settings,
             settings_file,
             state: UpdateState::Idle,
@@ -101,11 +100,7 @@ impl UpdateUi {
     }
 
     pub fn field_mut(&mut self, index: usize) -> (&mut String, &mut usize) {
-        let buf = match index {
-            UPDATE_FIELD_URL => &mut self.url_input,
-            _ => &mut self.key_input,
-        };
-        (buf, &mut self.cursors[index])
+        (&mut self.url_input, &mut self.cursors[index])
     }
 
     fn busy(&self) -> bool {
@@ -119,7 +114,6 @@ impl UpdateUi {
 impl Shell {
     fn update_save_settings(&mut self) {
         self.update_ui.settings.manifest_url = self.update_ui.url_input.trim().to_string();
-        self.update_ui.settings.public_key = self.update_ui.key_input.trim().to_string();
         if let Err(e) = self.update_ui.settings.save(&self.update_ui.settings_file) {
             self.update_ui.state = UpdateState::Error(format!("Could not save settings: {e}"));
         }
@@ -144,14 +138,15 @@ impl Shell {
             }
             return;
         };
-        let public_key = match settings.effective_public_key() {
+        let public_key = match pinned_public_key() {
             Ok(Some(key)) => key,
             Ok(None) => {
                 if !automatic {
                     self.update_ui.state = UpdateState::Error(
                         "This build has no pinned release key, so it cannot verify an \
-                         update manifest. Paste the channel's public key below \
-                         (self-hosted) or use a release build."
+                         update manifest. The key is pinned at build time and cannot \
+                         be supplied at runtime; use a release build (a self-hosted \
+                         channel builds with its own key pinned)."
                             .into(),
                     );
                 }
@@ -303,11 +298,8 @@ impl Shell {
         label: &'static str,
         placeholder: &'static str,
     ) -> Div {
-        let value = match index {
-            UPDATE_FIELD_URL => &self.update_ui.url_input,
-            _ => &self.update_ui.key_input,
-        };
-        let key = ["update-url", "update-key"][index];
+        let value = &self.update_ui.url_input;
+        let key = ["update-url"][index];
         let caret = self.input_caret(key, value, self.update_ui.cursors[index]);
         let field = focus_ring(
             form_field(
@@ -568,11 +560,6 @@ impl Shell {
                 UPDATE_FIELD_URL,
                 "Update manifest URL (self-hosted; empty = build default)",
                 "https://example.com/veyhost/manifest.json",
-            ))
-            .child(self.update_text_field(
-                UPDATE_FIELD_KEY,
-                "Channel public key (base64; empty = pinned release key)",
-                "base64 Ed25519 public key",
             ))
             .child(
                 div()

@@ -8,6 +8,17 @@
 //! a per-file error is recorded and the job continues; only
 //! cancellation or a fatal planning failure stops it.
 //!
+//! Download containment (audit #46 item 5): the server is not
+//! trusted to name local files. Every remote name must be one
+//! safe local component (no `/`, `\`, drive/UNC/ADS forms, `.` /
+//! `..`, trailing dot/space or Windows device names — checked on
+//! every platform, not just Windows), destinations are built by
+//! joining that component under the chosen directory, an existing
+//! parent directory that resolves (via symlink) outside the
+//! chosen root is refused, overwriting replaces a symlink itself
+//! instead of following it, and setuid/setgid/sticky bits from
+//! the remote mode are stripped.
+//!
 //! Conflict contract: when a destination file already exists the
 //! caller's resolver decides — overwrite (restart), skip, rename,
 //! or resume (append at the existing size, assuming the existing
@@ -24,7 +35,6 @@ use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 
 use crate::client::SftpClient;
-use crate::local::join_local;
 use crate::{EntryKind, Result, SftpError, base_name_remote, join_remote};
 
 const CHUNK: usize = 128 * 1024;
@@ -190,6 +200,209 @@ struct PlannedFile {
     modified_unix: Option<i64>,
 }
 
+// ---------- download containment (audit #46 item 5) ----------
+
+fn unsafe_download_name(name: &str) -> SftpError {
+    SftpError::Failed {
+        operation: "download".into(),
+        path: name.to_string(),
+        detail: "unsafe file name from server; refusing to write it locally".into(),
+    }
+}
+
+/// One safe local file-name component, or refusal. The remote
+/// name is attacker-controlled when the server is malicious, so
+/// this rejects — on every platform, so a name that is harmless
+/// on Unix cannot traverse on Windows — anything that is not a
+/// single plain component: empty, `.`/`..`, either separator
+/// (`../x`, `..\..\x`, `/x`, `\x`, `\\server\share`), a drive or
+/// NTFS alternate-stream colon (`C:\x`, `C:x`, `file:stream`),
+/// Windows-invalid characters and control characters, a trailing
+/// dot or space (Windows strips them, turning `.. ` / `...` into
+/// traversal aliases), and Windows device names (`CON`, `NUL`,
+/// `COM1`, … with any extension).
+fn validate_download_name(name: &str) -> Result<String> {
+    if name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.ends_with('.')
+        || name.ends_with(' ')
+        || name.chars().any(|c| {
+            c.is_control() || matches!(c, '/' | '\\' | ':' | '<' | '>' | '"' | '|' | '?' | '*')
+        })
+    {
+        return Err(unsafe_download_name(name));
+    }
+    let stem = name.split('.').next().unwrap_or_default();
+    let stem_upper = stem.to_ascii_uppercase();
+    let reserved = matches!(stem_upper.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || (stem_upper.len() == 4
+            && (stem_upper.starts_with("COM") || stem_upper.starts_with("LPT"))
+            && stem_upper.as_bytes()[3].is_ascii_digit()
+            && stem_upper.as_bytes()[3] != b'0');
+    if reserved {
+        return Err(unsafe_download_name(name));
+    }
+    Ok(name.to_string())
+}
+
+/// Join a validated name under `parent`. The result's parent is
+/// exactly `parent` by construction — a validated component can
+/// never reset or climb out of the destination directory.
+fn contained_child(parent: &Path, name: &str) -> Result<PathBuf> {
+    let name = validate_download_name(name)?;
+    let dest = parent.join(&name);
+    debug_assert_eq!(dest.parent(), Some(parent));
+    Ok(dest)
+}
+
+/// Remote mode bits that may land on a local file: permissions
+/// only. Setuid/setgid (and sticky) from a malicious or careless
+/// server must not be planted locally.
+fn download_mode(mode: u32) -> u32 {
+    mode & 0o777
+}
+
+/// Canonical destination root for a download job. The directory
+/// is the user's local choice and must already exist; everything
+/// written must resolve inside this root.
+fn canonical_download_root(dest_dir: &str) -> Result<PathBuf> {
+    let root = std::fs::canonicalize(dest_dir).map_err(|e| SftpError::local(dest_dir, &e))?;
+    if !root.is_dir() {
+        return Err(SftpError::Failed {
+            operation: "download".into(),
+            path: dest_dir.to_string(),
+            detail: "destination is not a directory".into(),
+        });
+    }
+    Ok(root)
+}
+
+/// Refuse when `dir` (an existing destination directory) resolves
+/// outside `root` — e.g. a pre-planted symlink `dest/sub -> /etc`
+/// merging a downloaded tree into a system directory. A symlink
+/// that resolves *inside* the root stays allowed.
+fn ensure_dir_contained(root: &Path, dir: &Path) -> Result<()> {
+    let canonical =
+        std::fs::canonicalize(dir).map_err(|e| SftpError::local(&dir.display().to_string(), &e))?;
+    if !canonical.is_dir() || !canonical.starts_with(root) {
+        return Err(SftpError::Failed {
+            operation: "download".into(),
+            path: dir.display().to_string(),
+            detail: "destination directory resolves outside the chosen download folder; refusing"
+                .into(),
+        });
+    }
+    Ok(())
+}
+
+fn ensure_parent_contained(root: &Path, dest: &Path) -> Result<()> {
+    let parent = dest.parent().unwrap_or_else(|| Path::new("."));
+    ensure_dir_contained(root, parent)
+}
+
+/// True when the destination's parent already exists and resolves
+/// outside the root (checked before prompting about conflicts;
+/// `open_download_dest` re-checks at write time).
+fn parent_escapes(root: &Path, dest: &Path) -> bool {
+    let parent = dest.parent().unwrap_or_else(|| Path::new("."));
+    match std::fs::canonicalize(parent) {
+        Ok(canonical) => !canonical.starts_with(root),
+        Err(_) => false,
+    }
+}
+
+/// Open the local destination for a download without ever
+/// following a symlink at `dest`:
+///
+/// - parent must resolve inside `root` (see above);
+/// - resume appends only to an existing regular file (a symlink
+///   is refused, and on Unix the opened file's dev/inode must
+///   match the lstat, so a swap between check and open is caught
+///   before any byte is written);
+/// - overwrite unlinks whatever regular file or symlink is there
+///   and creates a fresh file with `create_new`, so neither a
+///   symlink target nor a hardlinked file is written through,
+///   and a symlink swapped in after the check makes the create
+///   fail instead of being followed;
+/// - directories and non-regular files (devices, FIFOs, sockets)
+///   are refused.
+fn open_download_dest(root: &Path, dest: &Path, resume_from: u64) -> Result<std::fs::File> {
+    ensure_parent_contained(root, dest)?;
+    let dest_str = dest.display().to_string();
+    let create_new = |dest: &Path| {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(dest)
+            .map_err(|e| SftpError::local(&dest.display().to_string(), &e))
+    };
+    match std::fs::symlink_metadata(dest) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            if resume_from > 0 {
+                return Err(SftpError::Failed {
+                    operation: "download".into(),
+                    path: dest_str,
+                    detail: "destination is a symlink; refusing to resume through it \
+                             (overwrite replaces the link itself)"
+                        .into(),
+                });
+            }
+            std::fs::remove_file(dest).map_err(|e| SftpError::local(&dest_str, &e))?;
+            create_new(dest)
+        }
+        Ok(meta) if meta.is_dir() => Err(SftpError::Failed {
+            operation: "download".into(),
+            path: dest_str,
+            detail: "destination is a directory".into(),
+        }),
+        Ok(meta) if !meta.is_file() => Err(SftpError::Failed {
+            operation: "download".into(),
+            path: dest_str,
+            detail: "destination is not a regular file; refusing to write to it".into(),
+        }),
+        Ok(meta) => {
+            if resume_from > 0 {
+                let file = std::fs::OpenOptions::new()
+                    .append(true)
+                    .open(dest)
+                    .map_err(|e| SftpError::local(&dest_str, &e))?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt as _;
+                    let opened = file
+                        .metadata()
+                        .map_err(|e| SftpError::local(&dest_str, &e))?;
+                    if opened.dev() != meta.dev() || opened.ino() != meta.ino() {
+                        return Err(SftpError::Failed {
+                            operation: "download".into(),
+                            path: dest_str,
+                            detail: "destination changed while opening; refusing to resume".into(),
+                        });
+                    }
+                }
+                #[cfg(not(unix))]
+                let _ = &meta;
+                Ok(file)
+            } else {
+                std::fs::remove_file(dest).map_err(|e| SftpError::local(&dest_str, &e))?;
+                create_new(dest)
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if resume_from > 0 {
+                return Err(SftpError::Failed {
+                    operation: "download".into(),
+                    path: dest_str,
+                    detail: "cannot resume: destination file no longer exists".into(),
+                });
+            }
+            create_new(dest)
+        }
+        Err(e) => Err(SftpError::local(&dest_str, &e)),
+    }
+}
+
 /// Run one transfer job to completion (or cancellation).
 pub async fn run_transfer(
     client: &SftpClient,
@@ -201,6 +414,12 @@ pub async fn run_transfer(
     let mut outcome = TransferOutcome::default();
     let mut plan: Vec<PlannedFile> = Vec::new();
     let mut dirs_to_create: Vec<String> = Vec::new();
+    // Downloads are contained under the canonical destination
+    // root (audit #46 item 5); uploads have no local destination.
+    let download_root = match spec.direction {
+        Direction::Download => Some(canonical_download_root(&spec.dest_dir)?),
+        Direction::Upload => None,
+    };
 
     // ---- plan: walk sources, collect files + directories ----
     for source in &spec.sources {
@@ -209,13 +428,18 @@ pub async fn run_transfer(
                 plan_upload(source, &spec.dest_dir, 0, &mut plan, &mut dirs_to_create)
             }
             Direction::Download => {
+                let mut sink = DownloadPlan {
+                    plan: &mut plan,
+                    dirs: &mut dirs_to_create,
+                    errors: &mut outcome.errors,
+                };
                 plan_download(
                     client,
                     source,
-                    &spec.dest_dir,
+                    Path::new(&spec.dest_dir),
+                    None,
                     0,
-                    &mut plan,
-                    &mut dirs_to_create,
+                    &mut sink,
                 )
                 .await
             }
@@ -266,11 +490,20 @@ pub async fn run_transfer(
                     _ => Err(e),
                 },
             },
-            Direction::Download => match tokio::fs::create_dir(dir).await {
-                Ok(()) => Ok(()),
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
-                Err(e) => Err(SftpError::local(dir, &e)),
-            },
+            Direction::Download => {
+                let created = match tokio::fs::create_dir(dir).await {
+                    Ok(()) => Ok(()),
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+                    Err(e) => Err(SftpError::local(dir, &e)),
+                };
+                // An existing entry here may be a symlink out of
+                // the download root; merging into it is refused
+                // (and the per-file open re-checks the parent).
+                created.and_then(|()| {
+                    let root = download_root.as_deref().unwrap_or_else(|| Path::new("."));
+                    ensure_dir_contained(root, Path::new(dir))
+                })
+            }
         };
         if let Err(e) = created {
             outcome.errors.push(TransferFileError {
@@ -287,6 +520,22 @@ pub async fn run_transfer(
             break;
         }
         report(progress, file, 0, outcome.files_done, bytes_done);
+
+        // A destination parent that already resolves outside the
+        // download root (planted symlink) is refused before any
+        // conflict prompt; open_download_dest re-checks at write.
+        if let Some(root) = &download_root
+            && parent_escapes(root, Path::new(&file.dest_path))
+        {
+            outcome.errors.push(TransferFileError {
+                path: file.dest_path.clone(),
+                message: format!(
+                    "destination {} resolves outside the chosen download folder; file not transferred",
+                    file.dest_path
+                ),
+            });
+            continue;
+        }
 
         // Conflict check against the live destination.
         let existing = match spec.direction {
@@ -351,16 +600,30 @@ pub async fn run_transfer(
                         resume_from = entry.size;
                     }
                     ConflictDecision::Rename(new_name) => {
-                        let parent = match spec.direction {
-                            Direction::Upload => crate::parent_remote(&file.dest_path),
-                            Direction::Download => Path::new(&file.dest_path)
-                                .parent()
-                                .map(|p| p.display().to_string())
-                                .unwrap_or_default(),
-                        };
                         dest_path = match spec.direction {
-                            Direction::Upload => join_remote(&parent, &new_name),
-                            Direction::Download => join_local(&parent, &new_name),
+                            Direction::Upload => {
+                                join_remote(&crate::parent_remote(&file.dest_path), &new_name)
+                            }
+                            Direction::Download => {
+                                // The rename target is a local name
+                                // too: same containment validation
+                                // as a server-supplied name, so
+                                // `..\x`, `C:\x` etc. cannot move
+                                // the download out of its folder.
+                                let parent = Path::new(&file.dest_path)
+                                    .parent()
+                                    .unwrap_or_else(|| Path::new("."));
+                                match contained_child(parent, &new_name) {
+                                    Ok(path) => path.display().to_string(),
+                                    Err(e) => {
+                                        outcome.errors.push(TransferFileError {
+                                            path: file.dest_path.clone(),
+                                            message: e.user_message(),
+                                        });
+                                        continue;
+                                    }
+                                }
+                            }
                         };
                         // Renaming onto another existing file is a
                         // fresh conflict, not a silent overwrite.
@@ -421,6 +684,7 @@ pub async fn run_transfer(
                 download_one(
                     client,
                     file,
+                    download_root.as_deref().unwrap_or_else(|| Path::new(".")),
                     &dest_path,
                     resume_from,
                     control,
@@ -520,6 +784,7 @@ async fn upload_one(
 async fn download_one(
     client: &SftpClient,
     file: &PlannedFile,
+    download_root: &Path,
     dest_path: &str,
     resume_from: u64,
     control: &TransferControl,
@@ -536,17 +801,10 @@ async fn download_one(
                 detail: e.to_string(),
             })?;
     }
-    let mut options = tokio::fs::OpenOptions::new();
-    options.write(true).create(true);
-    if resume_from == 0 {
-        options.truncate(true);
-    } else {
-        options.append(true);
-    }
-    let mut local = options
-        .open(dest_path)
-        .await
-        .map_err(|e| SftpError::local(dest_path, &e))?;
+    // Contained, symlink-safe open (audit #46 item 5): never
+    // truncates through a symlink or writes outside the root.
+    let local = open_download_dest(download_root, Path::new(dest_path), resume_from)?;
+    let mut local = tokio::fs::File::from_std(local);
     let mut done = resume_from;
     let mut buffer = vec![0u8; CHUNK];
     loop {
@@ -575,7 +833,9 @@ async fn download_one(
         .map_err(|e| SftpError::local(dest_path, &e))?;
     drop(local);
     if let Some(mode) = file.mode {
-        let _ = crate::chmod_local(dest_path, mode & 0o7777);
+        // Permissions only: setuid/setgid/sticky from the server
+        // are stripped, never planted locally.
+        let _ = crate::chmod_local(dest_path, download_mode(mode));
     }
     Ok(())
 }
@@ -633,13 +893,22 @@ fn plan_upload(
     }
 }
 
+/// Accumulators for download planning: files to transfer,
+/// directories to create, and per-child errors (one bad child
+/// never kills its siblings).
+struct DownloadPlan<'a> {
+    plan: &'a mut Vec<PlannedFile>,
+    dirs: &'a mut Vec<String>,
+    errors: &'a mut Vec<TransferFileError>,
+}
+
 async fn plan_download(
     client: &SftpClient,
     source: &str,
-    dest_dir: &str,
+    dest_parent: &Path,
+    dest_name: Option<String>,
     depth: usize,
-    plan: &mut Vec<PlannedFile>,
-    dirs: &mut Vec<String>,
+    sink: &mut DownloadPlan<'_>,
 ) -> Result<()> {
     if depth > MAX_DEPTH {
         return Err(SftpError::Failed {
@@ -649,28 +918,53 @@ async fn plan_download(
         });
     }
     let entry = client.stat(source).await?;
-    let name = base_name_remote(source);
+    // The local name is validated before it ever touches a path:
+    // for a child it was validated from the listing entry (not
+    // derived from a server-built path), for a top-level source
+    // its basename must pass the same check.
+    let name = match dest_name {
+        Some(name) => name,
+        None => validate_download_name(&base_name_remote(source))?,
+    };
     if entry.kind == EntryKind::Dir {
-        let dest = join_local(dest_dir, &name);
-        dirs.push(dest.clone());
+        let dest = contained_child(dest_parent, &name)?;
+        sink.dirs.push(dest.display().to_string());
         let mut children = client.list(source).await?;
         children.sort_by(|a, b| a.name.cmp(&b.name));
         for child in children {
-            Box::pin(plan_download(
+            // One malicious or broken child is a per-file error;
+            // its siblings still download.
+            let child_name = match validate_download_name(&child.name) {
+                Ok(name) => name,
+                Err(e) => {
+                    sink.errors.push(TransferFileError {
+                        path: child.path.clone(),
+                        message: e.user_message(),
+                    });
+                    continue;
+                }
+            };
+            if let Err(e) = Box::pin(plan_download(
                 client,
                 &child.path,
                 &dest,
+                Some(child_name),
                 depth + 1,
-                plan,
-                dirs,
+                sink,
             ))
-            .await?;
+            .await
+            {
+                sink.errors.push(TransferFileError {
+                    path: child.path.clone(),
+                    message: e.user_message(),
+                });
+            }
         }
         Ok(())
     } else if entry.kind == EntryKind::File || entry.kind == EntryKind::Symlink {
-        plan.push(PlannedFile {
+        sink.plan.push(PlannedFile {
             source_path: source.to_string(),
-            dest_path: join_local(dest_dir, &name),
+            dest_path: contained_child(dest_parent, &name)?.display().to_string(),
             name,
             size: entry.size,
             mode: entry.mode,
@@ -681,5 +975,191 @@ async fn plan_download(
         Err(SftpError::Unsupported {
             detail: format!("{source} is not a regular file or directory"),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write as _;
+
+    fn temp_root(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "veyhost-transfer-test-{label}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// Audit #46 item 5, adversarial names: every traversal or
+    /// Windows-alias form a malicious server can put in a listing
+    /// is refused, on every platform.
+    #[test]
+    fn download_names_reject_traversal_and_windows_forms() {
+        for name in [
+            "",
+            ".",
+            "..",
+            "../evil",
+            "..\\evil",
+            "..\\..\\evil",
+            "../../etc/passwd",
+            "/etc/passwd",
+            "\\evil",
+            "\\\\server\\share\\evil",
+            "C:\\evil",
+            "C:/evil",
+            "C:evil",
+            "c:..\\evil",
+            "a/b",
+            "a\\b",
+            "file:stream",
+            ".. ",
+            "...",
+            "evil.",
+            "evil ",
+            "CON",
+            "con.txt",
+            "PRN",
+            "AUX",
+            "NUL",
+            "COM1",
+            "lpt9.txt",
+            "a\0b",
+            "a<b",
+            "a|b",
+            "a?b",
+            "a*b",
+            "a\"b",
+        ] {
+            assert!(
+                validate_download_name(name).is_err(),
+                "must reject {name:?}"
+            );
+        }
+        for name in [
+            "hello.txt",
+            ".hidden",
+            "..hidden",
+            "a..b",
+            "file name.txt",
+            "C.txt",
+            "COM10.txt",
+            "console.log",
+            "résumé.pdf",
+        ] {
+            assert_eq!(validate_download_name(name).unwrap(), name);
+        }
+    }
+
+    #[test]
+    fn contained_child_stays_under_parent() {
+        let parent = Path::new("/chosen/downloads");
+        assert_eq!(
+            contained_child(parent, "ok.txt").unwrap(),
+            parent.join("ok.txt")
+        );
+        for name in ["..", "../x", "..\\x", "C:\\x", "/x"] {
+            assert!(contained_child(parent, name).is_err(), "{name:?}");
+        }
+    }
+
+    #[test]
+    fn download_mode_strips_special_bits() {
+        assert_eq!(download_mode(0o104755), 0o755);
+        assert_eq!(download_mode(0o102777), 0o777);
+        assert_eq!(download_mode(0o101777), 0o777);
+        assert_eq!(download_mode(0o107777), 0o777);
+        assert_eq!(download_mode(0o100644), 0o644);
+        assert_eq!(download_mode(0o40755), 0o755);
+    }
+
+    #[test]
+    fn open_download_dest_creates_and_overwrites_regular_file() {
+        let root = temp_root("regular");
+        let canonical = canonical_download_root(&root.display().to_string()).unwrap();
+        let dest = root.join("file.txt");
+        let mut file = open_download_dest(&canonical, &dest, 0).unwrap();
+        file.write_all(b"one").unwrap();
+        drop(file);
+        // Overwrite replaces the file; resume appends to it.
+        let mut file = open_download_dest(&canonical, &dest, 0).unwrap();
+        file.write_all(b"two").unwrap();
+        drop(file);
+        assert_eq!(std::fs::read(&dest).unwrap(), b"two");
+        let mut file = open_download_dest(&canonical, &dest, 3).unwrap();
+        file.write_all(b"!").unwrap();
+        drop(file);
+        assert_eq!(std::fs::read(&dest).unwrap(), b"two!");
+        // Resume of a missing file is refused, not fabricated.
+        assert!(open_download_dest(&canonical, &root.join("gone.txt"), 5).is_err());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Overwrite must replace the symlink itself, never write
+    /// through it to the target; resume through a symlink is
+    /// refused outright.
+    #[cfg(unix)]
+    #[test]
+    fn open_download_dest_never_follows_symlink() {
+        let root = temp_root("symlink");
+        let outside = temp_root("symlink-outside");
+        let victim = outside.join("victim.txt");
+        std::fs::write(&victim, b"original").unwrap();
+        let dest = root.join("file.txt");
+        std::os::unix::fs::symlink(&victim, &dest).unwrap();
+        let canonical = canonical_download_root(&root.display().to_string()).unwrap();
+
+        // Resume through the link: refused, target untouched.
+        assert!(open_download_dest(&canonical, &dest, 4).is_err());
+        assert_eq!(std::fs::read(&victim).unwrap(), b"original");
+
+        // Overwrite: the link is replaced by a regular file.
+        let mut file = open_download_dest(&canonical, &dest, 0).unwrap();
+        file.write_all(b"downloaded").unwrap();
+        drop(file);
+        assert_eq!(std::fs::read(&victim).unwrap(), b"original");
+        assert_eq!(std::fs::read(&dest).unwrap(), b"downloaded");
+        assert!(
+            !std::fs::symlink_metadata(&dest)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&outside);
+    }
+
+    /// A pre-planted symlinked subdirectory pointing outside the
+    /// download root must not receive downloaded files.
+    #[cfg(unix)]
+    #[test]
+    fn open_download_dest_rejects_escaping_parent() {
+        let root = temp_root("escape");
+        let outside = temp_root("escape-outside");
+        std::os::unix::fs::symlink(&outside, root.join("sub")).unwrap();
+        let canonical = canonical_download_root(&root.display().to_string()).unwrap();
+        let dest = root.join("sub/evil.txt");
+        assert!(parent_escapes(&canonical, &dest));
+        assert!(open_download_dest(&canonical, &dest, 0).is_err());
+        assert!(!outside.join("evil.txt").exists());
+        assert!(ensure_dir_contained(&canonical, &root.join("sub")).is_err());
+
+        // A symlink that resolves inside the root is fine.
+        std::fs::create_dir_all(root.join("real")).unwrap();
+        std::os::unix::fs::symlink(root.join("real"), root.join("alias")).unwrap();
+        let dest = root.join("alias/ok.txt");
+        assert!(!parent_escapes(&canonical, &dest));
+        let mut file = open_download_dest(&canonical, &dest, 0).unwrap();
+        file.write_all(b"ok").unwrap();
+        drop(file);
+        assert_eq!(std::fs::read(root.join("real/ok.txt")).unwrap(), b"ok");
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&outside);
     }
 }

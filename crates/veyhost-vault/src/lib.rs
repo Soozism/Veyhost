@@ -279,9 +279,36 @@ impl SharingKeypair {
         BASE64.encode(x25519_dalek::PublicKey::from(&secret).as_bytes())
     }
 
+    /// This keypair's own fingerprint, to show the user so they can
+    /// read it to teammates who are about to invite them (#44).
+    pub fn fingerprint(&self) -> String {
+        sharing_key_fingerprint(&self.public_key_b64()).expect("own public key is well-formed")
+    }
+
     fn static_secret(&self) -> x25519_dalek::StaticSecret {
         x25519_dalek::StaticSecret::from(self.secret)
     }
+}
+
+/// SHA-256 fingerprint of a sharing public key, for out-of-band
+/// comparison before a team key is wrapped for it (issue #44).
+/// The sync server hands out public keys, so without this check a
+/// malicious server could substitute its own key at invite or
+/// rotation time and receive the team vault key. Format:
+/// `SHA256:AB12 CD34 …` — the full 256-bit digest as grouped hex,
+/// meant to be read aloud / compared character by character with
+/// the key owner through a channel the server does not control.
+pub fn sharing_key_fingerprint(public_key_b64: &str) -> Result<String> {
+    use sha2::Digest;
+    let key = parse_public_key(public_key_b64)?;
+    let digest = sha2::Sha256::digest(key.as_bytes());
+    let hex: String = digest.iter().map(|b| format!("{b:02X}")).collect();
+    let groups: Vec<&str> = hex
+        .as_bytes()
+        .chunks(4)
+        .map(|c| std::str::from_utf8(c).expect("hex is ascii"))
+        .collect();
+    Ok(format!("SHA256:{}", groups.join(" ")))
 }
 
 fn parse_public_key(public_key_b64: &str) -> Result<x25519_dalek::PublicKey> {
@@ -504,6 +531,31 @@ mod tests {
         assert!(unwrap_vault_key_for_member(&alice, &tampered, context).is_err());
         // Debug never prints the secret.
         assert!(!format!("{alice:?}").contains(&alice.secret_b64()));
+    }
+
+    #[test]
+    fn sharing_key_fingerprint_is_sha256_of_raw_key() {
+        use sha2::Digest;
+        let alice = SharingKeypair::generate();
+        let bob = SharingKeypair::generate();
+        let fp = sharing_key_fingerprint(&alice.public_key_b64()).unwrap();
+        // Independently computed digest of the raw 32 key bytes.
+        let raw = BASE64.decode(alice.public_key_b64()).unwrap();
+        let expected: String = sha2::Sha256::digest(&raw)
+            .iter()
+            .map(|b| format!("{b:02X}"))
+            .collect();
+        assert_eq!(fp.replace([' ', ':'], "").replace("SHA256", ""), expected);
+        assert!(fp.starts_with("SHA256:"));
+        // Stable for the same key, different for another key, and
+        // malformed keys are refused instead of fingerprinted.
+        assert_eq!(
+            fp,
+            sharing_key_fingerprint(&alice.public_key_b64()).unwrap()
+        );
+        assert_ne!(fp, sharing_key_fingerprint(&bob.public_key_b64()).unwrap());
+        assert!(sharing_key_fingerprint("AAAA").is_err());
+        assert!(sharing_key_fingerprint("not-base64!!").is_err());
     }
 
     #[test]

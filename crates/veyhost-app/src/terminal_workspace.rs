@@ -638,8 +638,10 @@ impl Shell {
         }
     }
 
-    /// Raw bytes to every recipient (dev-send affordance; real
-    /// typing/paste go through the per-recipient encoders above).
+    /// Raw bytes to every recipient (dev-send affordance, debug
+    /// builds only; real typing/paste go through the
+    /// per-recipient encoders above).
+    #[cfg(debug_assertions)]
     pub fn send_terminal_bytes(&mut self, bytes: &[u8]) {
         for id in self.input_recipients() {
             if let Some(session) = self.term_sessions.iter_mut().find(|s| s.id == id)
@@ -929,11 +931,13 @@ impl Shell {
         player.advance(dt)
     }
 
-    /// Dev/screenshot affordances (throwaway vaults only):
+    /// Dev/screenshot affordances (throwaway vaults, debug
+    /// builds only — audit #46 item 3):
     /// `VEYHOST_DEV_LOCAL=1`, `VEYHOST_DEV_SPLIT=right|down`,
     /// `VEYHOST_DEV_BROADCAST=1`, `VEYHOST_DEV_SEARCH=<query>`,
     /// `VEYHOST_DEV_RECORD=1`, `VEYHOST_DEV_REPLAY=<path>`. Runs
     /// after unlock, after any dev auto-connect.
+    #[cfg(debug_assertions)]
     pub fn dev_terminal_setup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if std::env::var("VEYHOST_DEV_LOCAL").as_deref() == Ok("1")
             && !self.term_sessions.iter().any(|s| s.is_local())
@@ -989,6 +993,12 @@ impl Shell {
             self.main_view = crate::shell::MainView::Workspace;
         }
     }
+
+    /// Release builds: the `VEYHOST_DEV_*` terminal hooks above are
+    /// compiled out entirely (audit #46 item 3), so this is a no-op
+    /// and none of the env names exist in the binary.
+    #[cfg(not(debug_assertions))]
+    pub fn dev_terminal_setup(&mut self, _window: &mut Window, _cx: &mut Context<Self>) {}
 }
 
 // Keep the geometry/snapshot cache types named in one place for the

@@ -265,9 +265,10 @@ class VaultRepository {
     String? syncError;
     var fromCacheOnly = false;
 
-    var cache =
-        await store.loadCache(session.vaultId) ??
-        VaultCache(vaultId: session.vaultId, revision: 0, records: {});
+    var cache = _freshCacheIfLegacy(
+      await store.loadCache(session.vaultId) ??
+          VaultCache(vaultId: session.vaultId, revision: 0, records: {}),
+    );
     try {
       // Pick up a re-wrapped key (master-password change on desktop)
       // and the current vault list before pulling.
@@ -281,20 +282,24 @@ class VaultRepository {
           await store.saveSession(_session!);
         }
       }
-      final pulled = await api.pullAll(
-        session.token,
-        session.vaultId,
-        cache.revision,
-      );
-      for (final r in pulled.records) {
-        if (r.deleted) {
-          cache.records.remove(r.id);
-        } else {
-          cache.records[r.id] = r;
-        }
-      }
-      cache.revision = pulled.vaultRevision;
+      final since = cache.revision;
+      final pulled = await api.pullAll(session.token, session.vaultId, since);
+      await _applyPulled(cache, pulled, key, sinceRevision: since, team: false);
       await store.saveCache(cache);
+    } on VaultCryptoException catch (e) {
+      // Forged/rolled-back/legacy records: keep the last verified
+      // cache, surface why, never apply the tampered delta.
+      syncError = e.message;
+      fromCacheOnly = true;
+      if (cache.records.isEmpty) {
+        return UnlockResult(
+          data: VaultData(),
+          teams: const [],
+          invites: const [],
+          syncError: syncError,
+          fromCacheOnly: true,
+        );
+      }
     } on SyncApiException catch (e) {
       syncError = e.message;
       fromCacheOnly = true;
@@ -326,6 +331,8 @@ class VaultRepository {
           if (team != null) teams.add(team);
         }
       } on SyncApiException catch (e) {
+        syncError = syncError ?? e.message;
+      } on VaultCryptoException catch (e) {
         syncError = syncError ?? e.message;
       }
     }
@@ -363,39 +370,30 @@ class VaultRepository {
     } on VaultCryptoException {
       return null; // e.g. key rotated before this device re-synced
     }
-    var cache =
-        await store.loadCache(info.vaultId) ??
-        VaultCache(vaultId: info.vaultId, revision: 0, records: {});
+    var cache = _freshCacheIfLegacy(
+      await store.loadCache(info.vaultId) ??
+          VaultCache(vaultId: info.vaultId, revision: 0, records: {}),
+    );
     // A rotation re-encrypts every record; cached ciphertext under
     // the old key would fail AEAD. Pull from scratch when the epoch
     // moved past what the cache could hold: cheapest correct rule is
     // a full pull if any cached record fails to decrypt (handled by
     // retry below), so first try the delta.
-    final pulled = await api.pullAll(
-      session.token,
-      info.vaultId,
-      cache.revision,
+    final since = cache.revision;
+    final pulled = await api.pullAll(session.token, info.vaultId, since);
+    await _applyPulled(
+      cache,
+      pulled,
+      teamKey,
+      sinceRevision: since,
+      team: true,
     );
-    for (final r in pulled.records) {
-      if (r.deleted) {
-        cache.records.remove(r.id);
-      } else {
-        cache.records[r.id] = r;
-      }
-    }
-    cache.revision = pulled.vaultRevision;
     var data = await _decryptVault(teamKey, cache.records.values);
     if (data.undecryptable > 0 && cache.records.isNotEmpty) {
       // Likely a key rotation: refetch everything under the new key.
       final full = await api.pullAll(session.token, info.vaultId, 0);
-      cache = VaultCache(
-        vaultId: info.vaultId,
-        revision: full.vaultRevision,
-        records: {
-          for (final r in full.records)
-            if (!r.deleted) r.id: r,
-        },
-      );
+      cache = VaultCache(vaultId: info.vaultId, revision: 0, records: {});
+      await _applyPulled(cache, full, teamKey, sinceRevision: 0, team: true);
       data = await _decryptVault(teamKey, cache.records.values);
     }
     await store.saveCache(cache);
@@ -409,6 +407,94 @@ class VaultRepository {
       groups: data.groups,
       tags: data.tags,
     );
+  }
+
+  /// A cache holding legacy v1 envelopes cannot be trusted or
+  /// delta-updated (issue #45): drop it and pull from scratch.
+  /// The full pull then verifies every record as v2, or fails
+  /// closed until a desktop sync migrates the vault.
+  VaultCache _freshCacheIfLegacy(VaultCache cache) {
+    if (cache.records.values.any((r) => r.formatVersion != 2)) {
+      return VaultCache(vaultId: cache.vaultId, revision: 0, records: {});
+    }
+    return cache;
+  }
+
+  /// Verify and apply one pulled delta to [cache] (issue #45):
+  /// vault revision never goes backwards, record revisions are
+  /// strictly increasing and newer than the cache, every record
+  /// belongs to this vault, personal-only kinds never arrive in a
+  /// team vault, the authenticated base chain does not replay an
+  /// old version over a newer known one (or resurrect a deleted
+  /// record), and each envelope — tombstones included —
+  /// authenticates under [key] before it changes anything.
+  /// [sinceRevision] is what was asked for (0 for a full pull).
+  Future<void> _applyPulled(
+    VaultCache cache,
+    PullResult pulled,
+    List<int> key, {
+    required int sinceRevision,
+    required bool team,
+  }) async {
+    if (pulled.vaultRevision < cache.revision) {
+      throw VaultCryptoException(
+        'Sync server rolled this vault back from revision '
+        '${cache.revision} to ${pulled.vaultRevision}; refusing to sync',
+      );
+    }
+    var previous = sinceRevision;
+    for (final r in pulled.records) {
+      if (r.vaultId != cache.vaultId) {
+        throw const VaultCryptoException(
+          'Sync server sent a record for a different vault; refusing',
+        );
+      }
+      if (team &&
+          (r.kind == 'settings' ||
+              r.kind == 'team_identity' ||
+              r.kind == 'known_host')) {
+        throw VaultCryptoException(
+          'Sync server sent a personal-only ${r.kind} record inside a '
+          'team vault; refusing',
+        );
+      }
+      if (r.revision <= previous || r.revision > pulled.vaultRevision) {
+        throw const VaultCryptoException(
+          'Sync server sent records out of revision order; refusing',
+        );
+      }
+      previous = r.revision;
+      if (r.baseRevision >= r.revision) {
+        throw const VaultCryptoException(
+          'Sync server sent a record with an impossible revision; refusing',
+        );
+      }
+      final known = cache.records[r.id];
+      if (known != null) {
+        if (known.kind != r.kind || r.baseRevision < known.revision) {
+          throw const VaultCryptoException(
+            'Sync server replayed an old record version; refusing',
+          );
+        }
+      } else if (sinceRevision > 0 &&
+          r.baseRevision != 0 &&
+          r.baseRevision <= cache.revision) {
+        // Not in cache but based on a revision we already passed:
+        // it was deleted here (tombstones are not cached) or
+        // withheld — either way, do not resurrect it.
+        throw const VaultCryptoException(
+          'Sync server replayed a deleted record; refusing',
+        );
+      }
+      // Authenticate (throws on any forgery) before applying.
+      await decryptRecord(key, r);
+      if (r.deleted) {
+        cache.records.remove(r.id);
+      } else {
+        cache.records[r.id] = r;
+      }
+    }
+    cache.revision = pulled.vaultRevision;
   }
 
   Future<VaultData> _decryptVault(
@@ -431,6 +517,7 @@ class VaultRepository {
       final Map<String, dynamic> json;
       try {
         final text = await decryptRecord(key, record);
+        if (text == null) continue; // authenticated tombstone
         json = (jsonDecode(text) as Map).cast<String, dynamic>();
       } catch (_) {
         undecryptable++;

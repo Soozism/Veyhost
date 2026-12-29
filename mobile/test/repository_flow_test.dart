@@ -57,15 +57,25 @@ void main() {
       Map<String, dynamic> json,
       int rev,
     ) async {
+      final wrapper = {
+        'v': 2,
+        'vault_id': vaultId,
+        'id': id,
+        'kind': kind,
+        'deleted': false,
+        'base_revision': 0,
+        'body': json,
+      };
       final blob = await encryptBlob(
         vaultKey,
-        utf8.encode(jsonEncode(json)),
-        utf8.encode('veyhost/record/v1/$vaultId/$id'),
+        utf8.encode(jsonEncode(wrapper)),
+        utf8.encode('veyhost/record/v2/$vaultId/$id/$kind/0/base-0'),
       );
       return {
         'id': id,
         'vault_id': vaultId,
         'kind': kind,
+        'format_version': 2,
         'revision': rev,
         'base_revision': 0,
         'deleted': false,

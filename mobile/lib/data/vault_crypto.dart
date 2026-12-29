@@ -5,7 +5,9 @@
 //   the argon2 crate defaults / OWASP parameters.
 // - Vault key and records: XChaCha20-Poly1305, 24-byte nonce,
 //   ciphertext||tag, AAD `veyhost/vault-key-wrap/v1` for the wrapped
-//   key and `veyhost/record/v1/<vault-id>/<record-id>` per record.
+//   key and, per record (format v2, issue #45),
+//   `veyhost/record/v2/<vault>/<id>/<kind>/<deleted>/base-<rev>`
+//   with the same fields repeated inside the encrypted wrapper.
 // - Team keys: X25519 ephemeral-static + HKDF-SHA256 (salt = ephemeral
 //   public || recipient public, info/AAD =
 //   `veyhost/team-vault-key-wrap/v1/<vault>/epoch-<n>/<account>`).
@@ -130,8 +132,26 @@ Future<Uint8List> unwrapVaultKeyWithRecovery(
   return key;
 }
 
-/// Decrypt one record envelope to its JSON text.
-Future<String> decryptRecord(List<int> vaultKey, RecordEnvelope record) async {
+/// Decrypt and authenticate one record envelope (issue #45).
+/// Returns the record body JSON text, or null for an authenticated
+/// tombstone. Throws [VaultCryptoException] for legacy v1 records
+/// (unauthenticated kind/deleted/tombstone — sync from desktop
+/// first so they are re-uploaded as v2), for any envelope field
+/// that disagrees with the encrypted wrapper, and for AEAD
+/// failures. The caller additionally checks scope and monotonic
+/// revisions before applying anything.
+Future<String?> decryptRecord(List<int> vaultKey, RecordEnvelope record) async {
+  if (record.formatVersion != 2) {
+    throw VaultCryptoException(
+      'Record is in the old unauthenticated format (v${record.formatVersion}); '
+      'sync once from desktop so it is re-uploaded in the authenticated format.',
+    );
+  }
+  if (record.nonceB64.isEmpty || record.ciphertextB64.isEmpty) {
+    throw const VaultCryptoException(
+      'Unauthenticated record (empty ciphertext) refused',
+    );
+  }
   final clear = await _decrypt(
     vaultKey,
     EncryptedBlob(
@@ -140,7 +160,39 @@ Future<String> decryptRecord(List<int> vaultKey, RecordEnvelope record) async {
     ),
     utf8.encode(record.aad),
   );
-  return utf8.decode(clear);
+  final wrapper = jsonDecode(utf8.decode(clear));
+  if (wrapper is! Map ||
+      wrapper['v'] != 2 ||
+      wrapper['vault_id'] != record.vaultId ||
+      wrapper['id'] != record.id ||
+      wrapper['kind'] != record.kind ||
+      wrapper['deleted'] != record.deleted ||
+      wrapper['base_revision'] != record.baseRevision) {
+    throw const VaultCryptoException(
+      'Record envelope does not match its authenticated contents; refused',
+    );
+  }
+  final body = wrapper['body'];
+  if (record.deleted) {
+    if (body != null) {
+      throw const VaultCryptoException('Decryption failed');
+    }
+    return null;
+  }
+  if (body is! Map) {
+    throw const VaultCryptoException('Decryption failed');
+  }
+  if (body['id'] != null && body['id'] != record.id) {
+    throw const VaultCryptoException(
+      'Record body belongs to a different record id; refused',
+    );
+  }
+  if (body['vault_id'] != null && body['vault_id'] != record.vaultId) {
+    throw const VaultCryptoException(
+      'Record body belongs to a different vault; refused',
+    );
+  }
+  return jsonEncode(body);
 }
 
 /// Context binding a wrapped team key to vault/epoch/account,

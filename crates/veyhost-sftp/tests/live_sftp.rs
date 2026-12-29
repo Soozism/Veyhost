@@ -769,3 +769,79 @@ async fn conflict_skip_resume_and_cancel() {
     let remote_bytes = std::fs::read(root.join("big.bin")).unwrap();
     assert_eq!(checksum(&remote_bytes), checksum(&big));
 }
+
+/// Audit #46 item 5, adversarial server: a tree whose listing
+/// contains Windows-traversal names and a setuid file. The good
+/// file downloads (special bits stripped); the malicious names
+/// are per-file errors and nothing lands outside the destination.
+/// A pre-planted symlink at the destination is replaced, not
+/// followed.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn download_from_malicious_server_is_contained() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let root = temp_dir("evil-root");
+    let dest = temp_dir("evil-dest");
+    let outside = temp_dir("evil-outside");
+    let tree = root.join("tree");
+    std::fs::create_dir_all(&tree).unwrap();
+    std::fs::write(tree.join("good.txt"), b"good").unwrap();
+    std::fs::set_permissions(
+        tree.join("good.txt"),
+        std::fs::Permissions::from_mode(0o4755),
+    )
+    .unwrap();
+    // Names that are plain components on this Unix server but
+    // traversal / drive paths on Windows.
+    std::fs::write(tree.join("..\\..\\evil.txt"), b"evil").unwrap();
+    std::fs::write(tree.join("C:\\evil.txt"), b"evil").unwrap();
+    std::fs::write(tree.join("..\\evil2.txt"), b"evil").unwrap();
+
+    // Pre-planted symlink where good.txt will land.
+    let victim = outside.join("victim.txt");
+    std::fs::write(&victim, b"original").unwrap();
+    std::fs::create_dir_all(dest.join("tree")).unwrap();
+    std::os::unix::fs::symlink(&victim, dest.join("tree/good.txt")).unwrap();
+
+    let port = start_server(root.clone()).await;
+    let client = connect_client(port).await;
+    let outcome = run_transfer(
+        &client,
+        &TransferSpec {
+            direction: Direction::Download,
+            sources: vec!["/tree".into()],
+            dest_dir: dest.display().to_string(),
+        },
+        &TransferControl::new(),
+        &mut |_| {},
+        &mut resolver(ConflictDecision::Overwrite),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(outcome.files_done, 1, "errors: {:?}", outcome.errors);
+    assert_eq!(outcome.errors.len(), 3, "errors: {:?}", outcome.errors);
+    // Good file landed as a regular file, setuid stripped.
+    let landed = dest.join("tree/good.txt");
+    assert_eq!(std::fs::read(&landed).unwrap(), b"good");
+    assert!(
+        !std::fs::symlink_metadata(&landed)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    let mode = std::fs::metadata(&landed).unwrap().permissions().mode();
+    assert_eq!(mode & 0o7000, 0, "special bits must be stripped: {mode:o}");
+    assert_eq!(mode & 0o777, 0o755);
+    // Symlink target untouched; nothing escaped the destination.
+    assert_eq!(std::fs::read(&victim).unwrap(), b"original");
+    assert!(!dest.join("evil.txt").exists());
+    assert!(!dest.join("evil2.txt").exists());
+    assert!(!outside.join("evil.txt").exists());
+    let names: Vec<String> = std::fs::read_dir(dest.join("tree"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(names, ["good.txt"]);
+}
