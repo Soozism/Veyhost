@@ -138,10 +138,18 @@ jobs:
         run: |
           # Pin WiX 5: v6+ requires accepting the OSMF EULA before
           # `wix build`, which fails unattended CI.
-          if (-not (Get-Command wix -ErrorAction SilentlyContinue)) { dotnet tool install --global wix --version 5.0.2 }
-          if (-not (Get-Command makensis -ErrorAction SilentlyContinue)) { choco install nsis -y --no-progress }
+          $wixExe = "$env:USERPROFILE\.dotnet\tools\wix.exe"
+          $nsisExe = "C:\Program Files (x86)\NSIS\makensis.exe"
+          if (-not (Test-Path $wixExe)) { dotnet tool install --global wix --version 5.0.2 }
+          if (-not (Test-Path $nsisExe)) { choco install nsis -y --no-progress }
+          # Installers do not update PATH for later steps; export
+          # both dirs (packaging script also resolves full paths).
           "$env:USERPROFILE\.dotnet\tools" >> $env:GITHUB_PATH
           "C:\Program Files (x86)\NSIS" >> $env:GITHUB_PATH
+          if (-not (Test-Path $wixExe)) { throw "wix.exe missing after install: $wixExe" }
+          if (-not (Test-Path $nsisExe)) { throw "makensis.exe missing after install: $nsisExe" }
+          & $nsisExe /VERSION
+          & $wixExe --version
 
       - name: Package (Windows)
         if: runner.os == 'Windows'
