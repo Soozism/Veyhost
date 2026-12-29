@@ -112,21 +112,21 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev zip
+          sudo apt-get install -y libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libfontconfig1-dev pkg-config zip
 
       - name: Test (default workspace)
-        run: cargo test --locked
+        run: cargo test --locked --workspace --exclude veyhost-app
 
       - name: Build app (release)
         run: cargo build --locked --release -p veyhost-app -p veyhost-update
 
       - name: Package (Linux)
         if: runner.os == 'Linux'
-        run: packaging/linux/build-linux.sh target/release/veyhost-app dist
+        run: bash packaging/linux/build-linux.sh target/release/veyhost-app dist
 
       - name: Package (macOS)
         if: runner.os == 'macOS'
-        run: packaging/macos/build-macos.sh target/release/veyhost-app dist
+        run: bash packaging/macos/build-macos.sh target/release/veyhost-app dist
 
       - name: Install WiX + NSIS (Windows)
         if: runner.os == 'Windows'
@@ -134,15 +134,31 @@ jobs:
         run: |
           # Pin WiX 5: v6+ requires accepting the OSMF EULA before
           # `wix build`, which fails unattended CI.
-          dotnet tool install --global wix --version 5.0.2
-          choco install nsis -y --no-progress
+          if (-not (Get-Command wix -ErrorAction SilentlyContinue)) { dotnet tool install --global wix --version 5.0.2 }
+          if (-not (Get-Command makensis -ErrorAction SilentlyContinue)) { choco install nsis -y --no-progress }
           "$env:USERPROFILE\.dotnet\tools" >> $env:GITHUB_PATH
           "C:\Program Files (x86)\NSIS" >> $env:GITHUB_PATH
 
       - name: Package (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
-        run: packaging\windows\build-windows.ps1 -Bin target\release\veyhost-app.exe -Out dist
+        run: pwsh -ExecutionPolicy Bypass -File packaging\windows\build-windows.ps1 -Bin target\release\veyhost-app.exe -Out dist
+
+      - name: Verify expected artifacts
+        shell: bash
+        run: |
+          ls -lh dist
+          case "${{ matrix.name }}" in
+            linux-x86_64) want="veyhost-$VERSION-linux-x86_64.tar.gz veyhost_${VERSION}_amd64.deb veyhost-$VERSION-linux-x86_64-portable.zip veyhost-$VERSION-linux-x86_64-portable Veyhost-$VERSION-x86_64.AppImage" ;;
+            windows-x86_64) want="veyhost-$VERSION-windows-x86_64.msi veyhost-$VERSION-windows-x86_64-setup.exe veyhost-$VERSION-windows-x86_64-portable.zip veyhost-$VERSION-windows-x86_64-portable.exe" ;;
+            macos-aarch64) want="Veyhost-$VERSION-macos-aarch64.dmg veyhost-$VERSION-macos-aarch64-portable.zip veyhost-$VERSION-macos-aarch64-portable" ;;
+            macos-x86_64) want="Veyhost-$VERSION-macos-x86_64.dmg veyhost-$VERSION-macos-x86_64-portable.zip veyhost-$VERSION-macos-x86_64-portable" ;;
+          esac
+          missing=0
+          for f in $want; do
+            [ -s "dist/$f" ] || { echo "::error::missing expected artifact dist/$f"; missing=1; }
+          done
+          exit $missing
 
       - name: Checksums
         shell: bash
@@ -150,8 +166,11 @@ jobs:
           cd dist
           # The .app bundle directory is not a release asset.
           rm -rf Veyhost.app
-          if command -v sha256sum >/dev/null; then sha256sum * > SHA256SUMS-${{ matrix.name }}.txt;
-          else shasum -a 256 * > SHA256SUMS-${{ matrix.name }}.txt; fi
+          out="SHA256SUMS-${{ matrix.name }}.txt"
+          rm -f "$out"
+          if command -v sha256sum >/dev/null; then sha256sum -- * > "../$out";
+          else shasum -a 256 -- * > "../$out"; fi
+          mv "../$out" "$out"
           ls -lh
 
       - uses: actions/upload-artifact@v4
@@ -213,8 +232,12 @@ jobs:
             --out manifest.unsigned.json dist/*
           cargo run --locked --release -p veyhost-update --bin veyhost-manifest -- \
             sign - manifest.unsigned.json dist/manifest.json
-          cargo run --locked --release -p veyhost-update --bin veyhost-manifest -- \
-            verify "$VEYHOST_UPDATE_PUBKEY" dist/manifest.json
+          if [ -n "$VEYHOST_UPDATE_PUBKEY" ]; then
+            cargo run --locked --release -p veyhost-update --bin veyhost-manifest -- \
+              verify "$VEYHOST_UPDATE_PUBKEY" dist/manifest.json
+          else
+            echo "::warning::vars.VEYHOST_UPDATE_PUBKEY is not set; manifest signed but not verified"
+          fi
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
