@@ -11,7 +11,7 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use futures::channel::{mpsc, oneshot};
+use futures::channel::mpsc;
 
 use gpui::{
     Context, Decorations, Div, FocusHandle, FontWeight, KeyDownEvent, Role, SharedString, Task,
@@ -45,231 +45,14 @@ use crate::{
     TabMonitor, TabNetwork, TabServices, TabTerminal, ToggleTheme,
 };
 
-/// Dev/screenshot hooks (`VEYHOST_DEV_*`, audit #46 item 3) exist
-/// only in debug-assertions builds. Every env-name literal and
-/// every use below is `#[cfg(debug_assertions)]`, so a release
-/// binary contains neither the names nor the code paths: setting
-/// the variables against a release build does nothing at all
-/// (in particular it cannot unlock a vault, auto-trust a changed
-/// host key, auto-connect, or inject terminal input).
+use crate::shell_types::dev_connect_name;
+pub(crate) use crate::shell_types::{
+    Confirm, FOCUS_TABS, HostInfo, HostKeyQueue, MainView, NAV, TABS, Tab, TabKeyAction,
+    cycle_index, distro_from_facts, escape_exits_focus, expand_home, host_matches_query,
+    is_focus_tab, tab_key_action,
+};
 #[cfg(debug_assertions)]
-fn dev_trust_host_key_env() -> bool {
-    std::env::var("VEYHOST_DEV_TRUST_HOST_KEY").as_deref() == Ok("1")
-}
-
-#[cfg(debug_assertions)]
-fn dev_send_env() -> Option<String> {
-    std::env::var("VEYHOST_DEV_SEND")
-        .ok()
-        .map(|text| text.replace("\\n", "\n").replace("\\r", "\r"))
-}
-
-#[cfg(debug_assertions)]
-fn dev_unlock_password_env() -> Option<String> {
-    std::env::var("VEYHOST_DEV_UNLOCK_PASSWORD")
-        .ok()
-        .filter(|password| !password.is_empty())
-}
-
-#[cfg(debug_assertions)]
-fn dev_connect_name() -> Option<String> {
-    std::env::var("VEYHOST_DEV_CONNECT").ok()
-}
-
-#[cfg(not(debug_assertions))]
-fn dev_connect_name() -> Option<String> {
-    None
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Tab {
-    Terminal,
-    Files,
-    Monitor,
-    Docker,
-    Services,
-    Logs,
-    Network,
-}
-
-/// The four workspace views that support focus (fullscreen)
-/// mode, in focus-bar switcher order. Services/Logs/Network
-/// are placeholders for later issues and stay in normal chrome.
-pub(crate) const FOCUS_TABS: [(Tab, &str, IconName); 4] = [
-    (Tab::Terminal, "Terminal", IconName::SquareTerminal),
-    (Tab::Monitor, "Monitor", IconName::Activity),
-    (Tab::Files, "Files", IconName::Folder),
-    (Tab::Docker, "Docker", IconName::Container),
-];
-
-pub(crate) fn is_focus_tab(tab: Tab) -> bool {
-    FOCUS_TABS.iter().any(|(t, _, _)| *t == tab)
-}
-
-pub(crate) const TABS: [(Tab, &str, IconName); 7] = [
-    (Tab::Terminal, "Terminal", IconName::SquareTerminal),
-    (Tab::Files, "Files", IconName::Folder),
-    (Tab::Monitor, "Monitor", IconName::Activity),
-    (Tab::Docker, "Docker", IconName::Container),
-    (Tab::Services, "Services", IconName::Layers),
-    (Tab::Logs, "Logs", IconName::ScrollText),
-    (Tab::Network, "Network", IconName::Network),
-];
-
-/// Left sidebar navigation. Monitor/Docker/Files are workspace
-/// sections, not top-level destinations: they live in the
-/// workspace sub-tabs (all seven sections, always rendered),
-/// the focus-mode switcher and Ctrl+1..7, so they are
-/// deliberately absent here. There is no right sidebar rail
-/// (removed at sooz's direction, 2026-12-28). Snippets is not
-/// a sidebar page either: it opens as a panel from the Zap
-/// button in the top bar (next to the theme toggle) and in
-/// the focus-mode bar.
-pub(crate) const NAV: [(&str, IconName); 4] = [
-    ("Hosts", IconName::Server),
-    ("Keys", IconName::KeyRound),
-    ("Tunnels", IconName::Waypoints),
-    ("Settings", IconName::Settings),
-];
-
-/// What the main area shows. The host workspace is the default;
-/// the new-tab page (the "+" in the one session tab strip)
-/// replaces it until a host/tab is picked or Escape returns.
-/// There is never a second tab strip (issue 2).
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum MainView {
-    Workspace,
-    NewTab,
-    /// Hosts grid/list + quick-connect (the Hosts nav landing).
-    Hosts,
-}
-
-/// Owned host record shown in the sidebar, converted from a
-/// vault record. There is no other source of hosts.
-#[derive(Clone)]
-pub(crate) struct HostInfo {
-    /// Vault record id.
-    pub id: Option<Uuid>,
-    pub name: String,
-    pub address: String,
-    pub port: u16,
-    pub username: String,
-    pub group: String,
-    pub tags: Vec<String>,
-    pub identity_name: Option<String>,
-    pub online: bool,
-    /// Last successful connection, for the new-tab page recents.
-    pub last_connected_at: Option<chrono::DateTime<chrono::Utc>>,
-    /// OS detected from `/etc/os-release` (issue #35): live from
-    /// the collector snapshot when connected, else the value
-    /// recorded in the vault at the last detection. `None` =
-    /// never detected; surfaces show the default tile.
-    pub distro: Option<veyhost_core::DistroInfo>,
-    /// `Some("Team name · Viewer")` for team-vault hosts (#24).
-    pub team_badge: Option<String>,
-    /// False for Viewer team hosts: edit/delete are hidden and
-    /// the data layer refuses them anyway.
-    pub can_edit: bool,
-}
-
-/// Distro detection from one collector sample's host facts
-/// (issue #35). Empty when the collector reported no os-release
-/// identity — callers keep the previously recorded distro.
-pub(crate) fn distro_from_facts(facts: &veyhost_monitor::HostFacts) -> veyhost_core::DistroInfo {
-    veyhost_core::DistroInfo {
-        id: facts.os_id.trim().to_lowercase(),
-        id_like: facts
-            .os_id_like
-            .split_whitespace()
-            .map(|token| token.to_lowercase())
-            .collect(),
-        pretty_name: facts.os.trim().to_string(),
-        version_id: {
-            let version = facts.os_version.trim();
-            if version.is_empty() {
-                None
-            } else {
-                Some(version.to_string())
-            }
-        },
-    }
-}
-
-/// Destructive or disruptive actions always pass through a confirmation
-/// dialog that names exactly what will happen.
-#[derive(Clone)]
-pub(crate) enum Confirm {
-    /// Quit/close with live sessions (issue #74): payload is
-    /// the live-session count named in the dialog.
-    QuitWithSessions(usize),
-    ForgetHostKey(String, u16),
-    DeleteHost(Uuid, String),
-    DeleteIdentity(Uuid, String),
-    DeleteGroup(Uuid, String),
-    /// Real container lifecycle action (Stage E). The dialog
-    /// names the consequence per action.
-    DockerAction {
-        host_id: Uuid,
-        container_id: String,
-        container_name: String,
-        action: veyhost_docker::ContainerAction,
-    },
-    /// Stage F removals. When `in_use_by` is non-empty the dialog
-    /// is a blocked explanation (no force path is offered).
-    DockerRemoveImage {
-        host_id: Uuid,
-        reference: String,
-        label: String,
-        in_use_by: Vec<String>,
-        other_tags: Vec<String>,
-    },
-    DockerRemoveVolume {
-        host_id: Uuid,
-        name: String,
-        mountpoint: String,
-        in_use_by: Vec<String>,
-    },
-    DockerRemoveNetwork {
-        host_id: Uuid,
-        id: String,
-        name: String,
-        in_use_by: Vec<String>,
-    },
-    /// Compose down/restart (up/pull run directly).
-    DockerCompose {
-        host_id: Uuid,
-        label: String,
-        containers: Vec<veyhost_docker::ContainerSummary>,
-        action: veyhost_docker::ComposeAction,
-        project_networks: Vec<(String, String)>,
-    },
-    /// systemd service action (issue #14). Every action confirms
-    /// with its consequence named, start included.
-    ServiceAction {
-        host_id: Uuid,
-        unit: String,
-        action: veyhost_ops::services::ServiceAction,
-    },
-    /// Delete a saved snippet from the vault (issue #8).
-    DeleteSnippet(Uuid, String),
-    /// Destructive Git action (issue #122): pull/push/checkout/
-    /// discard, consequence named in the dialog.
-    GitAction {
-        host_id: Uuid,
-        action: veyhost_ops::git::GitAction,
-    },
-}
-
-/// Does a host match the global search query (already
-/// lowercased)? Empty query matches everything.
-pub(crate) fn host_matches_query(host: &HostInfo, query: &str) -> bool {
-    query.is_empty()
-        || host.name.to_lowercase().contains(query)
-        || host.address.to_lowercase().contains(query)
-        || host.group.to_lowercase().contains(query)
-        || host.username.to_lowercase().contains(query)
-        || host.tags.iter().any(|t| t.to_lowercase().contains(query))
-}
+use crate::shell_types::{dev_send_env, dev_trust_host_key_env, dev_unlock_password_env};
 
 pub(crate) struct Shell {
     pub tab: Tab,
@@ -470,6 +253,19 @@ pub(crate) struct Shell {
     pub ops_ui: crate::ops::OpsUi,
     /// Snippets panel/dialog state (issue #8).
     pub snippets_ui: crate::snippets::SnippetsUi,
+    pub tunnels_ui: crate::tunnels_page::TunnelsUi,
+    pub tunnel_focus: Vec<FocusHandle>,
+    /// Fleet alert engine + persistent downsampled history
+    /// (audit section 3 idea 1), local only.
+    pub alert_engine: veyhost_monitor::fleet::AlertEngine,
+    pub host_history: std::collections::HashMap<Uuid, Vec<veyhost_monitor::fleet::StoredPoint>>,
+    /// Pending auto-reconnects: (host, attempt, fire_at).
+    pub reconnect_queue: Vec<(Uuid, u32, Instant)>,
+    /// Consecutive failed reconnect attempts per host; reset on
+    /// a successful connect so the policy bound is real.
+    pub reconnect_attempts: std::collections::HashMap<Uuid, u32>,
+    pub workspace_restored: bool,
+    last_tunnel_poll: Instant,
     /// Sync settings/status state (issues #9/#10); network work runs
     /// on the Tokio runtime, results drain in the ticker.
     pub sync_ui: crate::sync_ui::SyncUi,
@@ -495,8 +291,10 @@ pub(crate) struct Shell {
     last_age_notify: Instant,
     pub next_session_id: u64,
     pub session_event_tx: mpsc::UnboundedSender<SessionEvent>,
-    /// Host-key decision waiting on the user, if any.
-    pub pending_host_key: Option<PendingHostKey>,
+    /// Host-key decisions waiting on the user, oldest first
+    /// (issue #81: a queue, so simultaneous connects never
+    /// overwrite each other's prompt).
+    pub pending_host_keys: HostKeyQueue,
     /// One focus handle per visible pane (pool index = leaf
     /// order, capped by MAX_PANES). Sharing one handle across
     /// panes is the issue #33 crash; the pool is the fix.
@@ -609,13 +407,6 @@ pub(crate) struct Shell {
     _term_focus_subs: Vec<gpui::Subscription>,
 }
 
-/// A host-key prompt awaiting the user's decision in the dialog.
-pub(crate) struct PendingHostKey {
-    pub session_id: u64,
-    pub prompt: veyhost_ssh::HostKeyPrompt,
-    pub reply: oneshot::Sender<bool>,
-}
-
 impl Drop for Shell {
     fn drop(&mut self) {
         // Issue #58: gate buffers and the one-time recovery key
@@ -665,7 +456,7 @@ impl Shell {
                 cx.background_executor()
                     .timer(Duration::from_millis(delay))
                     .await;
-                let alive = this.update_in(cx, |this, _, cx| {
+                let alive = this.update_in(cx, |this, window, cx| {
                     // Sync results from the Tokio runtime; periodic
                     // delta sync while signed in (offline-first: a
                     // failure only updates the status, never blocks).
@@ -748,6 +539,53 @@ impl Shell {
                     {
                         this.ensure_git(host_id);
                     }
+                    let mut output_changed = false;
+                    let pending_ids: Vec<u64> = this
+                        .term_sessions
+                        .iter()
+                        .filter(|t| !t.pending_output.is_empty())
+                        .map(|t| t.id)
+                        .collect();
+                    for id in pending_ids {
+                        this.drain_pending_output(id);
+                        output_changed = true;
+                    }
+                    // Auto-reconnect (audit parity item 2).
+                    let now = Instant::now();
+                    let due: Vec<(Uuid, u32)> = this
+                        .reconnect_queue
+                        .iter()
+                        .filter(|(_, _, at)| *at <= now)
+                        .map(|(host, attempt, _)| (*host, *attempt))
+                        .collect();
+                    if !due.is_empty() {
+                        this.reconnect_queue.retain(|(_, _, at)| *at > now);
+                        for (host_id, attempt) in due {
+                            let already = this.term_sessions.iter().any(|t| {
+                                t.host_id == host_id
+                                    && t.is_shell()
+                                    && matches!(
+                                        t.state,
+                                        SessionState::Connected | SessionState::Connecting
+                                    )
+                            });
+                            if !already {
+                                this.status_message = Some(format!(
+                                    "Reconnecting (attempt {attempt})…"
+                                ));
+                                this.connect_host(host_id, window, cx);
+                            }
+                        }
+                    }
+                    // Live tunnel traffic while any tunnel runs.
+                    if !this.tunnels_ui.running.is_empty()
+                        && this.last_tunnel_poll.elapsed() >= Duration::from_secs(1)
+                    {
+                        this.last_tunnel_poll = Instant::now();
+                        for session in this.term_sessions.iter().filter(|t| t.is_shell()) {
+                            session.tunnel_stats_poll();
+                        }
+                    }
                     let docker_changed = this.docker_tick();
                     let ops_changed = this.ops_tick();
                     let resized = this.sync_terminal_size();
@@ -809,6 +647,7 @@ impl Shell {
                             || monitor_flow
                             || age_tick
                             || docker_changed
+                            || output_changed
                             || ops_changed
                             || replay_changed
                             || connecting_animating
@@ -1105,6 +944,16 @@ impl Shell {
             next_ops_op: 1,
             ops_ui: crate::ops::OpsUi::default(),
             snippets_ui: crate::snippets::SnippetsUi::default(),
+            tunnels_ui: crate::tunnels_page::TunnelsUi::default(),
+            tunnel_focus: (0..4)
+                .map(|i| cx.focus_handle().tab_index(110 + i as isize).tab_stop(true))
+                .collect(),
+            alert_engine: veyhost_monitor::fleet::AlertEngine::default(),
+            host_history: std::collections::HashMap::new(),
+            reconnect_queue: Vec::new(),
+            reconnect_attempts: std::collections::HashMap::new(),
+            last_tunnel_poll: Instant::now(),
+            workspace_restored: false,
             sync_ui: crate::sync_ui::SyncUi::default(),
             sync_focus: (0..crate::sync_ui::SYNC_FIELDS)
                 .map(|i| cx.focus_handle().tab_index(90 + i as isize).tab_stop(true))
@@ -1153,7 +1002,7 @@ impl Shell {
             last_age_notify: Instant::now(),
             next_session_id: 1,
             session_event_tx,
-            pending_host_key: None,
+            pending_host_keys: HostKeyQueue::default(),
             term_pane_focus,
             term_focused: false,
             term_geometries: RefCell::new(HashMap::new()),
@@ -1813,6 +1662,239 @@ impl Shell {
         self.sync_schedule(false);
     }
 
+
+    /// Append to the local audit log (device-local, in the vault).
+    pub(crate) fn audit(
+        &mut self,
+        action: veyhost_core::resilience::AuditAction,
+        host_id: Option<Uuid>,
+        detail: &str,
+    ) {
+        if let Some(vault) = &mut self.vault {
+            vault.data.audit_log.record(action, host_id, detail);
+            self.save_vault();
+        }
+    }
+
+    /// Persist the current tab arrangement for session restore.
+    pub(crate) fn save_workspace(&mut self) {
+        let tabs: Vec<veyhost_core::WorkspaceTab> = self
+            .term_sessions
+            .iter()
+            .filter(|t| t.is_shell())
+            .map(|t| veyhost_core::WorkspaceTab::Terminal { host_id: t.host_id })
+            .collect();
+        if tabs.is_empty() {
+            if let Some(vault) = &mut self.vault
+                && vault.data.workspace.is_some()
+            {
+                vault.data.workspace = None;
+                self.save_vault();
+            }
+            return;
+        }
+        let active_tab = self
+            .active_session
+            .and_then(|id| {
+                self.term_sessions
+                    .iter()
+                    .filter(|t| t.is_shell())
+                    .position(|t| t.id == id)
+            })
+            .unwrap_or(0);
+        if let Some(vault) = &mut self.vault {
+            vault.data.workspace = Some(veyhost_core::Workspace {
+                id: vault
+                    .data
+                    .workspace
+                    .as_ref()
+                    .map(|w| w.id)
+                    .unwrap_or_else(Uuid::new_v4),
+                name: "main".into(),
+                tabs,
+                active_tab,
+            });
+            self.save_vault();
+        }
+    }
+
+    /// Restore saved tabs once after unlock (parity item 2).
+    pub(crate) fn restore_workspace(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.workspace_restored {
+            return;
+        }
+        self.workspace_restored = true;
+        let Some(workspace) = self
+            .vault
+            .as_ref()
+            .and_then(|v| v.data.workspace.clone())
+        else {
+            return;
+        };
+        let host_ids: Vec<Uuid> = self
+            .vault
+            .as_ref()
+            .map(|v| v.data.hosts.iter().map(|h| h.id).collect())
+            .unwrap_or_default();
+        let Some(restored) =
+            veyhost_core::resilience::restorable_workspace(&workspace, |id| {
+                host_ids.contains(&id)
+            })
+        else {
+            return;
+        };
+        let mut seen = std::collections::HashSet::new();
+        for tab in &restored.tabs {
+            if let veyhost_core::WorkspaceTab::Terminal { host_id } = tab
+                && seen.insert(*host_id)
+            {
+                self.connect_host(*host_id, window, cx);
+            }
+        }
+        if !seen.is_empty() {
+            self.status_message = Some(format!(
+                "Restoring {} session(s) from last time",
+                seen.len()
+            ));
+        }
+    }
+
+    /// Import hosts + tunnels from ~/.ssh/config (parity item 4).
+    /// Existing name+hostname pairs are skipped; jump aliases are
+    /// resolved after all hosts exist; forwards become tunnel rules.
+    pub(crate) fn import_ssh_config(&mut self) {
+        let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))
+        else {
+            self.status_message = Some("Could not find your home directory".into());
+            return;
+        };
+        let path = std::path::PathBuf::from(home).join(".ssh").join("config");
+        let text = match std::fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(e) => {
+                self.status_message = Some(format!("No readable {}: {e}", path.display()));
+                return;
+            }
+        };
+        let import = veyhost_core::ssh_config::parse_ssh_config(&text);
+        let Some(vault) = &mut self.vault else {
+            self.status_message = Some("Unlock your vault first".into());
+            return;
+        };
+        let mut created = 0usize;
+        let mut skipped = 0usize;
+        let mut tunnels_created = 0usize;
+        for imported in &import.hosts {
+            if vault
+                .data
+                .hosts
+                .iter()
+                .any(|h| h.name == imported.name && h.hostname == imported.hostname)
+            {
+                skipped += 1;
+                continue;
+            }
+            let draft = veyhost_store::HostDraft {
+                name: imported.name.clone(),
+                hostname: imported.hostname.clone(),
+                port: imported.port.to_string(),
+                username: imported.username.clone().unwrap_or_default(),
+                group: String::new(),
+                tags: String::new(),
+                identity_id: None,
+            };
+            match vault.data.add_host(&draft) {
+                Ok(host_id) => {
+                    created += 1;
+                    let vault_id = vault.data.vault.id;
+                    if let Some(host) = vault.data.hosts.iter_mut().find(|h| h.id == host_id) {
+                        host.agent_forwarding = imported.forward_agent;
+                        if imported.keepalive_secs.is_some() {
+                            host.keepalive_secs = imported.keepalive_secs;
+                        }
+                    }
+                    for forward in &imported.forwards {
+                        let rule = veyhost_core::TunnelRule {
+                            id: Uuid::new_v4(),
+                            vault_id,
+                            host_id,
+                            name: format!("{} import", imported.name),
+                            kind: forward.kind,
+                            listen_host: forward.listen_host.clone(),
+                            listen_port: forward.listen_port,
+                            destination_host: forward.destination_host.clone(),
+                            destination_port: forward.destination_port,
+                            auto_start: false,
+                        };
+                        if vault.data.upsert_tunnel(rule).is_ok() {
+                            tunnels_created += 1;
+                        }
+                    }
+                }
+                Err(_) => skipped += 1,
+            }
+        }
+        // Resolve ProxyJump aliases to host ids (nearest first:
+        // imported list is first-hop-first, so reverse).
+        for imported in &import.hosts {
+            if imported.proxy_jump.is_empty() {
+                continue;
+            }
+            let jump_ids: Vec<Uuid> = imported
+                .proxy_jump
+                .iter()
+                .rev()
+                .filter_map(|alias| {
+                    vault
+                        .data
+                        .hosts
+                        .iter()
+                        .find(|h| &h.name == alias)
+                        .map(|h| h.id)
+                })
+                .collect();
+            if let Some(host) = vault
+                .data
+                .hosts
+                .iter_mut()
+                .find(|h| h.name == imported.name && h.hostname == imported.hostname)
+            {
+                host.jump_host_ids = jump_ids;
+            }
+        }
+        self.save_vault();
+        self.status_message = Some(format!(
+            "ssh_config import: {created} host(s) added, {skipped} skipped, {tunnels_created} tunnel(s){}",
+            if import.warnings.is_empty() {
+                String::new()
+            } else {
+                format!(" · {} warning(s): {}", import.warnings.len(), import.warnings[0])
+            }
+        ));
+    }
+
+    /// Export hosts + tunnels to ~/veyhost-ssh-config.txt.
+    pub(crate) fn export_ssh_config(&mut self) {
+        let Some(vault) = &self.vault else { return };
+        let text = veyhost_core::ssh_config::export_ssh_config(
+            &vault.data.hosts,
+            &vault.data.tunnels,
+        );
+        let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))
+        else {
+            return;
+        };
+        let path = std::path::PathBuf::from(home).join("veyhost-ssh-config.txt");
+        match std::fs::write(&path, text) {
+            Ok(()) => {
+                self.status_message = Some(format!("Exported to {}", path.display()));
+            }
+            Err(e) => {
+                self.status_message = Some(format!("Export failed: {e}"));
+            }
+        }
+    }
+
     fn reset_sessions(&mut self) {
         let len = self.hosts().len();
         self.sessions = if len > 0 {
@@ -1855,6 +1937,7 @@ impl Shell {
             self.main_view = MainView::Hosts;
             self.prev_view = MainView::Hosts;
         }
+        self.restore_workspace(window, cx);
         if let Some(open) = self.pending_open.take() {
             match open.as_str() {
                 "add-host" => self.open_add_host(),
@@ -2633,8 +2716,8 @@ impl Shell {
         self.selected_pid = None;
         self.active_session = None;
         self.focus_mode = false;
-        // Dropping the reply counts as rejection in the worker.
-        self.pending_host_key = None;
+        // Dropping the replies counts as rejection in the workers.
+        self.pending_host_keys.clear();
         self.term_selecting = None;
         // Stage 4 state dies with the sessions: layout, broadcast,
         // search, recordings and casts (a cast can contain session
@@ -2965,14 +3048,10 @@ impl Shell {
         if self.term_sessions.is_empty() && self.tab == Tab::Terminal {
             self.focus_mode = false;
         }
-        if self
-            .pending_host_key
-            .as_ref()
-            .is_some_and(|p| p.session_id == id)
-        {
-            self.pending_host_key = None;
-        }
+        self.pending_host_keys.remove_session(id);
         self.reconcile_layout();
+        // Session restore follows tab closes too, not just connects.
+        self.save_workspace();
     }
 
     /// Reconnect: replace a dead session in place with a fresh
@@ -3030,15 +3109,14 @@ impl Shell {
                     let _ = reply.send(false);
                     return;
                 }
-                self.pending_host_key = Some(PendingHostKey {
-                    session_id: id,
-                    prompt,
-                    reply,
-                });
+                self.pending_host_keys.push(id, prompt, reply);
                 #[cfg(debug_assertions)]
                 if self.dev_trust_host_key {
-                    // Dev/screenshot only: same pinning path as a click.
-                    self.decide_host_key(true);
+                    // Dev/screenshot only: same pinning path as a
+                    // click, for every queued prompt.
+                    while !self.pending_host_keys.is_empty() {
+                        self.decide_host_key(true);
+                    }
                 }
             }
             SessionEvent::ConnectLog { id, line } => {
@@ -3074,6 +3152,17 @@ impl Shell {
                     && vault.data.record_connection(host_id, chrono::Utc::now())
                 {
                     self.save_vault();
+                }
+                if let Some(host_id) = host_id {
+                    self.reconnect_queue.retain(|(h, _, _)| *h != host_id);
+                    self.reconnect_attempts.remove(&host_id);
+                    self.tunnels_auto_start(host_id, id);
+                    self.audit(
+                        veyhost_core::resilience::AuditAction::Connect,
+                        Some(host_id),
+                        "connected",
+                    );
+                    self.save_workspace();
                 }
                 // Agentless monitoring starts with the connection, on
                 // its own exec channel; sidebar mini-bars and the
@@ -3118,6 +3207,35 @@ impl Shell {
                     }
                 }
             }
+            SessionEvent::TunnelState { rule_id, result } => match result {
+                Ok(listen) => {
+                    self.tunnels_ui.errors.remove(&rule_id);
+                    self.tunnels_ui
+                        .running
+                        .insert(rule_id, (listen.clone(), 0, 0, 0, 0));
+                    self.status_message = Some(format!("Tunnel listening on {listen}"));
+                }
+                Err(message) => {
+                    self.tunnels_ui.running.remove(&rule_id);
+                    if message != "stopped" {
+                        self.tunnels_ui.errors.insert(rule_id, message);
+                    }
+                }
+            },
+            SessionEvent::TunnelStats {
+                rule_id,
+                bytes_up,
+                bytes_down,
+                connections,
+                active,
+            } => {
+                if let Some(entry) = self.tunnels_ui.running.get_mut(&rule_id) {
+                    entry.1 = bytes_up;
+                    entry.2 = bytes_down;
+                    entry.3 = connections;
+                    entry.4 = active;
+                }
+            }
             SessionEvent::MonitorSample {
                 id,
                 host_id,
@@ -3134,6 +3252,50 @@ impl Shell {
                     let detected = distro_from_facts(&sample.host);
                     let epoch = self.epoch;
                     monitor.on_sample(*sample, Instant::now(), epoch);
+                    // Fleet alerts + persistent history (idea 1):
+                    // fire-once threshold alerts, downsampled local
+                    // history for forecast/why-slow.
+                    if let Some(snapshot) = monitor.snapshot.clone() {
+                        let host_name = self
+                            .vault
+                            .as_ref()
+                            .and_then(|v| v.data.host(host_id))
+                            .map(|h| h.name.clone())
+                            .unwrap_or_else(|| "host".into());
+                        let events = self.alert_engine.evaluate(
+                            &host_name,
+                            &snapshot,
+                            &veyhost_monitor::fleet::AlertThresholds::default(),
+                        );
+                        for event in events {
+                            self.status_message = Some(event.message);
+                        }
+                        let now_unix = chrono::Utc::now().timestamp();
+                        let point = veyhost_monitor::fleet::StoredPoint {
+                            unix_s: now_unix,
+                            cpu_percent: snapshot.cpu_percent,
+                            memory_percent: snapshot.mem.used_percent(),
+                            disk_percent: snapshot
+                                .headline_filesystem()
+                                .map(|fs| fs.used_percent())
+                                .unwrap_or(0.0),
+                            load_per_core: if snapshot.core_count == 0 {
+                                snapshot.load.one
+                            } else {
+                                snapshot.load.one / snapshot.core_count as f64
+                            },
+                        };
+                        let history = self.host_history.entry(host_id).or_default();
+                        history.push(point);
+                        if history.len() > 2_000 {
+                            *history = veyhost_monitor::fleet::downsample(
+                                history,
+                                60,
+                                7 * 86_400,
+                                now_unix,
+                            );
+                        }
+                    }
                     if let Some(vault) = &mut self.vault
                         && vault.data.record_distro(host_id, detected)
                     {
@@ -3174,26 +3336,19 @@ impl Shell {
             }
             SessionEvent::Output { id, bytes } => {
                 self.record_output(id, &bytes);
-                let mut replies: Vec<Vec<u8>> = Vec::new();
+                // Feed cap (audit section 2.3): queue the bytes and
+                // feed at most 256 KiB now; the ticker drains the
+                // rest frame by frame so input stays responsive
+                // under an output flood.
                 if let Some(session) = self.term_sessions.iter_mut().find(|t| t.id == id) {
-                    for event in session.term.feed(&bytes) {
-                        match event {
-                            veyhost_terminal::TermEvent::PtyWrite(bytes) => replies.push(bytes),
-                            veyhost_terminal::TermEvent::Title(title) => {
-                                session.title = Some(title);
-                            }
-                            veyhost_terminal::TermEvent::ResetTitle => session.title = None,
-                            veyhost_terminal::TermEvent::ClipboardStore(_) => {
-                                // OSC 52 from a remote program must not
-                                // silently overwrite the local clipboard.
-                            }
-                            veyhost_terminal::TermEvent::Bell => {}
-                        }
-                    }
-                    for bytes in replies {
-                        session.send_input(bytes);
+                    session.pending_output.extend_from_slice(&bytes);
+                    const MAX_PENDING: usize = 8 * 1024 * 1024;
+                    if session.pending_output.len() > MAX_PENDING {
+                        let excess = session.pending_output.len() - MAX_PENDING;
+                        session.pending_output.drain(..excess);
                     }
                 }
+                self.drain_pending_output(id);
             }
             SessionEvent::ExitStatus { id, code } => {
                 if let Some(session) = self.term_sessions.iter_mut().find(|t| t.id == id) {
@@ -3202,6 +3357,52 @@ impl Shell {
             }
             SessionEvent::Closed { id, reason } => {
                 self.finalize_recording(id);
+                // Auto-reconnect: only for shell sessions that were
+                // connected and dropped (reason present), bounded by
+                // ReconnectPolicy; user-initiated close has no reason.
+                let dropped_host = self
+                    .term_sessions
+                    .iter()
+                    .find(|t| {
+                        t.id == id
+                            && t.is_shell()
+                            && t.state == SessionState::Connected
+                            && reason.is_some()
+                    })
+                    .map(|t| t.host_id);
+                if let Some(host_id) = dropped_host {
+                    let attempt = {
+                        let entry = self.reconnect_attempts.entry(host_id).or_insert(0);
+                        *entry += 1;
+                        *entry
+                    };
+                    let policy = veyhost_core::resilience::ReconnectPolicy::default();
+                    if let Some(delay) = policy.delay_for_attempt(attempt) {
+                        self.reconnect_queue
+                            .push((host_id, attempt, Instant::now() + delay));
+                    }
+                    // Tunnels on this host died with the connection.
+                    let dead_rules: Vec<Uuid> = self
+                        .vault
+                        .as_ref()
+                        .map(|v| {
+                            v.data
+                                .tunnels
+                                .iter()
+                                .filter(|t| t.host_id == host_id)
+                                .map(|t| t.id)
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    for rule_id in dead_rules {
+                        self.tunnels_ui.running.remove(&rule_id);
+                    }
+                    self.audit(
+                        veyhost_core::resilience::AuditAction::Disconnect,
+                        Some(host_id),
+                        "connection dropped",
+                    );
+                }
                 if let Some(session) = self.term_sessions.iter_mut().find(|t| t.id == id)
                     && session.is_live()
                 {
@@ -3570,7 +3771,7 @@ impl Shell {
     /// Apply the user's host-key decision. Accepting pins the key in
     /// the encrypted vault first, then lets the handshake continue.
     pub fn decide_host_key(&mut self, accept: bool) {
-        let Some(pending) = self.pending_host_key.take() else {
+        let Some(pending) = self.pending_host_keys.pop_front() else {
             return;
         };
         if accept {
@@ -3599,7 +3800,42 @@ impl Shell {
                 )
             });
         }
-        let _ = pending.reply.send(accept);
+        for reply in pending.replies {
+            let _ = reply.send(accept);
+        }
+    }
+
+    /// Feed at most 256 KiB of queued output to the emulator
+    /// (audit section 2.3); returns true while more remains.
+    pub(crate) fn drain_pending_output(&mut self, id: u64) -> bool {
+        let mut replies: Vec<Vec<u8>> = Vec::new();
+        if let Some(session) = self.term_sessions.iter_mut().find(|t| t.id == id) {
+            let take = session.pending_output.len().min(256 * 1024);
+            let chunk: Vec<u8> = session.pending_output.drain(..take).collect();
+            for mark in session.osc133.feed(&chunk) {
+                session.shell_integration.apply(mark);
+            }
+            for event in session.term.feed(&chunk) {
+                match event {
+                    veyhost_terminal::TermEvent::PtyWrite(bytes) => replies.push(bytes),
+                    veyhost_terminal::TermEvent::Title(title) => {
+                        session.title = Some(title);
+                    }
+                    veyhost_terminal::TermEvent::ResetTitle => session.title = None,
+                    veyhost_terminal::TermEvent::ClipboardStore(_) => {
+                        // OSC 52 from a remote program must not
+                        // silently overwrite the local clipboard.
+                    }
+                    veyhost_terminal::TermEvent::Bell => {}
+                }
+            }
+            for bytes in replies {
+                session.send_input(bytes);
+            }
+        }
+        self.term_sessions
+            .iter()
+            .any(|t| t.id == id && !t.pending_output.is_empty())
     }
 
     /// How long the ticker may sleep before its next check
@@ -3636,6 +3872,13 @@ impl Shell {
             && self
                 .monitor_for(self.host().and_then(|h| h.id))
                 .is_some_and(|m| m.state == MonitorState::Live);
+        if self
+            .term_sessions
+            .iter()
+            .any(|t| !t.pending_output.is_empty())
+        {
+            return 16;
+        }
         if geometry_pending || monitor_flow {
             return motion::CHART_FRAME_MS;
         }
@@ -4264,7 +4507,7 @@ impl Shell {
         let modal_open = self.confirm.is_some()
             || self.snippets_ui.form.is_some()
             || self.snippets_ui.run.is_some()
-            || self.pending_host_key.is_some()
+            || !self.pending_host_keys.is_empty()
             || self.docker_create.is_some()
             || self.docker_prune.is_some()
             || self.pending_conflict.is_some()
@@ -4594,6 +4837,15 @@ impl Shell {
                 &mut self.snippets_ui.query,
                 &mut self.snippets_ui.query_cursor,
             ))
+        } else if let Some(i) = self
+            .tunnel_focus
+            .iter()
+            .position(|handle| handle.is_focused(window))
+        {
+            Some((
+                &mut self.tunnels_ui.fields[i],
+                &mut self.tunnels_ui.cursors[i],
+            ))
         } else {
             None
         };
@@ -4734,7 +4986,7 @@ impl Shell {
         // Host-key decision dialog: Enter trusts a *new* key; for a
         // changed key Enter/Escape both disconnect (safe default) and
         // replacing the pin requires the explicit danger button.
-        if let Some(pending) = &self.pending_host_key {
+        if let Some(pending) = self.pending_host_keys.front() {
             let changed = pending.prompt.is_changed();
             match key {
                 "enter" if !changed => self.decide_host_key(true),
@@ -6468,6 +6720,9 @@ impl Shell {
         if self.nav == 1 {
             return self.keys_page(cx).into_any_element();
         }
+        if self.nav == 2 {
+            return self.tunnels_page(cx).into_any_element();
+        }
         let (title, body, issue) = (
             "Tunnels",
             "Local, remote and dynamic port forwarding with live state.",
@@ -7147,7 +7402,7 @@ impl Shell {
                             .when(previewing, |el| el.child(preview_actions(cx))),
                     ),
             )
-            .child(self.shortcuts_card())
+            .child(self.shortcuts_card(cx))
             .child(self.vault_settings_card(cx))
             .child(self.update_settings_card(cx))
             .child(self.sync_settings_card(cx))
@@ -7160,8 +7415,9 @@ impl Shell {
     }
 
     /// Keyboard shortcuts page (issue #75), rendered from the
-    /// single registry in `shortcuts.rs`.
-    fn shortcuts_card(&self) -> Div {
+    /// single registry in `shortcuts.rs`, plus ssh_config
+    /// export/import (audit section 3 parity item 8).
+    fn shortcuts_card(&self, cx: &mut Context<Self>) -> Div {
         let mut card = card()
             .flex()
             .flex_col()
@@ -7174,6 +7430,35 @@ impl Shell {
                     .text_size(px(scaled(type_scale::META)))
                     .text_color(rgb(text_muted()))
                     .child("Ctrl+/ opens this list from anywhere outside the terminal."),
+            )
+            .child(
+                div()
+                    .flex()
+                    .gap_2()
+                    .child(
+                        action_button(
+                            "settings-export-ssh-config",
+                            IconName::Upload,
+                            "Export ssh_config",
+                            ButtonVariant::Secondary,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.export_ssh_config();
+                            cx.notify();
+                        })),
+                    )
+                    .child(
+                        action_button(
+                            "settings-import-ssh-config",
+                            IconName::Download,
+                            "Import ~/.ssh/config",
+                            ButtonVariant::Secondary,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.import_ssh_config();
+                            cx.notify();
+                        })),
+                    ),
             );
         let mut last_category = "";
         for (category, keys, action) in crate::shortcuts::SHORTCUTS {
@@ -7322,7 +7607,7 @@ impl Shell {
     /// connection: disconnect is the safe default, replacing the pin is
     /// an explicit danger action naming the consequence.
     fn host_key_dialog(&self, cx: &mut Context<Self>) -> Option<Div> {
-        let pending = self.pending_host_key.as_ref()?;
+        let pending = self.pending_host_keys.front()?;
         let prompt = &pending.prompt;
         let changed = prompt.is_changed();
         let fingerprint_row = |label: &'static str, value: String, color: u32| {
@@ -7408,7 +7693,16 @@ impl Shell {
                         format!("{}:{}", prompt.hostname, prompt.port),
                         info(),
                     ))
-                    .child(chip(prompt.key_type.clone(), text_muted())),
+                    .child(chip(prompt.key_type.clone(), text_muted()))
+                    .when(self.pending_host_keys.waiting_sessions() > 1, |row| {
+                        row.child(chip(
+                            format!(
+                                "{} sessions waiting",
+                                self.pending_host_keys.waiting_sessions()
+                            ),
+                            text_muted(),
+                        ))
+                    }),
             );
         if changed {
             card = card.child(fingerprint_row(
@@ -8320,169 +8614,5 @@ impl Render for Shell {
             .children(self.docker_dialogs(cx))
             .children(self.snippet_form_dialog(cx))
             .children(self.snippet_run_dialog(cx))
-    }
-}
-
-/// Window for the double-Escape exit gesture in focus mode.
-pub(crate) const DOUBLE_ESCAPE_WINDOW: Duration = Duration::from_millis(500);
-
-/// Focus-mode Escape rule: a single Escape always belongs to the
-/// remote shell (vim, htop, tmux all need it), so exiting takes a
-/// second Escape inside [`DOUBLE_ESCAPE_WINDOW`]. The first press is
-/// sent to the terminal immediately — no input latency is traded
-/// for the gesture — and the second is swallowed by the exit.
-/// F11 / Ctrl+Shift+F remain the primary, unambiguous toggle.
-pub(crate) fn escape_exits_focus(now: Instant, last_escape: Option<Instant>) -> bool {
-    last_escape.is_some_and(|last| now.duration_since(last) <= DOUBLE_ESCAPE_WINDOW)
-}
-
-/// What the global Tab / Shift-Tab keybindings do (issue #118).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum TabKeyAction {
-    FocusNext,
-    FocusPrev,
-    /// Hand the keystroke on to `on_key_down`: dialogs and forms
-    /// claim Tab there first, otherwise terminal capture sends
-    /// it to the PTY (`\t` / backtab) for shell completion.
-    Terminal,
-}
-
-/// Tab belongs to the remote shell while the terminal captures
-/// the keyboard; everywhere else it traverses focus. The action
-/// handler must propagate in the terminal case — GPUI stops
-/// propagation for a matched keybinding by default, so merely
-/// skipping `focus_next` swallows the keystroke before
-/// `on_key_down` (and shell completion) ever sees it.
-pub(crate) fn tab_key_action(term_focused: bool, prev: bool) -> TabKeyAction {
-    if term_focused {
-        TabKeyAction::Terminal
-    } else if prev {
-        TabKeyAction::FocusPrev
-    } else {
-        TabKeyAction::FocusNext
-    }
-}
-
-/// Next session id when cycling the session tabs, wrapping at both
-/// ends. `None` when there is nothing to switch to.
-pub(crate) fn cycle_index(ids: &[u64], active: Option<u64>, forward: bool) -> Option<u64> {
-    if ids.len() < 2 {
-        return None;
-    }
-    let current = active.and_then(|id| ids.iter().position(|t| *t == id));
-    let next = match (current, forward) {
-        (Some(i), true) => (i + 1) % ids.len(),
-        (Some(i), false) => (i + ids.len() - 1) % ids.len(),
-        (None, true) => 0,
-        (None, false) => ids.len() - 1,
-    };
-    Some(ids[next])
-}
-
-/// Expand a leading `~/` in a user-typed key path.
-fn expand_home(path: &str) -> PathBuf {
-    if let Some(rest) = path.strip_prefix("~/")
-        && let Ok(home) = std::env::var("HOME")
-    {
-        return PathBuf::from(home).join(rest);
-    }
-    PathBuf::from(path)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{
-        DOUBLE_ESCAPE_WINDOW, FOCUS_TABS, HostInfo, Tab, TabKeyAction, cycle_index,
-        escape_exits_focus, host_matches_query, is_focus_tab, tab_key_action,
-    };
-    use std::time::{Duration, Instant};
-
-    #[test]
-    fn focus_views_are_the_four_workspace_views() {
-        // Switcher order is the documented Terminal / Monitor /
-        // Files / Docker; placeholder sections never focus.
-        let labels: Vec<&str> = FOCUS_TABS.iter().map(|(_, label, _)| *label).collect();
-        assert_eq!(labels, ["Terminal", "Monitor", "Files", "Docker"]);
-        for tab in [Tab::Terminal, Tab::Monitor, Tab::Files, Tab::Docker] {
-            assert!(is_focus_tab(tab));
-        }
-        for tab in [Tab::Services, Tab::Logs, Tab::Network] {
-            assert!(!is_focus_tab(tab));
-        }
-    }
-
-    #[test]
-    fn single_escape_never_exits_focus() {
-        let now = Instant::now();
-        assert!(!escape_exits_focus(now, None));
-        // A slow second Escape is two terminal Escapes, not a gesture.
-        let slow = now + DOUBLE_ESCAPE_WINDOW + Duration::from_millis(1);
-        assert!(!escape_exits_focus(slow, Some(now)));
-    }
-
-    #[test]
-    fn double_escape_within_window_exits_focus() {
-        let first = Instant::now();
-        assert!(escape_exits_focus(
-            first + Duration::from_millis(200),
-            Some(first)
-        ));
-        assert!(escape_exits_focus(
-            first + DOUBLE_ESCAPE_WINDOW,
-            Some(first)
-        ));
-    }
-
-    #[test]
-    fn tab_reaches_terminal_when_captured() {
-        // Issue #118: `cd au` + Tab must complete in the shell,
-        // so a captured terminal claims Tab and Shift-Tab
-        // instead of focus traversal swallowing them.
-        assert_eq!(tab_key_action(true, false), TabKeyAction::Terminal);
-        assert_eq!(tab_key_action(true, true), TabKeyAction::Terminal);
-        // Everywhere else Tab order is unchanged.
-        assert_eq!(tab_key_action(false, false), TabKeyAction::FocusNext);
-        assert_eq!(tab_key_action(false, true), TabKeyAction::FocusPrev);
-    }
-
-    #[test]
-    fn global_search_matches_host_fields() {
-        // Issue #70: the title-bar search is the one host filter;
-        // it matches name/address/group/user/tags, case-folded
-        // by the caller, and an empty query shows everything.
-        let host = HostInfo {
-            id: None,
-            name: "Prod DB".into(),
-            address: "db.example.com".into(),
-            port: 22,
-            username: "deploy".into(),
-            group: "Production".into(),
-            tags: vec!["postgres".into()],
-            identity_name: None,
-            online: false,
-            last_connected_at: None,
-            distro: None,
-            team_badge: None,
-            can_edit: true,
-        };
-        assert!(host_matches_query(&host, ""));
-        assert!(host_matches_query(&host, "prod"));
-        assert!(host_matches_query(&host, "example"));
-        assert!(host_matches_query(&host, "deploy"));
-        assert!(host_matches_query(&host, "postgres"));
-        assert!(!host_matches_query(&host, "staging"));
-    }
-
-    #[test]
-    fn cycle_session_wraps_both_ways() {
-        let ids = [10, 20, 30];
-        assert_eq!(cycle_index(&ids, Some(10), true), Some(20));
-        assert_eq!(cycle_index(&ids, Some(30), true), Some(10));
-        assert_eq!(cycle_index(&ids, Some(10), false), Some(30));
-        assert_eq!(cycle_index(&ids, Some(30), false), Some(20));
-        assert_eq!(cycle_index(&ids, None, true), Some(10));
-        assert_eq!(cycle_index(&ids, None, false), Some(30));
-        assert_eq!(cycle_index(&[10], Some(10), true), None);
-        assert_eq!(cycle_index(&[], None, true), None);
     }
 }

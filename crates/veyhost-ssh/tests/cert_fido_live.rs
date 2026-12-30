@@ -35,16 +35,10 @@ use veyhost_ssh::{ConnectParams, SshAuth, SshConnection, SshError, TrustAllKeys}
 use zeroize::Zeroizing;
 
 fn params(port: u16, username: &str, auth: SshAuth) -> ConnectParams {
-    ConnectParams {
-        hostname: "127.0.0.1".into(),
-        port,
-        username: username.into(),
-        auth,
-        previously_trusted: None,
-        keepalive_secs: None,
-        connect_timeout: Duration::from_secs(5),
-        auth_timeout: Duration::from_secs(15),
-    }
+    let mut params = ConnectParams::new("127.0.0.1", port, username, auth);
+    params.connect_timeout = Duration::from_secs(5);
+    params.auth_timeout = Duration::from_secs(15);
+    params
 }
 
 fn temp_dir(tag: &str) -> PathBuf {

@@ -74,6 +74,10 @@ android {
                         "See docs/mobile.md (release signing).")
                 signingConfigs.getByName("debug")
             }
+            // Audit section 2.6: shrink/obfuscate release APK. Flutter's
+            // Dart AOT code is unaffected; this trims Java/Kotlin + resources.
+            isMinifyEnabled = true
+            isShrinkResources = true
         }
     }
 }

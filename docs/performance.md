@@ -91,3 +91,34 @@ monitor chart flow.
 Idle CPU/RAM with Mica + glass on, chart flow on a real GPU,
 terminal flood repaint, Docker table with 45 running
 containers, startup from a cold disk cache.
+
+## Audit 2026-12-29 sections 2-3 follow-up (#86-#117)
+
+Implemented on `feat/86-117-optimizations`:
+
+- Monitor chart flow 30 fps -> 10 fps interpolation (data is 2 s);
+  full-shell repaint cost cut ~3x while visible.
+- Docker poll 2 s -> 5 s (daemon events still refresh instantly),
+  `GET /info` cached 60 s in the session worker, info+containers
+  fetched concurrently when the cache is stale, no polling while
+  the window is inactive.
+- Render caps instead of full virtualization: files pane renders a
+  300-row window around the cursor (selection/drag computed once,
+  was O(rows x selected)), Docker containers capped at 200 rows,
+  Docker logs render the last 300 lines. True totals stay visible.
+  GPUI `uniform_list` remains deferred (needs entity restructure).
+- Terminal output feed capped at 256 KiB per frame with a bounded
+  8 MiB pending queue drained by the ticker; input stays
+  responsive under an output flood.
+- Docker filter matching is allocation-free (`contains_ci`).
+- Build: `[profile.dist]` (fat LTO, codegen-units=1) used by the
+  release workflow, light dev profile (line-tables-only debuginfo),
+  Tokio trimmed from `full` to the used features, sha2 unified at
+  0.11 where the hkdf pin allows, CI/release Cargo cache
+  (registry+git+target keyed by Cargo.lock), binary-size gate
+  (`scripts/perf/check-binary-size.sh`, 48 MiB budget), Android
+  minify/shrink-resources + split-per-ABI APKs.
+
+Not yet measured: dist-profile binary size and chart-flow CPU on
+Windows/real GPU — the size gate will report the first number in
+CI; do not quote an improvement until then.

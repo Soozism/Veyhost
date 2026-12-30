@@ -2881,18 +2881,50 @@ impl Shell {
                     ),
             );
         }
-        for (index, entry) in visible.iter().enumerate() {
+        // Render window (audit section 2.4): at most 300 rows around
+        // the cursor, however large the directory. Keyboard/mouse
+        // selection still operate on the full visible list.
+        const MAX_FILE_ROWS: usize = 300;
+        let window_start = cursor
+            .saturating_sub(MAX_FILE_ROWS / 2)
+            .min(visible.len().saturating_sub(MAX_FILE_ROWS));
+        let window_end = (window_start + MAX_FILE_ROWS).min(visible.len());
+        if window_start > 0 {
+            list = list.child(
+                div()
+                    .px_3()
+                    .py_1()
+                    .text_size(px(11.))
+                    .text_color(rgb(text_muted()))
+                    .child(format!(
+                        "… {window_start} entries above (arrow keys move the window)"
+                    )),
+            );
+        }
+        // Selected paths in visible order, computed once (was
+        // O(rows x selected) recomputed per row).
+        let selected_paths: Vec<String> = if selected.len() > 1 {
+            visible
+                .iter()
+                .filter(|e| selected.contains(&e.path))
+                .map(|e| e.path.clone())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        for (index, entry) in visible
+            .iter()
+            .enumerate()
+            .take(window_end)
+            .skip(window_start)
+        {
             let is_cursor = index == cursor;
             let is_selected = selected.contains(&entry.path);
             let (entry_ic, entry_color) = entry_icon(entry);
             let entry_clone = entry.clone();
             let entry_menu = entry.clone();
             let drag_paths: Vec<String> = if is_selected && selected.len() > 1 {
-                visible
-                    .iter()
-                    .filter(|e| selected.contains(&e.path))
-                    .map(|e| e.path.clone())
-                    .collect()
+                selected_paths.clone()
             } else {
                 vec![entry.path.clone()]
             };
@@ -3069,6 +3101,19 @@ impl Shell {
                     )
                 });
             list = list.child(row);
+        }
+        if window_end < visible.len() {
+            list = list.child(
+                div()
+                    .px_3()
+                    .py_1()
+                    .text_size(px(11.))
+                    .text_color(rgb(text_muted()))
+                    .child(format!(
+                        "… {} entries below (arrow keys move the window)",
+                        visible.len() - window_end
+                    )),
+            );
         }
         div()
             .id(SharedString::from(format!("files-{side_key}-body")))

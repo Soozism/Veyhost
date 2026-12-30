@@ -53,7 +53,7 @@ use serde::{Deserialize, Serialize};
 /// Record JSON type, re-exported for the app's conflict UI.
 pub use serde_json::Value as JsonValue;
 use uuid::Uuid;
-use veyhost_core::{Group, Host, Identity, KnownHost, Snippet, Tag, Vault, VaultKind};
+use veyhost_core::{Group, Host, Identity, KnownHost, Snippet, Tag, TunnelRule, Vault, VaultKind};
 pub use veyhost_sync::client::ClientError;
 use veyhost_sync::client::{SyncClient, normalize_server_url};
 use veyhost_sync::{
@@ -528,6 +528,12 @@ pub(crate) fn records_in_scope(
             .filter(|s| s.vault_id == vault_id)
             .map(|s| (s.id, RecordKind::Snippet, to_json(s))),
     );
+    out.extend(
+        data.tunnels
+            .iter()
+            .filter(|t| t.vault_id == vault_id)
+            .map(|t| (t.id, RecordKind::TunnelRule, to_json(t))),
+    );
     out
 }
 
@@ -680,6 +686,20 @@ pub(crate) fn apply_record_in(
         (RecordKind::Snippet, None) => data
             .snippets
             .retain(|x| !(x.id == id && x.vault_id == vault_id)),
+        (RecordKind::TunnelRule, Some(json)) if in_scope(json) => {
+            if let Ok(rule) = serde_json::from_value::<TunnelRule>(json.clone())
+                && rule.validate().is_ok()
+                && !data
+                    .tunnels
+                    .iter()
+                    .any(|x| x.id == rule.id && x.vault_id != vault_id)
+            {
+                upsert(&mut data.tunnels, rule, |x| x.id);
+            }
+        }
+        (RecordKind::TunnelRule, None) => data
+            .tunnels
+            .retain(|x| !(x.id == id && x.vault_id == vault_id)),
         // Vault meta / settings / sharing-identity tombstones and
         // kinds this build does not model yet (tunnels, workspaces,
         // notes) never delete local state.
@@ -722,6 +742,18 @@ pub(crate) fn dirty_records_in(
     }
     for (id, state) in bookkeeping {
         if conflicted.contains(id) {
+            continue;
+        }
+        // Issue #80: kinds this build does not model locally
+        // (tunnel rules, workspaces, notes) are never in
+        // `current`, so without this guard their synced base
+        // would be pushed as a tombstone — an older client
+        // silently deleting another client's tunnels. Preserve
+        // them untouched until a build models them.
+        if matches!(
+            state.kind,
+            RecordKind::TunnelRule | RecordKind::Workspace | RecordKind::Note
+        ) {
             continue;
         }
         if state.base.is_some() && !current.contains_key(id) {
@@ -2049,6 +2081,7 @@ pub fn merge_snapshot_data(
         merged.identities.retain(|i| i.vault_id == merged.vault.id);
         merged.hosts.retain(|h| h.vault_id == merged.vault.id);
         merged.snippets.retain(|s| s.vault_id == merged.vault.id);
+        merged.tunnels.retain(|t| t.vault_id == merged.vault.id);
         merged.groups.extend(
             current
                 .groups
@@ -2084,11 +2117,20 @@ pub fn merge_snapshot_data(
                 .filter(|s| s.vault_id != current.vault.id)
                 .cloned(),
         );
+        merged.tunnels.extend(
+            current
+                .tunnels
+                .iter()
+                .filter(|t| t.vault_id != current.vault.id)
+                .cloned(),
+        );
         merged.team_vaults = current.team_vaults.clone();
         merged.team_invites = current.team_invites.clone();
         // A pin forgotten (or added) locally while sync ran must
         // not be resurrected/overwritten by the stale snapshot.
         merged.team_key_pins = current.team_key_pins.clone();
+        merged.workspace = current.workspace.clone();
+        merged.audit_log = current.audit_log.clone();
     }
     merged
 }
@@ -2176,6 +2218,38 @@ mod tests {
             .unwrap();
         vault.data.settings.auto_lock_minutes = Some(30);
         host_id
+    }
+
+    #[test]
+    fn unmodelled_record_kinds_are_never_tombstoned() {
+        // Issue #80: a tunnel/workspace/note record synced from a
+        // client that models it must survive a sync from this
+        // build, which does not model it locally. Before the
+        // guard, its base with no local record pushed a tombstone.
+        let mut data = VaultData::new_personal();
+        for kind in [
+            RecordKind::TunnelRule,
+            RecordKind::Workspace,
+            RecordKind::Note,
+        ] {
+            data.sync.records.insert(
+                Uuid::new_v4(),
+                RecordSyncState {
+                    kind,
+                    revision: 7,
+                    base: Some(serde_json::json!({"name": "from-another-client"})),
+                    needs_reencrypt: false,
+                },
+            );
+        }
+        let dirty = dirty_records(&data);
+        assert!(
+            dirty.iter().all(|(_, kind, _)| !matches!(
+                kind,
+                RecordKind::TunnelRule | RecordKind::Workspace | RecordKind::Note
+            )),
+            "unmodelled kinds must not be dirty: {dirty:?}"
+        );
     }
 
     fn apply(vault: &mut UnlockedVault, snapshot: SyncSnapshot) {

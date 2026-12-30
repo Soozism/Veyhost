@@ -22,11 +22,14 @@
 //! (see `veyhost-vault`). Wrong password and tampered ciphertext both fail
 //! AEAD authentication; there is no fallback and no plaintext on disk.
 //!
-//! Writes are atomic (temp file in the same directory, fsync, rename) with
-//! owner-only permissions on Unix. Locking drops the vault key, which is
+//! Writes are atomic (random-named temp file in the same directory
+//! opened with `create_new`, fsync, rename, directory fsync) with
+//! owner-only permissions on Unix and an explicit owner-only ACL on
+//! Windows (issue #81). Locking drops the vault key, which is
 //! zeroized on drop, and drops the decrypted data with it.
 
 mod data;
+mod pins;
 mod keys;
 pub mod sync;
 pub mod team;
@@ -34,7 +37,7 @@ pub mod team;
 pub use data::{
     HostDraft, HostsView, IdentityAuthDraft, IdentityDraft, MemberInfo, MemberStatus, QuickConnect,
     Role, SnippetDraft, TeamIdentity, TeamInvite, TeamKeyPin, TeamVaultState, VaultData,
-    VaultSettings, parse_quick_connect,
+    VaultSettings, normalize_pin_hostname, parse_quick_connect,
 };
 pub use keys::{
     CertificateInfo, GeneratedKey, SecurityKeyInfo, auth_label, format_unix_utc, generate_ed25519,
@@ -324,38 +327,80 @@ fn map_vault_err(e: VaultError) -> StoreError {
     }
 }
 
-/// Atomic write: temp file in the same directory (same filesystem), fsync,
-/// rename over the target. Owner-only permissions on Unix.
+/// Atomic write: temp file in the same directory (same filesystem),
+/// fsync, rename over the target, fsync the directory so the rename
+/// itself survives a crash. Owner-only permissions on Unix; an
+/// explicit owner-only ACL on Windows (issue #81).
+///
+/// The temp name carries a random UUID and is opened with
+/// `create_new`: the old predictable `.{name}.tmp-{pid}` name with
+/// truncate could be pre-planted as a symlink by another local
+/// user/process in a shared directory, redirecting the vault
+/// ciphertext write (and, on rename, replacing the target with the
+/// symlink's destination). `create_new` refuses any pre-existing
+/// path, symlink or not, and the random name cannot be guessed to
+/// squat on.
 fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     let dir = path.parent().unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(dir).map_err(io_err)?;
     restrict_dir_permissions(dir);
-    let tmp = dir.join(format!(
-        ".{}.tmp-{}",
-        path.file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| VAULT_FILE_NAME.into()),
-        std::process::id()
-    ));
-    {
+    let file_name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| VAULT_FILE_NAME.into());
+    let mut last_err = None;
+    for _ in 0..16 {
+        let tmp = dir.join(format!(".{file_name}.tmp-{}", Uuid::new_v4()));
         let mut options = fs::OpenOptions::new();
-        options.write(true).create(true).truncate(true);
+        options.write(true).create_new(true);
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
             options.mode(0o600);
         }
-        let mut file = options.open(&tmp).map_err(io_err)?;
-        file.write_all(bytes).map_err(io_err)?;
-        file.sync_all().map_err(io_err)?;
+        let mut file = match options.open(&tmp) {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                last_err = Some(e);
+                continue;
+            }
+            Err(e) => return Err(io_err(e)),
+        };
+        let write_result = file.write_all(bytes).and_then(|()| file.sync_all());
+        drop(file);
+        if let Err(e) = write_result {
+            let _ = fs::remove_file(&tmp);
+            return Err(io_err(e));
+        }
+        restrict_file_permissions(&tmp);
+        fs::rename(&tmp, path).map_err(|e| {
+            let _ = fs::remove_file(&tmp);
+            io_err(e)
+        })?;
+        restrict_file_permissions(path);
+        sync_dir(dir);
+        return Ok(());
     }
-    fs::rename(&tmp, path).map_err(|e| {
-        let _ = fs::remove_file(&tmp);
-        io_err(e)
-    })?;
-    restrict_file_permissions(path);
-    Ok(())
+    Err(io_err(last_err.unwrap_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "could not create a unique temp file for the vault write",
+        )
+    })))
 }
+
+/// Fsync the containing directory so the rename is durable, not
+/// just the file contents (issue #81). Best-effort on platforms
+/// without directory fsync.
+#[cfg(unix)]
+fn sync_dir(dir: &Path) {
+    if let Ok(handle) = fs::File::open(dir) {
+        let _ = handle.sync_all();
+    }
+}
+
+#[cfg(not(unix))]
+fn sync_dir(_dir: &Path) {}
 
 #[cfg(unix)]
 fn restrict_dir_permissions(dir: &Path) {
@@ -363,12 +408,13 @@ fn restrict_dir_permissions(dir: &Path) {
     let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
 }
 
-#[cfg(not(unix))]
-fn restrict_dir_permissions(_dir: &Path) {
-    // Windows: the file lives under the user's profile (%APPDATA%), whose
-    // ACL already restricts it to the user. Explicit ACL hardening is a
-    // later hardening item, noted in docs/design.md.
+#[cfg(windows)]
+fn restrict_dir_permissions(dir: &Path) {
+    restrict_windows_acl(dir, true);
 }
+
+#[cfg(not(any(unix, windows)))]
+fn restrict_dir_permissions(_dir: &Path) {}
 
 #[cfg(unix)]
 fn restrict_file_permissions(path: &Path) {
@@ -376,8 +422,41 @@ fn restrict_file_permissions(path: &Path) {
     let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn restrict_file_permissions(path: &Path) {
+    restrict_windows_acl(path, false);
+}
+
+#[cfg(not(any(unix, windows)))]
 fn restrict_file_permissions(_path: &Path) {}
+
+/// Explicit owner-only ACL on Windows (issue #81): remove
+/// inheritance and grant full control to the current user only.
+/// The vault normally lives under `%APPDATA%`, but portable mode
+/// puts it beside the executable — possibly a shared folder — so
+/// inheriting the parent ACL is not enough. `icacls` ships with
+/// Windows; failure is non-fatal (the write already succeeded and
+/// the data is ciphertext), matching the Unix best-effort chmod.
+#[cfg(windows)]
+fn restrict_windows_acl(path: &Path, is_dir: bool) {
+    let Ok(user) = std::env::var("USERNAME") else {
+        return;
+    };
+    if user.is_empty() || user.contains(['"', '\\', '/']) {
+        return;
+    }
+    let grant = if is_dir {
+        format!("{user}:(OI)(CI)F")
+    } else {
+        format!("{user}:F")
+    };
+    let _ = std::process::Command::new("icacls")
+        .arg(path)
+        .args(["/inheritance:r", "/grant:r", &grant])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
+}
 
 #[cfg(test)]
 mod tests {
@@ -593,6 +672,50 @@ mod tests {
         assert_eq!(file_mode, 0o600);
         assert_eq!(dir_mode, 0o700);
         let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn atomic_write_leaves_no_temp_files() {
+        let path = temp_vault_path("atomic-clean");
+        let (mut unlocked, _recovery) = create_vault(&path, "master-password-1").unwrap();
+        seed(&mut unlocked);
+        unlocked.save().unwrap();
+        drop(unlocked);
+        let leftovers: Vec<_> = fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains(".tmp-"))
+            .collect();
+        assert!(leftovers.is_empty(), "temp files left behind: {leftovers:?}");
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn atomic_write_refuses_preplanted_symlink_names() {
+        // Issue #81: the old predictable temp name could be
+        // pre-planted as a symlink. Plant symlinks at every
+        // predictable name shape and prove the write neither
+        // follows them nor fails: the real temp name is random
+        // and opened with create_new.
+        let path = temp_vault_path("atomic-symlink");
+        let dir = path.parent().unwrap().to_path_buf();
+        fs::create_dir_all(&dir).unwrap();
+        let victim = dir.join("victim.txt");
+        fs::write(&victim, "do not overwrite").unwrap();
+        for name in [
+            format!(".{VAULT_FILE_NAME}.tmp-{}", std::process::id()),
+            format!("{VAULT_FILE_NAME}.tmp"),
+            ".vault.json.tmp".to_string(),
+        ] {
+            std::os::unix::fs::symlink(&victim, dir.join(name)).unwrap();
+        }
+        let (unlocked, _recovery) = create_vault(&path, "master-password-1").unwrap();
+        drop(unlocked);
+        assert_eq!(fs::read_to_string(&victim).unwrap(), "do not overwrite");
+        assert!(unlock_vault(&path, "master-password-1").is_ok());
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -46,7 +46,11 @@ serde_json = "1"
 thiserror = "2"
 uuid = { version = "1", features = ["v4", "serde"] }
 chrono = { version = "0.4", default-features = false, features = ["serde", "clock"] }
-tokio = { version = "1", features = ["full"] }
+# Trimmed from "full" (audit #86-#117 perf): only what the workspace
+# uses — no process/parking_lot. fs+net for SFTP/tunnels, signal
+# for the sync server shutdown handler,
+# io-util for copy_bidirectional, macros/rt for #[tokio::main]/spawn.
+tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "macros", "time", "sync", "io-util", "net", "fs", "signal"] }
 base64 = "0.22"
 rand = "0.9"
 zeroize = { version = "1", features = ["derive"] }
@@ -61,3 +65,19 @@ all = "warn"
 [profile.release]
 strip = true
 lto = "thin"
+
+# Distribution profile (audit section 2.6): fat LTO + one codegen unit
+# for shipped binaries only. `cargo build --profile dist -p veyhost-app`.
+# Kept separate from release so local release builds stay fast; CI/release
+# packaging uses dist. panic stays unwind (crash hook + GPUI).
+[profile.dist]
+inherits = "release"
+lto = "fat"
+codegen-units = 1
+opt-level = 3
+
+# Light dev profile (audit section 2.7): line tables only instead of full
+# debuginfo — much smaller target/ and faster linking; backtraces keep
+# file:line. Use RUSTFLAGS="-C debuginfo=2" when full debug info is needed.
+[profile.dev]
+debug = "line-tables-only"

@@ -1699,6 +1699,58 @@ mod tests {
         assert!(err.contains("user-verification"), "{err}");
     }
 
+    #[test]
+    fn cbor_parser_never_panics_on_fuzzed_input() {
+        // Issue #83: the hand-written CBOR parser eats
+        // authenticator-supplied bytes. Seeded random + mutated
+        // inputs must return Ok/Err, never panic or allocate
+        // beyond the input size.
+        let mut state = 0xc130_0083u64;
+        let mut next = move || {
+            state ^= state >> 12;
+            state ^= state << 25;
+            state ^= state >> 27;
+            state = state.wrapping_mul(0x2545_F491_4F6C_DD1D);
+            state
+        };
+        let iterations = std::env::var("VEYHOST_FUZZ_ITERS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(2_000usize);
+        // A small valid map {"a": [1, "x", true, null]} to mutate.
+        let seed: Vec<u8> = vec![0xa1, 0x61, b'a', 0x84, 0x01, 0x61, b'x', 0xf5, 0xf6];
+        for i in 0..iterations {
+            let input: Vec<u8> = if i % 2 == 0 {
+                (0..(next() % 64)).map(|_| next() as u8).collect()
+            } else {
+                let mut bytes = seed.clone();
+                for _ in 0..1 + next() % 6 {
+                    if bytes.is_empty() {
+                        break;
+                    }
+                    let at = (next() as usize) % bytes.len();
+                    match next() % 3 {
+                        0 => bytes[at] = next() as u8,
+                        1 => bytes.insert(at, next() as u8),
+                        _ => {
+                            bytes.remove(at);
+                        }
+                    }
+                }
+                bytes
+            };
+            let mut offset = 0;
+            let _ = cbor_parse(&input, &mut offset, 0);
+            assert!(offset <= input.len(), "offset escaped the input");
+            let _ = parse_attestation_object(&input);
+            let _ = parse_auth_data(&input, "localhost");
+        }
+        // Deep nesting is refused, not recursed into a stack overflow.
+        let deep = vec![0x81u8; 10_000];
+        let mut offset = 0;
+        assert!(cbor_parse(&deep, &mut offset, 0).is_err());
+    }
+
     #[tokio::test]
     async fn wrong_confirm_codes_burn_ticket() {
         let app = router(open_db(":memory:").unwrap());

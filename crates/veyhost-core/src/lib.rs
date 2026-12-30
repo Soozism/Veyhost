@@ -14,6 +14,9 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use zeroize::Zeroize;
 
+pub mod resilience;
+pub mod ssh_config;
+
 pub type Id = Uuid;
 
 fn new_id() -> Id {
@@ -42,6 +45,14 @@ pub enum ValidationError {
     ConflictingDefault(String),
     #[error("tunnel destination host must not be empty")]
     EmptyDestination,
+    #[error("a host cannot be its own jump host")]
+    SelfJumpHost,
+    #[error("invalid proxy configuration: {0}")]
+    InvalidProxy(String),
+    #[error("invalid environment variable: {0}")]
+    InvalidEnvironment(String),
+    #[error("startup command must not be empty when set")]
+    EmptyStartupCommand,
 }
 
 pub type Result<T> = std::result::Result<T, ValidationError>;
@@ -319,34 +330,93 @@ pub enum Proxy {
     },
 }
 
-impl std::fmt::Debug for Proxy {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl Proxy {
+    /// Short protocol name for logs/UI ("SOCKS5" / "HTTP CONNECT").
+    /// Never includes credentials.
+    pub fn kind_label(&self) -> &'static str {
+        match self {
+            Proxy::Socks5 { .. } => "SOCKS5",
+            Proxy::HttpConnect { .. } => "HTTP CONNECT",
+        }
+    }
+
+    /// `(host, port, username, password)` shared by both variants —
+    /// one accessor instead of per-variant field plumbing at every
+    /// call site (issue #79 duplication).
+    /// Shape check before the proxy is dialled (issue #80). A host
+    /// record can arrive via sync, so the endpoint is never trusted
+    /// unchecked: non-empty host without whitespace/control
+    /// characters (nothing that could smuggle a second token into
+    /// an HTTP CONNECT request line or a log), a real port, and
+    /// credentials that are either both present or both absent.
+    pub fn validate(&self) -> Result<()> {
+        let (host, port, username, password) = self.endpoint();
+        if host.trim().is_empty() || host.chars().any(|c| c.is_whitespace() || c.is_control()) {
+            return Err(ValidationError::InvalidProxy(
+                "proxy host is empty or contains whitespace".into(),
+            ));
+        }
+        if port == 0 {
+            return Err(ValidationError::InvalidProxy(
+                "proxy port must be between 1 and 65535".into(),
+            ));
+        }
+        match (username, password) {
+            (Some(user), Some(pass)) => {
+                if user.is_empty() || pass.is_empty() {
+                    return Err(ValidationError::InvalidProxy(
+                        "proxy username and password must not be empty".into(),
+                    ));
+                }
+                // SOCKS5 username/password auth (RFC 1929) length-
+                // prefixes each field with one byte.
+                if matches!(self, Proxy::Socks5 { .. }) && (user.len() > 255 || pass.len() > 255) {
+                    return Err(ValidationError::InvalidProxy(
+                        "SOCKS5 username/password must be at most 255 bytes".into(),
+                    ));
+                }
+            }
+            (None, None) => {}
+            _ => {
+                return Err(ValidationError::InvalidProxy(
+                    "proxy username and password must be set together".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn endpoint(&self) -> (&str, u16, Option<&str>, Option<&str>) {
         match self {
             Proxy::Socks5 {
                 host,
                 port,
                 username,
                 password,
-            } => f
-                .debug_struct("Socks5")
-                .field("host", host)
-                .field("port", port)
-                .field("username", username)
-                .field("password", &password.as_ref().map(|_| "[redacted]"))
-                .finish(),
-            Proxy::HttpConnect {
+            }
+            | Proxy::HttpConnect {
                 host,
                 port,
                 username,
                 password,
-            } => f
-                .debug_struct("HttpConnect")
-                .field("host", host)
-                .field("port", port)
-                .field("username", username)
-                .field("password", &password.as_ref().map(|_| "[redacted]"))
-                .finish(),
+            } => (host, *port, username.as_deref(), password.as_deref()),
         }
+    }
+}
+
+impl std::fmt::Debug for Proxy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (host, port, username, password) = self.endpoint();
+        let name = match self {
+            Proxy::Socks5 { .. } => "Socks5",
+            Proxy::HttpConnect { .. } => "HttpConnect",
+        };
+        f.debug_struct(name)
+            .field("host", &host)
+            .field("port", &port)
+            .field("username", &username)
+            .field("password", &password.map(|_| "[redacted]"))
+            .finish()
     }
 }
 
@@ -668,15 +738,55 @@ impl Host {
     pub fn validate(&self) -> Result<()> {
         require_non_empty(&self.name, ValidationError::EmptyName)?;
         require_non_empty(&self.hostname, ValidationError::EmptyHostname)?;
+        if self
+            .hostname
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control())
+        {
+            return Err(ValidationError::EmptyHostname);
+        }
         if self.port == 0 {
             return Err(ValidationError::InvalidPort);
         }
         if self.jump_host_ids.contains(&self.id) {
-            // A host cannot be its own jump host.
-            return Err(ValidationError::EmptyHostname);
+            return Err(ValidationError::SelfJumpHost);
+        }
+        // Issue #80: fields that used to be silently ignored at
+        // connect time are validated here and honoured (or refused)
+        // by the SSH layer — never dropped without a word.
+        if let Some(proxy) = &self.proxy {
+            proxy.validate()?;
+        }
+        if let Some(command) = &self.startup_command
+            && command.trim().is_empty()
+        {
+            return Err(ValidationError::EmptyStartupCommand);
+        }
+        let mut seen_env: Vec<&str> = Vec::new();
+        for (name, _) in &self.environment {
+            if !valid_env_name(name) {
+                return Err(ValidationError::InvalidEnvironment(format!(
+                    "{name:?} is not a valid variable name"
+                )));
+            }
+            if seen_env.contains(&name.as_str()) {
+                return Err(ValidationError::InvalidEnvironment(format!(
+                    "{name} is set more than once"
+                )));
+            }
+            seen_env.push(name);
         }
         Ok(())
     }
+}
+
+/// POSIX environment variable name: `[A-Za-z_][A-Za-z0-9_]*`.
+/// Anything else (spaces, `=`, a leading digit) cannot be sent as
+/// an SSH `env` request and is refused at validation (issue #80).
+pub fn valid_env_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    matches!(chars.next(), Some(c) if c.is_ascii_alphabetic() || c == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
 /// Shape check for a cached [`Host::docker_socket_path`] before it
@@ -835,7 +945,7 @@ pub fn normalize_snippet_tags(tags: impl IntoIterator<Item = String>) -> Vec<Str
     let mut out: Vec<String> = Vec::new();
     for tag in tags {
         let tag = tag.trim().to_string();
-        if !tag.is_empty() && !out.iter().any(|t| t.eq_ignore_ascii_case(&tag)) {
+        if !tag.is_empty() && !out.iter().any(|t| t.to_lowercase() == tag.to_lowercase()) {
             out.push(tag);
         }
     }
@@ -871,6 +981,7 @@ pub struct TunnelRule {
 impl TunnelRule {
     pub fn validate(&self) -> Result<()> {
         require_non_empty(&self.name, ValidationError::EmptyName)?;
+        require_non_empty(&self.listen_host, ValidationError::EmptyHostname)?;
         if self.listen_port == 0 {
             return Err(ValidationError::InvalidPort);
         }
@@ -1174,6 +1285,72 @@ mod tests {
         rule.kind = TunnelKind::Dynamic;
         rule.destination_port = 0;
         rule.validate().unwrap();
+    }
+
+    #[test]
+    fn proxy_and_environment_validation() {
+        // Issue #80: a synced host record carrying a malformed
+        // proxy/env must fail validation, not connect direct.
+        let mut host = Host::new(Uuid::new_v4(), "web", "example.com", 22).unwrap();
+        host.proxy = Some(Proxy::Socks5 {
+            host: "127.0.0.1".into(),
+            port: 1080,
+            username: None,
+            password: None,
+        });
+        host.environment = vec![("TERM".into(), "xterm".into())];
+        host.startup_command = Some("tmux attach".into());
+        host.validate().unwrap();
+
+        for bad_proxy in [
+            Proxy::Socks5 {
+                host: " ".into(),
+                port: 1080,
+                username: None,
+                password: None,
+            },
+            Proxy::HttpConnect {
+                host: "proxy.example.com".into(),
+                port: 0,
+                username: None,
+                password: None,
+            },
+            Proxy::HttpConnect {
+                host: "proxy.example.com".into(),
+                port: 8080,
+                username: Some("user".into()),
+                password: None,
+            },
+            Proxy::Socks5 {
+                host: "evil.example.com\r\nInjected: 1".into(),
+                port: 1080,
+                username: None,
+                password: None,
+            },
+        ] {
+            host.proxy = Some(bad_proxy);
+            assert!(
+                matches!(host.validate(), Err(ValidationError::InvalidProxy(_))),
+                "{:?}",
+                host.proxy
+            );
+        }
+        host.proxy = None;
+        for bad_env in ["1TERM", "A B", "A=B", ""] {
+            host.environment = vec![(bad_env.into(), "x".into())];
+            assert!(
+                matches!(host.validate(), Err(ValidationError::InvalidEnvironment(_))),
+                "{bad_env:?}"
+            );
+        }
+        host.environment = vec![("TERM".into(), "x".into()), ("TERM".into(), "y".into())];
+        assert!(host.validate().is_err(), "duplicate env name");
+        host.environment.clear();
+        host.startup_command = Some("  ".into());
+        assert_eq!(
+            host.validate().unwrap_err(),
+            ValidationError::EmptyStartupCommand
+        );
     }
 
     #[test]

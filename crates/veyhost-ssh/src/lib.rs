@@ -26,10 +26,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+mod proxy;
+
 use russh::keys::agent::client::AgentClient;
 use russh::keys::{Algorithm, Certificate, HashAlg, PrivateKeyWithHashAlg, decode_secret_key};
 use russh::{ChannelMsg, Disconnect, client};
-use veyhost_core::{AuthMethod, Host, Identity};
+use veyhost_core::{AuthMethod, Host, Identity, Proxy};
+pub mod tunnels;
 use zeroize::Zeroizing;
 
 /// Default budget for TCP connect + SSH handshake (excluding time spent
@@ -62,6 +65,16 @@ pub enum SshError {
     AuthFailed { username: String, hostname: String },
     #[error("unsupported auth method: {0}")]
     UnsupportedAuth(&'static str),
+    /// The configured proxy could not be used (issue #80). The
+    /// connection is refused outright — a configured proxy is
+    /// never bypassed by connecting directly.
+    #[error("proxy error: {0}")]
+    Proxy(String),
+    /// The host record's connection settings are invalid or use a
+    /// combination this build cannot honour (issue #80). Refused
+    /// before dialling, never silently ignored.
+    #[error("invalid connection configuration: {0}")]
+    InvalidConfig(String),
     #[error("invalid private key: {0}")]
     InvalidKey(String),
     /// Certificate cannot be used for this login (expired, not yet
@@ -114,6 +127,13 @@ impl SshError {
                 "Authentication failed for {username}@{hostname}. Check the password or key in the identity."
             ),
             SshError::UnsupportedAuth(what) => format!("Unsupported authentication: {what}."),
+            SshError::Proxy(detail) => format!(
+                "Connection through the configured proxy failed: {detail}. \
+                 The host was NOT contacted directly."
+            ),
+            SshError::InvalidConfig(detail) => {
+                format!("This host's connection settings cannot be used: {detail}")
+            }
             SshError::InvalidKey(detail) => {
                 format!("The stored private key could not be used: {detail}.")
             }
@@ -276,9 +296,48 @@ pub struct ConnectParams {
     pub keepalive_secs: Option<u32>,
     pub connect_timeout: Duration,
     pub auth_timeout: Duration,
+    /// Proxy to tunnel the TCP connection through (issue #80).
+    /// `Some` means the target is *only* reached via this proxy;
+    /// any proxy failure refuses the connection.
+    pub proxy: Option<Proxy>,
+    /// Command typed into each new interactive shell (issue #80).
+    pub startup_command: Option<Zeroizing<String>>,
+    /// Environment sent with each interactive shell (issue #80).
+    /// The server may refuse variables outside its `AcceptEnv`;
+    /// a refusal fails the shell open, naming the variable.
+    pub environment: Vec<(String, Zeroizing<String>)>,
+    /// Forward the local ssh-agent into interactive shells
+    /// (issue #80). Off unless the host record explicitly enables
+    /// it: anyone with root on the server can then use the agent
+    /// for the life of the session.
+    pub agent_forwarding: bool,
 }
 
 impl ConnectParams {
+    /// Direct connection with default timeouts and no proxy,
+    /// startup command, environment or agent forwarding.
+    pub fn new(
+        hostname: impl Into<String>,
+        port: u16,
+        username: impl Into<String>,
+        auth: SshAuth,
+    ) -> Self {
+        Self {
+            hostname: hostname.into(),
+            port,
+            username: username.into(),
+            auth,
+            previously_trusted: None,
+            keepalive_secs: None,
+            connect_timeout: DEFAULT_CONNECT_TIMEOUT,
+            auth_timeout: DEFAULT_AUTH_TIMEOUT,
+            proxy: None,
+            startup_command: None,
+            environment: Vec::new(),
+            agent_forwarding: false,
+        }
+    }
+
     /// Build connect parameters from a vault host + identity pair.
     /// The identity's username wins; `host.username` is only the display
     /// override used when no identity is attached.
@@ -327,6 +386,13 @@ impl ConnectParams {
                 ));
             }
         };
+        // Issue #80: the whole host record is honoured or the
+        // connection is refused — proxy, startup command,
+        // environment and agent forwarding included. Validation
+        // runs here because a record can arrive via sync from
+        // another device or a team member.
+        host.validate()
+            .map_err(|e| SshError::InvalidConfig(e.to_string()))?;
         Ok(Self {
             hostname: host.hostname.clone(),
             port: host.port,
@@ -336,11 +402,31 @@ impl ConnectParams {
             keepalive_secs: host.keepalive_secs,
             connect_timeout: DEFAULT_CONNECT_TIMEOUT,
             auth_timeout: DEFAULT_AUTH_TIMEOUT,
+            proxy: host.proxy.clone(),
+            startup_command: host.startup_command.clone().map(Zeroizing::new),
+            environment: host
+                .environment
+                .iter()
+                .map(|(name, value)| (name.clone(), Zeroizing::new(value.clone())))
+                .collect(),
+            agent_forwarding: host.agent_forwarding,
         })
     }
 }
 
+/// Registry of remote-forward listeners: (bind address, port) ->
+/// channel sink. Unregistered forwarded-tcpip opens are rejected.
+pub(crate) type ForwardedRegistry = Arc<
+    Mutex<
+        std::collections::HashMap<
+            (String, u32),
+            tokio::sync::mpsc::UnboundedSender<russh::Channel<client::Msg>>,
+        >,
+    >,
+>;
+
 struct Handler {
+    forwarded: ForwardedRegistry,
     hostname: String,
     port: u16,
     previously_trusted: Option<String>,
@@ -352,6 +438,9 @@ struct Handler {
     /// timeout so reading a fingerprint never times the connection out.
     prompt_pending: Arc<AtomicBool>,
     log: Option<ConnectLog>,
+    /// Issue #80: relay server-opened agent channels to the local
+    /// ssh-agent. False (the default) rejects them, as before.
+    agent_forwarding: bool,
 }
 
 impl client::Handler for Handler {
@@ -392,14 +481,71 @@ impl client::Handler for Handler {
         );
         Ok(trusted)
     }
+
+    async fn server_channel_open_agent_forward(
+        &mut self,
+        channel: russh::Channel<client::Msg>,
+        reply: client::ChannelOpenHandle,
+        _session: &mut client::Session,
+    ) -> std::result::Result<(), Self::Error> {
+        if !self.agent_forwarding {
+            // Dropping `reply` rejects the channel.
+            return Ok(());
+        }
+        reply.accept().await;
+        // Relay the channel to the local agent. A fresh agent
+        // connection per channel, like OpenSSH; if no agent is
+        // reachable the channel simply closes.
+        tokio::spawn(async move {
+            let Ok(agent) = connect_agent(None).await else {
+                return;
+            };
+            let mut agent_stream = agent.into_inner();
+            let mut channel_stream = channel.into_stream();
+            let _ = tokio::io::copy_bidirectional(&mut channel_stream, &mut agent_stream).await;
+        });
+        Ok(())
+    }
+
+    async fn server_channel_open_forwarded_tcpip(
+        &mut self,
+        channel: russh::Channel<client::Msg>,
+        connected_address: &str,
+        connected_port: u32,
+        _originator_address: &str,
+        _originator_port: u32,
+        reply: russh::client::ChannelOpenHandle,
+        _session: &mut client::Session,
+    ) -> std::result::Result<(), Self::Error> {
+        let sink = self
+            .forwarded
+            .lock()
+            .ok()
+            .and_then(|map| map.get(&(connected_address.to_string(), connected_port)).cloned());
+        match sink {
+            Some(sink) if sink.send(channel).is_ok() => reply.accept().await,
+            _ => {
+                reply
+                    .reject(russh::ChannelOpenFailure::AdministrativelyProhibited)
+                    .await
+            }
+        }
+        Ok(())
+    }
 }
 
 /// An authenticated SSH connection to one host.
 pub struct SshConnection {
     handle: client::Handle<Handler>,
+    forwarded: ForwardedRegistry,
+    agent_forwarding: bool,
     /// When reached through a jump host, the jump connection must stay
     /// alive for the tunnelled stream to keep working.
     _jump: Option<Box<SshConnection>>,
+    /// Per-shell settings from the host record (issue #80),
+    /// applied by `open_pty`.
+    startup_command: Option<Zeroizing<String>>,
+    environment: Vec<(String, Zeroizing<String>)>,
 }
 
 pub struct ExecOutput {
@@ -446,6 +592,19 @@ impl SshConnection {
         verifier: Arc<dyn HostKeyVerifier>,
         log: Option<ConnectLog>,
     ) -> Result<Self> {
+        if params.proxy.is_some() {
+            // A proxy *inside* a jump tunnel is not implemented;
+            // tunnelling without it would silently bypass the
+            // configured proxy (issue #80), so refuse instead.
+            // (A proxy on the jump hop itself works: that hop is
+            // dialled directly.)
+            return Err(SshError::InvalidConfig(
+                "this host sets both a proxy and a jump host; that combination \
+                 is not supported yet, and the proxy will not be bypassed. \
+                 Remove one of them to connect."
+                    .into(),
+            ));
+        }
         log_line(
             &log,
             format!(
@@ -491,7 +650,9 @@ impl SshConnection {
         }
         let presented = Arc::new(Mutex::new(None));
         let prompt_pending = Arc::new(AtomicBool::new(false));
+        let forwarded: ForwardedRegistry = Arc::new(Mutex::new(std::collections::HashMap::new()));
         let handler = Handler {
+            forwarded: forwarded.clone(),
             hostname: params.hostname.clone(),
             port: params.port,
             previously_trusted: params.previously_trusted.clone(),
@@ -499,6 +660,7 @@ impl SshConnection {
             presented: presented.clone(),
             prompt_pending: prompt_pending.clone(),
             log: log.clone(),
+            agent_forwarding: params.agent_forwarding,
         };
         log_line(
             &log,
@@ -557,7 +719,11 @@ impl SshConnection {
         log_line(&log, "Authentication succeeded".into());
         Ok(Self {
             handle,
+            forwarded,
+            agent_forwarding: params.agent_forwarding,
             _jump: jump,
+            startup_command: params.startup_command,
+            environment: params.environment,
         })
     }
 
@@ -570,8 +736,50 @@ impl SshConnection {
             .request_pty(true, "xterm-256color", cols, rows, 0, 0, &[])
             .await?;
         let mut pending = await_channel_success(&mut channel, "PTY request").await?;
+        // Issue #80: host-record environment, agent forwarding and
+        // startup command are applied, not silently dropped. Env
+        // and agent requests ask for a reply so a server refusal
+        // (AcceptEnv / AllowAgentForwarding) is an honest error
+        // naming what was refused, not a shell that quietly lacks
+        // what the user configured.
+        for (name, value) in &self.environment {
+            channel.set_env(true, name.clone(), value.as_str()).await?;
+            pending.extend(
+                await_channel_success(&mut channel, &format!("environment variable {name}"))
+                    .await
+                    .map_err(|_| {
+                        SshError::InvalidConfig(format!(
+                            "the server refused environment variable {name} \
+                             (its AcceptEnv does not allow it); remove it from \
+                             this host or allow it on the server"
+                        ))
+                    })?,
+            );
+        }
+        if self.agent_forwarding {
+            channel.agent_forward(true).await?;
+            pending.extend(
+                await_channel_success(&mut channel, "agent forwarding request")
+                    .await
+                    .map_err(|_| {
+                        SshError::InvalidConfig(
+                            "the server refused agent forwarding \
+                             (AllowAgentForwarding); disable it for this host \
+                             or allow it on the server"
+                                .into(),
+                        )
+                    })?,
+            );
+        }
         channel.request_shell(true).await?;
         pending.extend(await_channel_success(&mut channel, "shell request").await?);
+        if let Some(command) = &self.startup_command {
+            let mut line = command.as_str().to_string();
+            if !line.ends_with('\n') {
+                line.push('\n');
+            }
+            channel.data_bytes(line.into_bytes()).await?;
+        }
         let (read, write) = channel.split();
         Ok(PtySession {
             read,
@@ -648,6 +856,68 @@ impl SshConnection {
                 ))
             })?;
         Ok(channel.into_stream())
+    }
+
+    /// Open a `direct-tcpip` channel to `host:port` as seen from
+    /// the server (local/dynamic tunnels, jump hops).
+    pub async fn open_direct_tcpip(
+        &self,
+        host: &str,
+        port: u16,
+    ) -> Result<russh::ChannelStream<client::Msg>> {
+        let channel = self
+            .handle
+            .channel_open_direct_tcpip(host.to_string(), port as u32, "127.0.0.1", 0)
+            .await
+            .map_err(|e| {
+                SshError::Transport(format!("server refused a tunnel to {host}:{port}: {e}"))
+            })?;
+        Ok(channel.into_stream())
+    }
+
+    /// Ask the server to listen on `address:port` and forward
+    /// connections back (remote tunnel).
+    pub async fn request_remote_forward(
+        &self,
+        address: &str,
+        port: u16,
+    ) -> Result<(
+        u16,
+        tokio::sync::mpsc::UnboundedReceiver<russh::Channel<client::Msg>>,
+    )> {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        if let Ok(mut map) = self.forwarded.lock() {
+            map.insert((address.to_string(), port as u32), tx);
+        }
+        match self.handle.tcpip_forward(address.to_string(), port as u32).await {
+            Ok(bound) => {
+                if bound != port as u32
+                    && let Ok(mut map) = self.forwarded.lock()
+                    && let Some(tx) = map.remove(&(address.to_string(), port as u32))
+                {
+                    map.insert((address.to_string(), bound), tx);
+                }
+                Ok((bound as u16, rx))
+            }
+            Err(e) => {
+                if let Ok(mut map) = self.forwarded.lock() {
+                    map.remove(&(address.to_string(), port as u32));
+                }
+                Err(SshError::Transport(format!(
+                    "server refused remote forward {address}:{port} (GatewayPorts?): {e}"
+                )))
+            }
+        }
+    }
+
+    pub async fn cancel_remote_forward(&self, address: &str, port: u16) {
+        if let Ok(mut map) = self.forwarded.lock() {
+            map.remove(&(address.to_string(), port as u32));
+        }
+        let _ = self
+            .handle
+            .cancel_tcpip_forward(address.to_string(), port as u32)
+            .await;
     }
 
     /// Run a command on an exec channel and collect its output,
@@ -788,6 +1058,27 @@ async fn tcp_connect(
     params: &ConnectParams,
     log: &Option<ConnectLog>,
 ) -> Result<tokio::net::TcpStream> {
+    if let Some(proxy) = &params.proxy {
+        // Issue #80: a configured proxy is the only route. Any
+        // failure refuses the connection; there is deliberately
+        // no fall-through to the direct dial below.
+        let (proxy_host, proxy_port, _, _) = proxy.endpoint();
+        log_line(
+            log,
+            format!(
+                "Connecting to {}:{} via {} proxy {proxy_host}:{proxy_port}...",
+                params.hostname,
+                params.port,
+                proxy.kind_label()
+            ),
+        );
+        let stream =
+            proxy::connect_via_proxy(proxy, &params.hostname, params.port, params.connect_timeout)
+                .await
+                .map_err(SshError::Proxy)?;
+        log_line(log, "Proxy tunnel established".into());
+        return Ok(stream);
+    }
     log_line(log, format!("Resolving {}...", params.hostname));
     let addrs: Vec<std::net::SocketAddr> =
         tokio::net::lookup_host((params.hostname.as_str(), params.port))

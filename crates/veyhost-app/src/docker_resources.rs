@@ -515,8 +515,8 @@ impl Shell {
             .enumerate()
             .filter(|(_, image)| {
                 query.is_empty()
-                    || image.display_name().to_lowercase().contains(&query)
-                    || image.id.to_lowercase().contains(&query)
+                    || crate::docker::contains_ci(&image.display_name(), &query)
+                    || crate::docker::contains_ci(&image.id, &query)
             })
             .collect();
         let wide = self.viewport_w >= breakpoints::WIDE;
@@ -711,7 +711,9 @@ impl Shell {
             .volumes
             .iter()
             .enumerate()
-            .filter(|(_, volume)| query.is_empty() || volume.name.to_lowercase().contains(&query))
+            .filter(|(_, volume)| {
+                query.is_empty() || crate::docker::contains_ci(&volume.name, &query)
+            })
             .collect();
         let wide = self.viewport_w >= breakpoints::WIDE;
         let mut cols: Vec<(&str, f32)> = vec![("Volume", 0.), ("Driver", 90.), ("In use", 190.)];
@@ -860,8 +862,8 @@ impl Shell {
             .enumerate()
             .filter(|(_, network)| {
                 query.is_empty()
-                    || network.name.to_lowercase().contains(&query)
-                    || network.driver.to_lowercase().contains(&query)
+                    || crate::docker::contains_ci(&network.name, &query)
+                    || crate::docker::contains_ci(&network.driver, &query)
             })
             .collect();
         let wide = self.viewport_w >= breakpoints::WIDE;
@@ -1114,11 +1116,11 @@ impl Shell {
             .enumerate()
             .filter(|(_, project)| {
                 query.is_empty()
-                    || project.name.to_lowercase().contains(&query)
+                    || crate::docker::contains_ci(&project.name, &query)
                     || project
                         .services
                         .iter()
-                        .any(|s| s.name.to_lowercase().contains(&query))
+                        .any(|s| crate::docker::contains_ci(&s.name, &query))
             })
             .collect();
 

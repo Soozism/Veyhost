@@ -11,6 +11,7 @@
 use serde::{Deserialize, Serialize};
 
 pub mod collector;
+pub mod fleet;
 
 pub use collector::{
     COLLECTOR_COMMAND, COLLECTOR_SCRIPT, DiskCounters, DiskRate, FsKb, History, HistoryPoint,

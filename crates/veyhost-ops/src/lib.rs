@@ -48,6 +48,7 @@
 
 use std::borrow::Cow;
 
+pub mod file_tools;
 pub mod git;
 pub mod logs;
 pub mod network;

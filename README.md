@@ -61,7 +61,7 @@ Foundation in progress. What exists today:
 | `veyhost-monitor` | Agentless collector (POSIX sh + awk script streamed over SSH exec stdin, JSON lines every 2s, nothing persisted on the server) plus parsers/derivation for CPU per-core, memory/swap, load, network/disk rates, filesystems, temperatures, processes, and chart history | Implemented + tested; collector verified live against OpenSSH |
 | `veyhost-sync` | Sync protocol + HTTP client: encrypted record envelopes, revisions, tombstones, delta push/pull, field merge, account/device/vault API, team vault roles/invites/key-rotation API | Implemented + tested |
 | `veyhost-server` | Axum sync server: accounts (Argon2id), device-bound hashed expiring session tokens, login/register rate limits, devices + revoke, wrapped-key vault slots, team vault membership/roles with server-side Viewer push rejection and atomic removal rotation, encrypted record push/pull on SQLite or PostgreSQL (`VEYHOST_DATABASE_URL`), native TLS or reverse proxy, passkey (WebAuthn) sign-in: browser ceremony page + single-use ticket/poll flow, pure-Rust ES256/EdDSA verification (no OpenSSL) | Implemented + integration-tested; live-verified (two devices, two team accounts, plaintext scan, TLS, passkey enroll/login with a synthetic authenticator) |
-| `veyhost-ssh` | russh connection layer: classified connect errors, async TOFU host-key decisions, password/keyboard-interactive/key (incl. passphrase) auth, OpenSSH user-certificate auth (local expiry/principal checks), FIDO2 security-key signing via ssh-agent (sk-ssh-ed25519/sk-ecdsa, hardware-pending) and ssh-agent auth, PTY + exec channels, jump hosts | Implemented; integration-tested against an in-process russh server, certificate auth verified live against OpenSSH sshd with a test CA, security-key path verified with a fake agent signing the PROTOCOL.u2f payload plus a real ssh-agent |
+| `veyhost-ssh` | russh connection layer: classified connect errors, async TOFU host-key decisions, password/keyboard-interactive/key (incl. passphrase) auth, OpenSSH user-certificate auth (local expiry/principal checks), FIDO2 security-key signing via ssh-agent (sk-ssh-ed25519/sk-ecdsa, hardware-pending) and ssh-agent auth, PTY + exec channels, jump hosts, SOCKS5/HTTP CONNECT proxies (fail-closed: a configured proxy is never bypassed), startup command, per-host environment and opt-in agent forwarding (issue #80) | Implemented; integration-tested against an in-process russh server, certificate auth verified live against OpenSSH sshd with a test CA, security-key path verified with a fake agent signing the PROTOCOL.u2f payload plus a real ssh-agent |
 | `veyhost-store` | Local encrypted vault file (Argon2id-wrapped vault key, XChaCha20-Poly1305 payload, recovery-key slot, atomic writes), host/group/tag/identity CRUD and search, Ed25519 generation, private-key/certificate/security-key import validation (cert key-match + validity, sk- key check) with certificate/security-key facts for the UI | Implemented + tested |
 | `veyhost-sftp` | SFTP over the existing SSH connection (`russh-sftp`, stream-generic): remote list/stat/mkdir/rename/delete/chmod, recursive transfer engine with progress, pause/cancel, conflict decisions (overwrite/skip/rename/resume) and per-file errors, local filesystem listing/ops, streamed server-to-server transfers (issue #124 peer pane) | Implemented + tested; integration-tested against in-process russh SFTP servers (incl. two-server peer copy/skip/resume) and verified live against OpenSSH (checksum round-trips, resume, permission-denied) |
 | `veyhost-docker` | Docker/Podman Engine API client over the daemon Unix socket forwarded through SSH (`direct-streamlocal`, direct HTTP/1.1 per request instead of bollard — see crate docs): socket discovery with missing/permission-denied/forwarding-refused classification, version/info/list/stats/inspect, lifecycle actions, multiplexed log streaming, exec hijack, daemon events, images (list/pull-progress/remove/prune), volumes and networks (list/inspect/create/remove/prune) with exact prune previews, Compose project discovery from labels with up/down/restart/pull/aggregated logs over existing containers | Implemented + tested; integration-tested against a faithful fake daemon and through in-process russh streamlocal + jump host; verified live against a real Podman 4.9.3 API service over OpenSSH (containers list/inspect/logs/remove/events; images/volumes/networks list + in-use marking + prune previews, volume/network create-inspect-remove, Compose discovery — the VM blocks actually running containers and has no registry, so running-container Compose lifecycle and a successful registry pull are fake-daemon-verified only, see design.md Stages E/F; `examples/live_podman.rs` reruns the live check) |
@@ -81,7 +81,7 @@ analyze + tests (incl. Rust crypto vectors), live against a real
 builds run in CI (`.github/workflows/mobile.yml`), real-device and
 store signing still open — see `docs/mobile.md`.
 
-Not yet implemented: tab restore on launch (rest of issue #5), proxies, interactive auth and
+Not yet implemented: tab restore on launch (rest of issue #5), interactive auth and
 automatic reconnect (rest of #4), jump-host selection in the host form,
 tunnels,
 ssh-config import, realtime sync notifications, 2FA (TOTP),
@@ -181,6 +181,12 @@ Found a security problem? Please report it privately through
 GitHub Security Advisories, not as a public issue — see
 [`SECURITY.md`](SECURITY.md).
 
+## Contributing
+
+See [`CONTRIBUTING.md`](CONTRIBUTING.md) — branch off `dev`, never
+push to `main` directly, and report security problems privately
+([`SECURITY.md`](SECURITY.md)), never as a public issue.
+
 ## License
 
-Apache-2.0 — see [`LICENSE`](LICENSE).
+Apache License 2.0 — see [`LICENSE`](LICENSE).

@@ -19,6 +19,7 @@ veyhost-core = { path = "../veyhost-core" }
 # private keys from the vault can be decoded.
 russh = { version = "0.67", default-features = false, features = ["ring", "flate2", "key-rsa", "key-ecdsa", "key-encryption"] }
 tokio.workspace = true
+base64.workspace = true
 serde.workspace = true
 thiserror.workspace = true
 zeroize.workspace = true

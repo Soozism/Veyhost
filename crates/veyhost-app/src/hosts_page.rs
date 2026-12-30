@@ -529,8 +529,7 @@ impl Shell {
                         ButtonVariant::Secondary,
                     )
                     .on_click(cx.listener(|this, _, _, cx| {
-                        this.status_message =
-                            Some("SSH config import is not available yet".into());
+                        this.import_ssh_config();
                         cx.notify();
                     })),
                 )
@@ -1317,9 +1316,7 @@ impl Shell {
                                 ButtonVariant::Secondary,
                             )
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.status_message = Some(
-                                    "SSH config import is not available yet".into(),
-                                );
+                                this.import_ssh_config();
                                 cx.notify();
                             })),
                         ),
@@ -1354,6 +1351,58 @@ impl Shell {
             // focus_ring returns Stateful<Div>; wrap to Div.
             div().flex().flex_col().child(grid)
         };
+        // Fleet exception strip (audit idea 4): only abnormal
+        // hosts, from live monitor snapshots + history forecast.
+        let health: Vec<veyhost_monitor::fleet::HostHealth> = self
+            .monitors
+            .iter()
+            .filter_map(|(host_id, monitor)| {
+                let snapshot = monitor.snapshot.as_ref()?;
+                let name = self
+                    .vault
+                    .as_ref()
+                    .and_then(|v| v.data.host(*host_id))
+                    .map(|h| h.name.clone())?;
+                Some(veyhost_monitor::fleet::HostHealth {
+                    host: name,
+                    reachable: monitor.state == crate::monitor::MonitorState::Live,
+                    cpu_percent: snapshot.cpu_percent,
+                    memory_percent: snapshot.mem.used_percent(),
+                    disk_percent: snapshot
+                        .headline_filesystem()
+                        .map(|fs| fs.used_percent())
+                        .unwrap_or(0.0),
+                    failed_services: Vec::new(),
+                    restarting_containers: Vec::new(),
+                    cert_days_left: None,
+                    disk_full_eta_unix: self
+                        .host_history
+                        .get(host_id)
+                        .and_then(|h| veyhost_monitor::fleet::disk_full_eta_unix(h)),
+                })
+            })
+            .collect();
+        let exceptions = veyhost_monitor::fleet::fleet_exceptions(
+            &health,
+            &veyhost_monitor::fleet::AlertThresholds::default(),
+            chrono::Utc::now().timestamp(),
+        );
+        if !exceptions.is_empty() {
+            let mut strip = div()
+                .flex()
+                .flex_wrap()
+                .gap_2()
+                .px_5()
+                .pb_3()
+                .child(chip("Fleet exceptions", warning()));
+            for exception in exceptions.iter().take(12) {
+                strip = strip.child(chip(
+                    format!("{}: {}", exception.host, exception.message),
+                    if exception.severity >= 3 { danger() } else { warning() },
+                ));
+            }
+            page = page.child(strip);
+        }
         page = page.child(body);
         scroll_area(
             &self.scroll_state("hosts-page"),

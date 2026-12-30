@@ -1,0 +1,252 @@
+//! Session restore helpers, auto-reconnect backoff and the local
+//! audit log model (audit section 3: parity items 2 and 9).
+//!
+//! Pure logic only. The app persists [`crate::Workspace`] in the
+//! vault and reopens its tabs on unlock; reconnect attempts are
+//! scheduled by the session worker using [`ReconnectPolicy`]; audit
+//! entries are appended locally (never synced) for destructive or
+//! security-relevant actions.
+
+use std::time::Duration;
+
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+
+use crate::{Id, Workspace, WorkspaceTab};
+
+/// Exponential backoff with a cap and a hard attempt limit, so a
+/// dead host is retried a few times and then honestly reported —
+/// never an infinite reconnect storm against the user's server.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReconnectPolicy {
+    pub initial_delay_ms: u64,
+    pub max_delay_ms: u64,
+    pub max_attempts: u32,
+}
+
+impl Default for ReconnectPolicy {
+    fn default() -> Self {
+        Self {
+            initial_delay_ms: 1_000,
+            max_delay_ms: 30_000,
+            max_attempts: 5,
+        }
+    }
+}
+
+impl ReconnectPolicy {
+    /// Delay before attempt `attempt` (1-based), or `None` when the
+    /// policy is exhausted. Deterministic (no jitter) so behaviour
+    /// is testable; callers may add small jitter.
+    pub fn delay_for_attempt(&self, attempt: u32) -> Option<Duration> {
+        if attempt == 0 || attempt > self.max_attempts {
+            return None;
+        }
+        let shift = (attempt - 1).min(16);
+        let delay = self
+            .initial_delay_ms
+            .saturating_mul(1u64 << shift)
+            .min(self.max_delay_ms);
+        Some(Duration::from_millis(delay))
+    }
+}
+
+/// Filter a saved workspace down to tabs whose hosts still exist,
+/// clamping the active index. Returns `None` when nothing remains,
+/// so restore never opens an empty ghost workspace.
+pub fn restorable_workspace(
+    workspace: &Workspace,
+    host_exists: impl Fn(Id) -> bool,
+) -> Option<Workspace> {
+    let tabs: Vec<WorkspaceTab> = workspace
+        .tabs
+        .iter()
+        .filter(|tab| match tab {
+            WorkspaceTab::Terminal { host_id }
+            | WorkspaceTab::Files { host_id }
+            | WorkspaceTab::Monitor { host_id }
+            | WorkspaceTab::Docker { host_id }
+            | WorkspaceTab::Services { host_id }
+            | WorkspaceTab::Logs { host_id }
+            | WorkspaceTab::Network { host_id } => host_exists(*host_id),
+            WorkspaceTab::LocalTerminal => true,
+        })
+        .cloned()
+        .collect();
+    if tabs.is_empty() {
+        return None;
+    }
+    let active_tab = workspace.active_tab.min(tabs.len() - 1);
+    Some(Workspace {
+        id: workspace.id,
+        name: workspace.name.clone(),
+        tabs,
+        active_tab,
+    })
+}
+
+/// One local audit-log entry. Records *what* happened and on which
+/// host, never secret material or command output.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuditEntry {
+    pub at: DateTime<Utc>,
+    pub host_id: Option<Id>,
+    pub action: AuditAction,
+    /// Short human detail (e.g. container name), no secrets.
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AuditAction {
+    Connect,
+    Disconnect,
+    TunnelStarted,
+    TunnelStopped,
+    DestructiveOp,
+    HostKeyTrusted,
+    HostKeyChangedBlocked,
+    VaultUnlocked,
+    VaultLocked,
+    ReadOnlyRefusal,
+    SnippetRun,
+    FileTransfer,
+}
+
+/// Bounded in-memory audit log (oldest dropped past the cap).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct AuditLog {
+    pub entries: Vec<AuditEntry>,
+}
+
+pub const AUDIT_LOG_CAP: usize = 1_000;
+
+impl AuditLog {
+    pub fn record(&mut self, action: AuditAction, host_id: Option<Id>, detail: impl Into<String>) {
+        self.entries.push(AuditEntry {
+            at: Utc::now(),
+            host_id,
+            action,
+            detail: detail.into(),
+        });
+        if self.entries.len() > AUDIT_LOG_CAP {
+            let excess = self.entries.len() - AUDIT_LOG_CAP;
+            self.entries.drain(..excess);
+        }
+    }
+
+    /// Entries for one host, newest first.
+    pub fn for_host(&self, host_id: Id) -> Vec<&AuditEntry> {
+        self.entries
+            .iter()
+            .rev()
+            .filter(|e| e.host_id == Some(host_id))
+            .collect()
+    }
+}
+
+/// Local autocomplete candidates from history, snippet names and
+/// host names (audit section 3 parity item 7, local part). Prefix
+/// match first, then substring; de-duplicated; bounded.
+pub fn autocomplete(
+    query: &str,
+    history: &[String],
+    snippet_names: &[String],
+    host_names: &[String],
+    limit: usize,
+) -> Vec<String> {
+    let query = query.trim().to_lowercase();
+    if query.is_empty() || limit == 0 {
+        return Vec::new();
+    }
+    let mut prefix: Vec<String> = Vec::new();
+    let mut substring: Vec<String> = Vec::new();
+    // History newest-first is the caller's order; keep it.
+    for candidate in history.iter().chain(snippet_names).chain(host_names) {
+        let lower = candidate.to_lowercase();
+        if lower == query {
+            continue;
+        }
+        let bucket = if lower.starts_with(&query) {
+            &mut prefix
+        } else if lower.contains(&query) {
+            &mut substring
+        } else {
+            continue;
+        };
+        if !bucket.iter().any(|c| c.eq_ignore_ascii_case(candidate)) {
+            bucket.push(candidate.clone());
+        }
+    }
+    prefix.extend(substring);
+    prefix.truncate(limit);
+    prefix
+}
+
+// Keyboard shortcuts live in the app crate registry
+// (`crates/veyhost-app/src/shortcuts.rs`, issue #75), which mirrors
+// the actual handlers; there is deliberately no second list here.
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use uuid::Uuid;
+
+    #[test]
+    fn backoff_caps_and_exhausts() {
+        let policy = ReconnectPolicy::default();
+        assert_eq!(policy.delay_for_attempt(1), Some(Duration::from_secs(1)));
+        assert_eq!(policy.delay_for_attempt(2), Some(Duration::from_secs(2)));
+        assert_eq!(policy.delay_for_attempt(5), Some(Duration::from_secs(16)));
+        assert_eq!(policy.delay_for_attempt(6), None);
+        let capped = ReconnectPolicy {
+            initial_delay_ms: 10_000,
+            max_delay_ms: 30_000,
+            max_attempts: 10,
+        };
+        assert_eq!(capped.delay_for_attempt(4), Some(Duration::from_secs(30)));
+    }
+
+    #[test]
+    fn restore_drops_missing_hosts_and_clamps() {
+        let alive = Uuid::new_v4();
+        let dead = Uuid::new_v4();
+        let workspace = Workspace {
+            id: Uuid::new_v4(),
+            name: "main".into(),
+            tabs: vec![
+                WorkspaceTab::Terminal { host_id: dead },
+                WorkspaceTab::Monitor { host_id: alive },
+                WorkspaceTab::LocalTerminal,
+            ],
+            active_tab: 9,
+        };
+        let restored = restorable_workspace(&workspace, |id| id == alive).unwrap();
+        assert_eq!(restored.tabs.len(), 2);
+        assert_eq!(restored.active_tab, 1);
+        assert!(restorable_workspace(&workspace, |_| false).is_some()); // local terminal
+    }
+
+    #[test]
+    fn audit_log_caps_and_filters() {
+        let host = Uuid::new_v4();
+        let mut log = AuditLog::default();
+        for i in 0..AUDIT_LOG_CAP + 5 {
+            log.record(AuditAction::Connect, Some(host), format!("attempt {i}"));
+        }
+        assert_eq!(log.entries.len(), AUDIT_LOG_CAP);
+        assert_eq!(log.for_host(host).len(), AUDIT_LOG_CAP);
+        assert!(log.for_host(Uuid::new_v4()).is_empty());
+    }
+
+    #[test]
+    fn autocomplete_ranks_prefix_first() {
+        let history = vec!["systemctl restart nginx".to_string(), "syslog tail".into()];
+        let snippets = vec!["restart docker".to_string()];
+        let hosts = vec!["sys-01".to_string()];
+        let out = autocomplete("sys", &history, &snippets, &hosts, 10);
+        assert_eq!(out[0], "systemctl restart nginx");
+        assert!(out.contains(&"sys-01".to_string()));
+        assert!(autocomplete("", &history, &snippets, &hosts, 10).is_empty());
+    }
+}

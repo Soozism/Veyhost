@@ -736,6 +736,16 @@ impl History {
 }
 
 #[cfg(test)]
+pub(crate) mod tests_support {
+    use super::*;
+
+    pub(crate) fn sample_snapshot() -> Snapshot {
+        let sample = parse_sample_line(tests::SAMPLE_JSON).unwrap();
+        derive(None, &sample, Duration::from_secs(2))
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

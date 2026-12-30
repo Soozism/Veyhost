@@ -7,9 +7,10 @@
 
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
+use veyhost_core::resilience::AuditLog;
 use veyhost_core::{
-    AuthMethod, Group, Host, Identity, KnownHost, Snippet, Tag, Vault, VaultKind,
-    normalize_snippet_tags,
+    AuthMethod, Group, Host, Identity, KnownHost, Snippet, Tag, TunnelRule, Vault, VaultKind,
+    Workspace, normalize_snippet_tags,
 };
 use zeroize::Zeroize;
 
@@ -203,6 +204,15 @@ pub struct VaultData {
     /// inside the encrypted payload; never a sync record.
     #[serde(default)]
     pub team_key_pins: Vec<TeamKeyPin>,
+    /// Saved port-forwarding rules; synced as `tunnel_rule` records.
+    #[serde(default)]
+    pub tunnels: Vec<TunnelRule>,
+    /// Last workspace arrangement for session restore. Device-local.
+    #[serde(default)]
+    pub workspace: Option<Workspace>,
+    /// Local audit log. Device-local, never synced.
+    #[serde(default)]
+    pub audit_log: AuditLog,
 }
 
 impl std::fmt::Debug for VaultData {
@@ -225,6 +235,8 @@ impl std::fmt::Debug for VaultData {
     }
 }
 
+pub use crate::pins::normalize_pin_hostname;
+
 impl VaultData {
     pub fn new_personal() -> Self {
         // Vault::new only fails on an empty name; "Personal" is not empty.
@@ -243,7 +255,31 @@ impl VaultData {
             team_vaults: Vec::new(),
             team_invites: Vec::new(),
             team_key_pins: Vec::new(),
+            tunnels: Vec::new(),
+            workspace: None,
+            audit_log: AuditLog::default(),
         }
+    }
+
+    pub fn tunnels_for_host(&self, host_id: Uuid) -> Vec<&TunnelRule> {
+        self.tunnels.iter().filter(|t| t.host_id == host_id).collect()
+    }
+
+    pub fn upsert_tunnel(&mut self, rule: TunnelRule) -> Result<()> {
+        rule.validate()
+            .map_err(|e| StoreError::Validation(e.to_string()))?;
+        self.ensure_can_edit_vault(rule.vault_id)?;
+        match self.tunnels.iter_mut().find(|t| t.id == rule.id) {
+            Some(existing) => *existing = rule,
+            None => self.tunnels.push(rule),
+        }
+        Ok(())
+    }
+
+    pub fn delete_tunnel(&mut self, id: Uuid) -> bool {
+        let before = self.tunnels.len();
+        self.tunnels.retain(|t| t.id != id);
+        self.tunnels.len() != before
     }
 
     /// The pin for an account, if this device has verified one.
@@ -1053,9 +1089,10 @@ impl VaultData {
     /// by host record, so two host records pointing at the same server
     /// share one pin — matching OpenSSH `known_hosts` semantics.
     pub fn known_host(&self, hostname: &str, port: u16) -> Option<&KnownHost> {
+        let wanted = normalize_pin_hostname(hostname);
         self.known_hosts
             .iter()
-            .find(|k| k.hostname.eq_ignore_ascii_case(hostname) && k.port == port)
+            .find(|k| normalize_pin_hostname(&k.hostname) == wanted && k.port == port)
     }
 
     /// Pin a host key the user explicitly trusted. Replaces any previous
@@ -1069,11 +1106,13 @@ impl VaultData {
         key_type: &str,
         fingerprint_sha256: &str,
     ) -> bool {
+        let normalized = normalize_pin_hostname(hostname);
         if let Some(existing) = self
             .known_hosts
             .iter_mut()
-            .find(|k| k.hostname.eq_ignore_ascii_case(hostname) && k.port == port)
+            .find(|k| normalize_pin_hostname(&k.hostname) == normalized && k.port == port)
         {
+            existing.hostname = normalized;
             existing.key_type = key_type.to_string();
             existing.fingerprint_sha256 = fingerprint_sha256.to_string();
             return true;
@@ -1081,7 +1120,7 @@ impl VaultData {
         self.known_hosts.push(KnownHost {
             id: Uuid::new_v4(),
             vault_id: self.vault.id,
-            hostname: hostname.to_string(),
+            hostname: normalized,
             port,
             key_type: key_type.to_string(),
             fingerprint_sha256: fingerprint_sha256.to_string(),
@@ -1092,9 +1131,10 @@ impl VaultData {
 
     /// Forget a pin; the next connection prompts again (TOFU).
     pub fn forget_host_key(&mut self, hostname: &str, port: u16) -> bool {
+        let wanted = normalize_pin_hostname(hostname);
         let before = self.known_hosts.len();
         self.known_hosts
-            .retain(|k| !(k.hostname.eq_ignore_ascii_case(hostname) && k.port == port));
+            .retain(|k| !(normalize_pin_hostname(&k.hostname) == wanted && k.port == port));
         self.known_hosts.len() != before
     }
 
@@ -1853,6 +1893,46 @@ mod tests {
         assert!(data.forget_host_key("example.com", 22));
         assert!(data.known_host("example.com", 22).is_none());
         assert!(!data.forget_host_key("example.com", 22));
+    }
+
+    #[test]
+    fn host_key_pins_normalize_hostname_spellings() {
+        // Issue #81: one server, many spellings, one pin. A key
+        // pinned under one spelling must be found (and warn on
+        // change) under every other spelling of the same address.
+        let mut data = VaultData::new_personal();
+        assert!(!data.trust_host_key("Example.COM.", 22, "ssh-ed25519", "SHA256:aaa"));
+        for spelling in [
+            "example.com",
+            "EXAMPLE.COM",
+            " example.com. ",
+            "example.com..",
+        ] {
+            assert_eq!(
+                data.known_host(spelling, 22).unwrap().fingerprint_sha256,
+                "SHA256:aaa",
+                "{spelling:?}"
+            );
+        }
+        assert_eq!(data.known_hosts[0].hostname, "example.com");
+        // Re-trusting under another spelling replaces, not duplicates.
+        assert!(data.trust_host_key("EXAMPLE.com.", 22, "ssh-ed25519", "SHA256:bbb"));
+        assert_eq!(data.known_hosts.len(), 1);
+        assert!(data.forget_host_key("Example.com.", 22));
+
+        // IPv6 literals canonicalise, brackets or not.
+        assert!(!data.trust_host_key("[2001:0db8:0000:0000::1]", 22, "ssh-ed25519", "SHA256:v6"));
+        assert_eq!(data.known_hosts[0].hostname, "2001:db8::1");
+        assert!(data.known_host("2001:db8::1", 22).is_some());
+        assert!(data.known_host("[2001:DB8::1]", 22).is_some());
+        assert!(data.known_host("2001:db8::2", 22).is_none());
+        // IPv4 canonicalises; leading-zero forms do not parse as
+        // an IP in Rust (some resolvers read them as octal), so
+        // they stay a distinct pin spelling — an extra prompt,
+        // never a missed warning.
+        assert_eq!(normalize_pin_hostname("192.168.1.10"), "192.168.1.10");
+        assert_eq!(normalize_pin_hostname("192.168.001.010"), "192.168.001.010");
+        assert_eq!(normalize_pin_hostname("fe80::1%ETH0"), "fe80::1%eth0");
     }
 
     #[test]

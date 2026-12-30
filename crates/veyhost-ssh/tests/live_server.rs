@@ -59,6 +59,8 @@ fn fingerprint(key: &PrivateKey) -> String {
 struct Observed {
     window_changes: Vec<(u32, u32)>,
     pty_terms: Vec<String>,
+    env_requests: Vec<(String, String)>,
+    agent_requests: usize,
 }
 
 struct TestServer {
@@ -152,6 +154,37 @@ impl ServerHandler for TestServer {
             .push(term.to_string());
         session.channel_success(channel)?;
         Ok(())
+    }
+
+    async fn env_request(
+        &mut self,
+        channel: ChannelId,
+        variable_name: &str,
+        variable_value: &str,
+        session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        self.observed
+            .lock()
+            .unwrap()
+            .env_requests
+            .push((variable_name.to_string(), variable_value.to_string()));
+        // Like OpenSSH AcceptEnv: only VEYHOST_TEST_* is allowed.
+        if variable_name.starts_with("VEYHOST_TEST_") {
+            session.channel_success(channel)?;
+        } else {
+            session.channel_failure(channel)?;
+        }
+        Ok(())
+    }
+
+    async fn agent_request(
+        &mut self,
+        channel: ChannelId,
+        session: &mut Session,
+    ) -> Result<bool, Self::Error> {
+        self.observed.lock().unwrap().agent_requests += 1;
+        session.channel_success(channel)?;
+        Ok(true)
     }
 
     async fn shell_request(
@@ -308,16 +341,11 @@ async fn start_server(
 }
 
 fn params(port: u16, auth: SshAuth) -> ConnectParams {
-    ConnectParams {
-        hostname: "127.0.0.1".into(),
-        port,
-        username: USER.into(),
-        auth,
-        previously_trusted: None,
-        keepalive_secs: Some(30),
-        connect_timeout: Duration::from_secs(5),
-        auth_timeout: Duration::from_secs(10),
-    }
+    let mut params = ConnectParams::new("127.0.0.1", port, USER, auth);
+    params.keepalive_secs = Some(30);
+    params.connect_timeout = Duration::from_secs(5);
+    params.auth_timeout = Duration::from_secs(10);
+    params
 }
 
 fn password_auth() -> SshAuth {
@@ -384,6 +412,51 @@ async fn password_auth_pty_echo_resize_and_exit() {
     pty.write(b"exit\r").await.unwrap();
     let out = read_until(&mut pty, "logout").await;
     assert!(out.contains("logout"));
+    conn.disconnect().await.unwrap();
+}
+
+#[tokio::test]
+async fn startup_command_environment_and_agent_forwarding_are_applied() {
+    // Issue #80: host-record startup command, environment and
+    // agent forwarding used to be silently ignored.
+    let client_key = key_from_seed(7, "client");
+    let (port, host_fp, observed) = start_server(11, &client_key).await;
+    let mut connect_params = params(port, password_auth());
+    connect_params.startup_command = Some(Zeroizing::new("uname -a".into()));
+    connect_params.environment = vec![(
+        "VEYHOST_TEST_MODE".into(),
+        Zeroizing::new("adversarial".into()),
+    )];
+    connect_params.agent_forwarding = true;
+    let conn = SshConnection::connect(connect_params, Arc::new(PinnedFingerprint(host_fp.clone())))
+        .await
+        .expect("connect");
+    let mut pty = conn.open_pty(80, 24).await.expect("open pty");
+    // The startup command ran in the shell without any typing.
+    let out = read_until(&mut pty, "Linux veyhost-test").await;
+    assert!(out.contains("x86_64"), "{out}");
+    {
+        let observed = observed.lock().unwrap();
+        assert_eq!(
+            observed.env_requests,
+            vec![("VEYHOST_TEST_MODE".to_string(), "adversarial".to_string())]
+        );
+        assert_eq!(observed.agent_requests, 1);
+    }
+    conn.disconnect().await.unwrap();
+
+    // An environment variable the server refuses (AcceptEnv) is
+    // an honest error naming the variable, not a silent drop.
+    let mut connect_params = params(port, password_auth());
+    connect_params.environment = vec![("LD_PRELOAD".into(), Zeroizing::new("/tmp/evil.so".into()))];
+    let conn = SshConnection::connect(connect_params, Arc::new(PinnedFingerprint(host_fp)))
+        .await
+        .expect("connect");
+    let err = match conn.open_pty(80, 24).await {
+        Ok(_) => panic!("refused env var must fail the shell open"),
+        Err(e) => e,
+    };
+    assert!(err.user_message().contains("LD_PRELOAD"), "{err}");
     conn.disconnect().await.unwrap();
 }
 

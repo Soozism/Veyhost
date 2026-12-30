@@ -1427,16 +1427,16 @@ async fn start_ssh_server(docker_socket: std::path::PathBuf, seed: u8) -> u16 {
 }
 
 fn ssh_params(port: u16) -> ConnectParams {
-    ConnectParams {
-        hostname: "127.0.0.1".into(),
+    let mut params = ConnectParams::new(
+        "127.0.0.1",
         port,
-        username: "deploy".into(),
-        auth: SshAuth::Password(Zeroizing::new("correct-horse-battery".into())),
-        previously_trusted: None,
-        keepalive_secs: Some(30),
-        connect_timeout: Duration::from_secs(5),
-        auth_timeout: Duration::from_secs(10),
-    }
+        "deploy",
+        SshAuth::Password(Zeroizing::new("correct-horse-battery".into())),
+    );
+    params.keepalive_secs = Some(30);
+    params.connect_timeout = Duration::from_secs(5);
+    params.auth_timeout = Duration::from_secs(10);
+    params
 }
 
 fn ssh_factory(connection: Arc<SshConnection>) -> Arc<dyn StreamFactory> {

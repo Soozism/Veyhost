@@ -932,7 +932,10 @@ pub mod motion {
     /// Live-chart sample cadence; frames interpolate between samples.
     pub const CHART_SAMPLE_MS: u64 = 480;
     /// Chart repaint cadence while flowing (interpolation frames).
-    pub const CHART_FRAME_MS: u64 = 33;
+    /// Data samples arrive every 2 s, so 10 fps interpolation is
+    /// smooth while repainting the shell 3x less than 30 fps did
+    /// (audit section 2.1, biggest CPU win).
+    pub const CHART_FRAME_MS: u64 = 100;
 }
 
 #[cfg(target_os = "windows")]

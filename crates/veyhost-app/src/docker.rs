@@ -32,7 +32,29 @@ use crate::shell::{Confirm, HostInfo, Shell, Tab};
 use crate::theme::*;
 
 /// How often the open Docker tab re-lists containers + stats.
-const DOCKER_POLL: Duration = Duration::from_secs(2);
+/// 5 s (was 2 s): daemon events refresh immediately on change, so
+/// the poll only bounds stats staleness; this cuts SSH channels to
+/// the user's server ~2.5x (audit section 2.2).
+const DOCKER_POLL: Duration = Duration::from_secs(5);
+/// Render caps (audit section 2.4): GPUI builds a Div per row, so
+/// huge lists/logs render a window, not everything. The footer/
+/// header counts still show the true totals.
+const MAX_CONTAINER_ROWS: usize = 200;
+const MAX_LOG_LINES_RENDERED: usize = 300;
+
+/// Case-insensitive contains without allocating a lowercase copy of
+/// the haystack per row per render (audit section 2.8). `query` must
+/// already be lowercase. ASCII fast path; Unicode falls back.
+pub(crate) fn contains_ci(haystack: &str, query: &str) -> bool {
+    if query.is_empty() {
+        return true;
+    }
+    if haystack.is_ascii() && query.is_ascii() {
+        let (h, q) = (haystack.as_bytes(), query.as_bytes());
+        return q.len() <= h.len() && h.windows(q.len()).any(|w| w.eq_ignore_ascii_case(q));
+    }
+    haystack.to_lowercase().contains(query)
+}
 /// Images/volumes/networks change rarely; 15s while their
 /// sub-view is open (actions/pulls/prunes refresh immediately).
 const DOCKER_RESOURCES_POLL: Duration = Duration::from_secs(15);
@@ -351,6 +373,11 @@ impl Shell {
     /// Ticker hook: poll while the Docker tab is open; stop log
     /// streams when it closes so channels do not linger.
     pub(crate) fn docker_tick(&mut self) -> bool {
+        // Background cadence (audit section 2.5): no polling while
+        // the window is inactive; staleness check refreshes on return.
+        if !self.window_active {
+            return false;
+        }
         if self.tab == Tab::Docker
             && let Some(host_id) = self.docker_host_id()
         {
@@ -467,8 +494,8 @@ impl Shell {
                     .iter()
                     .filter(|c| {
                         query.is_empty()
-                            || c.name.to_lowercase().contains(&query)
-                            || c.image.to_lowercase().contains(&query)
+                            || contains_ci(&c.name, &query)
+                            || contains_ci(&c.image, &query)
                             || c.state.label().contains(&query)
                     })
                     .map(|c| (c.id.clone(), c.name.clone(), c.state))
@@ -1668,8 +1695,8 @@ impl Shell {
             .enumerate()
             .filter(|(_, c)| {
                 query.is_empty()
-                    || c.name.to_lowercase().contains(&query)
-                    || c.image.to_lowercase().contains(&query)
+                    || contains_ci(&c.name, &query)
+                    || contains_ci(&c.image, &query)
                     || c.state.label().contains(&query)
             })
             .collect();
@@ -1759,8 +1786,14 @@ impl Shell {
                     }),
             );
         }
-        for (index, container) in containers {
+        let total_containers = containers.len();
+        for (index, container) in containers.into_iter().take(MAX_CONTAINER_ROWS) {
             rows = rows.child(self.docker_row(cx, host_id, index, container, docker, medium, wide));
+        }
+        if total_containers > MAX_CONTAINER_ROWS {
+            rows = rows.child(div().px_3().py_2().text_color(rgb(text_muted())).child(
+                format!("Showing first {MAX_CONTAINER_ROWS} of {total_containers} containers — filter to narrow."),
+            ));
         }
         table = table.child(scroll_area(
             &self.scroll_state("docker-rows"),
@@ -2387,8 +2420,8 @@ impl Shell {
             .iter()
             .filter(|entry| {
                 query.is_empty()
-                    || entry.line.text.to_lowercase().contains(&query)
-                    || entry.prefix.to_lowercase().contains(&query)
+                    || contains_ci(&entry.line.text, &query)
+                    || contains_ci(&entry.prefix, &query)
             })
             .collect();
         if visible.is_empty() {
@@ -2404,7 +2437,13 @@ impl Shell {
                 },
             ));
         }
-        for entry in visible {
+        let skip = visible.len().saturating_sub(MAX_LOG_LINES_RENDERED);
+        if skip > 0 {
+            lines = lines.child(div().text_color(rgb(text_muted())).child(format!(
+                "… {skip} earlier lines not rendered (search to narrow)"
+            )));
+        }
+        for entry in visible.into_iter().skip(skip) {
             let line = &entry.line;
             lines = lines.child(
                 div()

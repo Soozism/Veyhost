@@ -294,7 +294,11 @@ pub fn parse_status(output: &str) -> Vec<GitStatusEntry> {
         else {
             continue;
         };
-        let rest = &line[3..];
+        // `chars` consumed exactly the two status columns and the
+        // space; slicing by byte offset would panic when a hostile
+        // or corrupted line starts with multi-byte characters
+        // (found by the issue #83 fuzz tests).
+        let rest = chars.as_str();
         if rest.is_empty() {
             continue;
         }

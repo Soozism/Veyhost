@@ -14,6 +14,7 @@
 //! No GUI: fully testable headless.
 
 pub mod cast;
+pub mod osc133;
 mod input;
 pub mod local;
 

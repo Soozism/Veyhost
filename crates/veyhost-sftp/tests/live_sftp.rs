@@ -513,15 +513,17 @@ async fn start_server(root: PathBuf) -> u16 {
 
 async fn connect_client(port: u16) -> SftpClient {
     let conn = SshConnection::connect(
-        ConnectParams {
-            hostname: "127.0.0.1".into(),
-            port,
-            username: USER.into(),
-            auth: SshAuth::Password(Zeroizing::new(PASSWORD.to_string())),
-            previously_trusted: None,
-            keepalive_secs: Some(30),
-            connect_timeout: Duration::from_secs(5),
-            auth_timeout: Duration::from_secs(10),
+        {
+            let mut params = ConnectParams::new(
+                "127.0.0.1",
+                port,
+                USER,
+                SshAuth::Password(Zeroizing::new(PASSWORD.to_string())),
+            );
+            params.keepalive_secs = Some(30);
+            params.connect_timeout = Duration::from_secs(5);
+            params.auth_timeout = Duration::from_secs(10);
+            params
         },
         Arc::new(TrustAllKeys),
     )

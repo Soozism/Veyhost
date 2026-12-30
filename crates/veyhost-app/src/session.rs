@@ -254,6 +254,15 @@ pub enum SessionCmd {
         op: u64,
         action: GitAction,
     },
+    /// Start a saved tunnel rule over this connection.
+    TunnelStart {
+        rule: veyhost_core::TunnelRule,
+    },
+    TunnelStop {
+        rule_id: Uuid,
+    },
+    /// Report live traffic counters for running tunnels.
+    TunnelStatsPoll,
     Close,
 }
 
@@ -398,6 +407,19 @@ pub enum SessionEvent {
     },
     Connected {
         id: u64,
+    },
+    /// Tunnel started (Ok(listen)) / failed / stopped (Err) /
+    /// traffic counters, for the Tunnels page.
+    TunnelState {
+        rule_id: Uuid,
+        result: Result<String, String>,
+    },
+    TunnelStats {
+        rule_id: Uuid,
+        bytes_up: u64,
+        bytes_down: u64,
+        connections: u64,
+        active: u64,
     },
     Output {
         id: u64,
@@ -721,6 +743,15 @@ pub struct TermSession {
     /// "Show logs" expanded on the connecting screen. The error
     /// state always shows the log regardless.
     pub show_connect_logs: bool,
+    /// Output bytes waiting to be fed to the emulator. The shell
+    /// feeds at most 256 KiB per frame (audit section 2.3) so a
+    /// flooding remote cannot lock input; the rest drains on the
+    /// ticker. Bounded by the worker channel in practice; a hard
+    /// cap drops oldest scrollback-bound bytes rather than OOM.
+    pub pending_output: Vec<u8>,
+    /// OSC 133 shell integration state (prompt/command marks).
+    pub osc133: veyhost_terminal::osc133::Osc133Scanner,
+    pub shell_integration: veyhost_terminal::osc133::ShellIntegration,
     cmd_tx: mpsc::UnboundedSender<SessionCmd>,
 }
 
@@ -922,6 +953,20 @@ impl TermSession {
             .unbounded_send(SessionCmd::GitRun { op, action });
     }
 
+    pub fn tunnel_start(&self, rule: veyhost_core::TunnelRule) {
+        let _ = self.cmd_tx.unbounded_send(SessionCmd::TunnelStart { rule });
+    }
+
+    pub fn tunnel_stop(&self, rule_id: Uuid) {
+        let _ = self
+            .cmd_tx
+            .unbounded_send(SessionCmd::TunnelStop { rule_id });
+    }
+
+    pub fn tunnel_stats_poll(&self) {
+        let _ = self.cmd_tx.unbounded_send(SessionCmd::TunnelStatsPoll);
+    }
+
     pub fn request_close(&self) {
         let _ = self.cmd_tx.unbounded_send(SessionCmd::Close);
     }
@@ -1019,6 +1064,9 @@ pub fn spawn_session(
         connect_log: Vec::new(),
         connect_started: Instant::now(),
         show_connect_logs: false,
+        pending_output: Vec::new(),
+        osc133: veyhost_terminal::osc133::Osc133Scanner::new(),
+        shell_integration: veyhost_terminal::osc133::ShellIntegration::default(),
         cmd_tx,
     };
     session.push_connect_log(&format!("Connecting to {address_label}..."));
@@ -1065,6 +1113,9 @@ pub fn spawn_exec_session(
         connect_log: Vec::new(),
         connect_started: Instant::now(),
         show_connect_logs: false,
+        pending_output: Vec::new(),
+        osc133: veyhost_terminal::osc133::Osc133Scanner::new(),
+        shell_integration: veyhost_terminal::osc133::ShellIntegration::default(),
         cmd_tx,
     };
     let _ = owner_cmd_tx.unbounded_send(SessionCmd::DockerExecOpen {
@@ -1126,6 +1177,9 @@ pub fn spawn_local_session(
         connect_log: Vec::new(),
         connect_started: Instant::now(),
         show_connect_logs: false,
+        pending_output: Vec::new(),
+        osc133: veyhost_terminal::osc133::Osc133Scanner::new(),
+        shell_integration: veyhost_terminal::osc133::ShellIntegration::default(),
         cmd_tx,
     };
     runtime().spawn(async move {
@@ -1393,6 +1447,7 @@ async fn run_session(
     // permissions fixed).
     let docker_client: DockerSlot = Arc::new(std::sync::Mutex::new(DockerState {
         client: None,
+        info_cache: None,
         cached_socket_path: docker_socket_path,
         host_id,
         event_tx: event_tx.clone(),
@@ -1404,6 +1459,8 @@ async fn run_session(
     let mut ops_tasks: Vec<tokio::task::JoinHandle<()>> = Vec::new();
     let mut ops_logs_task: Option<tokio::task::JoinHandle<()>> = None;
     let mut docker_events_task: Option<tokio::task::JoinHandle<()>> = None;
+    let mut tunnels: std::collections::HashMap<Uuid, veyhost_ssh::tunnels::TunnelHandle> =
+        std::collections::HashMap::new();
     let mut exec_inputs: std::collections::HashMap<u64, mpsc::UnboundedSender<ExecInput>> =
         std::collections::HashMap::new();
     let close_reason: Option<String>;
@@ -2246,6 +2303,50 @@ async fn run_session(
                         });
                     }));
                 }
+                Some(SessionCmd::TunnelStart { rule }) => {
+                    let rule_id = rule.id;
+                    if let Some(old) = tunnels.remove(&rule_id) {
+                        old.stop().await;
+                    }
+                    match veyhost_ssh::tunnels::start_tunnel(connection.clone(), &rule).await {
+                        Ok(handle) => {
+                            let listen = handle.listen.clone();
+                            tunnels.insert(rule_id, handle);
+                            let _ = event_tx.unbounded_send(SessionEvent::TunnelState {
+                                rule_id,
+                                result: Ok(listen),
+                            });
+                        }
+                        Err(e) => {
+                            let _ = event_tx.unbounded_send(SessionEvent::TunnelState {
+                                rule_id,
+                                result: Err(e.user_message()),
+                            });
+                        }
+                    }
+                }
+                Some(SessionCmd::TunnelStop { rule_id }) => {
+                    if let Some(handle) = tunnels.remove(&rule_id) {
+                        handle.stop().await;
+                    }
+                    let _ = event_tx.unbounded_send(SessionEvent::TunnelState {
+                        rule_id,
+                        result: Err("stopped".into()),
+                    });
+                }
+                Some(SessionCmd::TunnelStatsPoll) => {
+                    for (rule_id, handle) in &tunnels {
+                        let (bytes_up, bytes_down, connections, active) =
+                            handle.stats.snapshot();
+                        let _ = event_tx.unbounded_send(SessionEvent::TunnelStats {
+                            rule_id: *rule_id,
+                            bytes_up,
+                            bytes_down,
+                            connections,
+                            active,
+                        });
+                    }
+                }
                 Some(SessionCmd::Close) | None => {
                     // Tab closed / vault locked / user disconnect:
                     // tear down promptly and say so. Closing the exec
@@ -2295,6 +2396,11 @@ async fn run_session(
             id: *exec_session,
             reason: Some("Host connection closed.".into()),
         });
+    }
+    // Tunnels die with the connection; stop listeners and cancel
+    // remote forwards before disconnecting.
+    for (_, handle) in tunnels.drain() {
+        handle.stop().await;
     }
     let _ = connection.disconnect().await;
     let _ = event_tx.unbounded_send(SessionEvent::Closed {
@@ -2860,6 +2966,10 @@ fn ssh_docker_factory(
 /// once; `client` is the verified client for this connection.
 struct DockerState {
     client: Option<DockerClient>,
+    /// Cached `GET /info` (audit section 2.2): daemon info changes
+    /// rarely, so polls reuse it for 60 s instead of opening a
+    /// fresh SSH channel for it every poll.
+    info_cache: Option<(Instant, veyhost_docker::EngineInfo)>,
     cached_socket_path: Option<String>,
     host_id: Uuid,
     event_tx: mpsc::UnboundedSender<SessionEvent>,
@@ -2872,7 +2982,9 @@ impl DockerState {
     /// socket path is kept: the next `ensure_docker` re-verifies
     /// it with one `/version` and only re-discovers if that fails.
     fn invalidate_client(slot: &DockerSlot) {
-        slot.lock().unwrap().client = None;
+        let mut state = slot.lock().unwrap();
+        state.client = None;
+        state.info_cache = None;
     }
 
     /// Record a newly discovered (or cleared) socket path in
@@ -2987,12 +3099,31 @@ async fn docker_snapshot(
     slot: &DockerSlot,
 ) -> Result<Box<DockerSnapshot>, String> {
     let client = ensure_docker(connection, slot).await?;
+    let cached_info = {
+        let state = slot.lock().unwrap();
+        state
+            .info_cache
+            .as_ref()
+            .filter(|(at, _)| at.elapsed() < Duration::from_secs(60))
+            .map(|(_, info)| info.clone())
+    };
     let result = async {
-        let info = client.info().await?;
-        let containers = client.list_with_stats().await?;
-        Ok::<_, DockerError>((info, containers))
+        match cached_info {
+            Some(info) => {
+                let containers = client.list_with_stats().await?;
+                Ok::<_, DockerError>((info, containers))
+            }
+            None => {
+                // Concurrent: one round-trip of latency, not two.
+                let (info, containers) = tokio::join!(client.info(), client.list_with_stats());
+                Ok((info?, containers?))
+            }
+        }
     }
     .await;
+    if let Ok((info, _)) = &result {
+        slot.lock().unwrap().info_cache = Some((Instant::now(), info.clone()));
+    }
     match result {
         Ok((info, containers)) => Ok(Box::new(DockerSnapshot {
             engine: client
@@ -3720,6 +3851,9 @@ mod tests {
             connect_log: Vec::new(),
             connect_started: Instant::now(),
             show_connect_logs: false,
+            pending_output: Vec::new(),
+            osc133: veyhost_terminal::osc133::Osc133Scanner::new(),
+            shell_integration: veyhost_terminal::osc133::ShellIntegration::default(),
             cmd_tx,
         };
         session.push_connect_log("Resolving api-01...");

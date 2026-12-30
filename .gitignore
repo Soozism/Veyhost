@@ -45,6 +45,20 @@ Thumbs.db
 # (packaging/release-assets.py), never from a local commit.
 /dist/
 /.pkg-tmp/
+
+# Signing material and credentials (issue #82): any local
+# credential dump, and signing keys under any name (the common
+# shapes are already in the secrets section above).
+*signing-key*
+credentials*.json
+service-account*.json
+
+# Local app state that can contain session output / secrets
+*.cast
+veyhost.portable
+/data/
+
+# Installer / package outputs wherever a local build drops them
 *.msi
 *.msix
 *.dmg
@@ -57,7 +71,8 @@ Thumbs.db
 *.ipa
 *.wixpdb
 *.wixobj
-SHA256SUMS*.txt
+*.nupkg
+SHA256SUMS*
 manifest.json
 manifest.unsigned.json
 veyhost-*-portable
