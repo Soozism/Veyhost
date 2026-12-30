@@ -357,9 +357,11 @@ mod tests {
             build_log_file_command("/var/log/nginx/error.log", 50, true).unwrap(),
             "tail -n 50 -F '/var/log/nginx/error.log' 2>&1"
         );
-        assert!(build_log_file_command("/var/log/syslog.1.gz", 10, false)
-            .unwrap()
-            .starts_with("zcat "));
+        assert!(
+            build_log_file_command("/var/log/syslog.1.gz", 10, false)
+                .unwrap()
+                .starts_with("zcat ")
+        );
         for bad in [
             "/etc/passwd",
             "/var/log/../etc/passwd",

@@ -932,9 +932,7 @@ impl ChunkedDecoder {
                         // daemon streaming endless non-CRLF bytes
                         // cannot grow it without bound (#60).
                         if self.buffer.len() > 8192 {
-                            return Err(DockerError::Protocol(
-                                "chunk size line too large".into(),
-                            ));
+                            return Err(DockerError::Protocol("chunk size line too large".into()));
                         }
                         break;
                     };
@@ -2360,5 +2358,4 @@ mod tests {
         assert_eq!(lines.len(), 1);
         assert!(lines[0].text.len() > 1024 * 1024);
     }
-
 }
