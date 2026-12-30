@@ -249,8 +249,7 @@ impl Shell {
                         })
                         .hover(|el| el.bg(rgb(surface())))
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            this.host = i;
-                            this.main_view = MainView::Workspace;
+                            this.select_host(i);
                             cx.notify();
                         }))
                         .child(dot(if host.online { success() } else { text_faint() }, 7.))
@@ -897,11 +896,7 @@ impl Shell {
                     .when(active, |el| el.bg(selection()))
                     .hover(|el| el.bg(hover()))
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.host = i;
-                        this.main_view = MainView::Workspace;
-                        if !this.sessions.contains(&i) {
-                            this.sessions.push(i);
-                        }
+                        this.select_host(i);
                         cx.notify();
                     }))
                     .when(active, |el| {
@@ -1133,11 +1128,7 @@ impl Shell {
                 .when(active, |el| el.bg(selection()))
                 .hover(|el| el.bg(hover()))
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    this.host = i;
-                    this.main_view = MainView::Workspace;
-                    if !this.sessions.contains(&i) {
-                        this.sessions.push(i);
-                    }
+                    this.select_host(i);
                     cx.notify();
                 }))
                 .when(active, |el| {

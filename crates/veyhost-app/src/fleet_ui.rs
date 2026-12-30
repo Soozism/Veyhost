@@ -16,9 +16,9 @@ use gpui::{Context, Div, FontWeight, div, prelude::*, px, rgb};
 use gpui_kit_assets::IconName;
 use uuid::Uuid;
 use veyhost_monitor::fleet::{
-    AlertThresholds, DriftKind, FleetException, FleetProbe, FleetStore, HostHealth, Incident,
-    IncidentKind, RunbookStep, RunbookStepState, capacity_report, config_drift, context_pack,
-    fleet_exceptions, runbook_for_exception, security_posture, why_slow,
+    DriftKind, FleetException, FleetProbe, FleetStore, HostHealth, Incident, IncidentKind,
+    RunbookStep, RunbookStepState, capacity_report, config_drift, context_pack, fleet_exceptions,
+    runbook_for_exception, security_posture, why_slow,
 };
 
 use crate::components::*;
@@ -282,16 +282,7 @@ impl Shell {
         health: &[(Uuid, HostHealth)],
     ) -> Vec<FleetException> {
         let health: Vec<HostHealth> = health.iter().map(|(_, h)| h.clone()).collect();
-        fleet_exceptions(
-            &health,
-            &AlertThresholds {
-                cpu_percent: f64::from(self.alert_cpu_percent),
-                memory_percent: f64::from(self.alert_memory_percent),
-                disk_percent: f64::from(self.alert_disk_percent),
-                hysteresis_percent: 5.0,
-            },
-            now_unix(),
-        )
+        fleet_exceptions(&health, &self.alert_thresholds(), now_unix())
     }
 
     // ---------- probe (#111/#114) ----------

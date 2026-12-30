@@ -13,6 +13,7 @@ orig_ppid=$PPID
 hz=$(getconf CLK_TCK 2>/dev/null || echo 100)
 case $hz in ''|*[!0-9]*) hz=100 ;; esac
 export VEYHOST_HZ=$hz
+command -v timeout >/dev/null 2>&1 || timeout() { shift; "$@"; }
 failures=0
 # SMART verdicts cached and re-emitted every sample; smartctl
 # runs at most every 30 samples (~60s), only when present (#11).
@@ -24,11 +25,11 @@ pending_line=""
 loop_count=0
 while :; do
   loop_count=$((loop_count + 1))
-  if [ $((loop_count % 30)) -eq 1 ] && command -v smartctl >/dev/null 2>&1; then
+  if [ $((loop_count % 30)) -eq 2 ] && command -v smartctl >/dev/null 2>&1; then
     smart_lines=""
     for dev in /dev/sd[a-z] /dev/nvme[0-9]n[0-9]; do
       [ -e "$dev" ] || continue
-      verdict=$(smartctl -H "$dev" 2>/dev/null | awk '
+      verdict=$(timeout 2 smartctl -H "$dev" 2>/dev/null | awk '
         /PASSED/ { print 1; exit }
         /FAILED/ { print 0; exit }')
       smart_lines="${smart_lines}S ${dev##*/} ${verdict:-null}

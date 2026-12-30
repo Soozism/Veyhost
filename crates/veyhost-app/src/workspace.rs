@@ -178,6 +178,14 @@ impl Shell {
                         {
                             this.ensure_ops(host_id);
                         }
+                        if tab == Tab::Ops
+                            && let Some(host_id) = this.ops_host_id()
+                        {
+                            this.ensure_ops_center(host_id);
+                        }
+                        if tab == Tab::Monitor {
+                            this.reconcile_monitor_cadence();
+                        }
                         cx.notify();
                     }))
                     .child(icon(ic, 15., if active { accent() } else { text_muted() }))
@@ -317,7 +325,10 @@ impl Shell {
             return match self.tab {
                 Tab::Terminal => match active {
                     Some(session) => page.child(self.terminal_with_banner(cx, session, true)),
-                    None if !self.layout_leaves().is_empty() || self.replay.is_some() => {
+                    // Replay is host-independent; a leftover split
+                    // layout is not — it belongs to another host and
+                    // must never render under this host's header.
+                    None if self.replay.is_some() => {
                         page.child(self.terminal_workspace_view(cx, true))
                     }
                     // No session: details + Connect full-area, so
@@ -641,7 +652,7 @@ impl Shell {
         if let Some(session) = active {
             return page.child(self.terminal_with_banner(cx, session, false));
         }
-        if !self.layout_leaves().is_empty() || self.replay.is_some() {
+        if self.replay.is_some() {
             return page.child(self.terminal_workspace_view(cx, false));
         }
 

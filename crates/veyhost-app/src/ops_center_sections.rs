@@ -559,8 +559,13 @@ impl Shell {
                                     move |this, _, _, cx| {
                                         if let Some(pending) = this.ops_center.ai_pending.take() {
                                             let command = pending.confirm();
+                                            let target = this
+                                                .ops_center
+                                                .ai_host_id
+                                                .take()
+                                                .unwrap_or(host_id);
                                             this.confirm_remote(
-                                                host_id,
+                                                target,
                                                 "Run AI-generated command".into(),
                                                 format!("Runs exactly:\n{command}"),
                                                 command,

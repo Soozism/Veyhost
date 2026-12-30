@@ -208,10 +208,23 @@ impl Shell {
                 self.terminal_visible()
             }
             SessionEvent::MonitorSample { .. } => {
-                // Sidebar mini-bars/status are visible in normal
-                // chrome; in focus mode only the Monitor view
-                // paints samples.
-                !self.focus_active() || self.tab == Tab::Monitor
+                // Repainting the whole shell per sample rebuilt
+                // the heaviest list on screen (300 service rows)
+                // every 2 s. Samples paint the Monitor view and
+                // the sidebar mini-bars; on heavy list tabs the
+                // mini-bars refresh on the next interaction
+                // instead of forcing a full rebuild per sample.
+                self.tab == Tab::Monitor
+                    || (!self.focus_active()
+                        && !matches!(
+                            self.tab,
+                            Tab::Services
+                                | Tab::Logs
+                                | Tab::Network
+                                | Tab::Docker
+                                | Tab::Files
+                                | Tab::Ops
+                        ))
             }
             SessionEvent::DockerLogLine { .. } | SessionEvent::DockerPullProgress { .. } => {
                 self.main_view == MainView::Workspace && self.nav == 0 && self.tab == Tab::Docker

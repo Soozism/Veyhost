@@ -318,6 +318,10 @@ impl Shell {
                             .child(div().text_color(rgb(palette.ansi[2])).child("run.sh"))
                             .child(div().text_color(rgb(palette.muted)).child("# ok")),
                     )
+                    .child(chip(
+                        if scheme.is_light() { "Light" } else { "Dark" },
+                        info(),
+                    ))
                     .when(applied, |el| el.child(chip("Applied", success())))
                     .when(previewing && !applied, |el| {
                         el.child(chip("Previewing", info()))

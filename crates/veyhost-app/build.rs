@@ -10,18 +10,31 @@ fn main() {
     use std::path::PathBuf;
 
     let manifest_dir = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
-    let icon = manifest_dir.join("../../packaging/icons/veyhost.ico");
-    println!("cargo:rerun-if-changed={}", icon.display());
+    let packaged_icon = manifest_dir.join("../../packaging/icons/veyhost.ico");
+    let icon_b64 = manifest_dir.join("assets/veyhost.ico.b64");
+    println!("cargo:rerun-if-changed={}", packaged_icon.display());
+    println!("cargo:rerun-if-changed={}", icon_b64.display());
     println!("cargo:rerun-if-env-changed=CARGO_PKG_VERSION");
-    if !icon.exists() {
-        // Text-only checkouts can drop binary icons; packaging
-        // regenerates them, but a plain `cargo build` must not fail.
-        println!(
-            "cargo:warning=icon not found at {}; building without exe resources",
-            icon.display()
+    // Text-only checkouts (snapshot pushes) drop the binary .ico,
+    // which used to warn on every Windows build and ship a generic
+    // exe icon. The same icon is committed base64-encoded next to
+    // this crate; decode it into OUT_DIR when the binary is absent
+    // so the resource is always embedded, warning-free.
+    let out_dir = PathBuf::from(std::env::var("OUT_DIR").unwrap());
+    let icon = if packaged_icon.exists() {
+        packaged_icon
+    } else {
+        let encoded = std::fs::read_to_string(&icon_b64)
+            .expect("assets/veyhost.ico.b64 must exist when packaging icon is absent");
+        let decoded = decode_base64(&encoded);
+        assert!(
+            decoded.starts_with(&[0, 0, 1, 0]),
+            "decoded icon is not an ICO file"
         );
-        return;
-    }
+        let path = out_dir.join("veyhost.ico");
+        std::fs::write(&path, decoded).unwrap();
+        path
+    };
 
     // VERSIONINFO needs numeric x.y.z.w; strip any prerelease
     // suffix (issue #66), keep the full semver in the strings.
@@ -77,7 +90,6 @@ fn main() {
     let _ = writeln!(rc, "  END");
     let _ = writeln!(rc, "END");
 
-    let out_dir = PathBuf::from(std::env::var("OUT_DIR").unwrap());
     let rc_path = out_dir.join("veyhost.rc");
     std::fs::write(&rc_path, rc).unwrap();
     embed_resource::compile(&rc_path, embed_resource::NONE)
@@ -87,3 +99,36 @@ fn main() {
 
 #[cfg(not(windows))]
 fn main() {}
+
+/// Minimal base64 decoder for the committed icon (build scripts
+/// stay dependency-free; input is our own asset, whitespace and
+/// padding only).
+#[cfg(windows)]
+fn decode_base64(input: &str) -> Vec<u8> {
+    fn value(byte: u8) -> Option<u32> {
+        match byte {
+            b'A'..=b'Z' => Some(u32::from(byte - b'A')),
+            b'a'..=b'z' => Some(u32::from(byte - b'a') + 26),
+            b'0'..=b'9' => Some(u32::from(byte - b'0') + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    }
+    let mut out = Vec::with_capacity(input.len() * 3 / 4);
+    let mut acc = 0u32;
+    let mut bits = 0u32;
+    for byte in input.bytes() {
+        if byte == b'=' {
+            break;
+        }
+        let Some(v) = value(byte) else { continue };
+        acc = (acc << 6) | v;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits) as u8);
+        }
+    }
+    out
+}

@@ -79,6 +79,9 @@ pub(crate) struct OpsCenterUi {
     pub health_last: HashMap<Uuid, String>,
     /// AI command awaiting explicit confirmation (#28).
     pub ai_pending: Option<veyhost_ops::ai::PendingAiCommand>,
+    /// Host the AI dialog was opened for: confirming runs there,
+    /// not on whichever host is selected when the reply arrives.
+    pub ai_host_id: Option<Uuid>,
     pub ai_busy: bool,
     pub ai_error: Option<String>,
     pub ai_rx: Option<futures::channel::oneshot::Receiver<Result<String, String>>>,
@@ -432,10 +435,8 @@ impl Shell {
             .collect();
         let result = self.run_ops_dialog_action(dialog.action.clone(), &values);
         if let Err(message) = result {
-            self.ops_center.dialog = Some(OpsDialog {
-                error: Some(message),
-                ..dialog
-            });
+            self.ops_center.dialog = Some(dialog);
+            self.ops_dialog_error(message);
         }
     }
 
@@ -609,7 +610,8 @@ impl Shell {
                     minutes.max(5)
                 ));
             }
-            OpsDialogAction::AiCommand { .. } => {
+            OpsDialogAction::AiCommand { host_id } => {
+                self.ops_center.ai_host_id = Some(host_id);
                 self.request_ai_command(get(0), get(1), get(2), get(3))?;
             }
             OpsDialogAction::Inventory { host_id } => {
@@ -1230,6 +1232,44 @@ impl Shell {
     /// most every 30 s) and collect a finished AI request.
     pub(crate) fn ops_center_tick(&mut self) -> bool {
         let mut changed = false;
+        // Collect a finished health check (#27): the result used
+        // to be dropped on the floor, leaving "checking…" forever
+        // and the flap-damping tracker never fed.
+        if let Some((host_id, rx)) = &mut self.ops_center.health_rx {
+            match rx.try_recv() {
+                Ok(Some(result)) => {
+                    let host_id = *host_id;
+                    self.ops_center.health_rx = None;
+                    let (ok, message) = match result {
+                        Ok(message) => (true, message),
+                        Err(message) => (false, message),
+                    };
+                    let event = self
+                        .ops_center
+                        .health
+                        .entry(host_id)
+                        .or_default()
+                        .record(ok, (!ok).then(|| message.clone()));
+                    self.ops_center.health_last.insert(host_id, message);
+                    match event {
+                        veyhost_ops::health::HealthEvent::WentDown => {
+                            self.status_message =
+                                Some("Health check: host is down (2 failures).".into());
+                        }
+                        veyhost_ops::health::HealthEvent::Recovered => {
+                            self.status_message = Some("Health check: host recovered.".into());
+                        }
+                        veyhost_ops::health::HealthEvent::None => {}
+                    }
+                    changed = true;
+                }
+                Ok(None) => {}
+                Err(_) => {
+                    self.ops_center.health_rx = None;
+                    changed = true;
+                }
+            }
+        }
         if let Some(rx) = &mut self.ops_center.ai_rx {
             match rx.try_recv() {
                 Ok(Some(result)) => {

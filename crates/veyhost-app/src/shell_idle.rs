@@ -51,6 +51,10 @@ pub(crate) struct TickerWork {
     /// Docker/Files tab is showing an unlocked vault: the
     /// ensure/poll backstop (docker poll itself is 5 s).
     pub docker_files_tab: bool,
+    /// Services/Logs/Network/Ops tab showing: ensure backstop.
+    /// Without this the ticker slept the full idle 5 s on those
+    /// tabs and a host switch waited that long before fetching.
+    pub ops_tab: bool,
     /// Monitor tab age text counts seconds, or a collector
     /// cadence change is still settling.
     pub monitor_age_tick: bool,
@@ -94,7 +98,11 @@ pub(crate) fn ticker_delay_ms(work: &TickerWork) -> u64 {
     if work.drain_busy || work.search_refresh_pending {
         sooner(250);
     }
-    if work.docker_files_tab || work.monitor_age_tick || work.recording || work.tunnel_poll_visible
+    if work.docker_files_tab
+        || work.ops_tab
+        || work.monitor_age_tick
+        || work.recording
+        || work.tunnel_poll_visible
     {
         sooner(1_000);
     }
@@ -201,6 +209,11 @@ mod tests {
         assert_eq!(ticker_delay_ms(&work), 1_000);
         work.docker_files_tab = false;
         work.monitor_age_tick = true;
+        assert_eq!(ticker_delay_ms(&work), 1_000);
+        work.monitor_age_tick = false;
+        // Services/Logs/Network/Ops ensure backstop: a host switch
+        // there must not wait out the 5 s idle sleep.
+        work.ops_tab = true;
         assert_eq!(ticker_delay_ms(&work), 1_000);
     }
 

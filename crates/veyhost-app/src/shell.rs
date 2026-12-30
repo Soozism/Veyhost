@@ -94,6 +94,12 @@ pub(crate) struct Shell {
     /// The unlocked encrypted vault; `None` while locked. Dropping it
     /// zeroizes the vault key (see veyhost-store).
     pub vault: Option<Box<UnlockedVault>>,
+    /// >0 while a batch of vault mutations is in flight: saves
+    /// coalesce into one encrypt+write at `end_vault_save_batch`
+    /// instead of one full save per mutation on the UI thread
+    /// (connect used to save three times in one frame).
+    pub vault_save_defer: u32,
+    pub vault_save_pending: bool,
     pub vault_path: PathBuf,
     pub vault_exists: bool,
     /// Cached at startup/lock/unlock: vault file carries a
@@ -1025,6 +1031,8 @@ impl Shell {
             last_escape_at: None,
             crash_notice,
             status_message: None,
+            vault_save_defer: 0,
+            vault_save_pending: false,
             viewport_w: 1460.0,
             viewport_h: 900.0,
             root_focus,
@@ -1331,8 +1339,8 @@ impl Shell {
 
     /// Persist the applied appearance next to the vault. A failed
     /// save is surfaced in the status bar, never silently dropped.
-    pub fn save_appearance(&mut self) {
-        let settings = AppearanceSettings {
+    pub fn appearance_settings(&self) -> AppearanceSettings {
+        AppearanceSettings {
             theme_pref: self.theme_pref,
             preset: self.preset,
             terminal_scheme: self.terminal_scheme,
@@ -1346,7 +1354,18 @@ impl Shell {
             alert_cpu_percent: self.alert_cpu_percent,
             alert_memory_percent: self.alert_memory_percent,
             alert_disk_percent: self.alert_disk_percent,
-        };
+        }
+    }
+
+    /// Fleet alert thresholds from the user's settings (one
+    /// construction site; monitor evaluation and fleet
+    /// exceptions previously duplicated the struct literal).
+    pub fn alert_thresholds(&self) -> veyhost_monitor::fleet::AlertThresholds {
+        self.appearance_settings().alert_thresholds()
+    }
+
+    pub fn save_appearance(&mut self) {
+        let settings = self.appearance_settings();
         if let Err(error) = settings.save(&self.appearance_path) {
             self.status_message = Some(format!("Could not save appearance settings: {error}"));
         }
@@ -1570,6 +1589,63 @@ impl Shell {
             && let Some(host_id) = self.ops_host_id()
         {
             self.ensure_ops_center(host_id);
+        }
+        if tab == Tab::Monitor {
+            // Speed the collector up now, not on the next 1 s age
+            // tick: switching to Monitor used to wait, then restart
+            // the collector and wait again (video, 2026-12-30).
+            self.reconcile_monitor_cadence();
+        }
+    }
+
+    /// Select a host everywhere at once: sidebar, palette and
+    /// session-strip clicks all route here so the active session,
+    /// the current tab's data fetch and the monitor cadence follow
+    /// the host immediately. Previously each click site set only
+    /// the index, leaving the previous host's terminal on screen
+    /// for a disconnected host and delaying Services/Logs/Network
+    /// fetches until the idle ticker woke (up to 5 s).
+    pub fn select_host(&mut self, index: usize) {
+        self.host = index;
+        self.nav = 0;
+        self.main_view = MainView::Workspace;
+        if !self.sessions.contains(&index) {
+            self.sessions.push(index);
+        }
+        let host_id = self.hosts().get(index).and_then(|h| h.id);
+        self.active_session = host_id.and_then(|id| {
+            self.term_sessions
+                .iter()
+                .rev()
+                .find(|t| t.host_id == id)
+                .map(|t| t.id)
+        });
+        if self.active_session.is_some() {
+            self.reconcile_layout();
+        }
+        match self.tab {
+            Tab::Files => {
+                if let Some(host_id) = self.files_host_id() {
+                    self.ensure_files(host_id);
+                }
+            }
+            Tab::Docker => {
+                if let Some(host_id) = self.docker_host_id() {
+                    self.ensure_docker(host_id);
+                }
+            }
+            Tab::Services | Tab::Logs | Tab::Network => {
+                if let Some(host_id) = self.ops_host_id() {
+                    self.ensure_ops(host_id);
+                }
+            }
+            Tab::Ops => {
+                if let Some(host_id) = self.ops_host_id() {
+                    self.ensure_ops_center(host_id);
+                }
+            }
+            Tab::Monitor => self.reconcile_monitor_cadence(),
+            Tab::Terminal => {}
         }
     }
 
@@ -1891,7 +1967,23 @@ impl Shell {
     /// Persist after a mutation. A save failure is reported, never hidden;
     /// the in-memory change stays visible so the user can retry by making
     /// another change or locking/unlocking to see what is on disk.
+    pub fn begin_vault_save_batch(&mut self) {
+        self.vault_save_defer += 1;
+    }
+
+    pub fn end_vault_save_batch(&mut self) {
+        self.vault_save_defer = self.vault_save_defer.saturating_sub(1);
+        if self.vault_save_defer == 0 && self.vault_save_pending {
+            self.vault_save_pending = false;
+            self.save_vault();
+        }
+    }
+
     pub fn save_vault(&mut self) {
+        if self.vault_save_defer > 0 {
+            self.vault_save_pending = true;
+            return;
+        }
         if let Some(vault) = &self.vault
             && let Err(e) = vault.save()
         {
@@ -3699,6 +3791,7 @@ impl Shell {
                 // stamps the host in the encrypted vault (the
                 // new-tab page reads it back). Exec-only sessions
                 // (monitor/files/docker carriers) do not count.
+                self.begin_vault_save_batch();
                 if let Some(host_id) = host_id
                     && let Some(vault) = &mut self.vault
                     && vault.data.record_connection(host_id, chrono::Utc::now())
@@ -3716,6 +3809,7 @@ impl Shell {
                     );
                     self.save_workspace();
                 }
+                self.end_vault_save_batch();
                 // Agentless monitoring starts with the connection, on
                 // its own exec channel; sidebar mini-bars and the
                 // Monitor tab fill in as samples arrive.
@@ -3838,12 +3932,7 @@ impl Shell {
                             .and_then(|v| v.data.host(host_id))
                             .map(|h| h.name.clone())
                             .unwrap_or_else(|| "host".into());
-                        let thresholds = veyhost_monitor::fleet::AlertThresholds {
-                            cpu_percent: f64::from(self.alert_cpu_percent),
-                            memory_percent: f64::from(self.alert_memory_percent),
-                            disk_percent: f64::from(self.alert_disk_percent),
-                            hysteresis_percent: 5.0,
-                        };
+                        let thresholds = self.alert_thresholds();
                         let events = self.alert_engine.evaluate_values(
                             &host_name,
                             cpu_percent,
@@ -4615,6 +4704,10 @@ impl Shell {
             search_refresh_pending: self.term_search_open
                 && self.term_sessions.iter().any(|t| t.is_live()),
             docker_files_tab: matches!(self.tab, Tab::Docker | Tab::Files) && self.vault.is_some(),
+            ops_tab: matches!(
+                self.tab,
+                Tab::Services | Tab::Logs | Tab::Network | Tab::Ops
+            ) && self.vault.is_some(),
             monitor_age_tick,
             recording: !self.recordings.is_empty(),
             tunnel_poll_visible: self.nav == 2 && !self.tunnels_ui.running.is_empty(),
@@ -5684,43 +5777,21 @@ impl Shell {
                             .iter()
                             .position(|h| contains_ignore_case(&h.name, &q))
                         {
-                            self.host = i;
                             self.palette_query.clear();
                             self.palette_cursor = 0;
-                            // Quick switching: land on that host's
-                            // latest session if it has one. In
-                            // focus mode the current view stays up
-                            // and follows the host — even without a
-                            // session, Monitor/Files/Docker show
-                            // their not-connected state and Terminal
-                            // shows details + Connect. Outside
-                            // focus, a session lands on Terminal.
-                            let host_id = self.hosts().get(i).and_then(|h| h.id);
-                            let session = host_id.and_then(|id| {
-                                self.term_sessions
-                                    .iter()
-                                    .rev()
-                                    .find(|t| t.host_id == id)
-                                    .map(|t| t.id)
-                            });
-                            if let Some(id) = session {
-                                self.active_session = Some(id);
-                            }
-                            self.nav = 0;
-                            self.main_view = MainView::Workspace;
-                            if !self.focus_active() && session.is_some() {
+                            // Quick switching via select_host:
+                            // active session follows the host (or
+                            // clears), current tab data loads now.
+                            // Outside focus, a session lands on
+                            // Terminal.
+                            let has_session =
+                                self.hosts().get(i).and_then(|h| h.id).is_some_and(|id| {
+                                    self.term_sessions.iter().any(|t| t.host_id == id)
+                                });
+                            if !self.focus_active() && has_session {
                                 self.tab = Tab::Terminal;
                             }
-                            if self.tab == Tab::Files
-                                && let Some(host_id) = self.files_host_id()
-                            {
-                                self.ensure_files(host_id);
-                            }
-                            if self.tab == Tab::Docker
-                                && let Some(host_id) = self.docker_host_id()
-                            {
-                                self.ensure_docker(host_id);
-                            }
+                            self.select_host(i);
                             self.focus_view_keyboard(window, cx);
                         } else if let Some(command) = veyhost_core::resilience::palette_command(&q)
                         {
