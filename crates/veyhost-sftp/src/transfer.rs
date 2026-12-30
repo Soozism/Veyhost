@@ -44,8 +44,14 @@ const MAX_DEPTH: usize = 32;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Direction {
+    /// Local PC -> remote host.
     Upload,
+    /// Remote host -> local PC.
     Download,
+    /// Remote host -> another remote host (issue #124 peer
+    /// picker). Bytes stream through this machine in chunks
+    /// (never a temp file); see [`run_remote_transfer`].
+    RemoteToRemote,
 }
 
 /// One queue job: sources (local paths for upload, remote paths
@@ -166,6 +172,7 @@ impl TransferOutcome {
         let verb = match direction {
             Direction::Upload => "Uploaded",
             Direction::Download => "Downloaded",
+            Direction::RemoteToRemote => "Transferred",
         };
         let mut parts = vec![format!(
             "{verb} {} file{} ({})",
@@ -403,9 +410,48 @@ fn open_download_dest(root: &Path, dest: &Path, resume_from: u64) -> Result<std:
     }
 }
 
-/// Run one transfer job to completion (or cancellation).
+/// Run one local<->remote transfer job to completion (or
+/// cancellation).
 pub async fn run_transfer(
     client: &SftpClient,
+    spec: &TransferSpec,
+    control: &TransferControl,
+    progress: &mut (dyn FnMut(&TransferProgress) + Send),
+    conflict: &mut ConflictResolver,
+) -> Result<TransferOutcome> {
+    run_transfer_inner(client, client, spec, control, progress, conflict).await
+}
+
+/// Run one remote->remote transfer job (issue #124): sources on
+/// `source`, destination directory on `dest`. The same planning,
+/// progress, pause/cancel, conflict and resume contract as
+/// [`run_transfer`]; bytes are relayed through this machine in
+/// bounded chunks and never land in a local temp file, so a
+/// cancelled job leaves only the partial destination file (which
+/// resume can continue). `spec.direction` is forced to
+/// [`Direction::RemoteToRemote`]. Special mode bits
+/// (setuid/setgid/sticky) from the source server are stripped,
+/// exactly as on download: one server must not plant them on
+/// another through us.
+pub async fn run_remote_transfer(
+    source: &SftpClient,
+    dest: &SftpClient,
+    spec: &TransferSpec,
+    control: &TransferControl,
+    progress: &mut (dyn FnMut(&TransferProgress) + Send),
+    conflict: &mut ConflictResolver,
+) -> Result<TransferOutcome> {
+    let spec = TransferSpec {
+        direction: Direction::RemoteToRemote,
+        sources: spec.sources.clone(),
+        dest_dir: spec.dest_dir.clone(),
+    };
+    run_transfer_inner(source, dest, &spec, control, progress, conflict).await
+}
+
+async fn run_transfer_inner(
+    client: &SftpClient,
+    dest_client: &SftpClient,
     spec: &TransferSpec,
     control: &TransferControl,
     progress: &mut (dyn FnMut(&TransferProgress) + Send),
@@ -418,7 +464,7 @@ pub async fn run_transfer(
     // root (audit #46 item 5); uploads have no local destination.
     let download_root = match spec.direction {
         Direction::Download => Some(canonical_download_root(&spec.dest_dir)?),
-        Direction::Upload => None,
+        Direction::Upload | Direction::RemoteToRemote => None,
     };
 
     // ---- plan: walk sources, collect files + directories ----
@@ -442,6 +488,14 @@ pub async fn run_transfer(
                     &mut sink,
                 )
                 .await
+            }
+            Direction::RemoteToRemote => {
+                let mut sink = DownloadPlan {
+                    plan: &mut plan,
+                    dirs: &mut dirs_to_create,
+                    errors: &mut outcome.errors,
+                };
+                plan_remote(client, source, &spec.dest_dir, None, 0, &mut sink).await
             }
         };
         if let Err(e) = planned {
@@ -481,11 +535,11 @@ pub async fn run_transfer(
             return Ok(outcome);
         }
         let created = match spec.direction {
-            Direction::Upload => match client.mkdir(dir).await {
+            Direction::Upload | Direction::RemoteToRemote => match dest_client.mkdir(dir).await {
                 Ok(()) | Err(SftpError::AlreadyExists { .. }) => Ok(()),
                 // Some servers answer plain Failure for existing
                 // dirs; verify existence before believing it.
-                Err(e) => match client.exists(dir).await {
+                Err(e) => match dest_client.exists(dir).await {
                     Ok(Some(entry)) if entry.is_dir() => Ok(()),
                     _ => Err(e),
                 },
@@ -539,7 +593,9 @@ pub async fn run_transfer(
 
         // Conflict check against the live destination.
         let existing = match spec.direction {
-            Direction::Upload => client.exists(&file.dest_path).await,
+            Direction::Upload | Direction::RemoteToRemote => {
+                dest_client.exists(&file.dest_path).await
+            }
             Direction::Download => match crate::stat_local(&file.dest_path) {
                 Ok(entry) => Ok(Some(entry)),
                 Err(SftpError::NoSuchFile { .. }) => Ok(None),
@@ -601,7 +657,7 @@ pub async fn run_transfer(
                     }
                     ConflictDecision::Rename(new_name) => {
                         dest_path = match spec.direction {
-                            Direction::Upload => {
+                            Direction::Upload | Direction::RemoteToRemote => {
                                 join_remote(&crate::parent_remote(&file.dest_path), &new_name)
                             }
                             Direction::Download => {
@@ -628,7 +684,9 @@ pub async fn run_transfer(
                         // Renaming onto another existing file is a
                         // fresh conflict, not a silent overwrite.
                         let clash = match spec.direction {
-                            Direction::Upload => client.exists(&dest_path).await,
+                            Direction::Upload | Direction::RemoteToRemote => {
+                                dest_client.exists(&dest_path).await
+                            }
                             Direction::Download => match crate::stat_local(&dest_path) {
                                 Ok(entry) => Ok(Some(entry)),
                                 Err(SftpError::NoSuchFile { .. }) => Ok(None),
@@ -671,7 +729,7 @@ pub async fn run_transfer(
         let transferred = match spec.direction {
             Direction::Upload => {
                 upload_one(
-                    client,
+                    dest_client,
                     file,
                     &dest_path,
                     resume_from,
@@ -685,6 +743,18 @@ pub async fn run_transfer(
                     client,
                     file,
                     download_root.as_deref().unwrap_or_else(|| Path::new(".")),
+                    &dest_path,
+                    resume_from,
+                    control,
+                    &mut file_progress,
+                )
+                .await
+            }
+            Direction::RemoteToRemote => {
+                copy_remote_one(
+                    client,
+                    dest_client,
+                    file,
                     &dest_path,
                     resume_from,
                     control,
@@ -840,6 +910,82 @@ async fn download_one(
     Ok(())
 }
 
+/// Stream one file source-server -> dest-server (issue #124).
+/// Chunked relay through this machine; no local temp file.
+async fn copy_remote_one(
+    source: &SftpClient,
+    dest: &SftpClient,
+    file: &PlannedFile,
+    dest_path: &str,
+    resume_from: u64,
+    control: &TransferControl,
+    progress: &mut (dyn FnMut(u64) + Send),
+) -> Result<()> {
+    let mut remote_src = source.open_read(&file.source_path).await?;
+    if resume_from > 0 {
+        remote_src
+            .seek(std::io::SeekFrom::Start(resume_from))
+            .await
+            .map_err(|e| SftpError::Failed {
+                operation: "resume transfer".into(),
+                path: file.source_path.clone(),
+                detail: e.to_string(),
+            })?;
+    }
+    let mut remote_dst = dest.open_write(dest_path, resume_from == 0).await?;
+    if resume_from > 0 {
+        remote_dst
+            .seek(std::io::SeekFrom::Start(resume_from))
+            .await
+            .map_err(|e| SftpError::Failed {
+                operation: "resume transfer".into(),
+                path: dest_path.to_string(),
+                detail: e.to_string(),
+            })?;
+    }
+    let mut done = resume_from;
+    let mut buffer = vec![0u8; CHUNK];
+    loop {
+        control.wait_if_paused().await?;
+        let read = remote_src
+            .read(&mut buffer)
+            .await
+            .map_err(|e| SftpError::Failed {
+                operation: "transfer (read source)".into(),
+                path: file.source_path.clone(),
+                detail: e.to_string(),
+            })?;
+        if read == 0 {
+            break;
+        }
+        remote_dst
+            .write_all(&buffer[..read])
+            .await
+            .map_err(|e| SftpError::Failed {
+                operation: "transfer (write destination)".into(),
+                path: dest_path.to_string(),
+                detail: e.to_string(),
+            })?;
+        done += read as u64;
+        progress(done);
+    }
+    remote_dst.flush().await.map_err(|e| SftpError::Failed {
+        operation: "transfer (write destination)".into(),
+        path: dest_path.to_string(),
+        detail: e.to_string(),
+    })?;
+    let _ = remote_dst.shutdown().await;
+    // Preserve permissions + mtime best-effort, special bits
+    // stripped (see run_remote_transfer docs).
+    if let Some(mode) = file.mode {
+        let _ = dest.chmod(dest_path, download_mode(mode)).await;
+    }
+    if let Some(mtime) = file.modified_unix {
+        let _ = dest.set_mtime(dest_path, mtime).await;
+    }
+    Ok(())
+}
+
 // ---------- planning ----------
 
 fn plan_upload(
@@ -978,6 +1124,96 @@ async fn plan_download(
     }
 }
 
+/// One safe remote path component from a (possibly malicious)
+/// source-server listing: a single name that cannot climb out of
+/// the chosen destination directory on the dest server. Unlike
+/// the local-download rule, backslashes/colons are legitimate
+/// remote names and stay allowed.
+fn validate_remote_component(name: &str) -> Result<String> {
+    if name.is_empty() || name == "." || name == ".." || name.chars().any(|c| c == '/' || c == '\0')
+    {
+        return Err(SftpError::Failed {
+            operation: "transfer".into(),
+            path: name.to_string(),
+            detail: "unsafe file name from source server; refusing to write it on the destination"
+                .into(),
+        });
+    }
+    Ok(name.to_string())
+}
+
+/// Plan a remote->remote source tree: mirror of
+/// [`plan_download`] with a remote destination directory.
+async fn plan_remote(
+    client: &SftpClient,
+    source: &str,
+    dest_parent: &str,
+    dest_name: Option<String>,
+    depth: usize,
+    sink: &mut DownloadPlan<'_>,
+) -> Result<()> {
+    if depth > MAX_DEPTH {
+        return Err(SftpError::Failed {
+            operation: "plan transfer".into(),
+            path: source.to_string(),
+            detail: "directory nesting too deep (symlink cycle?)".into(),
+        });
+    }
+    let entry = client.stat(source).await?;
+    let name = match dest_name {
+        Some(name) => name,
+        None => validate_remote_component(&base_name_remote(source))?,
+    };
+    let dest = join_remote(dest_parent, &name);
+    if entry.kind == EntryKind::Dir {
+        sink.dirs.push(dest.clone());
+        let mut children = client.list(source).await?;
+        children.sort_by(|a, b| a.name.cmp(&b.name));
+        for child in children {
+            let child_name = match validate_remote_component(&child.name) {
+                Ok(name) => name,
+                Err(e) => {
+                    sink.errors.push(TransferFileError {
+                        path: child.path.clone(),
+                        message: e.user_message(),
+                    });
+                    continue;
+                }
+            };
+            if let Err(e) = Box::pin(plan_remote(
+                client,
+                &child.path,
+                &dest,
+                Some(child_name),
+                depth + 1,
+                sink,
+            ))
+            .await
+            {
+                sink.errors.push(TransferFileError {
+                    path: child.path.clone(),
+                    message: e.user_message(),
+                });
+            }
+        }
+        Ok(())
+    } else if entry.kind == EntryKind::File || entry.kind == EntryKind::Symlink {
+        sink.plan.push(PlannedFile {
+            source_path: source.to_string(),
+            dest_path: dest,
+            name,
+            size: entry.size,
+            mode: entry.mode,
+            modified_unix: entry.modified_unix,
+        });
+        Ok(())
+    } else {
+        Err(SftpError::Unsupported {
+            detail: format!("{source} is not a regular file or directory"),
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1054,6 +1290,17 @@ mod tests {
             "résumé.pdf",
         ] {
             assert_eq!(validate_download_name(name).unwrap(), name);
+        }
+    }
+
+    #[test]
+    fn remote_component_rejects_traversal_only() {
+        for name in ["", ".", "..", "../evil", "a/b", "/etc/passwd"] {
+            assert!(validate_remote_component(name).is_err(), "{name:?}");
+        }
+        // Legitimate remote names the local rule would refuse.
+        for name in ["hello.txt", ".hidden", "a..b", "file:stream", "back\\slash"] {
+            assert_eq!(validate_remote_component(name).unwrap(), name);
         }
     }
 

@@ -23,6 +23,7 @@
 //! Dev affordances for screenshot evaluation: `VEYHOST_TAB=monitor|
 //! terminal|docker|files|services|logs|network`,
 //! `VEYHOST_DOCKER_VIEW=containers|images|volumes|networks|compose`,
+//! `VEYHOST_FILES_VIEW=sftp|git|editor` (issue #124 sub-tabs),
 //! `VEYHOST_THEME=dark|light|system`,
 //! `VEYHOST_PRESET=fluent|midnight|sepia|contrast`,
 //! `VEYHOST_TERMINAL_SCHEME=one-dark|solarized-dark|gruvbox-dark|tokyo-night`,
@@ -71,8 +72,10 @@ mod crash;
 mod distro;
 mod docker;
 mod docker_resources;
+mod editor;
 mod files;
 mod forms;
+mod git_ui;
 mod hosts_page;
 mod inspector;
 mod monitor;
@@ -152,6 +155,7 @@ gpui_kit_assets::icon_assets!(
         Rewind,
         RotateCw,
         Rows2,
+        Save,
         ScrollText,
         Search,
         Server,

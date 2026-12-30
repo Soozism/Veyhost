@@ -5,6 +5,12 @@ edition.workspace = true
 rust-version.workspace = true
 description = "Veyhost SSH connection layer on russh: connect, host-key verification, auth, exec channels"
 
+[features]
+# Test-only host-key verifier that trusts every key (issue #61).
+# Never enable in a shipped build: only dev-dependencies of test
+# crates turn this on.
+insecure-test-verifiers = []
+
 [dependencies]
 veyhost-core = { path = "../veyhost-core" }
 # ring crypto backend; key-rsa/key-ecdsa so RSA and ECDSA identities and
@@ -20,6 +26,8 @@ zeroize.workspace = true
 workspace = true
 
 [dev-dependencies]
+# Self dev-dependency so integration tests can use TrustAllKeys.
+veyhost-ssh = { path = ".", features = ["insecure-test-verifiers"] }
 # Integration test runs a real russh server in-process (loopback only):
 # password + key + passphrase auth, PTY, resize, TOFU, jump host.
 # ecdsa so sk-ecdsa security-key fixtures parse (issue #3).

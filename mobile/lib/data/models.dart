@@ -415,20 +415,66 @@ class EncryptedBlob {
   };
 }
 
+/// Argon2id parameters recorded beside a wrapped vault key
+/// (issue #59, mirrors Rust `KdfParams`). Absent in blobs written
+/// before parameters were recorded; those derive with [legacy].
+class KdfParams {
+  const KdfParams({
+    required this.mCostKib,
+    required this.tCost,
+    required this.pCost,
+    required this.version,
+  });
+  final int mCostKib;
+  final int tCost;
+  final int pCost;
+  final int version;
+
+  static const current = KdfParams(
+    mCostKib: 19456,
+    tCost: 2,
+    pCost: 1,
+    version: 0x13,
+  );
+  static const legacy = current;
+
+  factory KdfParams.fromJson(Map<String, dynamic> j) => KdfParams(
+    mCostKib: _int(j, 'm_cost_kib'),
+    tCost: _int(j, 't_cost'),
+    pCost: _int(j, 'p_cost'),
+    version: _int(j, 'version'),
+  );
+  Map<String, dynamic> toJson() => {
+    'm_cost_kib': mCostKib,
+    't_cost': tCost,
+    'p_cost': pCost,
+    'version': version,
+  };
+}
+
 /// Vault key wrapped under an Argon2id KEK from the master password.
 class WrappedVaultKey {
-  const WrappedVaultKey({required this.saltB64, required this.wrapped});
+  const WrappedVaultKey({
+    required this.saltB64,
+    required this.wrapped,
+    this.kdf,
+  });
   final String saltB64;
   final EncryptedBlob wrapped;
+  final KdfParams? kdf;
   factory WrappedVaultKey.fromJson(Map<String, dynamic> j) => WrappedVaultKey(
     saltB64: _str(j, 'salt_b64'),
     wrapped: EncryptedBlob.fromJson(
       (j['wrapped'] as Map?)?.cast<String, dynamic>() ?? const {},
     ),
+    kdf: j['kdf'] is Map
+        ? KdfParams.fromJson((j['kdf'] as Map).cast<String, dynamic>())
+        : null,
   );
   Map<String, dynamic> toJson() => {
     'salt_b64': saltB64,
     'wrapped': wrapped.toJson(),
+    if (kdf != null) 'kdf': kdf!.toJson(),
   };
 }
 

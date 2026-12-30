@@ -42,7 +42,27 @@ fn parse_u64(field: &'static str, value: &str) -> Result<u64> {
 }
 
 fn parse_f64(field: &'static str, value: &str) -> Result<f64> {
-    value.parse::<f64>().map_err(|_| ParseError::InvalidNumber {
+    // Reject NaN/inf (issue #60): remote text like "inf" parses
+    // as f64 and would poison every derived percentage/sort.
+    let parsed = value.parse::<f64>().map_err(|_| ParseError::InvalidNumber {
+        field,
+        value: value.to_string(),
+    })?;
+    if parsed.is_finite() {
+        Ok(parsed)
+    } else {
+        Err(ParseError::InvalidNumber {
+            field,
+            value: value.to_string(),
+        })
+    }
+}
+
+/// Remote u64 that must fit u32 (pid/uid): refuse truncation
+/// instead of silently wrapping to a different process/user.
+fn parse_u32(field: &'static str, value: &str) -> Result<u32> {
+    let parsed = parse_u64(field, value)?;
+    u32::try_from(parsed).map_err(|_| ParseError::InvalidNumber {
         field,
         value: value.to_string(),
     })
@@ -63,18 +83,26 @@ pub struct CpuTimes {
 
 impl CpuTimes {
     pub fn total(&self) -> u64 {
-        self.user
-            + self.nice
-            + self.system
-            + self.idle
-            + self.iowait
-            + self.irq
-            + self.softirq
-            + self.steal
+        // Saturating (issue #60): counters are server-controlled;
+        // absurd values must not overflow-panic the client.
+        [
+            self.user,
+            self.nice,
+            self.system,
+            self.idle,
+            self.iowait,
+            self.irq,
+            self.softirq,
+            self.steal,
+        ]
+        .into_iter()
+        .fold(0u64, u64::saturating_add)
     }
 
     pub fn busy(&self) -> u64 {
-        self.total() - self.idle - self.iowait
+        self.total()
+            .saturating_sub(self.idle)
+            .saturating_sub(self.iowait)
     }
 
     /// Busy percentage between two samples. Returns 0 when no time passed.
@@ -172,7 +200,7 @@ pub fn parse_meminfo(input: &str) -> Result<MemInfo> {
         let mut fields = rest.split_whitespace();
         let Some(value) = fields.next() else { continue };
         let kib = parse_u64("meminfo", value)?;
-        let bytes = kib * 1024;
+        let bytes = kib.saturating_mul(1024);
         match key {
             "MemTotal" => {
                 mem.total_bytes = bytes;
@@ -192,7 +220,10 @@ pub fn parse_meminfo(input: &str) -> Result<MemInfo> {
     }
     if mem.available_bytes == 0 {
         // Very old kernels lack MemAvailable; approximate it.
-        mem.available_bytes = mem.free_bytes + mem.buffers_bytes + mem.cached_bytes;
+        mem.available_bytes = mem
+            .free_bytes
+            .saturating_add(mem.buffers_bytes)
+            .saturating_add(mem.cached_bytes);
     }
     Ok(mem)
 }
@@ -387,7 +418,7 @@ pub fn parse_proc_pid_stat(input: &str) -> Result<ProcessStat> {
         pid,
         comm: line[open + 1..close].to_string(),
         state: fields[0].to_string(),
-        ppid: num(1, "stat.ppid")? as u32,
+        ppid: parse_u32("stat.ppid", fields[1])?,
         utime: num(11, "stat.utime")?,
         stime: num(12, "stat.stime")?,
         threads: num(17, "stat.threads")?,
@@ -414,7 +445,7 @@ pub fn parse_proc_status(input: &str) -> Result<ProcStatus> {
         let Some(value) = fields.next() else { continue };
         match key {
             "Uid" => {
-                status.uid = parse_u64("status.uid", value)? as u32;
+                status.uid = parse_u32("status.uid", value)?;
                 seen_uid = true;
             }
             "VmRSS" => status.rss_kb = parse_u64("status.rss", value)?,
@@ -615,4 +646,22 @@ tmpfs          8589934592           0  8589934592   0% /dev/shm
         );
         assert_eq!(parse_os_release("ID=alpine\n"), None);
     }
+    #[test]
+    fn parsers_reject_non_finite_and_truncating_numbers() {
+        // Issue #60.
+        assert!(parse_loadavg("inf 0.5 0.5 1/100 42\n").is_err());
+        assert!(parse_loadavg("NaN 0.5 0.5 1/100 42\n").is_err());
+        assert!(parse_meminfo("MemTotal: 18446744073709551615 kB\n").is_ok());
+        let stat = "1 (init) S 4294967296 1 1 0 -1 4194560 100 0 0 0 10 5 0 0 20 0 1 0 100 1000 100";
+        assert!(parse_proc_pid_stat(stat).is_err());
+        assert!(parse_proc_status("Uid:\t4294967296\n").is_err());
+        let cpu = CpuTimes {
+            user: u64::MAX,
+            idle: u64::MAX,
+            ..Default::default()
+        };
+        assert_eq!(cpu.total(), u64::MAX);
+        assert_eq!(cpu.busy(), 0);
+    }
+
 }

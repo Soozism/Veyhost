@@ -32,6 +32,7 @@ async fn main() {
         &current_platform(),
         Some("portable"),
         &key,
+        None,
     )
     .await
     .expect("check");
@@ -50,6 +51,6 @@ async fn main() {
     })
     .await
     .expect("download+verify");
-    let applied = apply_replace_exe(&staged, &PathBuf::from(exe)).expect("apply");
+    let applied = apply_replace_exe(&staged, &PathBuf::from(exe), &update.artifact).expect("apply");
     println!("applied: {applied:?}");
 }

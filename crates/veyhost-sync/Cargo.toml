@@ -15,6 +15,7 @@ veyhost-vault = { path = "../veyhost-vault" }
 # only; the client runs on the app's Tokio runtime, never the UI thread.
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 thiserror.workspace = true
+zeroize.workspace = true
 
 [lints]
 workspace = true

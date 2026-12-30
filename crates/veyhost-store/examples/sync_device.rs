@@ -266,8 +266,9 @@ fn main() {
         "passkey-enroll" => {
             let snapshot = SyncSnapshot::new(&vault);
             runtime
-                .block_on(snapshot.enroll_passkey(&rest[0], |url| {
+                .block_on(snapshot.enroll_passkey(&rest[0], |url, code| {
                     println!("PASSKEY_URL {url}");
+                    println!("PASSKEY_CODE {code}");
                     Ok(())
                 }))
                 .expect("enroll passkey");
@@ -276,10 +277,13 @@ fn main() {
         "passkey-login" => {
             let mut snapshot = SyncSnapshot::new(&vault);
             let outcome = runtime
-                .block_on(snapshot.sign_in_with_passkey(&rest[0], &rest[1], |url| {
-                    println!("PASSKEY_URL {url}");
-                    Ok(())
-                }))
+                .block_on(
+                    snapshot.sign_in_with_passkey(&rest[0], &rest[1], |url, code| {
+                        println!("PASSKEY_URL {url}");
+                        println!("PASSKEY_CODE {code}");
+                        Ok(())
+                    }),
+                )
                 .expect("passkey login");
             vault.data = snapshot.data;
             vault.save().expect("save");

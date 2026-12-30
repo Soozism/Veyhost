@@ -12,6 +12,7 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
+use zeroize::Zeroize;
 
 pub type Id = Uuid;
 
@@ -129,7 +130,7 @@ impl Tag {
 
 /// How to authenticate to a host. Secret fields are only ever stored inside
 /// an encrypted vault record.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum AuthMethod {
     Password {
@@ -160,19 +161,123 @@ pub enum AuthMethod {
         certificate: Option<String>,
     },
     /// Use the local ssh-agent / Pageant; no secret stored.
-    Agent,
+    /// `key_fingerprint` optionally pins the one agent identity
+    /// (SHA256 fingerprint) that may be offered to a server —
+    /// OpenSSH `IdentitiesOnly` semantics (issue #61). Without a
+    /// pin the client offers agent identities in order, capped;
+    /// with one, no other identity is ever presented. Serde
+    /// default keeps pre-#61 `{"type":"agent"}` records readable.
+    Agent {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        key_fingerprint: Option<String>,
+    },
     /// Ask the user at connect time; nothing stored.
     Interactive,
 }
 
+// Secret-bearing types never derive Debug (issue #58): a stray
+// `{:?}` in a log/panic must not print passwords or private keys.
+// They also zeroize their secret fields on drop, so locking the
+// vault (dropping VaultData) scrubs the plaintext copies it held.
+impl std::fmt::Debug for AuthMethod {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            AuthMethod::Password { .. } => f
+                .debug_struct("Password")
+                .field("password", &"[redacted]")
+                .finish(),
+            AuthMethod::PrivateKey { passphrase, .. } => f
+                .debug_struct("PrivateKey")
+                .field("key_pem", &"[redacted]")
+                .field("passphrase", &passphrase.as_ref().map(|_| "[redacted]"))
+                .finish(),
+            AuthMethod::Certificate { passphrase, .. } => f
+                .debug_struct("Certificate")
+                .field("key_pem", &"[redacted]")
+                .field("certificate", &"[redacted]")
+                .field("passphrase", &passphrase.as_ref().map(|_| "[redacted]"))
+                .finish(),
+            AuthMethod::SecurityKey {
+                passphrase,
+                certificate,
+                ..
+            } => f
+                .debug_struct("SecurityKey")
+                .field("key_pem", &"[redacted]")
+                .field("passphrase", &passphrase.as_ref().map(|_| "[redacted]"))
+                .field("certificate", &certificate.as_ref().map(|_| "[redacted]"))
+                .finish(),
+            AuthMethod::Agent { key_fingerprint } => f
+                .debug_struct("Agent")
+                .field("key_fingerprint", key_fingerprint)
+                .finish(),
+            AuthMethod::Interactive => f.write_str("Interactive"),
+        }
+    }
+}
+
+impl Zeroize for AuthMethod {
+    fn zeroize(&mut self) {
+        match self {
+            AuthMethod::Password { password } => password.zeroize(),
+            AuthMethod::PrivateKey {
+                key_pem,
+                passphrase,
+            }
+            | AuthMethod::Certificate {
+                key_pem,
+                passphrase,
+                ..
+            }
+            | AuthMethod::SecurityKey {
+                key_pem,
+                passphrase,
+                ..
+            } => {
+                key_pem.zeroize();
+                if let Some(passphrase) = passphrase {
+                    passphrase.zeroize();
+                }
+            }
+            AuthMethod::Agent { .. } | AuthMethod::Interactive => {}
+        }
+        if let AuthMethod::Certificate { certificate, .. } = self {
+            certificate.zeroize();
+        }
+        if let AuthMethod::SecurityKey { certificate, .. } = self
+            && let Some(certificate) = certificate
+        {
+            certificate.zeroize();
+        }
+    }
+}
+
+impl Drop for AuthMethod {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
 /// A reusable login identity shared by many hosts.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Identity {
     pub id: Id,
     pub vault_id: Id,
     pub name: String,
     pub username: String,
     pub auth: AuthMethod,
+}
+
+impl std::fmt::Debug for Identity {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Identity")
+            .field("id", &self.id)
+            .field("vault_id", &self.vault_id)
+            .field("name", &self.name)
+            .field("username", &self.username)
+            .field("auth", &self.auth)
+            .finish()
+    }
 }
 
 impl Identity {
@@ -197,7 +302,7 @@ impl Identity {
 }
 
 /// Proxy used to reach a host.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Proxy {
     Socks5 {
@@ -212,6 +317,54 @@ pub enum Proxy {
         username: Option<String>,
         password: Option<String>,
     },
+}
+
+impl std::fmt::Debug for Proxy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Proxy::Socks5 {
+                host,
+                port,
+                username,
+                password,
+            } => f
+                .debug_struct("Socks5")
+                .field("host", host)
+                .field("port", port)
+                .field("username", username)
+                .field("password", &password.as_ref().map(|_| "[redacted]"))
+                .finish(),
+            Proxy::HttpConnect {
+                host,
+                port,
+                username,
+                password,
+            } => f
+                .debug_struct("HttpConnect")
+                .field("host", host)
+                .field("port", port)
+                .field("username", username)
+                .field("password", &password.as_ref().map(|_| "[redacted]"))
+                .finish(),
+        }
+    }
+}
+
+impl Zeroize for Proxy {
+    fn zeroize(&mut self) {
+        let password = match self {
+            Proxy::Socks5 { password, .. } | Proxy::HttpConnect { password, .. } => password,
+        };
+        if let Some(password) = password {
+            password.zeroize();
+        }
+    }
+}
+
+impl Drop for Proxy {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
 }
 
 /// Operating system detected on a host from `/etc/os-release`
@@ -368,7 +521,7 @@ pub struct HostInventory {
 }
 
 /// A server the user connects to.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Host {
     pub id: Id,
     pub vault_id: Id,
@@ -416,6 +569,59 @@ pub struct Host {
     pub docker_socket_path: Option<String>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+}
+
+impl std::fmt::Debug for Host {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Environment values and the startup command can embed
+        // secrets; the proxy password is redacted by Proxy itself.
+        f.debug_struct("Host")
+            .field("id", &self.id)
+            .field("vault_id", &self.vault_id)
+            .field("group_id", &self.group_id)
+            .field("name", &self.name)
+            .field("hostname", &self.hostname)
+            .field("port", &self.port)
+            .field("identity_id", &self.identity_id)
+            .field("username", &self.username)
+            .field("tag_ids", &self.tag_ids)
+            .field("jump_host_ids", &self.jump_host_ids)
+            .field("proxy", &self.proxy)
+            .field(
+                "startup_command",
+                &self.startup_command.as_ref().map(|_| "[redacted]"),
+            )
+            .field(
+                "environment",
+                &self
+                    .environment
+                    .iter()
+                    .map(|(k, _)| (k, "[redacted]"))
+                    .collect::<Vec<_>>(),
+            )
+            .field("keepalive_secs", &self.keepalive_secs)
+            .field("agent_forwarding", &self.agent_forwarding)
+            .field("read_only", &self.read_only)
+            .field("inventory", &self.inventory)
+            .field("last_connected_at", &self.last_connected_at)
+            .field("distro", &self.distro)
+            .field("docker_socket_path", &self.docker_socket_path)
+            .field("created_at", &self.created_at)
+            .field("updated_at", &self.updated_at)
+            .finish()
+    }
+}
+
+impl Drop for Host {
+    fn drop(&mut self) {
+        if let Some(command) = &mut self.startup_command {
+            command.zeroize();
+        }
+        for (_, value) in &mut self.environment {
+            value.zeroize();
+        }
+        // `proxy` zeroizes its own password on drop.
+    }
 }
 
 impl Host {
@@ -972,7 +1178,90 @@ mod tests {
 
     #[test]
     fn identity_requires_username() {
-        let err = Identity::new(Uuid::new_v4(), "root key", " ", AuthMethod::Agent).unwrap_err();
+        let err = Identity::new(
+            Uuid::new_v4(),
+            "root key",
+            " ",
+            AuthMethod::Agent {
+                key_fingerprint: None,
+            },
+        )
+        .unwrap_err();
         assert_eq!(err, ValidationError::EmptyUsername);
+    }
+    #[test]
+    fn secret_debug_is_redacted() {
+        // Issue #58: Debug of secret-bearing types must never
+        // contain the secret, however it is reached.
+        let auth = AuthMethod::Password {
+            password: "hunter2-secret".into(),
+        };
+        assert!(!format!("{auth:?}").contains("hunter2-secret"));
+        let identity = Identity::new(
+            Uuid::new_v4(),
+            "deploy",
+            "deploy",
+            AuthMethod::PrivateKey {
+                key_pem: "PRIVATE-KEY-MATERIAL".into(),
+                passphrase: Some("key-pass-secret".into()),
+            },
+        )
+        .unwrap();
+        let shown = format!("{identity:?}");
+        assert!(!shown.contains("PRIVATE-KEY-MATERIAL"), "{shown}");
+        assert!(!shown.contains("key-pass-secret"), "{shown}");
+        assert!(shown.contains("[redacted]"));
+        let mut host = Host::new(Uuid::new_v4(), "web", "example.com", 22).unwrap();
+        host.proxy = Some(Proxy::Socks5 {
+            host: "proxy.example.com".into(),
+            port: 1080,
+            username: Some("u".into()),
+            password: Some("proxy-secret".into()),
+        });
+        host.environment.push(("TOKEN".into(), "env-secret".into()));
+        host.startup_command = Some("export X=startup-secret".into());
+        let shown = format!("{host:?}");
+        for secret in ["proxy-secret", "env-secret", "startup-secret"] {
+            assert!(!shown.contains(secret), "{shown}");
+        }
+    }
+
+    #[test]
+    fn auth_zeroize_scrubs_secret_fields() {
+        let mut auth = AuthMethod::PrivateKey {
+            key_pem: "PRIVATE-KEY-MATERIAL".into(),
+            passphrase: Some("key-pass-secret".into()),
+        };
+        auth.zeroize();
+        match &auth {
+            AuthMethod::PrivateKey {
+                key_pem,
+                passphrase,
+            } => {
+                assert!(key_pem.bytes().all(|b| b == 0));
+                assert!(
+                    passphrase
+                        .as_ref()
+                        .is_some_and(|p| p.bytes().all(|b| b == 0))
+                );
+            }
+            _ => panic!("variant changed"),
+        }
+    }
+    #[test]
+    fn agent_auth_legacy_record_still_parses_and_pin_round_trips() {
+        // Issue #61: pre-pin vault records keep working.
+        let legacy: AuthMethod = serde_json::from_str(r#"{"type":"agent"}"#).unwrap();
+        assert_eq!(
+            legacy,
+            AuthMethod::Agent {
+                key_fingerprint: None
+            }
+        );
+        let pinned = AuthMethod::Agent {
+            key_fingerprint: Some("SHA256:abc".into()),
+        };
+        let json = serde_json::to_string(&pinned).unwrap();
+        assert_eq!(serde_json::from_str::<AuthMethod>(&json).unwrap(), pinned);
     }
 }

@@ -17,7 +17,7 @@
 //! The account secret lives only inside the encrypted personal vault;
 //! the server stores public keys and wrapped team keys (ciphertext).
 
-use argon2::Argon2;
+use argon2::{Algorithm, Argon2, Params, Version};
 use base64::{Engine, engine::general_purpose::STANDARD as BASE64};
 use chacha20poly1305::{
     KeyInit, XChaCha20Poly1305, XNonce,
@@ -123,12 +123,94 @@ pub fn decrypt_record(
     Ok(Zeroizing::new(plaintext))
 }
 
-/// Derive a key-encryption key from a master password with Argon2id.
-/// Parameters are the argon2 crate defaults (m=19 MiB, t=2, p=1), which
-/// follow the OWASP recommendation.
+/// Argon2id parameters, stored beside every wrapped vault key
+/// (issue #59). They used to be implicit — whatever the argon2
+/// crate's defaults were at build time — so a future default
+/// change would silently make existing vaults unopenable, and a
+/// parameter bump for new vaults was impossible. Now the wrap
+/// records exactly what was used and unwrap honours the record.
+///
+/// Bounds are enforced on read: the wrapped key can come from a
+/// malicious sync server or a tampered vault file, and absurd
+/// parameters (terabytes of memory, millions of iterations) must
+/// be refused, not attempted — that would be a one-request DoS
+/// against the unlock screen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KdfParams {
+    /// Memory cost in KiB blocks.
+    pub m_cost_kib: u32,
+    /// Iteration count.
+    pub t_cost: u32,
+    /// Parallelism lanes.
+    pub p_cost: u32,
+    /// Argon2 version byte (0x13 = 19 current, 0x10 = 16 legacy).
+    pub version: u32,
+}
+
+impl KdfParams {
+    /// Current parameters for new wraps: m=19 MiB, t=2, p=1 — the
+    /// OWASP recommendation, identical in strength to the old
+    /// implicit defaults so existing vaults and the mobile client
+    /// derive the same KEK; only now it is explicit and recorded.
+    pub const CURRENT: Self = Self {
+        m_cost_kib: 19_456,
+        t_cost: 2,
+        p_cost: 1,
+        version: 0x13,
+    };
+
+    /// Parameters vaults wrapped before #59 were derived with
+    /// (the argon2 crate defaults of the time). Used only when a
+    /// stored wrapped key carries no recorded parameters.
+    pub const LEGACY: Self = Self::CURRENT;
+
+    fn validate(&self) -> Result<()> {
+        // Floor: never accept a downgrade below a sane offline-
+        // guessing cost. Ceiling: refuse resource-exhaustion
+        // parameters from an untrusted source.
+        let ok = (8_192..=262_144).contains(&self.m_cost_kib)
+            && (1..=10).contains(&self.t_cost)
+            && (1..=8).contains(&self.p_cost)
+            && self.m_cost_kib >= 8 * self.p_cost
+            && matches!(self.version, 0x10 | 0x13);
+        if ok {
+            Ok(())
+        } else {
+            Err(VaultError::InvalidEncoding(format!(
+                "argon2 parameters out of accepted range: m={} KiB t={} p={} v={}",
+                self.m_cost_kib, self.t_cost, self.p_cost, self.version
+            )))
+        }
+    }
+
+    fn argon2(&self) -> Result<Argon2<'static>> {
+        self.validate()?;
+        let params = Params::new(self.m_cost_kib, self.t_cost, self.p_cost, Some(KEY_LEN))
+            .map_err(|_| VaultError::KdfFailed)?;
+        let version = if self.version == 0x10 {
+            Version::V0x10
+        } else {
+            Version::V0x13
+        };
+        Ok(Argon2::new(Algorithm::Argon2id, version, params))
+    }
+}
+
+/// Derive a key-encryption key from a master password with
+/// Argon2id at the current parameters ([`KdfParams::CURRENT`]).
 pub fn derive_kek(password: &str, salt: &[u8; SALT_LEN]) -> Result<SecretKey> {
+    derive_kek_with_params(password, salt, &KdfParams::CURRENT)
+}
+
+/// Derive a KEK with recorded parameters (unwrap path, #59).
+pub fn derive_kek_with_params(
+    password: &str,
+    salt: &[u8; SALT_LEN],
+    params: &KdfParams,
+) -> Result<SecretKey> {
     let mut out = [0u8; KEY_LEN];
-    Argon2::default()
+    params
+        .argon2()?
         .hash_password_into(password.as_bytes(), salt, &mut out)
         .map_err(|_| VaultError::KdfFailed)?;
     Ok(SecretKey(out))
@@ -146,6 +228,11 @@ pub fn generate_salt() -> [u8; SALT_LEN] {
 pub struct WrappedVaultKey {
     pub salt_b64: String,
     pub wrapped: EncryptedRecord,
+    /// Argon2id parameters the KEK was derived with (issue #59).
+    /// `None` only in vaults/sync blobs written before parameters
+    /// were recorded; those unwrap with [`KdfParams::LEGACY`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kdf: Option<KdfParams>,
 }
 
 const WRAP_AAD: &[u8] = b"veyhost/vault-key-wrap/v1";
@@ -157,6 +244,7 @@ pub fn wrap_vault_key(vault_key: &SecretKey, master_password: &str) -> Result<Wr
     Ok(WrappedVaultKey {
         salt_b64: BASE64.encode(salt),
         wrapped: encrypt_record(&kek, &vault_key.0, WRAP_AAD),
+        kdf: Some(KdfParams::CURRENT),
     })
 }
 
@@ -169,7 +257,8 @@ pub fn unwrap_vault_key(wrapped: &WrappedVaultKey, master_password: &str) -> Res
     let salt: [u8; SALT_LEN] = salt_bytes
         .try_into()
         .map_err(|_| VaultError::InvalidEncoding("bad salt length".into()))?;
-    let kek = derive_kek(master_password, &salt)?;
+    let params = wrapped.kdf.unwrap_or(KdfParams::LEGACY);
+    let kek = derive_kek_with_params(master_password, &salt, &params)?;
     let bytes = decrypt_record(&kek, &wrapped.wrapped, WRAP_AAD)?;
     let key: [u8; KEY_LEN] = bytes
         .as_slice()
@@ -178,15 +267,39 @@ pub fn unwrap_vault_key(wrapped: &WrappedVaultKey, master_password: &str) -> Res
     Ok(SecretKey(key))
 }
 
-/// A human-transcribable recovery key: 32 random bytes as grouped hex.
-/// Shown once at account creation; wraps the vault key as a second slot.
+/// A human-transcribable recovery key: 32 random bytes plus a
+/// 2-byte checksum as grouped hex (issue #59). Shown once at
+/// account creation; wraps the vault key as a second slot.
+///
+/// The checksum (first two bytes of
+/// `SHA-256("veyhost/recovery-key/v2" || key)`, appended as a
+/// final 4-hex group) exists so a transcription typo is caught
+/// as "malformed" immediately instead of looking exactly like a
+/// wrong key. Legacy 64-hex keys issued before the checksum
+/// existed still parse — refusing them would lock their owners
+/// out — they simply get no typo detection.
 pub fn generate_recovery_key() -> (String, SecretKey) {
     let key = SecretKey::generate();
     (format_recovery_key(&key), key)
 }
 
+fn recovery_checksum(key: &[u8; KEY_LEN]) -> [u8; 2] {
+    use sha2::Digest;
+    let mut hasher = sha2::Sha256::new();
+    hasher.update(b"veyhost/recovery-key/v2");
+    hasher.update(key);
+    let digest = hasher.finalize();
+    [digest[0], digest[1]]
+}
+
 fn format_recovery_key(key: &SecretKey) -> String {
-    let hex: String = key.0.iter().map(|b| format!("{b:02X}")).collect();
+    let checksum = recovery_checksum(&key.0);
+    let hex: String = key
+        .0
+        .iter()
+        .chain(checksum.iter())
+        .map(|b| format!("{b:02X}"))
+        .collect();
     hex.as_bytes()
         .chunks(8)
         .map(|c| std::str::from_utf8(c).expect("hex is ascii"))
@@ -199,13 +312,22 @@ pub fn parse_recovery_key(text: &str) -> Result<SecretKey> {
         .chars()
         .filter(|c| !c.is_whitespace() && *c != '-')
         .collect();
-    if cleaned.len() != KEY_LEN * 2 {
+    // 64 hex = legacy key without checksum; 68 = key + checksum.
+    if cleaned.len() != KEY_LEN * 2 && cleaned.len() != (KEY_LEN + 2) * 2 {
         return Err(VaultError::MalformedRecoveryKey);
     }
-    let mut bytes = [0u8; KEY_LEN];
+    let mut raw = [0u8; KEY_LEN + 2];
     for (i, pair) in cleaned.as_bytes().chunks(2).enumerate() {
         let s = std::str::from_utf8(pair).map_err(|_| VaultError::MalformedRecoveryKey)?;
-        bytes[i] = u8::from_str_radix(s, 16).map_err(|_| VaultError::MalformedRecoveryKey)?;
+        raw[i] = u8::from_str_radix(s, 16).map_err(|_| VaultError::MalformedRecoveryKey)?;
+    }
+    let mut bytes = [0u8; KEY_LEN];
+    bytes.copy_from_slice(&raw[..KEY_LEN]);
+    if cleaned.len() == (KEY_LEN + 2) * 2 && raw[KEY_LEN..] != recovery_checksum(&bytes) {
+        // A typo (or a key from another vault pasted with damage):
+        // say malformed, not "wrong key".
+        bytes.zeroize();
+        return Err(VaultError::MalformedRecoveryKey);
     }
     Ok(SecretKey(bytes))
 }
@@ -475,7 +597,7 @@ mod tests {
     fn recovery_key_round_trip() {
         let vault_key = SecretKey::generate();
         let (text, recovery) = generate_recovery_key();
-        assert_eq!(text.matches('-').count(), 7);
+        assert_eq!(text.matches('-').count(), 8);
         let parsed = parse_recovery_key(&text.to_lowercase()).unwrap();
         assert_eq!(parsed.0, recovery.0);
         let wrapped = wrap_vault_key_with_recovery(&vault_key, &recovery);
@@ -566,5 +688,119 @@ mod tests {
         let zero_public = BASE64.encode([0u8; KEY_LEN]);
         assert!(wrap_vault_key_for_member(&vault_key, &zero_public, b"ctx").is_err());
         assert!(wrap_vault_key_for_member(&vault_key, "AAAA", b"ctx").is_err());
+    }
+    #[test]
+    fn wrapped_key_records_kdf_params_and_legacy_still_unwraps() {
+        // Issue #59: new wraps record their Argon2 parameters.
+        let vault_key = SecretKey::generate();
+        let wrapped = wrap_vault_key(&vault_key, "correct horse battery staple").unwrap();
+        assert_eq!(wrapped.kdf, Some(KdfParams::CURRENT));
+        let json = serde_json::to_string(&wrapped).unwrap();
+        assert!(json.contains("\"kdf\""), "{json}");
+        assert!(json.contains("19456"), "{json}");
+
+        // A pre-#59 blob (no kdf field) unwraps with legacy params.
+        let mut legacy: serde_json::Value = serde_json::from_str(&json).unwrap();
+        legacy.as_object_mut().unwrap().remove("kdf");
+        let legacy: WrappedVaultKey = serde_json::from_value(legacy).unwrap();
+        assert_eq!(legacy.kdf, None);
+        let unwrapped = unwrap_vault_key(&legacy, "correct horse battery staple").unwrap();
+        assert_eq!(unwrapped.0, vault_key.0);
+
+        // Recorded non-default parameters are honoured: wrap with
+        // cheaper (but in-bounds) params, unwrap reads them back.
+        let cheap = KdfParams {
+            m_cost_kib: 8_192,
+            t_cost: 1,
+            p_cost: 1,
+            version: 0x13,
+        };
+        let salt = generate_salt();
+        let kek = derive_kek_with_params("pw", &salt, &cheap).unwrap();
+        let custom = WrappedVaultKey {
+            salt_b64: BASE64.encode(salt),
+            wrapped: encrypt_record(&kek, &vault_key.0, WRAP_AAD),
+            kdf: Some(cheap),
+        };
+        assert_eq!(unwrap_vault_key(&custom, "pw").unwrap().0, vault_key.0);
+    }
+
+    #[test]
+    fn absurd_kdf_params_are_refused_not_attempted() {
+        // A malicious server/tampered file must not turn unlock
+        // into a memory/CPU exhaustion (#59).
+        let vault_key = SecretKey::generate();
+        let mut wrapped = wrap_vault_key(&vault_key, "correct horse battery staple").unwrap();
+        for bad in [
+            KdfParams {
+                m_cost_kib: u32::MAX,
+                t_cost: 2,
+                p_cost: 1,
+                version: 0x13,
+            },
+            KdfParams {
+                m_cost_kib: 19_456,
+                t_cost: u32::MAX,
+                p_cost: 1,
+                version: 0x13,
+            },
+            KdfParams {
+                m_cost_kib: 19_456,
+                t_cost: 2,
+                p_cost: 255,
+                version: 0x13,
+            },
+            // Downgrade attempt: trivially cheap parameters.
+            KdfParams {
+                m_cost_kib: 8,
+                t_cost: 1,
+                p_cost: 1,
+                version: 0x13,
+            },
+            KdfParams {
+                m_cost_kib: 19_456,
+                t_cost: 2,
+                p_cost: 1,
+                version: 99,
+            },
+        ] {
+            wrapped.kdf = Some(bad);
+            assert!(
+                matches!(
+                    unwrap_vault_key(&wrapped, "correct horse battery staple"),
+                    Err(VaultError::InvalidEncoding(_))
+                ),
+                "accepted {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn recovery_key_checksum_catches_typos_and_legacy_parses() {
+        // Issue #59.
+        let (text, recovery) = generate_recovery_key();
+        assert_eq!(parse_recovery_key(&text).unwrap().0, recovery.0);
+        // Flip one hex digit in the key part: malformed, not a
+        // silently different key.
+        let mut typo: Vec<char> = text.chars().collect();
+        typo[0] = if typo[0] == '0' { '1' } else { '0' };
+        let typo: String = typo.into_iter().collect();
+        assert!(matches!(
+            parse_recovery_key(&typo),
+            Err(VaultError::MalformedRecoveryKey)
+        ));
+        // Flip a checksum digit: also malformed.
+        let mut bad_check: Vec<char> = text.chars().collect();
+        let last = bad_check.len() - 1;
+        bad_check[last] = if bad_check[last] == '0' { '1' } else { '0' };
+        let bad_check: String = bad_check.into_iter().collect();
+        assert!(parse_recovery_key(&bad_check).is_err());
+        // Legacy 64-hex key (no checksum group) still parses to
+        // the same key — owners of old keys are not locked out.
+        let legacy = &text[..text.rfind('-').unwrap()];
+        assert_eq!(parse_recovery_key(legacy).unwrap().0, recovery.0);
+        // Truncated / extended garbage is malformed.
+        assert!(parse_recovery_key(&text[..20]).is_err());
+        assert!(parse_recovery_key(&format!("{text}AB")).is_err());
     }
 }

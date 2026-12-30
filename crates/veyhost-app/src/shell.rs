@@ -25,7 +25,7 @@ use veyhost_store::{
     import_certificate_file, import_private_key_file, unlock_vault, unlock_vault_with_recovery,
     vault_exists, vault_path,
 };
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::components::*;
 use crate::forms::{
@@ -248,6 +248,12 @@ pub(crate) enum Confirm {
     },
     /// Delete a saved snippet from the vault (issue #8).
     DeleteSnippet(Uuid, String),
+    /// Destructive Git action (issue #122): pull/push/checkout/
+    /// discard, consequence named in the dialog.
+    GitAction {
+        host_id: Uuid,
+        action: veyhost_ops::git::GitAction,
+    },
 }
 
 pub(crate) struct Shell {
@@ -451,6 +457,9 @@ pub(crate) struct Shell {
     pub next_files_op: u64,
     pub files_focus_local: FocusHandle,
     pub files_focus_remote: FocusHandle,
+    /// In-app editor surface (issue #123): Tab indents while
+    /// it holds focus instead of traversing.
+    pub files_focus_editor: FocusHandle,
     pub selected_pid: Option<u32>,
     pub proc_sort: ProcSort,
     pub proc_sort_desc: bool,
@@ -543,6 +552,10 @@ pub(crate) struct Shell {
     pub host_search_focus: FocusHandle,
     pub host_focus: Vec<FocusHandle>,
     pub tab_focus: Vec<FocusHandle>,
+    pub git_commit_focus: FocusHandle,
+    pub git_clone_focus: FocusHandle,
+    pub git_clone_dir_focus: FocusHandle,
+    pub git_branch_focus: FocusHandle,
     pub logs_unit_focus: FocusHandle,
     pub logs_search_focus: FocusHandle,
     pub network_search_focus: FocusHandle,
@@ -563,6 +576,20 @@ pub(crate) struct PendingHostKey {
     pub session_id: u64,
     pub prompt: veyhost_ssh::HostKeyPrompt,
     pub reply: oneshot::Sender<bool>,
+}
+
+impl Drop for Shell {
+    fn drop(&mut self) {
+        // Issue #58: gate buffers and the one-time recovery key
+        // are scrubbed when the shell goes away; the vault and
+        // form structs zeroize their own secrets on drop.
+        self.gate_password.zeroize();
+        self.gate_confirm.zeroize();
+        self.gate_recovery_input.zeroize();
+        if let Some(recovery) = &mut self.recovery_to_show {
+            recovery.zeroize();
+        }
+    }
 }
 
 impl Shell {
@@ -636,21 +663,45 @@ impl Shell {
                         let needs = match this.files.get(&host_id) {
                             None => true,
                             Some(files) => {
-                                (!files.local.loaded && !files.local.loading)
-                                    || (files.owner_session.is_none()
-                                        && this.term_sessions.iter().any(|s| {
-                                            s.host_id == host_id
-                                                && s.state
-                                                    == crate::session::SessionState::Connected
-                                        }))
+                                let live = |id: Uuid| {
+                                    this.term_sessions.iter().any(|s| {
+                                        s.host_id == id
+                                            && s.state == crate::session::SessionState::Connected
+                                    })
+                                };
+                                (files.peer.host_id().is_none()
+                                    && !files.local.loaded
+                                    && !files.local.loading)
+                                    || (files.owner_session.is_none() && live(host_id))
                                     || (files.owner_session.is_some()
                                         && !files.remote.loaded
                                         && !files.remote.loading)
+                                    // Peer server (issue #124): picked
+                                    // while disconnected, connected
+                                    // since, or its pane never loaded.
+                                    || files.peer.host_id().is_some_and(|peer_id| {
+                                        (files.peer_owner_session.is_none() && live(peer_id))
+                                            || (files.peer_owner_session.is_some()
+                                                && !files.peer_pane.loaded
+                                                && !files.peer_pane.loading)
+                                    })
                             }
                         };
                         if needs {
                             this.ensure_files(host_id);
                         }
+                    }
+                    // Files/Git sub-tab: keep discovery/snapshot
+                    // loading (connect, host switch, SFTP home
+                    // arriving); ensure_git no-ops when loaded.
+                    if this.tab == Tab::Files
+                        && let Some(host_id) = this.files_host_id()
+                        && this
+                            .files
+                            .get(&host_id)
+                            .is_some_and(|f| f.sub_tab == crate::files::FilesSubTab::Git)
+                    {
+                        this.ensure_git(host_id);
                     }
                     let docker_changed = this.docker_tick();
                     let ops_changed = this.ops_tick();
@@ -929,6 +980,10 @@ impl Shell {
             tab_focus: (0..TABS.len())
                 .map(|i| cx.focus_handle().tab_index(50 + i as isize).tab_stop(true))
                 .collect(),
+            git_commit_focus: cx.focus_handle().tab_index(88).tab_stop(true),
+            git_clone_focus: cx.focus_handle().tab_index(89).tab_stop(true),
+            git_clone_dir_focus: cx.focus_handle().tab_index(90).tab_stop(true),
+            git_branch_focus: cx.focus_handle().tab_index(91).tab_stop(true),
             logs_unit_focus: cx.focus_handle().tab_index(83).tab_stop(true),
             logs_search_focus: cx.focus_handle().tab_index(84).tab_stop(true),
             network_search_focus: cx.focus_handle().tab_index(85).tab_stop(true),
@@ -1002,6 +1057,7 @@ impl Shell {
             next_files_op: 1,
             files_focus_local: cx.focus_handle().tab_index(70).tab_stop(true),
             files_focus_remote: cx.focus_handle().tab_index(71).tab_stop(true),
+            files_focus_editor: cx.focus_handle().tab_index(72).tab_stop(true),
             selected_pid: None,
             proc_sort: ProcSort::Cpu,
             proc_sort_desc: true,
@@ -1520,6 +1576,9 @@ impl Shell {
             Some(Confirm::DeleteSnippet(id, name)) => {
                 self.delete_snippet(id, &name);
             }
+            Some(Confirm::GitAction { host_id, action }) => {
+                self.git_run_action(host_id, action);
+            }
             None => {}
         }
     }
@@ -1686,9 +1745,11 @@ impl Shell {
         self.reset_gate_visibility();
         let creating = !self.vault_exists;
         let recovery_mode = self.gate_mode_recovery && !creating;
-        let password = std::mem::take(&mut self.gate_password);
-        let confirm = std::mem::take(&mut self.gate_confirm);
-        let recovery_input = std::mem::take(&mut self.gate_recovery_input);
+        // Zeroizing (#58): the taken buffers scrub on drop,
+        // including the early-return validation paths.
+        let password = Zeroizing::new(std::mem::take(&mut self.gate_password));
+        let confirm = Zeroizing::new(std::mem::take(&mut self.gate_confirm));
+        let recovery_input = Zeroizing::new(std::mem::take(&mut self.gate_recovery_input));
         if creating {
             if password.chars().count() < veyhost_store::MIN_MASTER_PASSWORD_LEN {
                 self.gate_error = Some(format!(
@@ -1697,7 +1758,7 @@ impl Shell {
                 ));
                 return;
             }
-            if password != confirm {
+            if *password != *confirm {
                 self.gate_error = Some("The two passwords do not match.".into());
                 return;
             }
@@ -2109,27 +2170,31 @@ impl Shell {
         };
         let name = form.fields[0].clone();
         let username = form.fields[1].clone();
-        let secret = form.fields[2].clone();
+        let secret = Zeroizing::new(form.fields[2].clone());
         let editing = form.editing;
         // Resolve key material first; generation/import errors stay inline.
         let mut generated_public = None;
         let auth = match form.kind {
-            IdentityKind::Password => IdentityAuthDraft::Password { password: secret },
+            IdentityKind::Password => IdentityAuthDraft::Password {
+                password: (*secret).clone(),
+            },
             IdentityKind::KeyFile => {
                 if editing.is_some() && form.fields[3].trim().is_empty() {
                     // Editing name/username only: keep stored key material.
+                    // AuthMethod zeroizes on drop (#58): match by
+                    // reference and clone the fields out.
                     match self
                         .vault
                         .as_ref()
                         .and_then(|v| v.data.identity(editing))
-                        .map(|i| i.auth.clone())
+                        .map(|i| &i.auth)
                     {
                         Some(veyhost_core::AuthMethod::PrivateKey {
                             key_pem,
                             passphrase,
                         }) => IdentityAuthDraft::PrivateKey {
-                            key_pem,
-                            passphrase,
+                            key_pem: key_pem.clone(),
+                            passphrase: passphrase.clone(),
                         },
                         _ => {
                             if let Some(form) = &mut self.identity_form {
@@ -2156,7 +2221,7 @@ impl Shell {
                             passphrase: if secret.is_empty() {
                                 None
                             } else {
-                                Some(secret)
+                                Some((*secret).clone())
                             },
                         },
                         Err(e) => {
@@ -2178,25 +2243,25 @@ impl Shell {
                         .vault
                         .as_ref()
                         .and_then(|v| v.data.identity(editing))
-                        .map(|i| i.auth.clone())
+                        .map(|i| &i.auth)
                     {
                         Some(veyhost_core::AuthMethod::Certificate {
                             key_pem,
                             certificate,
                             passphrase,
                         }) if !security_key => IdentityAuthDraft::Certificate {
-                            key_pem,
-                            certificate,
-                            passphrase,
+                            key_pem: key_pem.clone(),
+                            certificate: certificate.clone(),
+                            passphrase: passphrase.clone(),
                         },
                         Some(veyhost_core::AuthMethod::SecurityKey {
                             key_pem,
                             passphrase,
                             certificate,
                         }) if security_key => IdentityAuthDraft::SecurityKey {
-                            key_pem,
-                            passphrase,
-                            certificate,
+                            key_pem: key_pem.clone(),
+                            passphrase: passphrase.clone(),
+                            certificate: certificate.clone(),
                         },
                         _ => {
                             if let Some(form) = &mut self.identity_form {
@@ -2223,7 +2288,7 @@ impl Shell {
                     let passphrase = if secret.is_empty() {
                         None
                     } else {
-                        Some(secret.clone())
+                        Some((*secret).clone())
                     };
                     let key_pem = match import_private_key_file(
                         &expand_home(&key_path),
@@ -2286,7 +2351,7 @@ impl Shell {
                             passphrase: if secret.is_empty() {
                                 None
                             } else {
-                                Some(secret)
+                                Some((*secret).clone())
                             },
                         }
                     }
@@ -2859,6 +2924,27 @@ impl Shell {
                     {
                         files.owner_session = Some(id);
                     }
+                    // This host may be another workspace's SFTP
+                    // peer (issue #124): adopt the session there
+                    // too, and load its pane if that workspace is
+                    // the one on screen.
+                    for files in self.files.values_mut() {
+                        if files.peer.host_id() == Some(host_id)
+                            && files.peer_owner_session.is_none()
+                        {
+                            files.peer_owner_session = Some(id);
+                        }
+                    }
+                    if self.tab == Tab::Files
+                        && let Some(shown) = self.files_host_id()
+                        && shown != host_id
+                        && self
+                            .files
+                            .get(&shown)
+                            .is_some_and(|f| f.peer.host_id() == Some(host_id))
+                    {
+                        self.ensure_files(shown);
+                    }
                     if self.tab == Tab::Docker && self.docker_host_id() == Some(host_id) {
                         self.ensure_docker(host_id);
                     }
@@ -2989,14 +3075,48 @@ impl Shell {
                 path,
                 result,
             } => {
-                // Ignore listings from a session that no longer
-                // carries this host's files.
+                // Route to the host's own remote pane and to any
+                // workspace using this host as its SFTP peer
+                // (issue #124). The op id guard in on_files_list
+                // drops whichever copy was not asked for; listings
+                // from a session carrying neither are ignored.
+                let peer_workspaces: Vec<Uuid> = self
+                    .files
+                    .iter()
+                    .filter(|(_, f)| {
+                        f.peer.host_id() == Some(host_id) && f.peer_owner_session == Some(id)
+                    })
+                    .map(|(workspace, _)| *workspace)
+                    .collect();
                 if self
                     .files
                     .get(&host_id)
                     .is_some_and(|f| f.owner_session == Some(id))
                 {
-                    self.on_files_list(host_id, op, path, result, crate::files::PaneSide::Remote);
+                    let own = match &result {
+                        Ok(entries) => Ok(entries.clone()),
+                        Err(message) => Err(message.clone()),
+                    };
+                    self.on_files_list(
+                        host_id,
+                        op,
+                        path.clone(),
+                        own,
+                        crate::files::PaneSide::Remote,
+                    );
+                }
+                for workspace in peer_workspaces {
+                    let copy = match &result {
+                        Ok(entries) => Ok(entries.clone()),
+                        Err(message) => Err(message.clone()),
+                    };
+                    self.on_files_list(
+                        workspace,
+                        op,
+                        path.clone(),
+                        copy,
+                        crate::files::PaneSide::Local,
+                    );
                 }
             }
             SessionEvent::FilesOpDone {
@@ -3004,12 +3124,30 @@ impl Shell {
                 host_id,
                 message,
             } => {
+                // Own pane + peer workspaces (issue #124), as
+                // with listings. No op id here: refreshing both
+                // panes is harmless, partial effects stay visible.
+                let peer_workspaces: Vec<Uuid> = self
+                    .files
+                    .iter()
+                    .filter(|(_, f)| {
+                        f.peer.host_id() == Some(host_id) && f.peer_owner_session == Some(id)
+                    })
+                    .map(|(workspace, _)| *workspace)
+                    .collect();
                 if self
                     .files
                     .get(&host_id)
                     .is_some_and(|f| f.owner_session == Some(id))
                 {
-                    self.on_files_op_done(host_id, message, crate::files::PaneSide::Remote);
+                    self.on_files_op_done(host_id, message.clone(), crate::files::PaneSide::Remote);
+                }
+                for workspace in peer_workspaces {
+                    self.on_files_op_done(
+                        workspace,
+                        message.clone(),
+                        crate::files::PaneSide::Local,
+                    );
                 }
             }
             SessionEvent::LocalFilesList {
@@ -3049,14 +3187,35 @@ impl Shell {
                 message,
                 finished,
             } => {
-                if finished && let Some(files) = self.files.get_mut(&host_id) {
-                    files.edits.retain(|(id, _)| *id != edit);
+                // The edit may belong to a workspace using this
+                // host as peer (issue #124); find it by edit id.
+                let owner = self.files.iter().find_map(|(workspace, files)| {
+                    files
+                        .edits
+                        .iter()
+                        .find(|(id, _, _)| *id == edit)
+                        .map(|(_, _, side)| (*workspace, *side))
+                });
+                if finished {
+                    for files in self.files.values_mut() {
+                        files.edits.retain(|(id, _, _)| *id != edit);
+                    }
                 }
                 let saved_back = message.starts_with("Saved ");
                 self.status_message = Some(message);
                 if saved_back {
-                    self.files_refresh(host_id, crate::files::PaneSide::Remote);
+                    let (workspace, side) =
+                        owner.unwrap_or((host_id, crate::files::PaneSide::Remote));
+                    self.files_refresh(workspace, side);
                 }
+            }
+            SessionEvent::EditorLoaded { op, path, result } => {
+                // Routed by op in the editor: the session's host
+                // may be a workspace's SFTP peer (issue #124).
+                self.on_editor_loaded(op, path, result);
+            }
+            SessionEvent::EditorSaved { op, path, result } => {
+                self.on_editor_saved(op, path, result);
             }
             SessionEvent::DockerSnapshot {
                 id,
@@ -3214,6 +3373,33 @@ impl Shell {
                 result,
             } => {
                 self.on_snippet_run_done(id, host_id, op, result);
+            }
+            SessionEvent::GitDiscovery {
+                id,
+                host_id,
+                op,
+                root,
+                result,
+            } => {
+                self.on_git_discovery(id, host_id, op, &root, result);
+            }
+            SessionEvent::GitSnapshot {
+                id,
+                host_id,
+                op,
+                repo,
+                result,
+            } => {
+                self.on_git_snapshot(id, host_id, op, &repo, result);
+            }
+            SessionEvent::GitActionDone {
+                id,
+                host_id,
+                op,
+                action,
+                message,
+            } => {
+                self.on_git_action_done(id, host_id, op, action, message);
             }
         }
     }
@@ -4184,7 +4370,9 @@ impl Shell {
         }
 
         // Text inputs: palette, host filter, process search,
-        // docker/ops/snippet filters — each with its cursor.
+        // docker/ops/snippet filters — each with its cursor. Git
+        // fields bind to the shown host's per-host Git state.
+        let git_host = self.files_host_id();
         let input: Option<(&mut String, &mut usize)> = if self.palette_focused(window) {
             Some((&mut self.palette_query, &mut self.palette_cursor))
         } else if self.host_search_focus.is_focused(window) {
@@ -4197,6 +4385,22 @@ impl Shell {
             Some((&mut self.docker_log_query, &mut self.docker_log_cursor))
         } else if self.docker_pull_focus.is_focused(window) {
             Some((&mut self.docker_pull_query, &mut self.docker_pull_cursor))
+        } else if self.git_commit_focus.is_focused(window) {
+            git_host
+                .and_then(|id| self.files.get_mut(&id))
+                .map(|f| (&mut f.git.commit_message, &mut f.git.commit_cursor))
+        } else if self.git_clone_focus.is_focused(window) {
+            git_host
+                .and_then(|id| self.files.get_mut(&id))
+                .map(|f| (&mut f.git.clone_url, &mut f.git.clone_cursor))
+        } else if self.git_clone_dir_focus.is_focused(window) {
+            git_host
+                .and_then(|id| self.files.get_mut(&id))
+                .map(|f| (&mut f.git.clone_dir, &mut f.git.clone_dir_cursor))
+        } else if self.git_branch_focus.is_focused(window) {
+            git_host
+                .and_then(|id| self.files.get_mut(&id))
+                .map(|f| (&mut f.git.new_branch, &mut f.git.new_branch_cursor))
         } else if self.logs_unit_focus.is_focused(window) {
             Some((
                 &mut self.ops_ui.logs_unit,
@@ -4233,7 +4437,21 @@ impl Shell {
                     window.focus(&self.root_focus, cx);
                 }
                 "enter" => {
-                    if self.logs_unit_focus.is_focused(window) {
+                    if self.git_commit_focus.is_focused(window) {
+                        if let Some(host_id) = self.files_host_id() {
+                            self.git_commit(host_id);
+                        }
+                    } else if self.git_clone_focus.is_focused(window)
+                        || self.git_clone_dir_focus.is_focused(window)
+                    {
+                        if let Some(host_id) = self.files_host_id() {
+                            self.git_clone(host_id);
+                        }
+                    } else if self.git_branch_focus.is_focused(window) {
+                        if let Some(host_id) = self.files_host_id() {
+                            self.git_create_branch(host_id);
+                        }
+                    } else if self.logs_unit_focus.is_focused(window) {
                         if let Some(host_id) = self.ops_host_id() {
                             self.ops_fetch_logs(host_id);
                         }
@@ -4472,7 +4690,14 @@ impl Shell {
         // Enter, Backspace, F5/F7, Delete…). Text inputs above
         // already claimed typing when focused; the path entry is
         // handled inside files_on_key.
-        if self.files_on_key(key, mods.control, mods.shift, window, cx) {
+        let files_insert = if mods.control && key == "v" {
+            paste_raw.as_deref()
+        } else if !mods.control && !mods.platform {
+            event.keystroke.key_char.as_deref()
+        } else {
+            None
+        };
+        if self.files_on_key(key, mods.control, mods.shift, files_insert, window, cx) {
             return;
         }
 
@@ -6961,6 +7186,41 @@ impl Shell {
                 };
                 (title.to_string(), body, label)
             }
+            Some(Confirm::GitAction { action, .. }) => {
+                use veyhost_ops::git::GitAction as Action;
+                let (title, body, label) = match action {
+                    Action::Pull { repo } => (
+                        "Pull (fast-forward only)",
+                        format!(
+                            "Pull in {repo}? This fetches from the upstream and fast-forwards the current branch and working tree. It never creates a merge commit: if history diverged or uncommitted changes would be overwritten, git refuses and nothing changes."
+                        ),
+                        "Pull",
+                    ),
+                    Action::Push { repo } => (
+                        "Push",
+                        format!(
+                            "Push the current branch of {repo} to its upstream? Commits become visible to everyone with access to that remote. A non-fast-forward push is rejected by git, never forced."
+                        ),
+                        "Push",
+                    ),
+                    Action::Checkout { repo, branch } => (
+                        "Check out branch",
+                        format!(
+                            "Switch {repo} to branch {branch}? Working-tree files change to that branch. Uncommitted changes are carried over where possible; git refuses where they would be overwritten."
+                        ),
+                        "Check out",
+                    ),
+                    Action::Discard { repo, path } => (
+                        "Discard changes",
+                        format!(
+                            "Discard unstaged changes to {path} in {repo}? The file returns to its staged/committed state. This cannot be undone."
+                        ),
+                        "Discard changes",
+                    ),
+                    _ => ("Git action", format!("{}?", action.label()), "Continue"),
+                };
+                (title.to_string(), body, label)
+            }
             Some(Confirm::DeleteSnippet(_, name)) => (
                 "Delete snippet".to_string(),
                 format!(
@@ -7198,6 +7458,14 @@ impl Render for Shell {
             Some("docker-log")
         } else if self.docker_pull_focus.is_focused(window) {
             Some("docker-pull")
+        } else if self.git_commit_focus.is_focused(window) {
+            Some("git-commit")
+        } else if self.git_clone_focus.is_focused(window) {
+            Some("git-clone")
+        } else if self.git_clone_dir_focus.is_focused(window) {
+            Some("git-clone-dir")
+        } else if self.git_branch_focus.is_focused(window) {
+            Some("git-branch")
         } else if self.logs_unit_focus.is_focused(window) {
             Some("logs-unit")
         } else if self.logs_search_focus.is_focused(window) {
@@ -7273,7 +7541,8 @@ impl Render for Shell {
                 // terminal capture encodes it as `\t` for the PTY.
                 // A no-op handler would swallow it — a matched
                 // keybinding action stops propagation by default.
-                match tab_key_action(this.term_focused, false) {
+                let editor_capture = this.files_focus_editor.is_focused(window);
+                match tab_key_action(this.term_focused || editor_capture, false) {
                     TabKeyAction::Terminal => cx.propagate(),
                     _ => window.focus_next(cx),
                 }
@@ -7281,7 +7550,8 @@ impl Render for Shell {
             .on_action(cx.listener(|this, _: &FocusPrev, window, cx| {
                 // Shift-Tab likewise: backtab (`ESC [ Z`) for the
                 // shell, focus traversal everywhere else.
-                match tab_key_action(this.term_focused, true) {
+                let editor_capture = this.files_focus_editor.is_focused(window);
+                match tab_key_action(this.term_focused || editor_capture, true) {
                     TabKeyAction::Terminal => cx.propagate(),
                     _ => window.focus_prev(cx),
                 }

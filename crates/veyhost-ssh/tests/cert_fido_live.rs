@@ -341,6 +341,7 @@ async fn agent_auth_with_real_ssh_agent() {
             "deploy",
             SshAuth::Agent {
                 agent_socket: Some(socket.to_string_lossy().into_owned()),
+                key_fingerprint: None,
             },
         ),
         Arc::new(TrustAllKeys),

@@ -1,8 +1,9 @@
 // Vault cryptography, byte-compatible with the Rust `veyhost-vault`
 // crate (verified against Rust-generated vectors in
 // test/vault_crypto_test.dart):
-// - KEK = Argon2id(master password, salt, m=19 MiB, t=2, p=1, 32 B),
-//   the argon2 crate defaults / OWASP parameters.
+// - KEK = Argon2id(master password, salt, recorded KdfParams,
+//   32 B); current/legacy parameters are m=19 MiB, t=2, p=1
+//   (OWASP), stored beside the wrapped key since issue #59.
 // - Vault key and records: XChaCha20-Poly1305, 24-byte nonce,
 //   ciphertext||tag, AAD `veyhost/vault-key-wrap/v1` for the wrapped
 //   key and, per record (format v2, issue #45),
@@ -70,12 +71,34 @@ Future<Uint8List> _decrypt(
   }
 }
 
-/// Derive the KEK exactly like `veyhost_vault::derive_kek`.
-Future<Uint8List> deriveKek(String masterPassword, List<int> salt) async {
+/// Derive the KEK exactly like `veyhost_vault::derive_kek`
+/// (current parameters unless recorded ones are passed, #59).
+/// Out-of-range recorded parameters are refused, not attempted:
+/// they can come from a malicious server and must not turn
+/// unlock into a memory/CPU exhaustion.
+Future<Uint8List> deriveKek(
+  String masterPassword,
+  List<int> salt, [
+  KdfParams params = KdfParams.current,
+]) async {
+  final inRange =
+      params.mCostKib >= 8192 &&
+      params.mCostKib <= 262144 &&
+      params.tCost >= 1 &&
+      params.tCost <= 10 &&
+      params.pCost >= 1 &&
+      params.pCost <= 8 &&
+      params.mCostKib >= 8 * params.pCost &&
+      (params.version == 0x10 || params.version == 0x13);
+  if (!inRange) {
+    throw const VaultCryptoException(
+      'Invalid encoded data (argon2 parameters out of accepted range)',
+    );
+  }
   final algorithm = Argon2id(
-    parallelism: 1,
-    memory: 19456, // 19 MiB in 1 KiB blocks
-    iterations: 2,
+    parallelism: params.pCost,
+    memory: params.mCostKib, // KiB blocks
+    iterations: params.tCost,
     hashLength: 32,
   );
   final key = await algorithm.deriveKey(
@@ -95,7 +118,7 @@ Future<Uint8List> unwrapVaultKey(
   if (salt.length != 16) {
     throw const VaultCryptoException('Invalid encoded data (bad salt length)');
   }
-  final kek = await deriveKek(masterPassword, salt);
+  final kek = await deriveKek(masterPassword, salt, wrapped.kdf ?? KdfParams.legacy);
   final key = await _decrypt(kek, wrapped.wrapped, utf8.encode(_wrapAad));
   if (key.length != 32) {
     throw const VaultCryptoException('Decryption failed');
@@ -103,19 +126,34 @@ Future<Uint8List> unwrapVaultKey(
   return key;
 }
 
-/// Parse a grouped-hex recovery key like `veyhost_vault::parse_recovery_key`.
-Uint8List parseRecoveryKey(String text) {
+/// Parse a grouped-hex recovery key like
+/// `veyhost_vault::parse_recovery_key` (issue #59): 68 hex chars
+/// = 32-byte key + 2-byte checksum (first bytes of
+/// SHA-256("veyhost/recovery-key/v2" || key)), verified so a
+/// transcription typo reads as malformed, not as a wrong key.
+/// Legacy 64-hex keys without the checksum group still parse.
+Future<Uint8List> parseRecoveryKey(String text) async {
   final cleaned = text.replaceAll(RegExp(r'[\s-]'), '');
-  if (cleaned.length != 64) {
+  if (cleaned.length != 64 && cleaned.length != 68) {
     throw const VaultCryptoException('Recovery key is malformed');
   }
-  final bytes = Uint8List(32);
-  for (var i = 0; i < 32; i++) {
+  final raw = Uint8List(cleaned.length ~/ 2);
+  for (var i = 0; i < raw.length; i++) {
     final v = int.tryParse(cleaned.substring(i * 2, i * 2 + 2), radix: 16);
     if (v == null) {
       throw const VaultCryptoException('Recovery key is malformed');
     }
-    bytes[i] = v;
+    raw[i] = v;
+  }
+  final bytes = Uint8List.fromList(raw.sublist(0, 32));
+  if (cleaned.length == 68) {
+    final digest = await Sha256().hash([
+      ...utf8.encode('veyhost/recovery-key/v2'),
+      ...bytes,
+    ]);
+    if (digest.bytes[0] != raw[32] || digest.bytes[1] != raw[33]) {
+      throw const VaultCryptoException('Recovery key is malformed');
+    }
   }
   return bytes;
 }
@@ -124,7 +162,7 @@ Future<Uint8List> unwrapVaultKeyWithRecovery(
   EncryptedBlob wrapped,
   String recoveryKeyText,
 ) async {
-  final recovery = parseRecoveryKey(recoveryKeyText);
+  final recovery = await parseRecoveryKey(recoveryKeyText);
   final key = await _decrypt(recovery, wrapped, utf8.encode(_wrapAad));
   if (key.length != 32) {
     throw const VaultCryptoException('Decryption failed');

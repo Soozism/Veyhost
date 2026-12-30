@@ -1525,3 +1525,65 @@ Windows از این مسیر تشخیص داده نمی‌شود (Collector لی
   این Stage نبود)، تأیید Windows (ConPTY/PowerShell و دیالوگ‌های
   فایل) روی ماشین sooz، و پخش Cast در Player خود asciinema (فرمت
   استاندارد v2 است ولی اینجا Player خارجی در دسترس نبود).
+
+
+## Files sub-tabs و Peer picker (issue #124)
+
+تب Files حالا سه زیرتب دارد: **SFTP / Git / Editor** (به‌ازای هر هاست
+به‌یاد می‌ماند؛ `VEYHOST_FILES_VIEW=sftp|git|editor` برای اسکرین‌شات).
+SFTP همان دوپنله Stage D است با یک تعمیم: پنل راست همیشه خود هاست
+است و پنل چپ «Peer» با انتخاب کاربر یا **این کامپیوتر** است (پیش‌فرض،
+Upload/Download قبلی) یا **یک سرور ذخیره‌شده دیگر** که روی اتصال SSH
+خودش Browse می‌شود. هاست نمی‌تواند Peer خودش باشد. سرور Peer قطع
+باشد پنلش صادقانه Not connected + دکمه Connect نشان می‌دهد و هیچ‌چیز
+خودکار وصل نمی‌شود. انتقال سرور↔سرور با همان موتور Transfer
+(Plan/Progress/Pause-Cancel/Conflict/Resume) به‌صورت Stream از این
+ماشین Relay می‌شود — فایل موقت محلی ساخته نمی‌شود؛ نام‌های Listing
+سرور مبدأ به‌عنوان یک Component ریموت اعتبارسنجی می‌شوند تا بیرون
+پوشه مقصد نوشته نشود و بیت‌های Setuid/Setgid/Sticky مثل Download حذف
+می‌شوند. عملیات پنل Peer (Mkdir/Rename/Delete/Chmod/Edit) روی Session
+خود Peer اجرا می‌شود و Listing/Op/Edit آن به Workspaceای که Peer را
+نشان می‌دهد Route می‌شود (Op-id جلوی Listing اشتباه را می‌گیرد).
+## Git زیرتب Files (issue #122)
+
+Git سبک و بدون Dependency سنگین است: گیتِ خود سرور روی Exec Channel
+همان اتصال SSH کار می‌کند (`veyhost-ops::git` — اسکریپت POSIX sh روی
+stdin، Parser خالص، Builder اعتبارسنجی+Escapeشده؛ هیچ کتابخانه Git
+لینک نمی‌شود و روی سرور چیزی نصب نمی‌شود). Discovery مخزن‌ها را زیر
+Home (یا پوشه SFTP) با `find` محدود پیدا می‌کند (عمق ۵، سقف ۲۰۰،
+Prune برای `.git`/`node_modules`/`.cache`)؛ Snapshot در یک Round-trip
+Branch/Upstream/Ahead-Behind، Status پورسلین، Branchهای Local/Remote،
+۳۰ Commit آخر، Remoteها و Diff (Stat + Patch سقف‌دار) را می‌خواند.
+پوشه Repository پیش‌فرض پوشه فعلی SFTP است و Pin می‌شود. Actionها:
+Fetch، Pull فقط Fast-forward (هرگز Merge Commit یا Editor غافلگیرکننده)،
+Push، Stage/Unstage/Discard تک‌فایل و Stage-all، Commit فقط Staged،
+Checkout با `git switch` (Remoteها با DWIM شاخه Tracking می‌سازند)،
+ساخت Branch و Clone با Allowlist اسکیم (https/http/git/ssh و scp-like؛
+`ext::` رد می‌شود). Pull/Push/Checkout/Discard با نام‌بردن پیامد تأیید
+می‌گیرند. همه‌جا `GIT_TERMINAL_PROMPT=0` است تا Credential گمشده به‌جای
+Hang کردن کانال، سریع با راهنمای صادقانه Fail شود (گیت از کلیدهای
+خود لاگین سرور استفاده می‌کند، نه Vault). Git‌نصب‌نشده،
+Not-a-repository، No-upstream و قطع‌بودن حالت‌های جدا و صادقانه‌اند؛
+Snapshot آخر هنگام قطعی با برچسب می‌ماند و Actionها غیرفعال‌اند.
+
+## ادیتور داخلی Files/Editor (issue #123)
+
+ادیتور داخلی عمداً سبک است و هیچ وابستگی جدیدی ندارد: بافر یک
+`String` با Snapshot ذخیره‌شده (Dirty دقیق)، هایلایت پایه با
+Tokenizer خطی بدون وضعیت در `veyhost_sftp::editor` (کامنت/رشته/
+عدد/Keyword/Property/Variable بر اساس پسوند فایل؛ کامنت بلاکی
+چندخطی ردیابی نمی‌شود و در UI هم گفته شده)، و رندر پنجره‌ای
+(فقط خط‌های نزدیک Scroll Offset المان می‌شوند). فایل ریموت از
+SFTP همان Session (خود هاست یا Peer) باز و با Ctrl+S یا دکمه Save
+برمی‌گردد؛ نوشتن Truncate درجا است تا Mode و مقصد Symlink حفظ شود
+(اتمیک نیست و قطع اتصال وسط Save در خطا نام برده می‌شود). گارد
+فایل بزرگ: حداکثر 1 MiB و 20 000 خط و فقط متن UTF-8 — قبل از
+دانلود از روی Size لیستینگ، و دوباره در Worker با Stat و خواندن
+Capped؛ فایل باینری/بزرگ با دلیل مشخص رد می‌شود و ادیتور سیستم
+( Re-upload هنگام Save، ویرایش‌های زنده مشترک با SFTP) برای
+آن‌ها باقی می‌ماند. CRLF هنگام باز شدن به LF نرمال و هنگام Save
+برگردانده می‌شود. باز کردن فایل دیگر/Reload/بستن با بافر Dirty
+تأیید Discard می‌خواهد؛ تایپ هنگام Save بافر را Dirty نگه
+می‌دارد (Snapshot همان چیزی است که روی دیسک نشست). محدودیت‌های
+صادقانه: بدون Selection، خط‌های بلند Clip می‌شوند (اسکرول افقی
+نیست)، Tab چهار فاصله تا مضرب بعدی درج می‌کند.

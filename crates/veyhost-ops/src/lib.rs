@@ -1,4 +1,4 @@
-//! Agentless operations backend: snippets, journal logs, network /
+//! Agentless operations backend: snippets, Git, journal logs, network /
 //! firewall state and systemd services, all over an SSH exec channel.
 //!
 //! Nothing is installed on the server and nothing is written there.
@@ -48,6 +48,7 @@
 
 use std::borrow::Cow;
 
+pub mod git;
 pub mod logs;
 pub mod network;
 pub mod services;

@@ -35,7 +35,7 @@
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use argon2::{
@@ -55,11 +55,12 @@ use rusqlite::{Connection, OptionalExtension, params};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 use veyhost_sync::{
-    AuthResponse, ChangeRoleRequest, CreateTeamVaultRequest, CreateVaultRequest, Credentials,
-    DeviceInfo, DeviceListResponse, DeviceResponse, InviteMemberRequest, MemberInfo, MemberStatus,
-    PublishSharingKeyRequest, PullRequest, PullResponse, PushOutcome, PushRequest, PushResponse,
-    RecordEnvelope, RecordKind, RecordRevision, RegisterDeviceRequest, RemoveMemberRequest,
-    RemoveMemberResponse, Role, SharingKeyResponse, TeamVaultInfo, TeamVaultListResponse,
+    AuthResponse, ChangeRoleRequest, ChangeRoleResponse, CreateTeamVaultRequest,
+    CreateVaultRequest, Credentials, DeviceInfo, DeviceListResponse, DeviceResponse,
+    InviteMemberRequest, MemberInfo, MemberStatus, PublishSharingKeyRequest, PullRequest,
+    PullResponse, PushOutcome, PushRequest, PushResponse, RecordEnvelope, RecordKind,
+    RecordRevision, RegisterDeviceRequest, RemoveMemberRequest, RemoveMemberResponse,
+    RewrapMemberKeyRequest, Role, SharingKeyResponse, TeamVaultInfo, TeamVaultListResponse,
     VaultInfo, VaultListResponse, is_conflict,
 };
 
@@ -75,12 +76,38 @@ const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
 const MAX_TEAM_VAULTS_PER_ACCOUNT: i64 = 50;
 const MAX_MEMBERS_PER_VAULT: i64 = 100;
 const MAX_ROTATION_RECORDS: usize = 10_000;
+// DoS quotas (issue #55): every unbounded per-account/per-vault
+// collection gets a ceiling well above legitimate use.
+const MAX_PERSONAL_VAULTS_PER_ACCOUNT: i64 = 50;
+const MAX_DEVICES_PER_ACCOUNT: i64 = 128;
+const MAX_SESSIONS_PER_ACCOUNT: i64 = 64;
+const MAX_RECORDS_PER_VAULT: i64 = 50_000;
+const MAX_VAULT_CIPHERTEXT_B64_BYTES: i64 = 256 * 1024 * 1024;
+const MAX_PULL_RESPONSE_B64_BYTES: usize = 16 * 1024 * 1024;
+const MAX_RATE_LIMIT_KEYS: usize = 8192;
+const MAX_ACCOUNT_PASSWORD_BYTES: usize = 1024;
+pub(crate) const MAX_PASSKEYS_PER_ACCOUNT: i64 = 32;
+/// Concurrent Argon2 computations. Each is deliberately expensive
+/// (CPU + ~19 MiB); unbounded concurrency is a memory/CPU DoS.
+const MAX_CONCURRENT_ARGON2: usize = 4;
+
+/// Lock, recovering from poisoning. A panic in one request must
+/// not wedge every later request behind `expect("mutex poisoned")`
+/// (issue #55): the guarded data (SQLite connection, rate-limit
+/// maps) is still usable — an interrupted transaction rolls back
+/// on drop during unwinding.
+pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
 
 #[derive(Clone)]
 pub struct AppState {
     db: Arc<Mutex<Connection>>,
     login_failures: Arc<Mutex<HashMap<String, Vec<Instant>>>>,
     register_attempts: Arc<Mutex<HashMap<String, Vec<Instant>>>>,
+    argon2_permits: Arc<tokio::sync::Semaphore>,
     allow_registration: bool,
     dummy_hash: Arc<String>,
     /// WebAuthn relying-party id/origin for passkeys (issue #3).
@@ -203,6 +230,15 @@ pub fn open_db_with(path: &str, allow_registration: bool) -> Result<AppState, Se
     add_column_if_missing(&conn, "vaults", "wrapped_key", "TEXT")?;
     add_column_if_missing(&conn, "vaults", "recovery_wrapped", "TEXT")?;
     add_column_if_missing(&conn, "accounts", "sharing_public_key", "TEXT")?;
+    // Passkey confirmation code (issue #54): hash only, plus the
+    // wrong-code attempt count that burns the ticket.
+    add_column_if_missing(&conn, "passkey_tickets", "confirm_code_hash", "TEXT")?;
+    add_column_if_missing(
+        &conn,
+        "passkey_tickets",
+        "code_attempts",
+        "INTEGER NOT NULL DEFAULT 0",
+    )?;
     add_column_if_missing(&conn, "vaults", "kind", "TEXT NOT NULL DEFAULT 'personal'")?;
     add_column_if_missing(&conn, "vaults", "key_epoch", "INTEGER NOT NULL DEFAULT 1")?;
     // Record format v2 (issue #45): rows written before this are
@@ -228,6 +264,7 @@ pub fn open_db_with(path: &str, allow_registration: bool) -> Result<AppState, Se
         db: Arc::new(Mutex::new(conn)),
         login_failures: Arc::new(Mutex::new(HashMap::new())),
         register_attempts: Arc::new(Mutex::new(HashMap::new())),
+        argon2_permits: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_ARGON2)),
         allow_registration,
         dummy_hash: Arc::new(dummy_hash),
         rp_id: None,
@@ -285,6 +322,10 @@ pub fn router(state: AppState) -> Router {
             "/v1/team-vaults/{vault_id}/members/{account_id}/remove",
             post(remove_member),
         )
+        .route(
+            "/v1/team-vaults/{vault_id}/members/{account_id}/wrapped-key",
+            put(rewrap_member_key),
+        )
         .route("/v1/sync/push", post(push))
         .route("/v1/sync/pull", post(pull))
         // Passkey login (issue #3): browser ceremony page + ticket API.
@@ -339,7 +380,13 @@ fn random_bytes() -> [u8; 32] {
 }
 
 fn hash_password(password: &str) -> Result<String, ServerError> {
-    Argon2::default()
+    // Explicit parameters (issue #59), not crate defaults: the
+    // PHC string records them (m/t/p + salt) and verification
+    // reads them back from the stored hash, so a future default
+    // change cannot break existing accounts and new hashes can
+    // be strengthened deliberately. OWASP: m=19 MiB, t=2, p=1.
+    let params = argon2::Params::new(19_456, 2, 1, None).map_err(|_| ServerError::Hashing)?;
+    Argon2::new(argon2::Algorithm::Argon2id, argon2::Version::V0x13, params)
         .hash_password(password.as_bytes())
         .map(|h| h.to_string())
         .map_err(|_| ServerError::Hashing)
@@ -361,6 +408,18 @@ fn token_hash(token: &str) -> String {
 fn new_session(db: &Connection, account_id: Uuid) -> Result<String, ServerError> {
     let token = BASE64.encode(random_bytes());
     let now = chrono::Utc::now();
+    // Prune expired/corrupt sessions and cap live ones per account
+    // (issue #55), so login loops cannot grow the table forever.
+    let _ = db.execute(
+        "DELETE FROM sessions WHERE account_id = ?1 AND (expires_at IS NULL OR expires_at <= ?2)",
+        params![account_id.to_string(), now.to_rfc3339()],
+    );
+    let _ = db.execute(
+        "DELETE FROM sessions WHERE account_id = ?1 AND token_hash NOT IN \
+         (SELECT token_hash FROM sessions WHERE account_id = ?1 \
+          ORDER BY created_at DESC LIMIT ?2)",
+        params![account_id.to_string(), MAX_SESSIONS_PER_ACCOUNT - 1],
+    );
     db.execute(
         "INSERT INTO sessions (token_hash, account_id, device_id, created_at, expires_at)
          VALUES (?1, ?2, NULL, ?3, ?4)",
@@ -399,7 +458,20 @@ fn rate_limited(
     record: bool,
 ) -> bool {
     let now = Instant::now();
-    let mut guard = map.lock().expect("rate limit mutex poisoned");
+    let mut guard = lock(map);
+    if !guard.contains_key(key) && guard.len() >= 1024 {
+        // Opportunistic sweep (issue #55): without it, one entry
+        // per attacker-chosen email/IP accumulates forever.
+        guard.retain(|_, entries| {
+            entries.retain(|t| now.duration_since(*t) < window);
+            !entries.is_empty()
+        });
+    }
+    if !guard.contains_key(key) && guard.len() >= MAX_RATE_LIMIT_KEYS {
+        // Map is full of live keys: fail closed for new keys
+        // rather than grow memory without bound.
+        return true;
+    }
     let entries = guard.entry(key.to_string()).or_default();
     entries.retain(|t| now.duration_since(*t) < window);
     if entries.len() >= max {
@@ -472,15 +544,33 @@ async fn register(
             "too many registrations; try again later",
         ));
     }
-    if !valid_email(&creds.email) || creds.password.chars().count() < 10 {
+    if !valid_email(&creds.email)
+        || creds.password.chars().count() < 12
+        || creds.password.len() > MAX_ACCOUNT_PASSWORD_BYTES
+    {
         return Err(error(
             StatusCode::BAD_REQUEST,
-            "email must be valid and account password at least 10 characters",
+            "email must be valid and account password 12-1024 characters",
         ));
     }
-    let password_hash = hash_password(&creds.password).map_err(internal)?;
+    // Argon2 runs on the blocking pool under a concurrency cap,
+    // never on an async worker and never under the DB lock (#55).
+    let permit = state
+        .argon2_permits
+        .clone()
+        .acquire_owned()
+        .await
+        .map_err(|_| internal(ServerError::Hashing))?;
+    let password = creds.password.clone();
+    let password_hash = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        hash_password(&password)
+    })
+    .await
+    .map_err(|_| internal(ServerError::Hashing))?
+    .map_err(internal)?;
     let account_id = Uuid::new_v4();
-    let db = state.db.lock().expect("db mutex poisoned");
+    let db = lock(&state.db);
     let inserted = db.execute(
         "INSERT INTO accounts (id, email, password_hash, created_at) VALUES (?1, ?2, ?3, ?4)",
         params![
@@ -509,6 +599,11 @@ async fn login(
     Json(creds): Json<Credentials>,
 ) -> ApiResult<AuthResponse> {
     let email = creds.email.trim().to_lowercase();
+    if email.len() > 254 || creds.password.len() > MAX_ACCOUNT_PASSWORD_BYTES {
+        // Bound rate-limit key size and Argon2 input (issue #55);
+        // same generic error as bad credentials.
+        return Err(error(StatusCode::UNAUTHORIZED, "invalid credentials"));
+    }
     let key = format!("{email}|{}", client_ip(&connect));
     if rate_limited(
         &state.login_failures,
@@ -522,20 +617,37 @@ async fn login(
             "too many failed logins; try again later",
         ));
     }
-    let db = state.db.lock().expect("db mutex poisoned");
-    let row: Option<(String, String)> = db
-        .query_row(
+    // Fetch the hash, then release the DB lock before Argon2:
+    // holding the global lock across verification serialized the
+    // whole server behind every login attempt (issue #55).
+    let row: Option<(String, String)> = {
+        let db = lock(&state.db);
+        db.query_row(
             "SELECT id, password_hash FROM accounts WHERE email = ?1",
             params![email],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()
-        .map_err(|e| internal(ServerError::Db(e)))?;
+        .map_err(|e| internal(ServerError::Db(e)))?
+    };
     let (account_id, password_hash) = match row {
         Some((id, hash)) => (Some(id), hash),
         None => (None, state.dummy_hash.as_ref().clone()),
     };
-    if !verify_password(&creds.password, &password_hash) || account_id.is_none() {
+    let permit = state
+        .argon2_permits
+        .clone()
+        .acquire_owned()
+        .await
+        .map_err(|_| internal(ServerError::Hashing))?;
+    let password = creds.password.clone();
+    let verified = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        verify_password(&password, &password_hash)
+    })
+    .await
+    .unwrap_or(false);
+    if !verified || account_id.is_none() {
         rate_limited(
             &state.login_failures,
             &key,
@@ -545,12 +657,11 @@ async fn login(
         );
         return Err(error(StatusCode::UNAUTHORIZED, "invalid credentials"));
     }
-    let account_id = Uuid::parse_str(&account_id.expect("checked")).expect("stored uuid");
-    state
-        .login_failures
-        .lock()
-        .expect("rate limit mutex poisoned")
-        .remove(&key);
+    let account_id = account_id
+        .and_then(|id| Uuid::parse_str(&id).ok())
+        .ok_or_else(|| error(StatusCode::UNAUTHORIZED, "invalid credentials"))?;
+    lock(&state.login_failures).remove(&key);
+    let db = lock(&state.db);
     let token = new_session(&db, account_id).map_err(internal)?;
     Ok(Json(AuthResponse { account_id, token }))
 }
@@ -558,7 +669,7 @@ async fn login(
 async fn logout(State(state): State<AppState>, headers: HeaderMap) -> ApiResult<serde_json::Value> {
     let _ = authenticate(&state, &headers)?;
     let token = bearer_token(&headers).expect("authenticated");
-    let db = state.db.lock().expect("db mutex poisoned");
+    let db = lock(&state.db);
     db.execute(
         "DELETE FROM sessions WHERE token_hash = ?1",
         params![token_hash(token)],
@@ -587,7 +698,7 @@ fn authenticate(
     let token = bearer_token(headers)
         .ok_or_else(|| error(StatusCode::UNAUTHORIZED, "missing bearer token"))?;
     let hash = token_hash(token);
-    let db = state.db.lock().expect("db mutex poisoned");
+    let db = lock(&state.db);
     let row: Option<(String, Option<String>, Option<String>)> = db
         .query_row(
             "SELECT account_id, device_id, expires_at FROM sessions WHERE token_hash = ?1",
@@ -599,10 +710,13 @@ fn authenticate(
     let Some((account_id, device_id, expires_at)) = row else {
         return Err(error(StatusCode::UNAUTHORIZED, "invalid token"));
     };
-    if let Some(expires_at) = expires_at
-        && chrono::DateTime::parse_from_rfc3339(&expires_at)
-            .is_ok_and(|t| t.with_timezone(&chrono::Utc) <= chrono::Utc::now())
-    {
+    // Fail closed (issue #55): a NULL or unparseable expiry is an
+    // expired session, never a session that lives forever.
+    let expiry_ok = expires_at.as_deref().is_some_and(|expires_at| {
+        chrono::DateTime::parse_from_rfc3339(expires_at)
+            .is_ok_and(|t| t.with_timezone(&chrono::Utc) > chrono::Utc::now())
+    });
+    if !expiry_ok {
         let _ = db.execute("DELETE FROM sessions WHERE token_hash = ?1", params![hash]);
         return Err(error(
             StatusCode::UNAUTHORIZED,
@@ -632,7 +746,8 @@ fn authenticate(
         params![chrono::Utc::now().to_rfc3339(), hash],
     );
     Ok(Session {
-        account_id: Uuid::parse_str(&account_id).expect("stored uuid"),
+        account_id: Uuid::parse_str(&account_id)
+            .map_err(|_| error(StatusCode::UNAUTHORIZED, "invalid token"))?,
         device_id,
     })
 }
@@ -664,7 +779,7 @@ async fn register_device(
             "device name must be 1-80 characters",
         ));
     }
-    let db = state.db.lock().expect("db mutex poisoned");
+    let db = lock(&state.db);
     let now = chrono::Utc::now().to_rfc3339();
     let device_id = match req.device_id {
         Some(existing) => {
@@ -697,6 +812,19 @@ async fn register_device(
             }
         }
         None => {
+            let devices: i64 = db
+                .query_row(
+                    "SELECT COUNT(*) FROM devices WHERE account_id = ?1",
+                    params![session.account_id.to_string()],
+                    |r| r.get(0),
+                )
+                .map_err(|e| internal(ServerError::Db(e)))?;
+            if devices >= MAX_DEVICES_PER_ACCOUNT {
+                return Err(error(
+                    StatusCode::FORBIDDEN,
+                    "device limit reached for this account",
+                ));
+            }
             let device_id = Uuid::new_v4();
             db.execute(
                 "INSERT INTO devices (id, account_id, name, created_at, last_seen_at)
@@ -726,7 +854,7 @@ async fn list_devices(
     headers: HeaderMap,
 ) -> ApiResult<DeviceListResponse> {
     let session = authenticate(&state, &headers)?;
-    let db = state.db.lock().expect("db mutex poisoned");
+    let db = lock(&state.db);
     let mut stmt = db
         .prepare(
             "SELECT id, name, created_at, last_seen_at, revoked FROM devices
@@ -771,7 +899,7 @@ async fn revoke_device(
     Path(device_id): Path<Uuid>,
 ) -> ApiResult<serde_json::Value> {
     let session = authenticate(&state, &headers)?;
-    let db = state.db.lock().expect("db mutex poisoned");
+    let db = lock(&state.db);
     let updated = db
         .execute(
             "UPDATE devices SET revoked = 1 WHERE id = ?1 AND account_id = ?2",
@@ -813,7 +941,7 @@ async fn create_vault(
     Json(req): Json<CreateVaultRequest>,
 ) -> ApiResult<VaultInfo> {
     let session = authenticate(&state, &headers)?;
-    let db = state.db.lock().expect("db mutex poisoned");
+    let db = lock(&state.db);
     // Ownership pre-check: never touch another account's vault row,
     // and never let the personal wrapped-key slots land on a team
     // vault (team keys are wrapped per member, not by password).
@@ -825,6 +953,7 @@ async fn create_vault(
         )
         .optional()
         .map_err(|e| internal(ServerError::Db(e)))?;
+    let is_new_vault = existing.is_none();
     if let Some((owner, kind)) = existing {
         if kind == "team" {
             return Err(error(
@@ -836,6 +965,21 @@ async fn create_vault(
             return Err(error(
                 StatusCode::FORBIDDEN,
                 "vault belongs to another account",
+            ));
+        }
+    }
+    if is_new_vault {
+        let vaults: i64 = db
+            .query_row(
+                "SELECT COUNT(*) FROM vaults WHERE account_id = ?1 AND kind = 'personal'",
+                params![session.account_id.to_string()],
+                |r| r.get(0),
+            )
+            .map_err(|e| internal(ServerError::Db(e)))?;
+        if vaults >= MAX_PERSONAL_VAULTS_PER_ACCOUNT {
+            return Err(error(
+                StatusCode::FORBIDDEN,
+                "vault limit reached for this account",
             ));
         }
     }
@@ -851,6 +995,14 @@ async fn create_vault(
         .map(serde_json::to_string)
         .transpose()
         .map_err(|_| internal(ServerError::Hashing))?;
+    if wrapped.as_ref().is_some_and(|w| w.len() > 4096)
+        || recovery.as_ref().is_some_and(|w| w.len() > 4096)
+    {
+        return Err(error(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "wrapped key too large",
+        ));
+    }
     db.execute(
         "INSERT INTO vaults (id, account_id, wrapped_key, recovery_wrapped)
          VALUES (?1, ?2, ?3, ?4)
@@ -876,7 +1028,7 @@ async fn list_vaults(
     headers: HeaderMap,
 ) -> ApiResult<VaultListResponse> {
     let session = authenticate(&state, &headers)?;
-    let db = state.db.lock().expect("db mutex poisoned");
+    let db = lock(&state.db);
     let mut stmt = db
         .prepare(
             "SELECT id FROM vaults WHERE account_id = ?1 AND kind = 'personal'
@@ -1169,7 +1321,7 @@ async fn publish_sharing_key(
             "sharing public key must be 32 bytes, base64",
         ));
     }
-    let db = state.db.lock().expect("db mutex poisoned");
+    let db = lock(&state.db);
     let (email, existing): (String, Option<String>) = db
         .query_row(
             "SELECT email, sharing_public_key FROM accounts WHERE id = ?1",
@@ -1177,12 +1329,16 @@ async fn publish_sharing_key(
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .map_err(|e| internal(ServerError::Db(e)))?;
-    if let Some(existing) = &existing
-        && existing != &req.public_key_b64
-    {
-        // Replacing the key would strand every wrapped team key
-        // addressed to the old one. Refuse while memberships exist;
-        // the same key re-published (another device) is fine.
+    let replaced = existing
+        .as_deref()
+        .is_some_and(|existing| existing != req.public_key_b64);
+    if replaced && !req.replace_existing {
+        // Replacing the key strands every wrapped team key
+        // addressed to the old one. Refuse while memberships exist
+        // unless this is the explicit recovery flow (issue #56):
+        // a fresh device that has not pulled the synced sharing
+        // identity yet must not clobber it by accident. The same
+        // key re-published (another device) is always fine.
         let memberships: i64 = db
             .query_row(
                 "SELECT COUNT(*) FROM vault_members WHERE account_id = ?1",
@@ -1193,7 +1349,10 @@ async fn publish_sharing_key(
         if memberships > 0 {
             return Err(error(
                 StatusCode::CONFLICT,
-                "a different sharing key is already published for this account;                  replacing it would break team vault access",
+                "a different sharing key is already published for this account; \
+                 replacing it would break team vault access. If the old sharing \
+                 secret is lost, use sharing-key recovery, then ask an owner or \
+                 admin of each team vault to re-wrap its key for the new key",
             ));
         }
     }
@@ -1206,6 +1365,7 @@ async fn publish_sharing_key(
         account_id: session.account_id,
         email,
         public_key_b64: req.public_key_b64,
+        replaced,
     }))
 }
 
@@ -1221,7 +1381,7 @@ async fn sharing_key_for_email(
 ) -> ApiResult<SharingKeyResponse> {
     let _session = authenticate(&state, &headers)?;
     let email = query.email.trim().to_lowercase();
-    let db = state.db.lock().expect("db mutex poisoned");
+    let db = lock(&state.db);
     let row: Option<(String, Option<String>)> = db
         .query_row(
             "SELECT id, sharing_public_key FROM accounts WHERE email = ?1",
@@ -1232,9 +1392,10 @@ async fn sharing_key_for_email(
         .map_err(|e| internal(ServerError::Db(e)))?;
     match row {
         Some((account_id, Some(public_key_b64))) => Ok(Json(SharingKeyResponse {
-            account_id: Uuid::parse_str(&account_id).expect("stored uuid"),
+            account_id: Uuid::parse_str(&account_id).unwrap_or_default(),
             email,
             public_key_b64,
+            replaced: false,
         })),
         // Unknown email and no-key-yet look identical on purpose.
         _ => Err(error(
@@ -1253,7 +1414,7 @@ async fn create_team_vault(
     if !valid_member_wrapped_key(&req.wrapped_key) {
         return Err(error(StatusCode::BAD_REQUEST, "malformed wrapped key"));
     }
-    let mut db = state.db.lock().expect("db mutex poisoned");
+    let mut db = lock(&state.db);
     let exists: Option<String> = db
         .query_row(
             "SELECT kind FROM vaults WHERE id = ?1",
@@ -1311,7 +1472,7 @@ async fn list_team_vaults(
     headers: HeaderMap,
 ) -> ApiResult<TeamVaultListResponse> {
     let session = authenticate(&state, &headers)?;
-    let db = state.db.lock().expect("db mutex poisoned");
+    let db = lock(&state.db);
     let mut stmt = db
         .prepare(
             "SELECT m.vault_id FROM vault_members m
@@ -1342,7 +1503,7 @@ async fn get_team_vault(
     Path(vault_id): Path<Uuid>,
 ) -> ApiResult<TeamVaultInfo> {
     let session = authenticate(&state, &headers)?;
-    let db = state.db.lock().expect("db mutex poisoned");
+    let db = lock(&state.db);
     match team_vault_info(&db, session.account_id, vault_id).map_err(internal)? {
         Some(info) => Ok(Json(info)),
         None => Err(error(StatusCode::FORBIDDEN, "vault not accessible")),
@@ -1363,7 +1524,7 @@ async fn invite_member(
     if !valid_email(&email) {
         return Err(error(StatusCode::BAD_REQUEST, "invite email is not valid"));
     }
-    let db = state.db.lock().expect("db mutex poisoned");
+    let db = lock(&state.db);
     let actor_role = require_active_member(&db, session.account_id, vault_id)?;
     if !actor_role.can_assign(None, req.role) {
         return Err(error(
@@ -1439,7 +1600,7 @@ async fn accept_invite(
     Path(vault_id): Path<Uuid>,
 ) -> ApiResult<TeamVaultInfo> {
     let session = authenticate(&state, &headers)?;
-    let db = state.db.lock().expect("db mutex poisoned");
+    let db = lock(&state.db);
     let updated = db
         .execute(
             "UPDATE vault_members SET status = 'active'
@@ -1465,7 +1626,7 @@ async fn decline_invite(
     Path(vault_id): Path<Uuid>,
 ) -> ApiResult<serde_json::Value> {
     let session = authenticate(&state, &headers)?;
-    let db = state.db.lock().expect("db mutex poisoned");
+    let db = lock(&state.db);
     // Declining deletes the invite row and its wrapped key. The
     // key was never released, so no rotation is needed.
     let deleted = db
@@ -1489,11 +1650,20 @@ async fn change_member_role(
     headers: HeaderMap,
     Path((vault_id, account_id)): Path<(Uuid, Uuid)>,
     Json(req): Json<ChangeRoleRequest>,
-) -> ApiResult<TeamVaultInfo> {
-    let session = authenticate(&state, &headers)?;
-    let db = state.db.lock().expect("db mutex poisoned");
-    let actor_role = require_active_member(&db, session.account_id, vault_id)?;
-    let Some((target_role, _status)) = member_row(&db, vault_id, account_id).map_err(internal)?
+) -> ApiResult<ChangeRoleResponse> {
+    // A demotion rotation carries records from a device, so it
+    // needs the device-bound session; plain role changes keep
+    // working with any session.
+    let (actor_id, device_id) = if req.rotation.is_some() {
+        let (actor, device) = authenticate_device(&state, &headers)?;
+        (actor, Some(device))
+    } else {
+        (authenticate(&state, &headers)?.account_id, None)
+    };
+    let mut db = lock(&state.db);
+    let actor_role = require_active_member(&db, actor_id, vault_id)?;
+    let Some((target_role, target_status)) =
+        member_row(&db, vault_id, account_id).map_err(internal)?
     else {
         return Err(error(StatusCode::NOT_FOUND, "member not found"));
     };
@@ -1503,18 +1673,110 @@ async fn change_member_role(
             "your role cannot change that member to that role",
         ));
     }
+    // Demoting an active member without rotation would leave them
+    // holding the current team key at their old privilege level
+    // forever (issue #56). Rotation wraps for every member,
+    // including the demoted one at their new role.
+    let demotion = target_status == MemberStatus::Active && req.role < target_role;
+    let rotation_response = match (&req.rotation, demotion) {
+        (None, true) => {
+            return Err(error(
+                StatusCode::BAD_REQUEST,
+                "demoting an active member requires key rotation; \
+                 update the client and retry",
+            ));
+        }
+        (Some(_), false) => {
+            return Err(error(
+                StatusCode::BAD_REQUEST,
+                "key rotation is only for demoting an active member",
+            ));
+        }
+        (Some(rotation), true) => {
+            let device_id = device_id.expect("rotation implies device session");
+            validate_rotation_payload(rotation, vault_id, device_id)?;
+            let all_members: Vec<Uuid> = members_of(&db, vault_id)
+                .map_err(internal)?
+                .into_iter()
+                .map(|m| m.account_id)
+                .collect();
+            Some(apply_rotation(
+                &mut db,
+                vault_id,
+                rotation,
+                &all_members,
+                None,
+                Some((account_id, req.role)),
+            )?)
+        }
+        (None, false) => {
+            db.execute(
+                "UPDATE vault_members SET role = ?1 WHERE vault_id = ?2 AND account_id = ?3",
+                params![
+                    role_str(req.role),
+                    vault_id.to_string(),
+                    account_id.to_string()
+                ],
+            )
+            .map_err(|e| internal(ServerError::Db(e)))?;
+            None
+        }
+    };
+    let info = team_vault_info(&db, actor_id, vault_id)
+        .map_err(internal)?
+        .ok_or_else(|| error(StatusCode::FORBIDDEN, "vault not accessible"))?;
+    Ok(Json(ChangeRoleResponse {
+        info,
+        rotation: rotation_response,
+    }))
+}
+
+/// Re-wrap the team key for a member who recovered their sharing
+/// identity (issue #56). Owner/admin only; the blob is produced
+/// client-side after fingerprint verification, the server cannot
+/// tell a good wrap from a bad one — it only gates who may store
+/// it. No rotation: this is for a lost secret, not a compromised
+/// one (that is removal + rotation).
+async fn rewrap_member_key(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((vault_id, account_id)): Path<(Uuid, Uuid)>,
+    Json(req): Json<RewrapMemberKeyRequest>,
+) -> ApiResult<TeamVaultInfo> {
+    let session = authenticate(&state, &headers)?;
+    if !valid_member_wrapped_key(&req.wrapped_key) {
+        return Err(error(StatusCode::BAD_REQUEST, "malformed wrapped key"));
+    }
+    if account_id == session.account_id {
+        return Err(error(
+            StatusCode::BAD_REQUEST,
+            "you cannot re-wrap the team key for yourself; ask another owner or admin",
+        ));
+    }
+    let db = lock(&state.db);
+    let actor_role = require_active_member(&db, session.account_id, vault_id)?;
+    if !actor_role.can_manage_members() {
+        return Err(error(
+            StatusCode::FORBIDDEN,
+            "only an owner or admin can re-wrap a member's team key",
+        ));
+    }
+    if member_row(&db, vault_id, account_id)
+        .map_err(internal)?
+        .is_none()
+    {
+        return Err(error(StatusCode::NOT_FOUND, "member not found"));
+    }
+    let wrapped =
+        serde_json::to_string(&req.wrapped_key).map_err(|_| internal(ServerError::Hashing))?;
     db.execute(
-        "UPDATE vault_members SET role = ?1 WHERE vault_id = ?2 AND account_id = ?3",
-        params![
-            role_str(req.role),
-            vault_id.to_string(),
-            account_id.to_string()
-        ],
+        "UPDATE vault_members SET wrapped_key = ?1 WHERE vault_id = ?2 AND account_id = ?3",
+        params![wrapped, vault_id.to_string(), account_id.to_string()],
     )
     .map_err(|e| internal(ServerError::Db(e)))?;
     let info = team_vault_info(&db, session.account_id, vault_id)
         .map_err(internal)?
-        .expect("actor is a member");
+        .ok_or_else(|| error(StatusCode::FORBIDDEN, "vault not accessible"))?;
     Ok(Json(info))
 }
 
@@ -1524,7 +1786,7 @@ async fn cancel_invite(
     Path((vault_id, account_id)): Path<(Uuid, Uuid)>,
 ) -> ApiResult<TeamVaultInfo> {
     let session = authenticate(&state, &headers)?;
-    let db = state.db.lock().expect("db mutex poisoned");
+    let db = lock(&state.db);
     let actor_role = require_active_member(&db, session.account_id, vault_id)?;
     let Some((target_role, target_status)) =
         member_row(&db, vault_id, account_id).map_err(internal)?
@@ -1566,6 +1828,43 @@ async fn remove_member(
     Json(req): Json<RemoveMemberRequest>,
 ) -> ApiResult<RemoveMemberResponse> {
     let (actor_id, device_id) = authenticate_device(&state, &headers)?;
+    validate_rotation_payload(&req, vault_id, device_id)?;
+    let mut db = lock(&state.db);
+    let actor_role = require_active_member(&db, actor_id, vault_id)?;
+    let Some((target_role, target_status)) =
+        member_row(&db, vault_id, account_id).map_err(internal)?
+    else {
+        return Err(error(StatusCode::NOT_FOUND, "member not found"));
+    };
+    if target_status != MemberStatus::Active {
+        return Err(error(
+            StatusCode::BAD_REQUEST,
+            "pending invites are cancelled, not removed with rotation",
+        ));
+    }
+    if !actor_role.can_remove(target_role) {
+        return Err(error(
+            StatusCode::FORBIDDEN,
+            "your role cannot remove that member",
+        ));
+    }
+    let remaining: Vec<Uuid> = members_of(&db, vault_id)
+        .map_err(internal)?
+        .into_iter()
+        .map(|m| m.account_id)
+        .filter(|id| *id != account_id)
+        .collect();
+    let response = apply_rotation(&mut db, vault_id, &req, &remaining, Some(account_id), None)?;
+    Ok(Json(response))
+}
+
+/// Validate a rotation payload's shape (shared by member removal
+/// and demotion, issue #56).
+fn validate_rotation_payload(
+    req: &RemoveMemberRequest,
+    vault_id: Uuid,
+    device_id: Uuid,
+) -> Result<(), (StatusCode, Json<serde_json::Value>)> {
     if req.records.len() > MAX_ROTATION_RECORDS {
         return Err(error(
             StatusCode::PAYLOAD_TOO_LARGE,
@@ -1591,25 +1890,22 @@ async fn remove_member(
             return Err(error(StatusCode::BAD_REQUEST, "malformed wrapped key"));
         }
     }
-    let mut db = state.db.lock().expect("db mutex poisoned");
-    let actor_role = require_active_member(&db, actor_id, vault_id)?;
-    let Some((target_role, target_status)) =
-        member_row(&db, vault_id, account_id).map_err(internal)?
-    else {
-        return Err(error(StatusCode::NOT_FOUND, "member not found"));
-    };
-    if target_status != MemberStatus::Active {
-        return Err(error(
-            StatusCode::BAD_REQUEST,
-            "pending invites are cancelled, not removed with rotation",
-        ));
-    }
-    if !actor_role.can_remove(target_role) {
-        return Err(error(
-            StatusCode::FORBIDDEN,
-            "your role cannot remove that member",
-        ));
-    }
+    Ok(())
+}
+
+/// Apply a key rotation atomically: exact record set re-encrypted
+/// under the new key, epoch bump, wraps for exactly
+/// `wrap_targets`, plus the membership change (removal or
+/// demotion) in the same transaction. Every check runs before the
+/// transaction writes anything.
+fn apply_rotation(
+    db: &mut Connection,
+    vault_id: Uuid,
+    req: &RemoveMemberRequest,
+    wrap_targets: &[Uuid],
+    remove_account: Option<Uuid>,
+    role_change: Option<(Uuid, Role)>,
+) -> Result<RemoveMemberResponse, (StatusCode, Json<serde_json::Value>)> {
     let (key_epoch, mut vault_revision): (i64, i64) = db
         .query_row(
             "SELECT key_epoch, revision FROM vaults WHERE id = ?1",
@@ -1620,16 +1916,11 @@ async fn remove_member(
     if req.new_epoch != key_epoch as u64 + 1 {
         return Err(error(
             StatusCode::CONFLICT,
-            "key epoch changed; refresh and retry the removal",
+            "key epoch changed; refresh and retry",
         ));
     }
-    // Wrapped keys must cover exactly the remaining members.
-    let remaining: Vec<Uuid> = members_of(&db, vault_id)
-        .map_err(internal)?
-        .into_iter()
-        .map(|m| m.account_id)
-        .filter(|id| *id != account_id)
-        .collect();
+    // Wrapped keys must cover exactly the expected members.
+    let remaining: Vec<Uuid> = wrap_targets.to_vec();
     let mut wrapped_for: Vec<Uuid> = req.wrapped_keys.iter().map(|w| w.account_id).collect();
     wrapped_for.sort();
     let mut remaining_sorted = remaining.clone();
@@ -1637,7 +1928,7 @@ async fn remove_member(
     if wrapped_for != remaining_sorted {
         return Err(error(
             StatusCode::BAD_REQUEST,
-            "wrapped keys must cover exactly the remaining members",
+            "wrapped keys must cover exactly the expected members",
         ));
     }
     // Records must be exactly the stored set — live records and
@@ -1666,7 +1957,7 @@ async fn remove_member(
     if live.len() != req.records.len() {
         return Err(error(
             StatusCode::CONFLICT,
-            "record set changed; refresh and retry the removal",
+            "record set changed; refresh and retry",
         ));
     }
     for record in &req.records {
@@ -1683,7 +1974,7 @@ async fn remove_member(
         if !matches {
             return Err(error(
                 StatusCode::CONFLICT,
-                "a record changed during rotation; refresh and retry the removal",
+                "a record changed during rotation; refresh and retry",
             ));
         }
     }
@@ -1729,17 +2020,33 @@ async fn remove_member(
         )
         .map_err(|e| internal(ServerError::Db(e)))?;
     }
-    tx.execute(
-        "DELETE FROM vault_members WHERE vault_id = ?1 AND account_id = ?2",
-        params![vault_id.to_string(), account_id.to_string()],
-    )
-    .map_err(|e| internal(ServerError::Db(e)))?;
+    // Membership change rides in the same transaction: removal
+    // deletes the row, demotion updates its role — never one
+    // without the rotation (issue #56).
+    if let Some(remove_account) = remove_account {
+        tx.execute(
+            "DELETE FROM vault_members WHERE vault_id = ?1 AND account_id = ?2",
+            params![vault_id.to_string(), remove_account.to_string()],
+        )
+        .map_err(|e| internal(ServerError::Db(e)))?;
+    }
+    if let Some((role_account, role)) = role_change {
+        tx.execute(
+            "UPDATE vault_members SET role = ?1 WHERE vault_id = ?2 AND account_id = ?3",
+            params![
+                role_str(role),
+                vault_id.to_string(),
+                role_account.to_string()
+            ],
+        )
+        .map_err(|e| internal(ServerError::Db(e)))?;
+    }
     tx.commit().map_err(|e| internal(ServerError::Db(e)))?;
-    Ok(Json(RemoveMemberResponse {
+    Ok(RemoveMemberResponse {
         key_epoch: req.new_epoch,
         vault_revision: vault_revision as u64,
         revisions,
-    }))
+    })
 }
 
 fn load_record(
@@ -1850,7 +2157,7 @@ async fn push(
             ));
         }
     }
-    let mut db = state.db.lock().expect("db mutex poisoned");
+    let mut db = lock(&state.db);
     let access = vault_access(&db, account_id, req.vault_id)?;
     if !access.role.can_edit() {
         // Server-side role enforcement: a Viewer (read-only member)
@@ -1868,6 +2175,46 @@ async fn push(
         ));
     }
     let tx = db.transaction().map_err(|e| internal(ServerError::Db(e)))?;
+    // Per-vault storage quota (issue #55): count/bytes ceilings so
+    // one account cannot fill the server disk record by record.
+    // Incoming bytes are counted in full (updates included), which
+    // is conservative near the ceiling.
+    let (record_count, stored_bytes): (i64, i64) = tx
+        .query_row(
+            "SELECT COUNT(*), COALESCE(SUM(LENGTH(ciphertext_b64)), 0) \
+             FROM records WHERE vault_id = ?1",
+            params![req.vault_id.to_string()],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .map_err(|e| internal(ServerError::Db(e)))?;
+    let incoming_bytes: i64 = req
+        .records
+        .iter()
+        .map(|r| r.ciphertext_b64.len() as i64)
+        .sum();
+    let new_records = req
+        .records
+        .iter()
+        .filter(|record| {
+            tx.query_row(
+                "SELECT 1 FROM records WHERE vault_id = ?1 AND id = ?2",
+                params![req.vault_id.to_string(), record.id.to_string()],
+                |_| Ok(()),
+            )
+            .optional()
+            .ok()
+            .flatten()
+            .is_none()
+        })
+        .count() as i64;
+    if record_count + new_records > MAX_RECORDS_PER_VAULT
+        || stored_bytes + incoming_bytes > MAX_VAULT_CIPHERTEXT_B64_BYTES
+    {
+        return Err(error(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "vault storage quota exceeded",
+        ));
+    }
     let mut vault_revision: i64 = tx
         .query_row(
             "SELECT revision FROM vaults WHERE id = ?1",
@@ -1954,7 +2301,7 @@ async fn pull(
     Json(req): Json<PullRequest>,
 ) -> ApiResult<PullResponse> {
     let (account_id, _device_id) = authenticate_device(&state, &headers)?;
-    let db = state.db.lock().expect("db mutex poisoned");
+    let db = lock(&state.db);
     let access = vault_access(&db, account_id, req.vault_id)?;
     let vault_revision: i64 = db
         .query_row(
@@ -1982,12 +2329,23 @@ async fn pull(
         .collect::<Result<_, _>>()
         .map_err(|e| internal(ServerError::Db(e)))?;
     drop(stmt);
-    let has_more = ids.len() > MAX_RECORDS_PER_PULL;
+    let mut has_more = ids.len() > MAX_RECORDS_PER_PULL;
     let mut records = Vec::new();
+    let mut response_bytes = 0usize;
     for id in ids.into_iter().take(MAX_RECORDS_PER_PULL) {
-        let id = Uuid::parse_str(&id).expect("stored uuid");
+        let Ok(id) = Uuid::parse_str(&id) else {
+            continue;
+        };
         if let Some(record) = load_record(&db, req.vault_id, id).map_err(internal)? {
+            response_bytes += record.ciphertext_b64.len();
             records.push(record);
+            if response_bytes >= MAX_PULL_RESPONSE_B64_BYTES {
+                // Byte-budget page (issue #55): client loops on
+                // has_more, so a vault of large records cannot
+                // force a gigantic single response.
+                has_more = true;
+                break;
+            }
         }
     }
     Ok(Json(PullResponse {
@@ -2301,6 +2659,131 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+
+    #[test]
+    fn lock_recovers_from_poison_and_rate_map_is_bounded() {
+        // A panicking holder must not wedge later lockers (#55).
+        let mutex = Arc::new(Mutex::new(1u32));
+        let holder = mutex.clone();
+        let _ = std::thread::spawn(move || {
+            let _guard = holder.lock().unwrap();
+            panic!("simulated request panic");
+        })
+        .join();
+        assert_eq!(*lock(&mutex), 1);
+
+        // Expired rate-limit keys are swept; the map is capped.
+        let window = Duration::from_secs(60);
+        let map = Mutex::new(HashMap::new());
+        {
+            let mut guard = lock(&map);
+            let old = Instant::now() - Duration::from_secs(3600);
+            for i in 0..2048 {
+                guard.insert(format!("old{i}"), vec![old]);
+            }
+        }
+        assert!(!rate_limited(&map, "fresh", 10, window, true));
+        assert!(lock(&map).len() <= 2, "expired keys not swept");
+        {
+            let mut guard = lock(&map);
+            let now = Instant::now();
+            for i in 0..MAX_RATE_LIMIT_KEYS {
+                guard.insert(format!("live{i}"), vec![now]);
+            }
+        }
+        assert!(rate_limited(&map, "one-more", 10, window, true));
+        assert!(!rate_limited(&map, "live0", 10, window, false));
+    }
+
+    #[tokio::test]
+    async fn corrupt_session_expiry_and_quotas_fail_closed() {
+        let state = open_db(":memory:").unwrap();
+        let app = router(state.clone());
+        let (status, auth) = call(
+            &app,
+            "POST",
+            "/v1/accounts/register",
+            None,
+            serde_json::json!({"email": "quota@example.com", "password": "long-password-1"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{auth}");
+        let token = auth["token"].as_str().unwrap().to_string();
+        let account_id = auth["account_id"].as_str().unwrap().to_string();
+
+        // Corrupt expiry: session is dead, not immortal (#55).
+        {
+            let db = lock(&state.db);
+            db.execute("UPDATE sessions SET expires_at = 'garbage'", [])
+                .unwrap();
+        }
+        let (status, _) = call(
+            &app,
+            "GET",
+            "/v1/devices",
+            Some(&token),
+            serde_json::json!({}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+        // Fresh login, then fill device + vault quotas directly.
+        let (_, auth) = call(
+            &app,
+            "POST",
+            "/v1/accounts/login",
+            None,
+            serde_json::json!({"email": "quota@example.com", "password": "long-password-1"}),
+        )
+        .await;
+        let token = auth["token"].as_str().unwrap().to_string();
+        {
+            let db = lock(&state.db);
+            for _ in 0..MAX_DEVICES_PER_ACCOUNT {
+                db.execute(
+                    "INSERT INTO devices (id, account_id, name, created_at) VALUES (?1, ?2, 'd', 'now')",
+                    params![Uuid::new_v4().to_string(), account_id],
+                )
+                .unwrap();
+            }
+            for _ in 0..MAX_PERSONAL_VAULTS_PER_ACCOUNT {
+                db.execute(
+                    "INSERT INTO vaults (id, account_id, kind) VALUES (?1, ?2, 'personal')",
+                    params![Uuid::new_v4().to_string(), account_id],
+                )
+                .unwrap();
+            }
+        }
+        let (status, body) = call(
+            &app,
+            "POST",
+            "/v1/devices",
+            Some(&token),
+            serde_json::json!({"name": "one-too-many"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        let (status, body) = call(
+            &app,
+            "POST",
+            "/v1/vaults",
+            Some(&token),
+            serde_json::json!({"vault_id": Uuid::new_v4()}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+
+        // Oversized account password is refused before Argon2.
+        let (status, _) = call(
+            &app,
+            "POST",
+            "/v1/accounts/register",
+            None,
+            serde_json::json!({"email": "big@example.com", "password": "x".repeat(2000)}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
     }
 
     #[tokio::test]

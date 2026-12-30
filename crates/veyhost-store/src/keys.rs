@@ -56,6 +56,15 @@ pub struct GeneratedKey {
     pub public_openssh: String,
 }
 
+impl std::fmt::Debug for GeneratedKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GeneratedKey")
+            .field("private_pem", &"[redacted]")
+            .field("public_openssh", &self.public_openssh)
+            .finish()
+    }
+}
+
 /// Generate an Ed25519 keypair. When `passphrase` is given the private key
 /// PEM is additionally encrypted with it (OpenSSH bcrypt KDF), matching an
 /// imported passphrase-protected key.
@@ -184,7 +193,9 @@ impl CertificateInfo {
 
 /// `2026-12-28 21:51 UTC` for a Unix timestamp (no local-time guessing).
 pub fn format_unix_utc(unix: u64) -> String {
-    chrono::DateTime::from_timestamp(unix as i64, 0)
+    i64::try_from(unix)
+        .ok()
+        .and_then(|unix| chrono::DateTime::from_timestamp(unix, 0))
         .map(|t| t.format("%Y-%m-%d %H:%M UTC").to_string())
         .unwrap_or_else(|| unix.to_string())
 }
@@ -433,7 +444,7 @@ pub fn auth_label(identity: &Identity) -> &'static str {
                 "Security key (FIDO2)"
             }
         }
-        AuthMethod::Agent => "SSH agent",
+        AuthMethod::Agent { .. } => "SSH agent",
         AuthMethod::Interactive => "Ask at connect",
     }
 }

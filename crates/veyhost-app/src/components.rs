@@ -9,8 +9,8 @@ use std::rc::Rc;
 
 use gpui::{
     AnyView, App, Bounds, Context, Div, DragMoveEvent, ElementId, FocusHandle, FontWeight,
-    MouseButton, MouseDownEvent, Point, Render, Role, ScrollHandle, SharedString, Stateful,
-    Styled, Window, canvas, div, point, prelude::*, px, rgb, size,
+    MouseButton, MouseDownEvent, Point, Render, Role, ScrollHandle, SharedString, Stateful, Styled,
+    Window, canvas, div, point, prelude::*, px, rgb, size,
 };
 use gpui_kit_assets::IconName;
 
@@ -499,6 +499,28 @@ pub(crate) struct ScrollState {
 }
 
 impl ScrollState {
+    /// Current vertical scroll offset (negative as content
+    /// scrolls up, GPUI convention). The editor's windowed
+    /// renderer reads it to pick the lines to paint.
+    pub(crate) fn offset_y(&self) -> f32 {
+        self.handle.offset().y.as_f32()
+    }
+
+    pub(crate) fn set_offset_y(&self, y: f32) {
+        self.handle
+            .set_offset(Point::new(self.handle.offset().x, px(y)));
+    }
+
+    pub(crate) fn viewport_height(&self) -> f32 {
+        self.handle.bounds().size.height.as_f32()
+    }
+
+    /// Viewport origin in window coordinates (click mapping).
+    pub(crate) fn viewport_origin(&self) -> (f32, f32) {
+        let origin = self.handle.bounds().origin;
+        (origin.x.as_f32(), origin.y.as_f32())
+    }
+
     pub(crate) fn new(id: impl Into<SharedString>) -> Self {
         Self {
             id: id.into(),

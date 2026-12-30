@@ -8,7 +8,13 @@
 //!    ticket: `POST /v1/passkeys/{enroll,login}-ticket`. The ticket
 //!    carries a fresh 32-byte challenge, expires in 5 minutes, is
 //!    single-use, and comes with a poll secret only the app knows.
-//! 2. App opens `{server}/passkey?ticket=…` in the system browser.
+//! 2. App opens `{server}/passkey#ticket=…` in the system browser
+//!    (fragment: never sent to the server, so it cannot land in
+//!    access logs or Referer headers) and shows a six-digit
+//!    confirmation code; the page must enter that code before the
+//!    server releases options or accepts a ceremony, so holding
+//!    the link alone cannot enroll an attacker's passkey into the
+//!    account or fixate a login session (issue #54).
 //!    The page fetches options, runs `navigator.credentials.create`
 //!    (enroll, discoverable credential, attestation `none`) or
 //!    `.get` (login, discoverable — no email needed), and posts the
@@ -32,14 +38,20 @@
 //! `none` means platform passkeys (Windows Hello, iCloud Keychain,
 //! Google Password Manager) enroll without it.
 //!
+//! User verification is required (not merely preferred) and the
+//! UV flag is checked, so a stolen authenticator without its PIN/
+//! biometric cannot sign in. Ceremony payloads and the hand-rolled
+//! CBOR decoder are size-capped so a crafted attestation cannot
+//! amplify memory (issue #54).
+//!
 //! Honest limits: passkeys need a secure context — an HTTPS domain
 //! (the RP id) or `http://localhost`. A LAN `http://192.168.…`
 //! self-hosted server cannot use passkeys; password login remains.
-//! Anyone holding a live ticket URL could complete that one ceremony
-//! (device-code-flow risk), mitigated by the 5-minute single-use
-//! expiry and the app-only poll secret: an attacker completing an
-//! enroll ticket still cannot receive a session from it, and a login
-//! ticket only ever authenticates as the passkey's own account.
+//! Residual risk: someone who sees both the live link and the
+//! confirmation code within its 5 minutes could complete that one
+//! ceremony; the app-only poll secret still keeps any session out
+//! of their hands, and a login ticket only ever authenticates as
+//! the passkey's own account.
 
 use axum::{
     Json,
@@ -59,17 +71,28 @@ use veyhost_sync::{
 
 use crate::{
     ApiResult, AppState, OptionalConnectInfo, ServerError, authenticate, client_ip, error,
-    internal, new_session, random_bytes, rate_limited, token_hash,
+    internal, lock, new_session, random_bytes, rate_limited, token_hash,
 };
 
 const TICKET_TTL_SECS: i64 = 5 * 60;
 const LOGIN_TICKET_MAX: usize = 20;
+/// Wrong confirmation codes before the ticket is burned.
+const MAX_CODE_ATTEMPTS: i64 = 5;
+/// Caps on ceremony payloads (issue #54): a real attestation is a
+/// few hundred bytes; anything near these bounds is crafted.
+const MAX_CREDENTIAL_FIELD_B64: usize = 96 * 1024;
+const MAX_ATTESTATION_BYTES: usize = 64 * 1024;
+const MAX_AUTH_DATA_BYTES: usize = 64 * 1024;
+const MAX_COSE_KEY_BYTES: usize = 4 * 1024;
 
 fn b64url(bytes: &[u8]) -> String {
     B64URL.encode(bytes)
 }
 
 fn b64url_decode(text: &str) -> Result<Vec<u8>, String> {
+    if text.len() > MAX_CREDENTIAL_FIELD_B64 {
+        return Err("credential field too large".to_string());
+    }
     // Browsers send unpadded base64url; tolerate padding anyway.
     let trimmed = text.trim().trim_end_matches('=');
     B64URL
@@ -113,13 +136,67 @@ struct Ticket {
     label: String,
     status: String,
     expired: bool,
+    confirm_code_hash: Option<String>,
+}
+
+fn confirm_code_hash(ticket_id: Uuid, code: &str) -> String {
+    token_hash(&format!("{ticket_id}:{}", code.trim()))
+}
+
+/// The browser must present the code the app showed the user.
+/// A wrong code counts toward burning the ticket, so the six
+/// digits cannot be brute-forced within the ticket's lifetime.
+fn check_confirm_code(
+    state: &AppState,
+    ticket_id: Uuid,
+    ticket: &Ticket,
+    presented: Option<&str>,
+) -> Result<(), (StatusCode, Json<serde_json::Value>)> {
+    let ok = match (&ticket.confirm_code_hash, presented) {
+        (Some(expected), Some(code)) => *expected == confirm_code_hash(ticket_id, code),
+        _ => false,
+    };
+    if ok {
+        return Ok(());
+    }
+    let db = lock(&state.db);
+    let _ = db.execute(
+        "UPDATE passkey_tickets SET code_attempts = code_attempts + 1 WHERE id = ?1",
+        params![ticket_id.to_string()],
+    );
+    let attempts: i64 = db
+        .query_row(
+            "SELECT code_attempts FROM passkey_tickets WHERE id = ?1",
+            params![ticket_id.to_string()],
+            |r| r.get(0),
+        )
+        .unwrap_or(MAX_CODE_ATTEMPTS);
+    if attempts >= MAX_CODE_ATTEMPTS {
+        let _ = db.execute(
+            "DELETE FROM passkey_tickets WHERE id = ?1",
+            params![ticket_id.to_string()],
+        );
+    }
+    Err(error(
+        StatusCode::FORBIDDEN,
+        "wrong confirmation code; enter the code shown in the Veyhost app",
+    ))
 }
 
 fn load_ticket(state: &AppState, ticket_id: Uuid) -> Result<Option<Ticket>, ServerError> {
-    let db = state.db.lock().expect("db mutex poisoned");
-    let row: Option<(String, Option<String>, String, String, String, String)> = db
+    let db = lock(&state.db);
+    type TicketRow = (
+        String,
+        Option<String>,
+        String,
+        String,
+        String,
+        String,
+        Option<String>,
+    );
+    let row: Option<TicketRow> = db
         .query_row(
-            "SELECT kind, account_id, challenge, label, status, expires_at \
+            "SELECT kind, account_id, challenge, label, status, expires_at, confirm_code_hash \
              FROM passkey_tickets WHERE id = ?1",
             params![ticket_id.to_string()],
             |r| {
@@ -130,19 +207,23 @@ fn load_ticket(state: &AppState, ticket_id: Uuid) -> Result<Option<Ticket>, Serv
                     r.get(3)?,
                     r.get(4)?,
                     r.get(5)?,
+                    r.get(6)?,
                 ))
             },
         )
         .optional()?;
     Ok(row.map(
-        |(kind, account_id, challenge, label, status, expires_at)| Ticket {
+        |(kind, account_id, challenge, label, status, expires_at, confirm_code_hash)| Ticket {
             kind,
             account_id: account_id.and_then(|id| Uuid::parse_str(&id).ok()),
             challenge: BASE64.decode(challenge).unwrap_or_default(),
             label,
             status,
-            expired: chrono::DateTime::parse_from_rfc3339(&expires_at)
-                .is_ok_and(|t| t.with_timezone(&chrono::Utc) <= chrono::Utc::now()),
+            // Fail closed: a missing/corrupt expiry is expired,
+            // never a ticket that lives forever.
+            expired: !chrono::DateTime::parse_from_rfc3339(&expires_at)
+                .is_ok_and(|t| t.with_timezone(&chrono::Utc) > chrono::Utc::now()),
+            confirm_code_hash,
         },
     ))
 }
@@ -156,8 +237,12 @@ fn create_ticket(
     let ticket_id = Uuid::new_v4();
     let challenge = random_bytes();
     let poll_secret = BASE64.encode(random_bytes());
+    let confirm_code = format!(
+        "{:06}",
+        u32::from_be_bytes(random_bytes()[..4].try_into().unwrap()) % 1_000_000
+    );
     let now = chrono::Utc::now();
-    let db = state.db.lock().expect("db mutex poisoned");
+    let db = lock(&state.db);
     // Opportunistic cleanup so expired tickets never accumulate.
     let _ = db.execute(
         "DELETE FROM passkey_tickets WHERE expires_at <= ?1",
@@ -165,8 +250,8 @@ fn create_ticket(
     );
     db.execute(
         "INSERT INTO passkey_tickets \
-         (id, kind, account_id, challenge, poll_secret_hash, status, label, created_at, expires_at) \
-         VALUES (?1, ?2, ?3, ?4, ?5, 'pending', ?6, ?7, ?8)",
+         (id, kind, account_id, challenge, poll_secret_hash, status, label, created_at, expires_at, confirm_code_hash) \
+         VALUES (?1, ?2, ?3, ?4, ?5, 'pending', ?6, ?7, ?8, ?9)",
         params![
             ticket_id.to_string(),
             kind,
@@ -176,12 +261,16 @@ fn create_ticket(
             label,
             now.to_rfc3339(),
             (now + chrono::Duration::seconds(TICKET_TTL_SECS)).to_rfc3339(),
+            confirm_code_hash(ticket_id, &confirm_code),
         ],
     )?;
     Ok(PasskeyTicketResponse {
         ticket_id,
         poll_secret,
-        browser_url: format!("/passkey?ticket={ticket_id}"),
+        // Fragment, not query: fragments are never sent to the
+        // server, so the ticket stays out of logs/Referer (#54).
+        browser_url: format!("/passkey#ticket={ticket_id}"),
+        confirm_code,
         expires_in_secs: TICKET_TTL_SECS as u64,
     })
 }
@@ -230,6 +319,14 @@ pub async fn ticket_options(
     if ticket.expired || ticket.status != "pending" {
         return Err(error(StatusCode::GONE, "passkey ticket expired"));
     }
+    check_confirm_code(
+        &state,
+        ticket_id,
+        &ticket,
+        headers
+            .get("x-veyhost-confirm-code")
+            .and_then(|v| v.to_str().ok()),
+    )?;
     let (rp_id, _origins) =
         rp_for(&state, &headers).map_err(|e| error(StatusCode::BAD_REQUEST, &e))?;
     let challenge = b64url(&ticket.challenge);
@@ -238,7 +335,7 @@ pub async fn ticket_options(
             .account_id
             .ok_or_else(|| error(StatusCode::INTERNAL_SERVER_ERROR, "internal error"))?;
         let (email, existing) = {
-            let db = state.db.lock().expect("db mutex poisoned");
+            let db = lock(&state.db);
             let email: Option<String> = db
                 .query_row(
                     "SELECT email FROM accounts WHERE id = ?1",
@@ -276,7 +373,7 @@ pub async fn ticket_options(
                 "authenticatorSelection": {
                     "residentKey": "required",
                     "requireResidentKey": true,
-                    "userVerification": "preferred",
+                    "userVerification": "required",
                 },
                 "excludeCredentials": existing.iter().map(|id| serde_json::json!({
                     "type": "public-key", "id": id,
@@ -290,7 +387,7 @@ pub async fn ticket_options(
                 "challenge": challenge,
                 "rpId": rp_id,
                 "timeout": 120000,
-                "userVerification": "preferred",
+                "userVerification": "required",
                 "allowCredentials": [],
             },
         })
@@ -300,6 +397,8 @@ pub async fn ticket_options(
 
 #[derive(serde::Deserialize)]
 pub struct VerifyRequest {
+    #[serde(default)]
+    confirm_code: Option<String>,
     credential: CredentialJson,
 }
 
@@ -338,12 +437,13 @@ pub async fn ticket_verify(
     if ticket.expired || ticket.status != "pending" {
         return Err(error(StatusCode::GONE, "passkey ticket expired"));
     }
+    check_confirm_code(&state, ticket_id, &ticket, req.confirm_code.as_deref())?;
     let (rp_id, origins) =
         rp_for(&state, &headers).map_err(|e| error(StatusCode::BAD_REQUEST, &e))?;
     let result = verify_ceremony(&state, &ticket, &rp_id, &origins, &req.credential);
     match result {
         Ok(account_id) => {
-            let db = state.db.lock().expect("db mutex poisoned");
+            let db = lock(&state.db);
             db.execute(
                 "UPDATE passkey_tickets SET status = 'complete', account_id = ?1 WHERE id = ?2",
                 params![account_id.to_string(), ticket_id.to_string()],
@@ -354,7 +454,7 @@ pub async fn ticket_verify(
         Err(message) => {
             // Single-use: a failed ceremony burns the ticket so the
             // challenge cannot be probed repeatedly.
-            let db = state.db.lock().expect("db mutex poisoned");
+            let db = lock(&state.db);
             let _ = db.execute(
                 "DELETE FROM passkey_tickets WHERE id = ?1",
                 params![ticket_id.to_string()],
@@ -369,7 +469,7 @@ pub async fn ticket_poll(
     Path(ticket_id): Path<Uuid>,
     Json(req): Json<PasskeyPollRequest>,
 ) -> ApiResult<PasskeyStatusResponse> {
-    let db = state.db.lock().expect("db mutex poisoned");
+    let db = lock(&state.db);
     let row: Option<(String, Option<String>, String, String)> = db
         .query_row(
             "SELECT kind, account_id, status, expires_at FROM passkey_tickets \
@@ -385,8 +485,8 @@ pub async fn ticket_poll(
             "unknown passkey ticket or wrong poll secret",
         ));
     };
-    let expired = chrono::DateTime::parse_from_rfc3339(&expires_at)
-        .is_ok_and(|t| t.with_timezone(&chrono::Utc) <= chrono::Utc::now());
+    let expired = !chrono::DateTime::parse_from_rfc3339(&expires_at)
+        .is_ok_and(|t| t.with_timezone(&chrono::Utc) > chrono::Utc::now());
     if expired {
         let _ = db.execute(
             "DELETE FROM passkey_tickets WHERE id = ?1",
@@ -442,7 +542,7 @@ pub async fn list_passkeys(
     headers: HeaderMap,
 ) -> ApiResult<PasskeyListResponse> {
     let session = authenticate(&state, &headers)?;
-    let db = state.db.lock().expect("db mutex poisoned");
+    let db = lock(&state.db);
     let mut stmt = db
         .prepare(
             "SELECT id, label, created_at, last_used_at FROM passkey_credentials \
@@ -484,7 +584,7 @@ pub async fn delete_passkey(
     Path(credential_id): Path<String>,
 ) -> ApiResult<serde_json::Value> {
     let session = authenticate(&state, &headers)?;
-    let db = state.db.lock().expect("db mutex poisoned");
+    let db = lock(&state.db);
     let deleted = db
         .execute(
             "DELETE FROM passkey_credentials WHERE id = ?1 AND account_id = ?2",
@@ -575,7 +675,17 @@ fn verify_ceremony(
                 ));
             }
         }
-        let db = state.db.lock().expect("db mutex poisoned");
+        let db = lock(&state.db);
+        let existing: i64 = db
+            .query_row(
+                "SELECT COUNT(*) FROM passkey_credentials WHERE account_id = ?1",
+                params![account_id.to_string()],
+                |r| r.get(0),
+            )
+            .map_err(|e| format!("database error: {e}"))?;
+        if existing >= crate::MAX_PASSKEYS_PER_ACCOUNT {
+            return Err("passkey limit reached for this account".into());
+        }
         let inserted = db.execute(
             "INSERT INTO passkey_credentials \
              (id, account_id, public_key_cose, sign_count, label, created_at) \
@@ -614,7 +724,7 @@ fn verify_ceremony(
                 .ok_or("missing signature")?,
         )?;
         let parsed = parse_auth_data(&auth_data, rp_id)?;
-        let db = state.db.lock().expect("db mutex poisoned");
+        let db = lock(&state.db);
         let row: Option<(String, String, i64)> = db
             .query_row(
                 "SELECT account_id, public_key_cose, sign_count FROM passkey_credentials \
@@ -666,6 +776,9 @@ struct ParsedAuthData {
 }
 
 fn parse_auth_data(auth_data: &[u8], rp_id: &str) -> Result<ParsedAuthData, String> {
+    if auth_data.len() > MAX_AUTH_DATA_BYTES {
+        return Err("authenticatorData too large".into());
+    }
     if auth_data.len() < 37 {
         return Err("authenticatorData too short".into());
     }
@@ -676,6 +789,12 @@ fn parse_auth_data(auth_data: &[u8], rp_id: &str) -> Result<ParsedAuthData, Stri
     if flags & 0x01 == 0 {
         return Err("user-presence flag not set".into());
     }
+    // UV is required in the options, so enforce it here too: a
+    // presence-only touch (stolen key, no PIN/biometric) must not
+    // enroll or sign in (issue #54).
+    if flags & 0x04 == 0 {
+        return Err("user-verification flag not set".into());
+    }
     let sign_count = u32::from_be_bytes(auth_data[33..37].try_into().unwrap());
     let mut attested = None;
     if flags & 0x40 != 0 {
@@ -684,6 +803,9 @@ fn parse_auth_data(auth_data: &[u8], rp_id: &str) -> Result<ParsedAuthData, Stri
             return Err("attested credential data truncated".into());
         }
         let cred_len = u16::from_be_bytes(auth_data[53..55].try_into().unwrap()) as usize;
+        if cred_len > 1023 {
+            return Err("credential id too long".into());
+        }
         let cred_start = 55;
         let cred_end = cred_start + cred_len;
         if auth_data.len() < cred_end {
@@ -703,6 +825,9 @@ fn parse_auth_data(auth_data: &[u8], rp_id: &str) -> Result<ParsedAuthData, Stri
 }
 
 fn parse_attestation_object(bytes: &[u8]) -> Result<(Vec<u8>, String, Cbor), String> {
+    if bytes.len() > MAX_ATTESTATION_BYTES {
+        return Err("attestationObject too large".into());
+    }
     let mut offset = 0;
     let value = cbor_parse(bytes, &mut offset, 0)?;
     let Cbor::Map(entries) = value else {
@@ -741,6 +866,9 @@ enum CredKey {
 }
 
 fn parse_cose_key(bytes: &[u8]) -> Result<CredKey, String> {
+    if bytes.len() > MAX_COSE_KEY_BYTES {
+        return Err("COSE key too large".into());
+    }
     let mut offset = 0;
     let value = cbor_parse(bytes, &mut offset, 0)?;
     let Cbor::Map(entries) = value else {
@@ -891,9 +1019,10 @@ fn cbor_parse(bytes: &[u8], offset: &mut usize, depth: usize) -> Result<Cbor, St
         2 | 3 => {
             let len = usize::try_from(argument(offset)?)
                 .map_err(|_| "CBOR string too large".to_string())?;
-            let slice = bytes
-                .get(*offset..*offset + len)
-                .ok_or("truncated CBOR string")?;
+            let end = offset
+                .checked_add(len)
+                .ok_or("CBOR string too large".to_string())?;
+            let slice = bytes.get(*offset..end).ok_or("truncated CBOR string")?;
             *offset += len;
             if major == 2 {
                 Ok(Cbor::Bytes(slice.to_vec()))
@@ -906,10 +1035,14 @@ fn cbor_parse(bytes: &[u8], offset: &mut usize, depth: usize) -> Result<Cbor, St
         4 => {
             let len = usize::try_from(argument(offset)?)
                 .map_err(|_| "CBOR array too large".to_string())?;
-            if len > bytes.len() {
+            // Each element needs at least one input byte. Bounding
+            // by *remaining* input (and not preallocating the
+            // claimed length) stops a tiny crafted header from
+            // amplifying into a huge allocation (issue #54).
+            if len > bytes.len().saturating_sub(*offset) {
                 return Err("CBOR array length exceeds input".into());
             }
-            let mut items = Vec::with_capacity(len);
+            let mut items = Vec::with_capacity(len.min(32));
             for _ in 0..len {
                 items.push(cbor_parse(bytes, offset, depth + 1)?);
             }
@@ -918,10 +1051,11 @@ fn cbor_parse(bytes: &[u8], offset: &mut usize, depth: usize) -> Result<Cbor, St
         5 => {
             let len =
                 usize::try_from(argument(offset)?).map_err(|_| "CBOR map too large".to_string())?;
-            if len > bytes.len() {
+            // Each entry needs at least two input bytes (key+value).
+            if len > bytes.len().saturating_sub(*offset) / 2 {
                 return Err("CBOR map length exceeds input".into());
             }
-            let mut entries = Vec::with_capacity(len);
+            let mut entries = Vec::with_capacity(len.min(32));
             for _ in 0..len {
                 let key = cbor_parse(bytes, offset, depth + 1)?;
                 let value = cbor_parse(bytes, offset, depth + 1)?;
@@ -945,6 +1079,7 @@ pub async fn page() -> impl IntoResponse {
     (
         [
             (header::CONTENT_TYPE, "text/html; charset=utf-8"),
+            (header::REFERRER_POLICY, "no-referrer"),
             (
                 header::CONTENT_SECURITY_POLICY,
                 "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; form-action 'none'",
@@ -974,13 +1109,21 @@ const PAGE_HTML: &str = r#"<!DOCTYPE html>
 <body>
 <main>
   <h1 id="title">Veyhost passkey</h1>
-  <p id="status">Preparing…</p>
-  <button id="go" disabled>Continue</button>
+  <p id="status">Enter the confirmation code shown in the Veyhost app.</p>
+  <p><input id="code" inputmode="numeric" autocomplete="one-time-code"
+       maxlength="6" placeholder="123456" aria-label="Confirmation code"
+       style="font-size:1.4rem;letter-spacing:.3em;text-align:center;width:9em;
+              padding:.4rem;border-radius:.5rem;border:1px solid #445"></p>
+  <button id="go">Continue</button>
   <p>Only continue if you started this from the Veyhost app just now.
      This link expires in a few minutes and works once.</p>
 </main>
 <script>
-const ticket = new URLSearchParams(location.search).get("ticket");
+// Ticket arrives in the fragment so it is never sent to the
+// server (no access-log / Referer leakage); strip it from the
+// address bar/history immediately after reading it.
+const ticket = new URLSearchParams(location.hash.slice(1)).get("ticket");
+history.replaceState(null, "", location.pathname);
 const statusEl = document.getElementById("status");
 const goBtn = document.getElementById("go");
 const titleEl = document.getElementById("title");
@@ -999,20 +1142,30 @@ const bufToB64url = (buf) => {
   return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
 };
 async function main() {
-  if (!ticket) { statusEl.textContent = "Missing ticket. Start again from the Veyhost app."; return; }
+  if (!ticket) { statusEl.textContent = "Missing ticket. Start again from the Veyhost app."; goBtn.disabled = true; return; }
   if (!window.PublicKeyCredential) {
     statusEl.textContent = "This browser does not support passkeys. Use password sign-in in the app.";
+    goBtn.disabled = true;
     return;
   }
+  const codeEl = document.getElementById("code");
+  codeEl.focus();
+  await new Promise((resolve) => { goBtn.onclick = resolve; });
+  const confirmCode = codeEl.value.trim();
+  goBtn.disabled = true;
+  statusEl.textContent = "Preparing…";
   let options;
   try {
-    const res = await fetch("/v1/passkeys/ticket/" + ticket + "/options");
+    const res = await fetch("/v1/passkeys/ticket/" + ticket + "/options", {
+      headers: { "x-veyhost-confirm-code": confirmCode },
+    });
     options = await res.json();
     if (!res.ok) throw new Error(options.error || res.status);
   } catch (e) {
-    statusEl.textContent = "This passkey link is no longer valid (" + e.message + "). Start again from the app.";
+    statusEl.textContent = "Could not start (" + e.message + "). Check the code in the app and reload this page, or start again from the app.";
     return;
   }
+  codeEl.style.display = "none";
   const pk = options.publicKey;
   pk.challenge = b64urlToBuf(pk.challenge);
   if (options.kind === "enroll") {
@@ -1037,6 +1190,7 @@ async function main() {
         : await navigator.credentials.get({ publicKey: pk });
       const r = cred.response;
       const payload = {
+        confirm_code: confirmCode,
         credential: {
           id: cred.id,
           type: cred.type,
@@ -1106,6 +1260,30 @@ mod tests {
         let response = app
             .clone()
             .oneshot(builder.body(Body::from(body.to_string())).unwrap())
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let json = serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
+        (status, json)
+    }
+
+    async fn options_call(
+        app: &Router,
+        ticket_id: &str,
+        code: Option<&str>,
+    ) -> (StatusCode, serde_json::Value) {
+        let mut builder = Request::builder()
+            .method("GET")
+            .uri(format!("/v1/passkeys/ticket/{ticket_id}/options"))
+            .header("host", HOST)
+            .header("origin", ORIGIN);
+        if let Some(code) = code {
+            builder = builder.header("x-veyhost-confirm-code", code);
+        }
+        let response = app
+            .clone()
+            .oneshot(builder.body(Body::empty()).unwrap())
             .await
             .unwrap();
         let status = response.status();
@@ -1276,20 +1454,27 @@ mod tests {
         assert_eq!(status, StatusCode::OK, "{ticket}");
         let ticket_id = ticket["ticket_id"].as_str().unwrap().to_string();
         let poll_secret = ticket["poll_secret"].as_str().unwrap().to_string();
-        assert!(ticket["browser_url"].as_str().unwrap().contains(&ticket_id));
-        let (status, options) = call(
-            &app,
-            "GET",
-            &format!("/v1/passkeys/ticket/{ticket_id}/options"),
-            None,
-            serde_json::json!({}),
-        )
-        .await;
+        let confirm_code = ticket["confirm_code"].as_str().unwrap().to_string();
+        assert_eq!(confirm_code.len(), 6);
+        // Ticket is in the fragment, never the query string (#54).
+        assert_eq!(
+            ticket["browser_url"].as_str().unwrap(),
+            format!("/passkey#ticket={ticket_id}")
+        );
+        // Options are not released without the app-shown code.
+        let (status, _) = options_call(&app, &ticket_id, None).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let (status, options) = options_call(&app, &ticket_id, Some(&confirm_code)).await;
         assert_eq!(status, StatusCode::OK, "{options}");
         assert_eq!(options["kind"], "enroll");
+        assert_eq!(
+            options["publicKey"]["authenticatorSelection"]["userVerification"],
+            "required"
+        );
         assert_eq!(options["publicKey"]["rp"]["id"], "localhost");
         let challenge = options["publicKey"]["challenge"].as_str().unwrap();
-        let payload = authenticator.create(challenge, ORIGIN);
+        let mut payload = authenticator.create(challenge, ORIGIN);
+        payload["confirm_code"] = serde_json::json!(confirm_code);
         let (status, out) = call(
             &app,
             "POST",
@@ -1336,6 +1521,7 @@ mod tests {
         assert_eq!(status, StatusCode::OK, "{ticket}");
         let ticket_id = ticket["ticket_id"].as_str().unwrap().to_string();
         let poll_secret = ticket["poll_secret"].as_str().unwrap().to_string();
+        let confirm_code = ticket["confirm_code"].as_str().unwrap().to_string();
         // Wrong poll secret is refused before completion too.
         let (status, _) = call(
             &app,
@@ -1356,20 +1542,15 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(poll["status"], "pending");
-        let (_, options) = call(
-            &app,
-            "GET",
-            &format!("/v1/passkeys/ticket/{ticket_id}/options"),
-            None,
-            serde_json::json!({}),
-        )
-        .await;
+        let (_, options) = options_call(&app, &ticket_id, Some(&confirm_code)).await;
         assert_eq!(options["kind"], "login");
+        assert_eq!(options["publicKey"]["userVerification"], "required");
         let challenge = options["publicKey"]["challenge"]
             .as_str()
             .unwrap()
             .to_string();
-        let payload = authenticator.get(&challenge, ORIGIN, account_id.as_bytes());
+        let mut payload = authenticator.get(&challenge, ORIGIN, account_id.as_bytes());
+        payload["confirm_code"] = serde_json::json!(confirm_code);
         let (status, out) = call(
             &app,
             "POST",
@@ -1423,19 +1604,14 @@ mod tests {
         )
         .await;
         let ticket_id = ticket["ticket_id"].as_str().unwrap().to_string();
-        let (_, options) = call(
-            &app,
-            "GET",
-            &format!("/v1/passkeys/ticket/{ticket_id}/options"),
-            None,
-            serde_json::json!({}),
-        )
-        .await;
+        let confirm_code = ticket["confirm_code"].as_str().unwrap().to_string();
+        let (_, options) = options_call(&app, &ticket_id, Some(&confirm_code)).await;
         let challenge = options["publicKey"]["challenge"]
             .as_str()
             .unwrap()
             .to_string();
-        let payload = authenticator.get(&challenge, ORIGIN, account_id.as_bytes());
+        let mut payload = authenticator.get(&challenge, ORIGIN, account_id.as_bytes());
+        payload["confirm_code"] = serde_json::json!(confirm_code);
         let (status, out) = call(
             &app,
             "POST",
@@ -1458,19 +1634,15 @@ mod tests {
         )
         .await;
         let ticket_id = ticket["ticket_id"].as_str().unwrap().to_string();
-        let (_, options) = call(
-            &app,
-            "GET",
-            &format!("/v1/passkeys/ticket/{ticket_id}/options"),
-            None,
-            serde_json::json!({}),
-        )
-        .await;
+        let confirm_code = ticket["confirm_code"].as_str().unwrap().to_string();
+        let (_, options) = options_call(&app, &ticket_id, Some(&confirm_code)).await;
         let challenge = options["publicKey"]["challenge"]
             .as_str()
             .unwrap()
             .to_string();
-        let payload = authenticator.get(&challenge, "https://evil.example", account_id.as_bytes());
+        let mut payload =
+            authenticator.get(&challenge, "https://evil.example", account_id.as_bytes());
+        payload["confirm_code"] = serde_json::json!(confirm_code);
         let (status, out) = call(
             &app,
             "POST",
@@ -1512,13 +1684,67 @@ mod tests {
         assert_eq!(list["passkeys"].as_array().unwrap().len(), 0);
     }
 
+    #[test]
+    fn cbor_and_uv_guards() {
+        // Crafted container headers claiming huge lengths on tiny
+        // input are refused by remaining-input bounds (#54).
+        for crafted in [
+            vec![0x9a, 0xff, 0xff, 0xff, 0xff], // array(4294967295)
+            vec![0xba, 0xff, 0xff, 0xff, 0xff], // map(4294967295)
+            vec![0x5b, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff], // bytes(huge)
+        ] {
+            let mut offset = 0;
+            assert!(cbor_parse(&crafted, &mut offset, 0).is_err());
+        }
+        assert!(parse_attestation_object(&vec![0u8; MAX_ATTESTATION_BYTES + 1]).is_err());
+        // Presence without user verification is refused.
+        let mut auth_data = Vec::new();
+        auth_data.extend(Sha256::digest(b"localhost"));
+        auth_data.push(0x01); // UP only, no UV
+        auth_data.extend(1u32.to_be_bytes());
+        let err = parse_auth_data(&auth_data, "localhost").err().unwrap();
+        assert!(err.contains("user-verification"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn wrong_confirm_codes_burn_ticket() {
+        let app = router(open_db(":memory:").unwrap());
+        let (_, auth) = call(
+            &app,
+            "POST",
+            "/v1/accounts/register",
+            None,
+            serde_json::json!({"email": "code@example.com", "password": "long-password-1"}),
+        )
+        .await;
+        let token = auth["token"].as_str().unwrap().to_string();
+        let (_, ticket) = call(
+            &app,
+            "POST",
+            "/v1/passkeys/enroll-ticket",
+            Some(&token),
+            serde_json::json!({"label": "x"}),
+        )
+        .await;
+        let ticket_id = ticket["ticket_id"].as_str().unwrap().to_string();
+        let code = ticket["confirm_code"].as_str().unwrap().to_string();
+        let wrong = if code == "000000" { "111111" } else { "000000" };
+        for _ in 0..MAX_CODE_ATTEMPTS {
+            let (status, _) = options_call(&app, &ticket_id, Some(wrong)).await;
+            assert_eq!(status, StatusCode::FORBIDDEN);
+        }
+        // Burned: even the right code no longer works.
+        let (status, _) = options_call(&app, &ticket_id, Some(&code)).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
     #[tokio::test]
     async fn passkey_page_is_served() {
         let app = router(open_db(":memory:").unwrap());
         let response = app
             .oneshot(
                 Request::builder()
-                    .uri("/passkey?ticket=abc")
+                    .uri("/passkey")
                     .header("host", HOST)
                     .body(Body::empty())
                     .unwrap(),
@@ -1530,5 +1756,10 @@ mod tests {
         let html = String::from_utf8_lossy(&bytes);
         assert!(html.contains("navigator.credentials"));
         assert!(html.contains("Only continue if you started this"));
+        assert!(
+            html.contains("location.hash"),
+            "ticket must come from fragment"
+        );
+        assert!(!html.contains("location.search"));
     }
 }

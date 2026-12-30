@@ -14,6 +14,7 @@ use uuid::Uuid;
 use veyhost_store::{
     auth_label, identity_certificate_info, identity_public_key, identity_security_key_info,
 };
+use zeroize::Zeroize;
 
 use crate::components::*;
 use crate::shell::{Confirm, Shell};
@@ -130,6 +131,17 @@ impl HostForm {
     }
 }
 
+// Issue #58: typed secrets in form buffers are zeroized when the
+// form is dropped (closed, replaced, or the app locks/exits),
+// not merely when a submit path remembers to clear them.
+impl Drop for HostForm {
+    fn drop(&mut self) {
+        self.password.zeroize();
+        self.key_text.zeroize();
+        self.key_passphrase.zeroize();
+    }
+}
+
 /// Connect-time password prompt for a host with no stored
 /// credential (or an "ask at connect" identity): type the login
 /// here instead of hitting a dead end, optionally saving it to
@@ -149,6 +161,12 @@ pub(crate) struct ConnectPrompt {
     pub cursor: usize,
     pub cursor_field: usize,
     pub error: Option<String>,
+}
+
+impl Drop for ConnectPrompt {
+    fn drop(&mut self) {
+        self.password.zeroize();
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -177,6 +195,13 @@ pub(crate) struct IdentityForm {
     pub error: Option<String>,
     /// Public key of a just-generated identity, shown with a Copy action.
     pub generated_public: Option<String>,
+}
+
+impl Drop for IdentityForm {
+    fn drop(&mut self) {
+        // fields[2] is the password/passphrase (#58).
+        self.fields[2].zeroize();
+    }
 }
 
 impl IdentityForm {
@@ -486,7 +511,7 @@ impl Shell {
                         ("gate-field", 0),
                         "Master password",
                         &self.gate_password,
-                        "At least 8 characters; longer is stronger",
+                        "At least 12 characters; longer is stronger",
                         self.gate_field == 0,
                         !self.gate_show_password,
                         (self.gate_field == 0).then(|| {

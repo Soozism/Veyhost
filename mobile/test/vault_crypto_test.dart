@@ -27,7 +27,11 @@ void main() {
         'ciphertext_b64':
             'ExNfg74K84ttRkEfw+oQL0dbbfPPLoOD/B2c9lI1e6krdWGWe/OhE9bpbO6YTUky',
       },
+      // Recorded parameters (issue #59) round-trip and are used.
+      'kdf': {'m_cost_kib': 19456, 't_cost': 2, 'p_cost': 1, 'version': 19},
     });
+    expect(wrapped.kdf?.mCostKib, 19456);
+    expect(wrapped.toJson()['kdf'], isNotNull);
     final key = await unwrapVaultKey(wrapped, 'correct horse battery staple');
     expect(base64Encode(key), _vaultKeyB64);
   });
@@ -124,6 +128,23 @@ void main() {
     expect(base64Encode(key), _vaultKeyB64);
     expect(
       () => parseRecoveryKey('not-a-key'),
+      throwsA(isA<VaultCryptoException>()),
+    );
+    // Issue #59: the same key with its checksum group parses;
+    // a one-digit typo is malformed, not a different key.
+    final checksummed = await unwrapVaultKeyWithRecovery(
+      const EncryptedBlob(
+        nonceB64: 'PCKOlulcY+PY5cfa0rKsdFDIRcR3ppTe',
+        ciphertextB64:
+            'gNNAWwp8WQL40B7JzNb3yfMfB/CZhkb7zsoyjq3KTNuAw/YemZOraOZSnGr3FHt2',
+      ),
+      '4e987f64-7ba778e4-2cb257c9-65370309-86193e86-6a548d37-baf70afd-1448b66f-2169',
+    );
+    expect(base64Encode(checksummed), _vaultKeyB64);
+    expect(
+      () => parseRecoveryKey(
+        '0e987f64-7ba778e4-2cb257c9-65370309-86193e86-6a548d37-baf70afd-1448b66f-2169',
+      ),
       throwsA(isA<VaultCryptoException>()),
     );
   });

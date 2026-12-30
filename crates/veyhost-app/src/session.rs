@@ -18,7 +18,8 @@
 //! worker. Pull progress and aggregated Compose logs stream back
 //! as events; nothing blocks the UI thread.
 //!
-//! Ops pages (Services #14, Logs #15, Network #19) and snippet runs
+//! Ops pages (Services #14, Logs #15, Network #19), the Files/Git
+//! tab (#122, server git over exec channels) and snippet runs
 //! (#8) also ride the same connection: one exec channel per fetch /
 //! action / run, scripts on stdin via `exec sh` exactly like the
 //! collector, parsing on the worker task. Log follow is a streaming
@@ -54,6 +55,7 @@ use veyhost_docker::{
     mark_image_usage, mark_network_usage, mark_volume_usage, parse_discovery,
 };
 use veyhost_monitor::{COLLECTOR_COMMAND, ParseError, Sample, collector_script_bytes};
+use veyhost_ops::git::{GitAction, GitDiscovery, GitSnapshot};
 use veyhost_ops::logs::{LogEntry, LogFailure, LogQuery};
 use veyhost_ops::network::NetworkSnapshot;
 use veyhost_ops::services::{ServiceAction, ServicesSnapshot};
@@ -107,6 +109,14 @@ pub enum SessionCmd {
         spec: TransferSpec,
         control: Arc<TransferControl>,
     },
+    /// Hand out a clone of this session's SFTP client (opening
+    /// the subsystem on first use) so a server->server transfer
+    /// (issue #124) can stream between two sessions' clients.
+    /// The client is a multiplexed handle; the session keeps
+    /// owning the connection and its teardown.
+    SftpClient {
+        reply: oneshot::Sender<Result<SftpClient, String>>,
+    },
     /// Download a remote file to a temp copy, open it in the
     /// system editor, re-upload on every save.
     EditStart {
@@ -115,6 +125,21 @@ pub enum SessionCmd {
     },
     EditStop {
         edit: u64,
+    },
+    /// In-app editor (issue #123): download a remote file as
+    /// capped text over SFTP. `op` is the files operation id;
+    /// the shell routes the result by op (the workspace may be
+    /// using this host as its SFTP peer).
+    EditorLoad {
+        op: u64,
+        remote_path: String,
+    },
+    /// In-app editor save: write the buffer back over SFTP
+    /// (truncate-in-place, preserving mode/symlink target).
+    EditorSave {
+        op: u64,
+        remote_path: String,
+        contents: String,
     },
     /// Fetch daemon info + container list/stats. `op` is the
     /// docker operation id; stale snapshots are ignored.
@@ -216,6 +241,19 @@ pub enum SessionCmd {
         op: u64,
         command: String,
     },
+    /// Git tab read (issue #122): discover repositories under a
+    /// folder, or snapshot one repository. Scripts on stdin via
+    /// `exec sh -s -- '<path>'`, parsed on the worker.
+    GitFetch {
+        op: u64,
+        kind: GitFetchKind,
+    },
+    /// One mutating Git action (the shell confirmed the
+    /// destructive ones already, with the consequence named).
+    GitRun {
+        op: u64,
+        action: GitAction,
+    },
     Close,
 }
 
@@ -224,6 +262,12 @@ pub enum OpsFetchKind {
     Logs(LogQuery),
     Network,
     Services,
+}
+
+/// Which Git read an [`SessionCmd::GitFetch`] runs (issue #122).
+pub enum GitFetchKind {
+    Discover { root: String },
+    Snapshot { repo: String },
 }
 
 /// One finished (non-follow) journal query: the entries plus the
@@ -444,6 +488,19 @@ pub enum SessionEvent {
         message: String,
         finished: bool,
     },
+    /// In-app editor load finished (issue #123): the capped
+    /// text, or why it was refused (too large / binary / …).
+    EditorLoaded {
+        op: u64,
+        path: String,
+        result: Result<String, String>,
+    },
+    /// In-app editor save finished (issue #123).
+    EditorSaved {
+        op: u64,
+        path: String,
+        result: Result<(), String>,
+    },
     DockerSnapshot {
         id: u64,
         host_id: Uuid,
@@ -578,6 +635,33 @@ pub enum SessionEvent {
         op: u64,
         result: Result<Box<SnippetOutput>, String>,
     },
+    /// Discovered repositories under a folder (issue #122).
+    GitDiscovery {
+        id: u64,
+        host_id: Uuid,
+        op: u64,
+        root: String,
+        result: Result<Box<GitDiscovery>, String>,
+    },
+    /// One repository snapshot (issue #122). `repo` is the folder
+    /// that was probed; the snapshot's `root` is the worktree top.
+    GitSnapshot {
+        id: u64,
+        host_id: Uuid,
+        op: u64,
+        repo: String,
+        result: Result<Box<GitSnapshot>, String>,
+    },
+    /// A Git action finished; `message` is git's own summary or
+    /// the classified failure. The shell refreshes the snapshot
+    /// either way, so partial effects are visible.
+    GitActionDone {
+        id: u64,
+        host_id: Uuid,
+        op: u64,
+        action: GitAction,
+        message: Result<String, String>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -692,6 +776,21 @@ impl TermSession {
             .unbounded_send(SessionCmd::TransferStart { job, spec, control });
     }
 
+    /// Ask the worker for its SFTP client handle (issue #124
+    /// peer transfer). Resolves Err when the session is gone or
+    /// the server has no SFTP subsystem.
+    pub fn request_sftp_client(&self) -> oneshot::Receiver<Result<SftpClient, String>> {
+        let (reply, rx) = oneshot::channel();
+        if self
+            .cmd_tx
+            .unbounded_send(SessionCmd::SftpClient { reply })
+            .is_err()
+        {
+            // Receiver resolves as cancelled; caller reports it.
+        }
+        rx
+    }
+
     pub fn edit_start(&self, edit: u64, remote_path: String) {
         let _ = self
             .cmd_tx
@@ -700,6 +799,20 @@ impl TermSession {
 
     pub fn edit_stop(&self, edit: u64) {
         let _ = self.cmd_tx.unbounded_send(SessionCmd::EditStop { edit });
+    }
+
+    pub fn editor_load(&self, op: u64, remote_path: String) {
+        let _ = self
+            .cmd_tx
+            .unbounded_send(SessionCmd::EditorLoad { op, remote_path });
+    }
+
+    pub fn editor_save(&self, op: u64, remote_path: String, contents: String) {
+        let _ = self.cmd_tx.unbounded_send(SessionCmd::EditorSave {
+            op,
+            remote_path,
+            contents,
+        });
     }
 
     pub fn docker_refresh(&self, op: u64) {
@@ -795,6 +908,18 @@ impl TermSession {
         let _ = self
             .cmd_tx
             .unbounded_send(SessionCmd::SnippetRun { op, command });
+    }
+
+    pub fn git_fetch(&self, op: u64, kind: GitFetchKind) {
+        let _ = self
+            .cmd_tx
+            .unbounded_send(SessionCmd::GitFetch { op, kind });
+    }
+
+    pub fn git_run(&self, op: u64, action: GitAction) {
+        let _ = self
+            .cmd_tx
+            .unbounded_send(SessionCmd::GitRun { op, action });
     }
 
     pub fn request_close(&self) {
@@ -1096,6 +1221,20 @@ struct MonitorChannel {
 /// collector failure produced), keep line breaks for the Monitor
 /// error card, and trim blank edges. The status bar additionally
 /// collapses this to one truncated line.
+/// Keep only the last `max` bytes of a remote stderr tail
+/// (issue #60). The cut must land on a char boundary: stderr is
+/// attacker/server-controlled UTF-8 (via `from_utf8_lossy`), and
+/// draining at a raw byte offset inside a multi-byte char panics.
+fn trim_stderr_tail(tail: &mut String, max: usize) {
+    if tail.len() > max {
+        let mut cut = tail.len() - max;
+        while cut < tail.len() && !tail.is_char_boundary(cut) {
+            cut += 1;
+        }
+        tail.drain(..cut);
+    }
+}
+
 fn sanitize_collector_stderr(raw: &str) -> String {
     raw.chars()
         .filter(|c| *c == '\n' || *c == '\t' || !c.is_control())
@@ -1369,10 +1508,7 @@ async fn run_session(
                     }
                     Some(ExecEvent::Stderr(bytes)) => {
                         channel.stderr_tail.push_str(&String::from_utf8_lossy(&bytes));
-                        if channel.stderr_tail.len() > 1000 {
-                            let cut = channel.stderr_tail.len() - 1000;
-                            channel.stderr_tail.drain(..cut);
-                        }
+                        trim_stderr_tail(&mut channel.stderr_tail, 1000);
                     }
                     Some(ExecEvent::ExitStatus(code)) => {
                         channel.exit_status = Some(code);
@@ -1563,6 +1699,10 @@ async fn run_session(
                         }
                     }
                 }
+                Some(SessionCmd::SftpClient { reply }) => {
+                    let result = ensure_sftp(&connection, &mut sftp).await;
+                    let _ = reply.send(result);
+                }
                 Some(SessionCmd::EditStart { edit, remote_path }) => {
                     match ensure_sftp(&connection, &mut sftp).await {
                         Ok(client) => {
@@ -1598,6 +1738,60 @@ async fn run_session(
                 Some(SessionCmd::EditStop { edit }) => {
                     if let Some(task) = edit_tasks.remove(&edit) {
                         task.abort();
+                    }
+                }
+                Some(SessionCmd::EditorLoad { op, remote_path }) => {
+                    match ensure_sftp(&connection, &mut sftp).await {
+                        Ok(client) => {
+                            let event_tx = event_tx.clone();
+                            tokio::spawn(async move {
+                                let result = client
+                                    .read_editor_text(&remote_path)
+                                    .await
+                                    .map_err(|e| e.user_message());
+                                let _ = event_tx.unbounded_send(SessionEvent::EditorLoaded {
+                                                                        op,
+                                    path: remote_path,
+                                    result,
+                                });
+                            });
+                        }
+                        Err(message) => {
+                            let _ = event_tx.unbounded_send(SessionEvent::EditorLoaded {
+                                                                op,
+                                path: remote_path,
+                                result: Err(message),
+                            });
+                        }
+                    }
+                }
+                Some(SessionCmd::EditorSave {
+                    op,
+                    remote_path,
+                    contents,
+                }) => {
+                    match ensure_sftp(&connection, &mut sftp).await {
+                        Ok(client) => {
+                            let event_tx = event_tx.clone();
+                            tokio::spawn(async move {
+                                let result = client
+                                    .write_editor_text(&remote_path, &contents)
+                                    .await
+                                    .map_err(|e| e.user_message());
+                                let _ = event_tx.unbounded_send(SessionEvent::EditorSaved {
+                                                                        op,
+                                    path: remote_path,
+                                    result,
+                                });
+                            });
+                        }
+                        Err(message) => {
+                            let _ = event_tx.unbounded_send(SessionEvent::EditorSaved {
+                                                                op,
+                                path: remote_path,
+                                result: Err(message),
+                            });
+                        }
                     }
                 }
                 Some(SessionCmd::DockerRefresh { op }) => {
@@ -2029,6 +2223,29 @@ async fn run_session(
                         });
                     }));
                 }
+                Some(SessionCmd::GitFetch { op, kind }) => {
+                    ops_tasks.retain(|task| !task.is_finished());
+                    let connection = connection.clone();
+                    let event_tx = event_tx.clone();
+                    ops_tasks.push(tokio::spawn(async move {
+                        run_git_fetch(id, host_id, op, kind, connection, event_tx).await;
+                    }));
+                }
+                Some(SessionCmd::GitRun { op, action }) => {
+                    ops_tasks.retain(|task| !task.is_finished());
+                    let connection = connection.clone();
+                    let event_tx = event_tx.clone();
+                    ops_tasks.push(tokio::spawn(async move {
+                        let message = run_git_action(&connection, &action).await;
+                        let _ = event_tx.unbounded_send(SessionEvent::GitActionDone {
+                            id,
+                            host_id,
+                            op,
+                            action,
+                            message,
+                        });
+                    }));
+                }
                 Some(SessionCmd::Close) | None => {
                     // Tab closed / vault locked / user disconnect:
                     // tear down promptly and say so. Closing the exec
@@ -2373,10 +2590,7 @@ async fn run_log_follow(
             }
             Some(ExecEvent::Stderr(bytes)) => {
                 stderr_tail.push_str(&String::from_utf8_lossy(&bytes));
-                if stderr_tail.len() > 2000 {
-                    let cut = stderr_tail.len() - 2000;
-                    stderr_tail.drain(..cut);
-                }
+                trim_stderr_tail(&mut stderr_tail, 2000);
             }
             Some(ExecEvent::ExitStatus(code)) => exit_code = Some(code as i32),
             Some(ExecEvent::Eof) => {}
@@ -2470,6 +2684,124 @@ async fn run_snippet(
         timed_out: captured.timed_out,
         truncated: captured.truncated,
     }))
+}
+
+// ---------- Git tab (issue #122) ----------
+
+/// Discovery walks a folder tree; a snapshot is a handful of git
+/// reads. Neither may hang the tab.
+const GIT_FETCH_TIMEOUT: Duration = Duration::from_secs(30);
+/// Clone/pull/push talk to a remote and move data; local actions
+/// (commit/stage/switch) are fast but a huge index can crawl.
+const GIT_REMOTE_TIMEOUT: Duration = Duration::from_secs(180);
+const GIT_LOCAL_TIMEOUT: Duration = Duration::from_secs(60);
+const GIT_SNAPSHOT_CAP: usize = 2 * 1024 * 1024;
+const GIT_ACTION_CAP: usize = 256 * 1024;
+
+/// One Git read: build the `exec sh -s -- '<path>'` command, feed
+/// the script on stdin, parse here on the worker. A timeout is an
+/// `Err` the tab shows as-is; git-missing / not-a-repository are
+/// typed snapshot states, not errors.
+async fn run_git_fetch(
+    id: u64,
+    host_id: Uuid,
+    op: u64,
+    kind: GitFetchKind,
+    connection: Arc<SshConnection>,
+    event_tx: mpsc::UnboundedSender<SessionEvent>,
+) {
+    match kind {
+        GitFetchKind::Discover { root } => {
+            let result = async {
+                let command =
+                    veyhost_ops::git::build_discover_command(&root).map_err(|e| e.to_string())?;
+                let captured = run_exec_capture(
+                    &connection,
+                    &command,
+                    Some(&veyhost_ops::git::discover_script_bytes()),
+                    GIT_FETCH_TIMEOUT,
+                    GIT_SNAPSHOT_CAP,
+                )
+                .await?;
+                if captured.timed_out {
+                    return Err(format!(
+                        "Repository discovery under {root} did not finish within {} seconds.",
+                        GIT_FETCH_TIMEOUT.as_secs()
+                    ));
+                }
+                Ok::<_, String>(Box::new(veyhost_ops::git::parse_discover_output(
+                    &captured_text(&captured.stdout),
+                )))
+            }
+            .await;
+            let _ = event_tx.unbounded_send(SessionEvent::GitDiscovery {
+                id,
+                host_id,
+                op,
+                root,
+                result,
+            });
+        }
+        GitFetchKind::Snapshot { repo } => {
+            let result = async {
+                let command =
+                    veyhost_ops::git::build_snapshot_command(&repo).map_err(|e| e.to_string())?;
+                let captured = run_exec_capture(
+                    &connection,
+                    &command,
+                    Some(&veyhost_ops::git::snapshot_script_bytes()),
+                    GIT_FETCH_TIMEOUT,
+                    GIT_SNAPSHOT_CAP,
+                )
+                .await?;
+                if captured.timed_out {
+                    return Err(format!(
+                        "Reading the repository at {repo} did not finish within {} seconds.",
+                        GIT_FETCH_TIMEOUT.as_secs()
+                    ));
+                }
+                Ok::<_, String>(Box::new(veyhost_ops::git::parse_snapshot_output(
+                    &captured_text(&captured.stdout),
+                    &repo,
+                )))
+            }
+            .await;
+            let _ = event_tx.unbounded_send(SessionEvent::GitSnapshot {
+                id,
+                host_id,
+                op,
+                repo,
+                result,
+            });
+        }
+    }
+}
+
+/// One Git action. Exit 0 is reported with git's own summary; the
+/// shell refreshes the snapshot right after either way, which is
+/// where the truth is read back.
+async fn run_git_action(connection: &SshConnection, action: &GitAction) -> Result<String, String> {
+    let command = veyhost_ops::git::build_git_action_command(action).map_err(|e| e.to_string())?;
+    let timeout = match action {
+        GitAction::Pull { .. }
+        | GitAction::Push { .. }
+        | GitAction::Fetch { .. }
+        | GitAction::Clone { .. } => GIT_REMOTE_TIMEOUT,
+        _ => GIT_LOCAL_TIMEOUT,
+    };
+    let captured = run_exec_capture(connection, &command, None, timeout, GIT_ACTION_CAP).await?;
+    if captured.timed_out {
+        return Err(format!(
+            "{} did not finish within {} seconds; the channel was closed,              so check the repository state before retrying",
+            action.label(),
+            timeout.as_secs()
+        ));
+    }
+    veyhost_ops::git::classify_git_result(
+        &captured_text(&captured.stdout),
+        &captured_text(&captured.stderr),
+        captured.exit_code,
+    )
 }
 
 /// Open the SFTP subsystem on first use. A server without SFTP
@@ -2975,35 +3307,35 @@ async fn run_files_op(client: &SftpClient, kind: FilesOpKind) -> Result<String, 
     }
 }
 
-/// One transfer job: progress throttled to ~10/s (plus file
-/// boundaries), conflicts bridged to the UI dialog. A dropped
-/// conflict reply (lock/disconnect) resolves as Skip.
-async fn run_transfer_job(
-    _id: u64,
-    host_id: Uuid,
-    job: u64,
-    client: SftpClient,
-    spec: TransferSpec,
-    control: Arc<TransferControl>,
+/// Progress sink for one transfer job: throttled to ~10/s plus
+/// file boundaries.
+fn transfer_progress_sink(
     event_tx: mpsc::UnboundedSender<SessionEvent>,
-) {
-    let progress_tx = event_tx.clone();
+    job: u64,
+) -> impl FnMut(&TransferProgress) + Send {
     let mut last_sent = Instant::now() - Duration::from_secs(1);
     let mut last_file = String::new();
-    let mut progress = move |p: &TransferProgress| {
+    move |p: &TransferProgress| {
         let boundary = p.current_file != last_file || p.file_done >= p.file_total;
         if boundary || last_sent.elapsed() >= Duration::from_millis(100) {
             last_sent = Instant::now();
             last_file = p.current_file.clone();
-            let _ = progress_tx.unbounded_send(SessionEvent::TransferProgress {
+            let _ = event_tx.unbounded_send(SessionEvent::TransferProgress {
                 job,
                 progress: p.clone(),
             });
         }
-    };
-    let conflict_tx = event_tx.clone();
-    let mut resolver: ConflictResolver = Box::new(move |info: ConflictInfo| {
-        let conflict_tx = conflict_tx.clone();
+    }
+}
+
+/// Conflict resolver bridged to the UI dialog. A dropped reply
+/// (lock/disconnect) resolves as Skip, the safe decision.
+fn transfer_conflict_resolver(
+    event_tx: mpsc::UnboundedSender<SessionEvent>,
+    job: u64,
+) -> ConflictResolver {
+    Box::new(move |info: ConflictInfo| {
+        let conflict_tx = event_tx.clone();
         Box::pin(async move {
             let (reply_tx, reply_rx) = oneshot::channel();
             let sent = conflict_tx.unbounded_send(SessionEvent::TransferConflict {
@@ -3016,15 +3348,22 @@ async fn run_transfer_job(
             }
             reply_rx.await.unwrap_or((ConflictDecision::Skip, false))
         })
-    });
-    let outcome =
-        veyhost_sftp::run_transfer(&client, &spec, &control, &mut progress, &mut resolver).await;
+    })
+}
+
+fn send_transfer_outcome(
+    event_tx: &mpsc::UnboundedSender<SessionEvent>,
+    host_id: Uuid,
+    job: u64,
+    dest_dir: &str,
+    outcome: Result<TransferOutcome, veyhost_sftp::SftpError>,
+) {
     let outcome = match outcome {
         Ok(outcome) => outcome,
         Err(e) => {
             let mut outcome = TransferOutcome::default();
             outcome.errors.push(veyhost_sftp::TransferFileError {
-                path: spec.dest_dir.clone(),
+                path: dest_dir.to_string(),
                 message: e.user_message(),
             });
             outcome
@@ -3034,6 +3373,81 @@ async fn run_transfer_job(
         host_id,
         job,
         outcome,
+    });
+}
+
+/// One transfer job on this session's SFTP client.
+async fn run_transfer_job(
+    _id: u64,
+    host_id: Uuid,
+    job: u64,
+    client: SftpClient,
+    spec: TransferSpec,
+    control: Arc<TransferControl>,
+    event_tx: mpsc::UnboundedSender<SessionEvent>,
+) {
+    let mut progress = transfer_progress_sink(event_tx.clone(), job);
+    let mut resolver = transfer_conflict_resolver(event_tx.clone(), job);
+    let outcome =
+        veyhost_sftp::run_transfer(&client, &spec, &control, &mut progress, &mut resolver).await;
+    send_transfer_outcome(&event_tx, host_id, job, &spec.dest_dir, outcome);
+}
+
+/// Server->server transfer (issue #124): wait for both sessions'
+/// SFTP clients, then stream source -> dest on the session
+/// runtime. Neither session worker is blocked; if either session
+/// dies mid-transfer the SFTP requests fail and the job reports
+/// per-file errors with partials kept for resume. `host_id` is
+/// the primary (workspace) host the queue row belongs to.
+#[allow(clippy::too_many_arguments)]
+pub fn spawn_peer_transfer(
+    host_id: Uuid,
+    job: u64,
+    source: oneshot::Receiver<Result<SftpClient, String>>,
+    dest: oneshot::Receiver<Result<SftpClient, String>>,
+    spec: TransferSpec,
+    control: Arc<TransferControl>,
+    event_tx: mpsc::UnboundedSender<SessionEvent>,
+) {
+    runtime().spawn(async move {
+        let clients = async {
+            let source = source
+                .await
+                .map_err(|_| "Source session closed before the transfer started".to_string())??;
+            let dest = dest.await.map_err(|_| {
+                "Destination session closed before the transfer started".to_string()
+            })??;
+            Ok::<_, String>((source, dest))
+        }
+        .await;
+        let (source, dest) = match clients {
+            Ok(pair) => pair,
+            Err(message) => {
+                let mut outcome = TransferOutcome::default();
+                outcome.errors.push(veyhost_sftp::TransferFileError {
+                    path: spec.dest_dir.clone(),
+                    message,
+                });
+                let _ = event_tx.unbounded_send(SessionEvent::TransferDone {
+                    host_id,
+                    job,
+                    outcome,
+                });
+                return;
+            }
+        };
+        let mut progress = transfer_progress_sink(event_tx.clone(), job);
+        let mut resolver = transfer_conflict_resolver(event_tx.clone(), job);
+        let outcome = veyhost_sftp::run_remote_transfer(
+            &source,
+            &dest,
+            &spec,
+            &control,
+            &mut progress,
+            &mut resolver,
+        )
+        .await;
+        send_transfer_outcome(&event_tx, host_id, job, &spec.dest_dir, outcome);
     });
 }
 
@@ -3285,6 +3699,7 @@ pub fn run_local_files_op(
 mod tests {
     use super::{
         MAX_CONNECT_LOG_LINES, SessionKind, SessionState, TermSession, sanitize_collector_stderr,
+        trim_stderr_tail,
     };
     use std::time::Instant;
 
@@ -3335,5 +3750,21 @@ mod tests {
         );
         assert_eq!(sanitize_collector_stderr("\u{1b}[31mred\u{7}\n"), "[31mred");
         assert_eq!(sanitize_collector_stderr("  \r\n "), "");
+    }
+    #[test]
+    fn stderr_tail_trim_respects_char_boundaries() {
+        // Issue #60: a multi-byte char straddling the cut used to
+        // panic in `drain(..cut)`.
+        let mut tail = "é".repeat(600); // 1200 bytes
+        trim_stderr_tail(&mut tail, 1000);
+        assert!(tail.len() <= 1000);
+        assert!(tail.chars().all(|c| c == 'é'));
+        let mut tail = format!("{}tail", "x".repeat(2000));
+        trim_stderr_tail(&mut tail, 100);
+        assert_eq!(tail.len(), 100);
+        assert!(tail.ends_with("tail"));
+        let mut short = "ok".to_string();
+        trim_stderr_tail(&mut short, 1000);
+        assert_eq!(short, "ok");
     }
 }

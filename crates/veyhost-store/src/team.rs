@@ -17,13 +17,27 @@
 //! Roles are enforced three times: the UI hides what a role cannot
 //! do, the data layer (`VaultData::ensure_can_edit_vault`) refuses
 //! Viewer mutations, and the server rejects a Viewer push even from
-//! a raw client. Invites are pending until accepted — the server
-//! releases neither the wrapped key nor records before consent, so
-//! declining needs no rotation. Removing an active member rotates:
-//! fresh key, every live record re-encrypted, new key wrapped for
-//! every remaining member, one atomic server transaction. The
-//! removed member keeps the old key, which decrypts nothing
-//! written after the rotation.
+//! a raw client. Honestly (issue #56): every active member holds
+//! the same symmetric team key, so read access is cryptographic
+//! but write restriction is an access rule enforced by the server
+//! and honest clients, not separate cryptography — a Viewer who
+//! extracts the key could forge ciphertext, and only the server's
+//! role check stops it being accepted. Invites are pending until
+//! accepted — the server releases neither the wrapped key nor
+//! records before consent, so declining needs no rotation.
+//! Removing *or demoting* an active member rotates: fresh key,
+//! every live record re-encrypted, new key wrapped for the
+//! remaining members (demotion: everyone, including the demoted
+//! member at their new role), one atomic server transaction. The
+//! old key decrypts nothing written after the rotation.
+//!
+//! Sharing-key recovery (issue #56): a lost sharing secret no
+//! longer bricks membership. The account explicitly replaces its
+//! published key (`recover_sharing_identity`); replacement alone
+//! grants nothing, then an owner/admin of each vault verifies the
+//! new fingerprint out-of-band and re-wraps the team key for it
+//! (`rewrap_member_key`). A possibly-compromised secret is not a
+//! recovery case: removal + re-invite rotates instead.
 //!
 //! Sharing keys come from the server, so they are pinned before
 //! any team key is wrapped for them (issue #44): the first invite,
@@ -42,8 +56,9 @@ use chrono::Utc;
 use uuid::Uuid;
 use veyhost_sync::client::ClientError;
 use veyhost_sync::{
-    CreateTeamVaultRequest, InviteMemberRequest, MemberKeyWrap, MemberStatus, PullRequest,
-    PushOutcome, PushRequest, RecordEnvelope, RecordKind, RemoveMemberRequest, Role, TeamVaultInfo,
+    ChangeRoleRequest, CreateTeamVaultRequest, InviteMemberRequest, MemberInfo, MemberKeyWrap,
+    MemberStatus, PullRequest, PushOutcome, PushRequest, RecordEnvelope, RecordKind,
+    RemoveMemberRequest, RemoveMemberResponse, RewrapMemberKeyRequest, Role, TeamVaultInfo,
     member_wrap_context,
 };
 use veyhost_vault::{
@@ -136,7 +151,7 @@ impl SyncSnapshot {
         let token = self.token()?;
         let client = self.client()?;
         client
-            .publish_sharing_key(&token, &keypair.public_key_b64())
+            .publish_sharing_key(&token, &keypair.public_key_b64(), false)
             .await
             .map_err(map_client_err)?;
         Ok((keypair, created))
@@ -151,8 +166,9 @@ impl SyncSnapshot {
         unwrap_vault_key_for_member(keypair, wrapped, &context).map_err(|_| {
             SyncError::Invalid(
                 "cannot unwrap this team vault's key — it was wrapped for a \
-                 different sharing key. Ask an owner or admin to remove and \
-                 re-invite this account."
+                 different sharing key. If your sharing secret was lost, run \
+                 sharing-key recovery, then ask an owner or admin to re-wrap \
+                 this vault's key for your new key."
                     .into(),
             )
         })
@@ -983,6 +999,13 @@ impl SyncSnapshot {
         Ok(())
     }
 
+    /// Change a member's role. Demoting an active member rotates
+    /// the team key (issue #56): they already hold the current
+    /// key, so the new epoch is wrapped for every member
+    /// including them at their new role, and their old key
+    /// decrypts nothing written after the demotion beyond what
+    /// the server serves their new role. Promotions and invited
+    /// members need no rotation.
     pub async fn change_member_role(
         &mut self,
         vault_id: Uuid,
@@ -997,6 +1020,7 @@ impl SyncSnapshot {
             .members
             .iter()
             .find(|m| m.account_id == account_id)
+            .cloned()
             .ok_or_else(|| SyncError::Invalid("member not found".into()))?;
         if !state.role.can_assign(Some(target.role), role) {
             return Err(SyncError::Invalid(format!(
@@ -1007,13 +1031,61 @@ impl SyncSnapshot {
                 role.label()
             )));
         }
+        // Local member cache may still show the target as invited
+        // (they accepted since our last sync); refresh before
+        // deciding whether this is an active demotion, or the
+        // server would rightly refuse a rotation-less demotion.
+        let target = if role < target.role {
+            self.sync_team().await?;
+            self.data
+                .team_vault(vault_id)
+                .and_then(|state| {
+                    state
+                        .members
+                        .iter()
+                        .find(|m| m.account_id == account_id)
+                        .cloned()
+                })
+                .ok_or_else(|| SyncError::Invalid("member not found".into()))?
+        } else {
+            target
+        };
+        let demotion = target.status == MemberStatus::Active && role < target.role;
+        let rotation = if demotion {
+            Some(self.build_rotation(vault_id, |_| true).await?)
+        } else {
+            None
+        };
+        let (rotation_request, rotation_bases) = match rotation {
+            Some((request, bases)) => (Some(request), bases),
+            None => (None, BTreeMap::new()),
+        };
+        let new_epoch = rotation_request.as_ref().map(|r| r.new_epoch);
         let token = self.token()?;
         let client = self.client()?;
-        let info = client
-            .change_member_role(&token, vault_id, account_id, role)
+        let response = client
+            .change_member_role(
+                &token,
+                vault_id,
+                account_id,
+                &ChangeRoleRequest {
+                    role,
+                    rotation: rotation_request,
+                },
+            )
             .await
             .map_err(map_client_err)?;
-        self.update_members_cache(&info);
+        if let (Some(new_epoch), Some(rotation)) = (new_epoch, &response.rotation) {
+            self.validate_rotation_response(vault_id, rotation, &rotation_bases, new_epoch)?;
+            self.apply_rotation_bookkeeping(vault_id, rotation);
+        } else if demotion {
+            return Err(envelope_error(
+                "sync server demoted without rotating the key; refresh before \
+                 trusting this vault"
+                    .into(),
+            ));
+        }
+        self.update_members_cache(&response.info);
         Ok(())
     }
 
@@ -1062,13 +1134,46 @@ impl SyncSnapshot {
                 target.role.label()
             )));
         }
-        // Complete + clean local state before rotating.
+        let (request, rotation_bases) = self
+            .build_rotation(vault_id, |member| member.account_id != account_id)
+            .await?;
+        let new_epoch = request.new_epoch;
+        let token = self.token()?;
+        let client = self.client()?;
+        let response = client
+            .remove_member(&token, vault_id, account_id, &request)
+            .await
+            .map_err(map_client_err)?;
+        self.validate_rotation_response(vault_id, &response, &rotation_bases, new_epoch)?;
+        self.apply_rotation_bookkeeping(vault_id, &response);
+        if let Some(state) = self
+            .data
+            .team_vaults
+            .iter_mut()
+            .find(|v| v.vault_id == vault_id)
+        {
+            state.members.retain(|m| m.account_id != account_id);
+        }
+        Ok(())
+    }
+
+    /// Build a rotation payload: sync to a complete clean state,
+    /// re-encrypt every record (tombstones included) under a fresh
+    /// key, wrap it for the members `wrap_for` selects. Only
+    /// pinned sharing keys receive the new key (issue #44); our
+    /// own copy wraps for the local identity, never for whatever
+    /// key the server lists for us.
+    async fn build_rotation(
+        &mut self,
+        vault_id: Uuid,
+        wrap_for: impl Fn(&MemberInfo) -> bool,
+    ) -> Result<(RemoveMemberRequest, BTreeMap<Uuid, u64>)> {
         self.sync_team().await?;
         let scope = RecordScope::Team(vault_id);
         if !dirty_records_in(&self.data, scope).is_empty() {
             return Err(SyncError::Invalid(
                 "this vault has unsynced changes; sync and resolve them before \
-                 removing a member"
+                 rotating its key"
                     .into(),
             ));
         }
@@ -1078,10 +1183,9 @@ impl SyncSnapshot {
             .ok_or_else(|| SyncError::Invalid("team vault disappeared during sync".into()))?;
         if !state.conflicts.is_empty() {
             return Err(SyncError::Invalid(
-                "resolve this vault's sync conflicts before removing a member".into(),
+                "resolve this vault's sync conflicts before rotating its key".into(),
             ));
         }
-
         let token = self.token()?;
         let device_id = self.device_id()?;
         let client = self.client()?;
@@ -1132,7 +1236,7 @@ impl SyncSnapshot {
         let rotation_bases: BTreeMap<Uuid, u64> =
             records.iter().map(|r| (r.id, r.base_revision)).collect();
         let mut wrapped_keys = Vec::new();
-        for member in info.members.iter().filter(|m| m.account_id != account_id) {
+        for member in info.members.iter().filter(|m| wrap_for(m)) {
             let public_key = member.public_key_b64.as_deref().ok_or_else(|| {
                 SyncError::Invalid(format!(
                     "{} has no sharing key published, so the rotated key cannot \
@@ -1140,10 +1244,7 @@ impl SyncSnapshot {
                     member.email
                 ))
             })?;
-            // Only pinned keys receive the rotated key (issue
-            // #44). Our own copy wraps for the local identity,
-            // never for whatever key the server lists for us.
-            let wrap_for = if member.account_id == self.account_id()? {
+            let wrap_for_key = if member.account_id == self.account_id()? {
                 if public_key != keypair.public_key_b64() {
                     return Err(SyncError::Invalid(
                         "the server lists a different sharing key for your own \
@@ -1159,26 +1260,30 @@ impl SyncSnapshot {
             let context = member_wrap_context(vault_id, new_epoch, member.account_id);
             wrapped_keys.push(MemberKeyWrap {
                 account_id: member.account_id,
-                wrapped_key: wrap_vault_key_for_member(&new_key, &wrap_for, &context)
+                wrapped_key: wrap_vault_key_for_member(&new_key, &wrap_for_key, &context)
                     .map_err(|e| SyncError::Invalid(e.to_string()))?,
             });
         }
-        let response = client
-            .remove_member(
-                &token,
-                vault_id,
-                account_id,
-                &RemoveMemberRequest {
-                    new_epoch,
-                    wrapped_keys,
-                    records,
-                },
-            )
-            .await
-            .map_err(map_client_err)?;
-        // The server's answer must describe exactly the rotation
-        // we sent (issue #45): right epoch, no rollback, one new
-        // revision per record, each newer than its base.
+        Ok((
+            RemoveMemberRequest {
+                new_epoch,
+                wrapped_keys,
+                records,
+            },
+            rotation_bases,
+        ))
+    }
+
+    /// The server's answer must describe exactly the rotation we
+    /// sent (issue #45): right epoch, no rollback, one new
+    /// revision per record, each newer than its base.
+    fn validate_rotation_response(
+        &self,
+        vault_id: Uuid,
+        response: &RemoveMemberResponse,
+        rotation_bases: &BTreeMap<Uuid, u64>,
+        new_epoch: u64,
+    ) -> Result<()> {
         let last_revision = self
             .data
             .team_vault(vault_id)
@@ -1195,12 +1300,15 @@ impl SyncSnapshot {
             })
         {
             return Err(envelope_error(
-                "sync server answered the key rotation inconsistently;                  refresh before trusting this vault"
+                "sync server answered the key rotation inconsistently; \
+                 refresh before trusting this vault"
                     .into(),
             ));
         }
-        // Local bookkeeping follows the rotation: same plaintext
-        // bases, new revisions and epoch, member gone.
+        Ok(())
+    }
+
+    fn apply_rotation_bookkeeping(&mut self, vault_id: Uuid, response: &RemoveMemberResponse) {
         if let Some(state) = self
             .data
             .team_vaults
@@ -1209,7 +1317,6 @@ impl SyncSnapshot {
         {
             state.key_epoch = response.key_epoch;
             state.last_revision = response.vault_revision;
-            state.members.retain(|m| m.account_id != account_id);
             state.push_blocked = None;
             for revision in &response.revisions {
                 if let Some(record) = state.records.get_mut(&revision.id) {
@@ -1217,6 +1324,85 @@ impl SyncSnapshot {
                 }
             }
         }
+    }
+
+    /// Sharing-key recovery (issue #56): the local sharing secret
+    /// is lost (new personal vault, corrupted identity), so every
+    /// wrapped team key addresses a key this account can no
+    /// longer use. Generate a fresh identity and explicitly
+    /// replace the published key. This alone restores nothing:
+    /// an owner/admin of each team vault must verify the new
+    /// fingerprint out-of-band and re-wrap that vault's key
+    /// ([`Self::rewrap_member_key`]). Returns the new fingerprint
+    /// to read to them. The caller must sync afterwards so the
+    /// new identity record reaches the account's other devices.
+    /// If the old secret may be *compromised* rather than lost,
+    /// do not use this: ask to be removed and re-invited, which
+    /// rotates every vault key.
+    pub async fn recover_sharing_identity(&mut self) -> Result<String> {
+        let keypair = SharingKeypair::generate();
+        let token = self.token()?;
+        let client = self.client()?;
+        client
+            .publish_sharing_key(&token, &keypair.public_key_b64(), true)
+            .await
+            .map_err(map_client_err)?;
+        self.data.team_identity = Some(TeamIdentity {
+            secret_b64: keypair.secret_b64(),
+            public_key_b64: keypair.public_key_b64(),
+        });
+        sharing_key_fingerprint(&keypair.public_key_b64())
+            .map_err(|e| SyncError::Invalid(e.to_string()))
+    }
+
+    /// Re-wrap this vault's current team key for a member who
+    /// recovered their sharing identity (issue #56). The member's
+    /// new key must be exactly the fingerprint the user confirmed
+    /// out-of-band (a changed pin blocks until forgotten, #44).
+    pub async fn rewrap_member_key(
+        &mut self,
+        vault_id: Uuid,
+        account_id: Uuid,
+        confirmed_fingerprint: &str,
+    ) -> Result<()> {
+        let state = self
+            .data
+            .team_vault(vault_id)
+            .ok_or_else(|| SyncError::Invalid("team vault not found on this device".into()))?;
+        if !state.role.can_manage_members() {
+            return Err(SyncError::Invalid(
+                "only an owner or admin can re-wrap a member's team key".into(),
+            ));
+        }
+        let check = self.prepare_pin_member_key(vault_id, account_id).await?;
+        let verified = self.verify_confirmed_key(
+            check.account_id,
+            &check.email,
+            &check.public_key_b64,
+            confirmed_fingerprint,
+        )?;
+        let token = self.token()?;
+        let client = self.client()?;
+        let (keypair, _created) = self.ensure_sharing_key_published().await?;
+        let info = client
+            .team_vault(&token, vault_id)
+            .await
+            .map_err(map_client_err)?;
+        let team_key = self.unwrap_team_key(&keypair, &info)?;
+        let context = member_wrap_context(vault_id, info.key_epoch, account_id);
+        let wrapped_key = wrap_vault_key_for_member(&team_key, &verified.public_key_b64, &context)
+            .map_err(|e| SyncError::Invalid(e.to_string()))?;
+        let info = client
+            .rewrap_member_key(
+                &token,
+                vault_id,
+                account_id,
+                &RewrapMemberKeyRequest { wrapped_key },
+            )
+            .await
+            .map_err(map_client_err)?;
+        self.record_pin(&verified);
+        self.update_members_cache(&info);
         Ok(())
     }
 
@@ -1735,6 +1921,135 @@ mod tests {
     /// own sharing key — between fingerprint display and confirm,
     /// after pinning, at accept time, and at rotation — must get a
     /// refusal every time, never a wrapped team key.
+    /// Issue #56: demoting an active member rotates the key
+    /// (server refuses demotion without rotation), and a lost
+    /// sharing secret is recoverable via explicit key replacement
+    /// plus owner re-wrap after fingerprint verification.
+    #[tokio::test]
+    async fn demotion_rotates_and_sharing_key_recovery_rewraps() {
+        let dir = temp_dir("demotion-recovery");
+        let url = spawn_server(&dir.join("server.db")).await;
+        let (mut owner, _r) = create_vault(&dir.join("owner/vault.json"), OWNER_MASTER).unwrap();
+        owner.save().unwrap();
+        sign_in(&mut owner, &url, "owner@example.com", "owner-laptop").await;
+        let (mut member, _r) = create_vault(&dir.join("member/vault.json"), MEMBER_MASTER).unwrap();
+        member.save().unwrap();
+        sign_in(&mut member, &url, "member@example.com", "member-laptop").await;
+
+        let mut snapshot = SyncSnapshot::new(&owner);
+        let team_id = snapshot.create_team_vault("Ops").await.unwrap();
+        invite_confirmed(&mut snapshot, team_id, "member@example.com", Role::Editor).await;
+        apply(&mut owner, snapshot);
+        sync(&mut member).await;
+        let mut snapshot = SyncSnapshot::new(&member);
+        accept_confirmed(&mut snapshot, team_id).await;
+        apply(&mut member, snapshot);
+        let member_account = member.data.sync.account_id.unwrap();
+        assert_eq!(member.data.team_vault(team_id).unwrap().role, Role::Editor);
+        let old_key = current_team_key(&member, &url, team_id).await;
+
+        // Raw demotion without rotation is refused by the server.
+        let client = SyncClient::new(&url).unwrap();
+        let owner_token = owner.data.sync.token.clone().unwrap();
+        let err = client
+            .change_member_role(
+                &owner_token,
+                team_id,
+                member_account,
+                &ChangeRoleRequest {
+                    role: Role::Viewer,
+                    rotation: None,
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, ClientError::Http { status: 400, .. }),
+            "demotion without rotation must be refused: {err}"
+        );
+
+        // Proper demotion rotates to epoch 2; member keeps read
+        // access under the new key, old key decrypts nothing new.
+        let mut snapshot = SyncSnapshot::new(&owner);
+        snapshot
+            .change_member_role(team_id, member_account, Role::Viewer)
+            .await
+            .unwrap();
+        apply(&mut owner, snapshot);
+        assert_eq!(owner.data.team_vault(team_id).unwrap().key_epoch, 2);
+        sync(&mut member).await;
+        let state = member.data.team_vault(team_id).unwrap();
+        assert_eq!(state.role, Role::Viewer);
+        assert_eq!(state.key_epoch, 2);
+        let pull = client
+            .pull(
+                &owner_token,
+                &PullRequest {
+                    vault_id: team_id,
+                    since_revision: 0,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(pull.key_epoch, Some(2));
+        for envelope in pull.records.iter().filter(|r| !r.deleted) {
+            assert!(
+                decrypt_envelope(&old_key, RecordScope::Team(team_id), &owner.data, envelope)
+                    .is_err(),
+                "pre-demotion key decrypted a post-demotion record"
+            );
+        }
+
+        // Recovery: member's sharing secret is lost. Replacing the
+        // published key without the explicit flag is refused;
+        // with it, the vault stays locked until re-wrapped.
+        let member_token = member.data.sync.token.clone().unwrap();
+        let stray = SharingKeypair::generate();
+        let err = client
+            .publish_sharing_key(&member_token, &stray.public_key_b64(), false)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, ClientError::Http { status: 409, .. }),
+            "silent key replacement must be refused: {err}"
+        );
+        let mut snapshot = SyncSnapshot::new(&member);
+        let fingerprint = snapshot.recover_sharing_identity().await.unwrap();
+        apply(&mut member, snapshot);
+        let mut snapshot = SyncSnapshot::new(&member);
+        let report = snapshot.sync_now().await.unwrap();
+        apply(&mut member, snapshot);
+        assert!(
+            report.team_notices.iter().any(|n| n.contains("re-wrap")),
+            "vault must stay locked until re-wrap: {report:?}"
+        );
+
+        // Owner pinned the old key: re-wrap is blocked until the
+        // pin is forgotten after out-of-band verification, then
+        // the confirmed new fingerprint re-wraps and member syncs.
+        let mut snapshot = SyncSnapshot::new(&owner);
+        assert!(
+            snapshot
+                .rewrap_member_key(team_id, member_account, &fingerprint)
+                .await
+                .is_err(),
+            "changed pin must block re-wrap"
+        );
+        apply(&mut owner, snapshot);
+        assert!(owner.data.forget_team_key_pin(member_account));
+        owner.save().unwrap();
+        let mut snapshot = SyncSnapshot::new(&owner);
+        snapshot
+            .rewrap_member_key(team_id, member_account, &fingerprint)
+            .await
+            .unwrap();
+        apply(&mut owner, snapshot);
+        sync(&mut member).await;
+        let state = member.data.team_vault(team_id).unwrap();
+        assert_eq!(state.role, Role::Viewer);
+        assert_eq!(state.name, "Ops");
+    }
+
     #[tokio::test]
     async fn server_substituted_sharing_key_is_refused_everywhere() {
         let dir = temp_dir("key-substitution");

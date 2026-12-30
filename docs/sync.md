@@ -121,7 +121,8 @@ meta record), the team key, hostnames or secrets.
   unwrap team keys; the public half is published to the server
   (`PUT /v1/accounts/sharing-key`). Replacing a published key is
   refused while team memberships exist, because wrapped keys
-  addressed to the old key would be stranded.
+  addressed to the old key would be stranded — unless it is the
+  explicit recovery flow below.
 - Each team vault has its own random 256-bit key. Records (meta,
   groups, tags, identities, hosts, snippets — not settings or
   known-host pins, which stay personal) are encrypted with it
@@ -150,7 +151,14 @@ Exactly one Owner per vault; the Owner cannot be removed or
 demoted (ownership transfer is not in this stage). Enforcement is
 triple: the UI hides what a role cannot do, the data layer refuses
 Viewer mutations (`ensure_can_edit_vault`), and the server rejects
-a Viewer push with 403 even from a raw client. Pushes also carry
+a Viewer push with 403 even from a raw client. Honest limit
+(issue #56): every active member holds the same symmetric team
+key, so read access is cryptographic but write restriction is an
+access rule, not separate cryptography — a Viewer who extracts
+the key could forge record ciphertext, and only the server's role
+check (plus honest clients) stops it being accepted; there is no
+per-member record signing yet, so a malicious server colluding
+with a Viewer could inject forged records. Pushes also carry
 the key epoch; a stale epoch is a 409, so old-key ciphertext can
 never be stored after a rotation. A member downgraded to Viewer
 with unsynced edits keeps them locally, visibly blocked — never
@@ -202,8 +210,29 @@ keeps the old key, which decrypts nothing written after the
 rotation; their next sync purges the local copy with a notice.
 Secrets a member already copied cannot be taken back — the removal
 confirmation says so; rotate those credentials too if it matters.
-Downgrading Editor → Viewer does not rotate: a Viewer legitimately
-keeps read access.
+Demoting an active member rotates exactly like removal (issue
+#56), except the new key is wrapped for every member including
+the demoted one at their new role, and the role change rides in
+the same transaction (`PUT …/role` with a rotation payload; the
+server refuses an active demotion without one). Their old-epoch
+key then decrypts and forges nothing written after the demotion
+beyond what their new role is served. Promotions and invited
+members do not rotate: no key was held at a higher privilege.
+
+### Sharing-key recovery
+
+A lost sharing secret used to brick every membership (wrapped
+keys address a key nobody can use; the Owner could not even be
+removed and re-invited). Recovery (issue #56): the account
+explicitly replaces its published key
+(`PUT /v1/accounts/sharing-key` with `replace_existing`), which
+by itself grants nothing — then an owner/admin of each vault
+verifies the new fingerprint out-of-band (forgetting the old pin
+first if one exists) and re-wraps that vault's current key for
+it (`PUT …/members/{account}/wrapped-key`, Members → Re-wrap
+key). If the old secret may be *compromised* rather than lost,
+recovery is the wrong tool: removal + re-invite rotates every
+vault key instead.
 
 Endpoints: `PUT|GET /v1/accounts/sharing-key`,
 `POST|GET /v1/team-vaults`, `GET /v1/team-vaults/{id}`,
@@ -211,7 +240,9 @@ Endpoints: `PUT|GET /v1/accounts/sharing-key`,
 `POST /v1/team-vaults/{id}/accept|decline`,
 `PUT /v1/team-vaults/{id}/members/{account}/role`,
 `DELETE /v1/team-vaults/{id}/members/{account}` (cancel invite),
-`POST /v1/team-vaults/{id}/members/{account}/remove` (rotate).
+`POST /v1/team-vaults/{id}/members/{account}/remove` (rotate),
+`PUT /v1/team-vaults/{id}/members/{account}/wrapped-key` (re-wrap
+after sharing-key recovery).
 Caps: 50 owned team vaults per account, 100 members per vault.
 Sharing a host copies it (with its identity, group and tags,
 remapped to fresh ids) into the team vault; the personal original
@@ -250,14 +281,23 @@ Without native TLS, put a reverse proxy (Caddy/nginx) in front for
 anything beyond localhost/LAN: records stay end-to-end encrypted
 either way, but account passwords and bearer tokens need TLS on
 untrusted networks. Plain `http://` URLs are accepted by the client
-for localhost/LAN self-hosting and the Settings card says so.
+only for provably local hosts (localhost, `*.local`, loopback /
+private / link-local IP literals); http to a public host is refused
+so the account password and token never go out in cleartext, and
+redirects that downgrade https or change host are not followed.
 
-Hardening built in: Argon2id account passwords, hashed expiring
-device-bound session tokens, login rate limit (10 failures / 15 min
-per email+IP, dummy-hash verify for unknown emails), register rate
-limit (20/hour/IP), body/record caps, `Cache-Control: no-store` +
-`X-Content-Type-Options: nosniff`, sync endpoints require a
-device-bound session and records must name that device.
+Hardening built in: Argon2id account passwords (verified off the
+DB lock, on the blocking pool, at most 4 concurrently), hashed
+device-bound session tokens that fail closed on missing/corrupt
+expiry and are pruned/capped per account, login rate limit (10
+failures / 15 min per email+IP, dummy-hash verify for unknown
+emails), register rate limit (20/hour/IP), bounded rate-limit maps,
+per-account quotas (personal/team vaults, devices, sessions,
+passkeys, members) and per-vault record/byte quotas, byte-budgeted
+pull pages, body/record caps, poison-recovering locks so one
+panicking request cannot wedge the server, `Cache-Control:
+no-store` + `X-Content-Type-Options: nosniff`, sync endpoints
+require a device-bound session and records must name that device.
 
 Back up the SQLite file (plus `-wal`) like any database; it contains
 only ciphertext, but losing it loses the synced copies (devices keep

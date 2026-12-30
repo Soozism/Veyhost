@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use russh_sftp::client::SftpSession;
 use russh_sftp::protocol::{FileAttributes, FileType, OpenFlags};
-use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use crate::{EntryKind, FileEntry, Result, SftpError, join_remote};
 
@@ -204,8 +204,8 @@ impl SftpClient {
     /// callers ignore the result deliberately.
     pub async fn set_mtime(&self, path: &str, mtime_unix: i64) -> Result<()> {
         let attrs = FileAttributes {
-            mtime: Some(mtime_unix.max(0) as u32),
-            atime: Some(mtime_unix.max(0) as u32),
+            mtime: Some(mtime_unix.clamp(0, i64::from(u32::MAX)) as u32),
+            atime: Some(mtime_unix.clamp(0, i64::from(u32::MAX)) as u32),
             ..Default::default()
         };
         self.inner
@@ -237,6 +237,71 @@ impl SftpClient {
             .open_with_flags(path.to_string(), flags)
             .await
             .map_err(|e| SftpError::from_proto("open file for writing", path, e))
+    }
+    /// Read a remote file as editor text (issue #123): stat
+    /// first so an oversized file is refused before download,
+    /// then a capped read (the file may grow between stat and
+    /// read), then the binary/UTF-8/line guard. Directories
+    /// are refused by name.
+    pub async fn read_editor_text(&self, path: &str) -> Result<String> {
+        let entry = self.stat(path).await?;
+        if entry.is_dir() {
+            return Err(SftpError::Failed {
+                operation: "open in editor".into(),
+                path: path.to_string(),
+                detail: "it is a directory".into(),
+            });
+        }
+        crate::editor::check_editor_size(entry.size, path).map_err(|detail| SftpError::Failed {
+            operation: "open in editor".into(),
+            path: path.to_string(),
+            detail,
+        })?;
+        let file = self.open_read(path).await?;
+        let mut bytes = Vec::new();
+        file.take((crate::editor::MAX_EDITOR_BYTES + 1) as u64)
+            .read_to_end(&mut bytes)
+            .await
+            .map_err(|e| SftpError::Failed {
+                operation: "read file".into(),
+                path: path.to_string(),
+                detail: e.to_string(),
+            })?;
+        crate::editor::decode_editor_text(&bytes, path).map_err(|detail| SftpError::Failed {
+            operation: "open in editor".into(),
+            path: path.to_string(),
+            detail,
+        })
+    }
+
+    /// Write editor text back over SFTP (issue #123).
+    /// Truncate-in-place on purpose: the inode, permissions,
+    /// ownership and any symlink target are preserved, unlike
+    /// a temp-file rename. The trade-off is no atomicity — a
+    /// connection drop mid-write can leave a partial file,
+    /// which the error names.
+    pub async fn write_editor_text(&self, path: &str, text: &str) -> Result<()> {
+        crate::editor::check_editor_size(text.len() as u64, path).map_err(|detail| {
+            SftpError::Failed {
+                operation: "save from editor".into(),
+                path: path.to_string(),
+                detail,
+            }
+        })?;
+        let mut file = self.open_write(path, true).await?;
+        let write = async {
+            file.write_all(text.as_bytes()).await?;
+            file.flush().await
+        }
+        .await;
+        // Close either way so the server sees a clean handle;
+        // the write result decides the outcome.
+        let _ = file.shutdown().await;
+        write.map_err(|e| SftpError::Failed {
+            operation: "save file".into(),
+            path: path.to_string(),
+            detail: format!("{e} (the remote file may be partially written)"),
+        })
     }
 }
 

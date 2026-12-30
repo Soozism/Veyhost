@@ -499,9 +499,19 @@ pub struct ContainerSummary {
     pub network_names: Vec<String>,
 }
 
+/// First 12 chars of a daemon-reported id (issue #60). Ids are
+/// hex in practice, but a hostile daemon can send multi-byte
+/// UTF-8; slicing at byte 12 would panic off a char boundary.
+pub(crate) fn short_id(id: &str) -> &str {
+    match id.char_indices().nth(12) {
+        Some((byte, _)) => &id[..byte],
+        None => id,
+    }
+}
+
 impl ContainerSummary {
     pub fn short_id(&self) -> &str {
-        &self.id[..self.id.len().min(12)]
+        short_id(&self.id)
     }
 
     /// Uptime/exit-age text derived from the daemon's status
@@ -918,6 +928,14 @@ impl ChunkedDecoder {
             match self.remaining {
                 None => {
                     let Some(end) = find_subslice(&self.buffer, b"\r\n") else {
+                        // No size line yet: cap the buffer so a
+                        // daemon streaming endless non-CRLF bytes
+                        // cannot grow it without bound (#60).
+                        if self.buffer.len() > 8192 {
+                            return Err(DockerError::Protocol(
+                                "chunk size line too large".into(),
+                            ));
+                        }
                         break;
                     };
                     let line = String::from_utf8_lossy(&self.buffer[..end]).into_owned();
@@ -1448,6 +1466,15 @@ impl LogDemuxer {
                     self.buffer[6],
                     self.buffer[7],
                 ]) as usize;
+                if length > 16 * 1024 * 1024 {
+                    // Implausible frame (#60): waiting for it
+                    // would buffer without bound. Surface what we
+                    // have as raw text and stop demuxing frames.
+                    self.mode = Some(false);
+                    let data = std::mem::take(&mut self.buffer);
+                    self.push_payload(LogStreamKind::Raw, &data, &mut lines);
+                    break;
+                }
                 if self.buffer.len() < 8 + length {
                     break;
                 }
@@ -1481,7 +1508,17 @@ impl LogDemuxer {
                     if !rest.is_empty() {
                         let mut line = self.take_partial(kind);
                         line.extend_from_slice(rest);
-                        self.partial.push((kind, line));
+                        // Cap a never-terminated line (#60): emit
+                        // it in bounded pieces instead of buffering
+                        // a hostile stream forever.
+                        if line.len() > 1024 * 1024 {
+                            lines.push(LogLine {
+                                stream: kind,
+                                text: String::from_utf8_lossy(&line).into_owned(),
+                            });
+                        } else {
+                            self.partial.push((kind, line));
+                        }
                     }
                     break;
                 }
@@ -1748,11 +1785,11 @@ fn parse_container_summary(value: &Value) -> ContainerSummary {
             ports
                 .iter()
                 .map(|port| PortMapping {
-                    private_port: u64_field(port, "PrivatePort") as u16,
+                    private_port: u16::try_from(u64_field(port, "PrivatePort")).unwrap_or(0),
                     public_port: port
                         .get("PublicPort")
                         .and_then(Value::as_u64)
-                        .filter(|p| *p > 0)
+                        .filter(|p| *p > 0 && *p <= u64::from(u16::MAX))
                         .map(|p| p as u16),
                     protocol: {
                         let proto = str_field(port, "Type");
@@ -2290,4 +2327,38 @@ mod tests {
             .contains("AllowStreamLocalForwarding")
         );
     }
+    #[test]
+    fn hostile_daemon_data_does_not_panic_or_buffer_forever() {
+        // Issue #60: multi-byte id slicing, port truncation,
+        // endless chunk-size line, oversized log frame/line.
+        assert_eq!(short_id("éééééééééééééé"), "éééééééééééé");
+        assert_eq!(short_id("abc"), "abc");
+        let containers = parse_container_list(&serde_json::json!([{
+            "Id": "éééééééééééééé",
+            "Names": ["/x"],
+            "Ports": [{"PrivatePort": 70000, "PublicPort": 99999, "Type": "tcp"}]
+        }]))
+        .unwrap();
+        assert_eq!(containers[0].short_id(), "éééééééééééé");
+        assert_eq!(containers[0].ports[0].private_port, 0);
+        assert_eq!(containers[0].ports[0].public_port, None);
+
+        let mut decoder = ChunkedDecoder::default();
+        assert!(decoder.feed(&vec![b'a'; 9000]).is_err());
+
+        // A frame claiming >16 MiB is surfaced as raw, not awaited.
+        let mut demuxer = LogDemuxer::default();
+        let mut frame = vec![1u8, 0, 0, 0];
+        frame.extend_from_slice(&(64u32 * 1024 * 1024).to_be_bytes());
+        frame.extend_from_slice(b"hello\n");
+        let lines = demuxer.feed(&frame);
+        assert!(!lines.is_empty());
+        // A never-terminated raw line is emitted in bounded pieces.
+        let mut demuxer = LogDemuxer::default();
+        let _ = demuxer.feed(b"12345678");
+        let lines = demuxer.feed(&vec![b'x'; 1024 * 1024 + 1]);
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].text.len() > 1024 * 1024);
+    }
+
 }

@@ -11,6 +11,7 @@ use veyhost_core::{
     AuthMethod, Group, Host, Identity, KnownHost, Snippet, Tag, Vault, VaultKind,
     normalize_snippet_tags,
 };
+use zeroize::Zeroize;
 
 use crate::sync::{RecordSyncState, SyncConflict};
 use crate::{Result, StoreError};
@@ -25,6 +26,12 @@ pub use veyhost_sync::{MemberInfo, MemberStatus, Role};
 pub struct TeamIdentity {
     pub secret_b64: String,
     pub public_key_b64: String,
+}
+
+impl Drop for TeamIdentity {
+    fn drop(&mut self) {
+        self.secret_b64.zeroize();
+    }
 }
 
 impl std::fmt::Debug for TeamIdentity {
@@ -156,7 +163,7 @@ impl Default for VaultSettings {
 /// Everything in one personal vault. This is the plaintext that gets
 /// encrypted as a single payload record in the local vault file; sync
 /// (issue #10) splits it into per-record envelopes (see `crate::sync`).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct VaultData {
     pub vault: Vault,
     pub groups: Vec<Group>,
@@ -196,6 +203,26 @@ pub struct VaultData {
     /// inside the encrypted payload; never a sync record.
     #[serde(default)]
     pub team_key_pins: Vec<TeamKeyPin>,
+}
+
+impl std::fmt::Debug for VaultData {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Issue #58: the decrypted vault must never be printable —
+        // identities carry passwords/keys, sync state carries the
+        // bearer token and record JSON. Counts only.
+        f.debug_struct("VaultData")
+            .field("vault", &self.vault)
+            .field("groups", &self.groups.len())
+            .field("tags", &self.tags.len())
+            .field("identities", &self.identities.len())
+            .field("hosts", &self.hosts.len())
+            .field("known_hosts", &self.known_hosts.len())
+            .field("snippets", &self.snippets.len())
+            .field("sync", &self.sync)
+            .field("team_vaults", &self.team_vaults.len())
+            .field("team_invites", &self.team_invites.len())
+            .finish_non_exhaustive()
+    }
 }
 
 impl VaultData {
@@ -899,19 +926,21 @@ impl VaultData {
         let forked = current.is_some_and(|id| self.identity(Some(id)).is_some());
         // Forking with an untouched (empty) password field copies
         // the stored password into the new identity.
-        let auth = match auth {
+        // AuthMethod/IdentityAuthDraft zeroize on drop (#58), so
+        // they cannot be destructured by move; clone via reference.
+        let auth = match &auth {
             IdentityAuthDraft::Password { password } if password.is_empty() => {
-                match current
+                let stored = current
                     .and_then(|id| self.identity(Some(id)))
-                    .map(|i| i.auth.clone())
-                {
-                    Some(AuthMethod::Password { password }) => {
-                        IdentityAuthDraft::Password { password }
-                    }
-                    _ => IdentityAuthDraft::Password { password },
+                    .and_then(|i| match &i.auth {
+                        AuthMethod::Password { password } => Some(password.clone()),
+                        _ => None,
+                    });
+                IdentityAuthDraft::Password {
+                    password: stored.unwrap_or_default(),
                 }
             }
-            other => other,
+            _ => auth.clone(),
         };
         let id = self.add_identity_to_vault(
             vault_id,
@@ -1155,7 +1184,9 @@ impl VaultData {
                     certificate,
                 }
             }
-            IdentityAuthDraft::Agent => AuthMethod::Agent,
+            IdentityAuthDraft::Agent { key_fingerprint } => AuthMethod::Agent {
+                key_fingerprint: key_fingerprint.clone(),
+            },
             IdentityAuthDraft::Interactive => AuthMethod::Interactive,
         };
         let mut identity = Identity::new(vault_id, name, username, auth)
@@ -1380,7 +1411,7 @@ impl HostDraft {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum IdentityAuthDraft {
     Password {
         password: String,
@@ -1404,15 +1435,101 @@ pub enum IdentityAuthDraft {
         passphrase: Option<String>,
         certificate: Option<String>,
     },
-    Agent,
+    Agent {
+        key_fingerprint: Option<String>,
+    },
     Interactive,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+impl std::fmt::Debug for IdentityAuthDraft {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Issue #58: form drafts carry typed secrets.
+        match self {
+            IdentityAuthDraft::Password { .. } => f
+                .debug_struct("Password")
+                .field("password", &"[redacted]")
+                .finish(),
+            IdentityAuthDraft::PrivateKey { passphrase, .. } => f
+                .debug_struct("PrivateKey")
+                .field("key_pem", &"[redacted]")
+                .field("passphrase", &passphrase.as_ref().map(|_| "[redacted]"))
+                .finish(),
+            IdentityAuthDraft::Certificate { passphrase, .. } => f
+                .debug_struct("Certificate")
+                .field("key_pem", &"[redacted]")
+                .field("certificate", &"[redacted]")
+                .field("passphrase", &passphrase.as_ref().map(|_| "[redacted]"))
+                .finish(),
+            IdentityAuthDraft::SecurityKey {
+                passphrase,
+                certificate,
+                ..
+            } => f
+                .debug_struct("SecurityKey")
+                .field("key_pem", &"[redacted]")
+                .field("passphrase", &passphrase.as_ref().map(|_| "[redacted]"))
+                .field("certificate", &certificate.as_ref().map(|_| "[redacted]"))
+                .finish(),
+            IdentityAuthDraft::Agent { key_fingerprint } => f
+                .debug_struct("Agent")
+                .field("key_fingerprint", key_fingerprint)
+                .finish(),
+            IdentityAuthDraft::Interactive => f.write_str("Interactive"),
+        }
+    }
+}
+
+impl Drop for IdentityAuthDraft {
+    fn drop(&mut self) {
+        match self {
+            IdentityAuthDraft::Password { password } => password.zeroize(),
+            IdentityAuthDraft::PrivateKey {
+                key_pem,
+                passphrase,
+            }
+            | IdentityAuthDraft::Certificate {
+                key_pem,
+                passphrase,
+                ..
+            }
+            | IdentityAuthDraft::SecurityKey {
+                key_pem,
+                passphrase,
+                ..
+            } => {
+                key_pem.zeroize();
+                if let Some(passphrase) = passphrase {
+                    passphrase.zeroize();
+                }
+            }
+            IdentityAuthDraft::Agent { .. } | IdentityAuthDraft::Interactive => {}
+        }
+        if let IdentityAuthDraft::Certificate { certificate, .. } = self {
+            certificate.zeroize();
+        }
+        if let IdentityAuthDraft::SecurityKey { certificate, .. } = self
+            && let Some(certificate) = certificate
+        {
+            certificate.zeroize();
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
 pub struct IdentityDraft {
     pub name: String,
     pub username: String,
     pub auth: IdentityAuthDraft,
+}
+
+impl std::fmt::Debug for IdentityDraft {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("IdentityDraft")
+            .field("name", &self.name)
+            .field("username", &self.username)
+            .field("auth", &self.auth)
+            .finish()
+    }
 }
 
 /// Snippet form input, exactly as typed. Validation happens in
@@ -2049,5 +2166,46 @@ mod tests {
         data.delete_group(group_id).unwrap();
         assert!(data.groups.is_empty());
         assert_eq!(data.host(host_id).unwrap().group_id, None);
+    }
+    #[test]
+    fn vault_data_debug_never_prints_secrets() {
+        // Issue #58: AuthMethod/Identity/VaultData and drafts.
+        let mut data = VaultData::new_personal();
+        data.add_identity(&IdentityDraft {
+            name: "deploy".into(),
+            username: "deploy".into(),
+            auth: IdentityAuthDraft::Password {
+                password: "vault-secret-58".into(),
+            },
+        })
+        .unwrap();
+        data.sync.token = Some("bearer-secret-58".into());
+        data.team_identity = Some(TeamIdentity {
+            secret_b64: "sharing-secret-58".into(),
+            public_key_b64: "public".into(),
+        });
+        let shown = format!("{data:?}");
+        for secret in ["vault-secret-58", "bearer-secret-58", "sharing-secret-58"] {
+            assert!(!shown.contains(secret), "{shown}");
+        }
+        let draft = IdentityDraft {
+            name: "x".into(),
+            username: "x".into(),
+            auth: IdentityAuthDraft::PrivateKey {
+                key_pem: "draft-key-secret".into(),
+                passphrase: Some("draft-pass-secret".into()),
+            },
+        };
+        let shown = format!("{draft:?}");
+        assert!(!shown.contains("draft-key-secret"), "{shown}");
+        assert!(!shown.contains("draft-pass-secret"), "{shown}");
+        // Sync bookkeeping JSON (identity record base) is redacted.
+        let state = crate::sync::RecordSyncState {
+            kind: veyhost_sync::RecordKind::Identity,
+            revision: 1,
+            base: Some(serde_json::json!({"auth": {"password": "base-secret-58"}})),
+            needs_reencrypt: false,
+        };
+        assert!(!format!("{state:?}").contains("base-secret-58"));
     }
 }

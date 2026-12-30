@@ -409,6 +409,19 @@ async fn key_auth_and_passphrase_key_auth() {
     let out = conn.exec("whoami").await.unwrap();
     assert_eq!(String::from_utf8_lossy(&out.stdout), "exec:whoami\n");
     assert_eq!(out.exit_status, 0);
+    // Issue #60: output beyond the cap is an error, never an
+    // unbounded collect.
+    let err = match conn
+        .exec_with_limits("whoami", 4, std::time::Duration::from_secs(10))
+        .await
+    {
+        Ok(_) => panic!("oversized exec output must be refused"),
+        Err(e) => e,
+    };
+    assert!(
+        matches!(err, veyhost_ssh::SshError::ExecOutputTooLarge { limit: 4 }),
+        "{err:?}"
+    );
     conn.disconnect().await.unwrap();
 
     // Passphrase-protected key, passphrase from the vault.

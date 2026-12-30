@@ -31,6 +31,18 @@ fn serve(files: Vec<(String, Vec<u8>)>) -> String {
                 let n = stream.read(&mut buf).unwrap_or(0);
                 let request = String::from_utf8_lossy(&buf[..n]);
                 let path = request.split_whitespace().nth(1).unwrap_or("/").to_string();
+                if path == "/redirect-evil" {
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 302 Found\r\nlocation: http://example.com/manifest.json\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+                    );
+                    return;
+                }
+                if path == "/redirect-ok" {
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 302 Found\r\nlocation: /manifest.json\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+                    );
+                    return;
+                }
                 match files.iter().find(|(p, _)| *p == path) {
                     Some((_, body)) => {
                         let head = format!(
@@ -69,7 +81,12 @@ fn manifest_for(base: &str, artifact_body: &[u8], version: &str) -> Manifest {
         schema: veyhost_update::MANIFEST_SCHEMA,
         version: version.into(),
         channel: "stable".into(),
-        released_at: "2026-12-28T00:00:00Z".into(),
+        released_at: veyhost_update::format_rfc3339_utc(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs() as i64,
+        ),
         notes_url: None,
         artifacts,
     }
@@ -101,6 +118,18 @@ async fn full_update_flow_against_local_server() {
                     let request = String::from_utf8_lossy(&buf[..n]);
                     let path = request.split_whitespace().nth(1).unwrap_or("/").to_string();
                     let files = slot.lock().unwrap().clone();
+                    if path == "/redirect-evil" {
+                        let _ = stream.write_all(
+                        b"HTTP/1.1 302 Found\r\nlocation: http://example.com/manifest.json\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+                    );
+                        return;
+                    }
+                    if path == "/redirect-ok" {
+                        let _ = stream.write_all(
+                        b"HTTP/1.1 302 Found\r\nlocation: /manifest.json\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+                    );
+                        return;
+                    }
                     match files.iter().find(|(p, _)| *p == path) {
                         Some((_, body)) => {
                             let head = format!(
@@ -136,6 +165,7 @@ async fn full_update_flow_against_local_server() {
         "linux-x86_64",
         None,
         &key.verifying_key(),
+        None,
     )
     .await
     .unwrap();
@@ -152,6 +182,7 @@ async fn full_update_flow_against_local_server() {
         "linux-x86_64",
         None,
         &key.verifying_key(),
+        None,
     )
     .await
     .unwrap();
@@ -166,6 +197,7 @@ async fn full_update_flow_against_local_server() {
             "linux-x86_64",
             None,
             &key.verifying_key(),
+            None,
         )
         .await
         .is_err()
@@ -179,6 +211,7 @@ async fn full_update_flow_against_local_server() {
             "linux-x86_64",
             None,
             &other.verifying_key(),
+            None,
         )
         .await
         .is_err()
@@ -198,7 +231,12 @@ async fn full_update_flow_against_local_server() {
     .unwrap();
     assert_eq!(std::fs::read(&staged).unwrap(), new_binary);
     assert_eq!(progress.last().unwrap().0, new_binary.len() as u64);
-    apply_replace_exe(&staged, &exe).unwrap();
+    apply_replace_exe(&staged, &exe, &update.artifact).unwrap();
+    // Issue #62: swapping the staged bytes after verification is
+    // refused at apply time.
+    std::fs::write(&staged, b"#!/bin/sh\necho evil\n").unwrap();
+    assert!(apply_replace_exe(&staged, &exe, &update.artifact).is_err());
+    assert_eq!(std::fs::read(&exe).unwrap(), new_binary);
     assert_eq!(std::fs::read(&exe).unwrap(), new_binary);
     assert_eq!(
         std::fs::read(dir.join("veyhost.old")).unwrap(),
@@ -234,6 +272,7 @@ async fn unsigned_or_missing_manifest_is_refused() {
             "linux-x86_64",
             None,
             &key.verifying_key(),
+            None,
         )
         .await
         .is_err()
@@ -246,6 +285,7 @@ async fn unsigned_or_missing_manifest_is_refused() {
             "linux-x86_64",
             None,
             &key.verifying_key(),
+            None,
         )
         .await
         .is_err()
@@ -259,8 +299,48 @@ async fn unsigned_or_missing_manifest_is_refused() {
             "linux-x86_64",
             None,
             &key.verifying_key(),
+            None,
         )
         .await
         .is_err()
     );
+}
+
+#[tokio::test]
+async fn redirect_to_plain_http_is_refused() {
+    // Issue #62: an HTTPS (here loopback) manifest URL must not
+    // be redirectable onto plain HTTP; a same-policy redirect
+    // still works.
+    let key = generate_signing_key();
+    let body = b"binary".to_vec();
+    // Placeholder base; manifest artifact URL is not fetched here.
+    let manifest = manifest_for("http://127.0.0.1:1", &body, "0.2.0");
+    let signed = SignedManifest::sign(manifest, &key);
+    let base = serve(vec![(
+        "/manifest.json".into(),
+        serde_json::to_vec(&signed).unwrap(),
+    )]);
+    let err = check(
+        &format!("{base}/redirect-evil"),
+        "stable",
+        "0.1.0",
+        "linux-x86_64",
+        None,
+        &key.verifying_key(),
+        None,
+    )
+    .await;
+    assert!(err.is_err(), "redirect to plain HTTP must be refused");
+    let outcome = check(
+        &format!("{base}/redirect-ok"),
+        "stable",
+        "0.1.0",
+        "linux-x86_64",
+        None,
+        &key.verifying_key(),
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(matches!(outcome, CheckOutcome::Available(_)));
 }
