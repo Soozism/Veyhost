@@ -29,18 +29,20 @@
 //! zeroized on drop, and drops the decrypted data with it.
 
 mod data;
+mod drafts;
 mod keys;
 mod pins;
 mod quick_connect;
 pub mod sync;
+mod sync_adopt;
 mod sync_snapshot;
 pub mod team;
 
 pub use data::{
-    AiSettings, HostDraft, HostsView, IdentityAuthDraft, IdentityDraft, MemberInfo, MemberStatus,
-    Role, ScheduledRunSetting, SnippetDraft, TeamIdentity, TeamInvite, TeamKeyPin, TeamVaultState,
-    VaultData, VaultSettings, normalize_pin_hostname,
+    AiSettings, HostsView, MemberInfo, MemberStatus, Role, ScheduledRunSetting, TeamIdentity,
+    TeamInvite, TeamKeyPin, TeamVaultState, VaultData, VaultSettings, normalize_pin_hostname,
 };
+pub use drafts::{HostDraft, IdentityAuthDraft, IdentityDraft, SnippetDraft};
 pub use keys::{
     CertificateInfo, GeneratedKey, SecurityKeyInfo, auth_label, format_unix_utc, generate_ed25519,
     generate_rsa, identity_certificate_info, identity_public_key, identity_security_key_info,
@@ -534,7 +536,7 @@ fn restrict_windows_acl(path: &Path, is_dir: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::data::{HostDraft, IdentityAuthDraft, IdentityDraft};
+    use crate::drafts::{HostDraft, IdentityAuthDraft, IdentityDraft};
 
     fn temp_vault_path(name: &str) -> PathBuf {
         let dir =

@@ -1427,7 +1427,7 @@ impl SyncSnapshot {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::data::{HostDraft, IdentityAuthDraft, IdentityDraft};
+    use crate::drafts::{HostDraft, IdentityAuthDraft, IdentityDraft};
     use crate::sync::{AdoptRequest, SignInOutcome, adopt_remote_vault, decrypt_envelope};
     use crate::{UnlockedVault, create_vault};
     use std::path::{Path, PathBuf};
