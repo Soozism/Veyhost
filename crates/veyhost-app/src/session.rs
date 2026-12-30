@@ -46,15 +46,20 @@ use std::pin::Pin;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
+use crate::session_docker::{
+    DockerSlot, DockerState, ExecInput, compose_results_summary, docker_resources, docker_snapshot,
+    ensure_docker, run_container_exec, run_docker_resource_action,
+};
 use futures::channel::{mpsc, oneshot};
 use uuid::Uuid;
 use veyhost_docker::{
-    BoxStream, ComposeAction, ContainerAction, ContainerInspect, ContainerSummary, DockerClient,
-    DockerError, EngineInfo, EngineVersion, ImageInspect, ImageSummary, LogOptions, NetworkSummary,
-    PrefixedLogLine, PullProgress, StreamFactory, VolumeSummary, discover_cached, discovery_script,
-    mark_image_usage, mark_network_usage, mark_volume_usage, parse_discovery,
+    ComposeAction, ContainerAction, ContainerInspect, ContainerSummary, EngineInfo, EngineVersion,
+    ImageInspect, ImageSummary, LogOptions, NetworkSummary, PrefixedLogLine, PullProgress,
+    VolumeSummary,
 };
-use veyhost_monitor::{COLLECTOR_COMMAND, ParseError, Sample, collector_script_bytes};
+use veyhost_monitor::{
+    COLLECTOR_COMMAND, ParseError, Sample, collector_script_bytes_with_interval,
+};
 use veyhost_ops::git::{GitAction, GitDiscovery, GitSnapshot};
 use veyhost_ops::logs::{LogEntry, LogFailure, LogQuery};
 use veyhost_ops::network::NetworkSnapshot;
@@ -82,9 +87,11 @@ pub enum SessionCmd {
     Input(Vec<u8>),
     Resize(u32, u32),
     /// Start (or restart) the monitoring collector on this session's
-    /// connection. The shell sends this to exactly one live session
-    /// per host.
-    StartMonitor,
+    /// connection at the given sample cadence (issue #90). The
+    /// shell sends this to exactly one live session per host.
+    StartMonitor {
+        interval_secs: u64,
+    },
     StopMonitor,
     /// Open the SFTP subsystem (first use) and list the remote
     /// home directory. `op` is the files operation id; stale
@@ -228,6 +235,14 @@ pub enum SessionCmd {
     },
     /// Stop the log follow stream on this connection, if any.
     OpsLogsStop,
+    /// One ops command built by veyhost-ops builders (cron /
+    /// timer edits #14, log file #15, firewall / network tools
+    /// #19): captured output, bounded, timeout. The shell
+    /// confirmed mutating ones already.
+    OpsRun {
+        op: u64,
+        command: String,
+    },
     /// One systemctl action (the shell confirmed it already,
     /// with the consequence named).
     ServiceAction {
@@ -276,6 +291,29 @@ pub enum OpsFetchKind {
     Logs(LogQuery),
     Network,
     Services,
+    /// Ops center snapshot (issues #20-#31).
+    Center(OpsCenterFetch),
+}
+
+/// Which ops-center snapshot to fetch.
+pub enum OpsCenterFetch {
+    DiskUsage { path: String },
+    Users,
+    Packages,
+    Certs,
+    WebK8s,
+}
+
+/// One parsed ops-center snapshot.
+pub enum OpsCenterSnapshot {
+    DiskUsage(Vec<veyhost_ops::file_tools::DiskUsageEntry>),
+    Users(veyhost_ops::users::UsersSnapshot),
+    Packages(veyhost_ops::packages::PackagesSnapshot),
+    Certs(veyhost_ops::certs::CertsSnapshot),
+    WebK8s(
+        veyhost_ops::web_k8s::K8sSnapshot,
+        veyhost_ops::web_k8s::WebSnapshot,
+    ),
 }
 
 /// Which Git read an [`SessionCmd::GitFetch`] runs (issue #122).
@@ -648,6 +686,12 @@ pub enum SessionEvent {
         op: u64,
         result: Result<Box<ServicesSnapshot>, String>,
     },
+    OpsCenter {
+        id: u64,
+        host_id: Uuid,
+        op: u64,
+        result: Result<Box<OpsCenterSnapshot>, String>,
+    },
     ServiceActionDone {
         id: u64,
         host_id: Uuid,
@@ -655,6 +699,12 @@ pub enum SessionEvent {
         unit: String,
         action: ServiceAction,
         message: Result<String, String>,
+    },
+    OpsRunDone {
+        id: u64,
+        host_id: Uuid,
+        op: u64,
+        result: Result<String, String>,
     },
     FleetProbeDone {
         id: u64,
@@ -728,6 +778,25 @@ pub enum SessionKind {
     ContainerExec,
     /// The system shell in a local PTY. No host, no connection.
     Local,
+    /// Plain Telnet terminal (issue #104). No SSH connection.
+    Telnet,
+    /// Serial console terminal (issue #104).
+    Serial,
+    /// Mosh client in a local PTY (issue #104).
+    Mosh,
+}
+
+impl SessionKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            SessionKind::Shell => "SSH",
+            SessionKind::ContainerExec => "Container",
+            SessionKind::Local => "Local",
+            SessionKind::Telnet => "Telnet (unencrypted)",
+            SessionKind::Serial => "Serial",
+            SessionKind::Mosh => "Mosh",
+        }
+    }
 }
 
 /// One terminal session as the UI owns it. The emulator state lives
@@ -763,7 +832,7 @@ pub struct TermSession {
     /// OSC 133 shell integration state (prompt/command marks).
     pub osc133: veyhost_terminal::osc133::Osc133Scanner,
     pub shell_integration: veyhost_terminal::osc133::ShellIntegration,
-    cmd_tx: mpsc::UnboundedSender<SessionCmd>,
+    pub(crate) cmd_tx: mpsc::UnboundedSender<SessionCmd>,
 }
 
 /// Cap on stored connection-log lines: a handful of stages per
@@ -771,6 +840,38 @@ pub struct TermSession {
 pub(crate) const MAX_CONNECT_LOG_LINES: usize = 100;
 
 impl TermSession {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new(
+        kind: SessionKind,
+        id: u64,
+        host_id: Uuid,
+        host_name: String,
+        address_label: String,
+        cols: u32,
+        rows: u32,
+        cmd_tx: mpsc::UnboundedSender<SessionCmd>,
+    ) -> Self {
+        Self {
+            kind,
+            id,
+            host_id,
+            host_name,
+            address_label,
+            state: SessionState::Connecting,
+            term: Terminal::new(cols as usize, rows as usize),
+            title: None,
+            exit_status: None,
+            connected_at: None,
+            connect_log: Vec::new(),
+            connect_started: Instant::now(),
+            show_connect_logs: false,
+            pending_output: Vec::new(),
+            osc133: veyhost_terminal::osc133::Osc133Scanner::new(),
+            shell_integration: veyhost_terminal::osc133::ShellIntegration::default(),
+            cmd_tx,
+        }
+    }
+
     /// Append one connection-log line with its elapsed prefix,
     /// dropping the oldest lines past the cap.
     pub fn push_connect_log(&mut self, line: &str) {
@@ -790,8 +891,10 @@ impl TermSession {
         let _ = self.cmd_tx.unbounded_send(SessionCmd::Resize(cols, rows));
     }
 
-    pub fn start_monitor(&self) {
-        let _ = self.cmd_tx.unbounded_send(SessionCmd::StartMonitor);
+    pub fn start_monitor(&self, interval_secs: u64) {
+        let _ = self
+            .cmd_tx
+            .unbounded_send(SessionCmd::StartMonitor { interval_secs });
     }
 
     pub fn stop_monitor(&self) {
@@ -940,6 +1043,12 @@ impl TermSession {
         let _ = self.cmd_tx.unbounded_send(SessionCmd::OpsLogsStop);
     }
 
+    pub fn ops_run(&self, op: u64, command: String) {
+        let _ = self
+            .cmd_tx
+            .unbounded_send(SessionCmd::OpsRun { op, command });
+    }
+
     pub fn service_action(&self, op: u64, action: ServiceAction, unit: String) {
         let _ = self
             .cmd_tx
@@ -998,6 +1107,19 @@ impl TermSession {
         self.kind == SessionKind::Local
     }
 
+    /// A terminal the user can type into / insert commands into
+    /// (snippet + AI targets), whatever the transport.
+    pub fn is_terminal_transport(&self) -> bool {
+        matches!(
+            self.kind,
+            SessionKind::Shell
+                | SessionKind::Local
+                | SessionKind::Telnet
+                | SessionKind::Serial
+                | SessionKind::Mosh
+        )
+    }
+
     pub fn is_live(&self) -> bool {
         matches!(
             self.state,
@@ -1053,7 +1175,7 @@ pub(crate) fn runtime() -> &'static tokio::runtime::Runtime {
 /// host record's cached Docker/Podman socket (issue #120), tried
 /// before any discovery probe. Returns the UI-side session.
 #[allow(clippy::too_many_arguments)]
-pub(crate) use crate::session_local::open_in_editor;
+use crate::session_local::open_in_editor;
 pub use crate::session_local::run_local_files_op;
 
 pub fn spawn_session(
@@ -1285,6 +1407,13 @@ struct MonitorChannel {
     bad_lines: u32,
     exit_status: Option<u32>,
     first_sample_deadline: Instant,
+    /// True when this channel runs the Windows PowerShell
+    /// collector (issue #11), started after the Linux collector
+    /// produced nothing — tried once, never in a loop.
+    windows: bool,
+    /// Cadence the collector was started with, so the Windows
+    /// fallback restarts at the same interval.
+    interval_secs: u64,
 }
 
 /// Make collector stderr safe to show in the UI: drop carriage
@@ -1315,21 +1444,47 @@ fn sanitize_collector_stderr(raw: &str) -> String {
         .to_string()
 }
 
-async fn start_collector(connection: &SshConnection) -> Result<MonitorChannel, String> {
-    let exec = connection.open_exec(COLLECTOR_COMMAND).await.map_err(|e| {
+async fn start_collector(
+    connection: &SshConnection,
+    interval_secs: u64,
+) -> Result<MonitorChannel, String> {
+    start_collector_kind(connection, interval_secs, false).await
+}
+
+/// Start one collector flavour. Linux: `exec sh` + script on
+/// stdin. Windows (issue #11): PowerShell `-EncodedCommand`,
+/// tried once when the Linux collector yields no sample (the
+/// host may be a Windows OpenSSH server, where `sh`/`awk` do
+/// not exist and distro detection has nothing to detect from).
+async fn start_collector_kind(
+    connection: &SshConnection,
+    interval_secs: u64,
+    windows: bool,
+) -> Result<MonitorChannel, String> {
+    let command = if windows {
+        veyhost_monitor::windows_collector_command()
+    } else {
+        COLLECTOR_COMMAND.to_string()
+    };
+    let exec = connection.open_exec(&command).await.map_err(|e| {
         format!(
             "Could not open the monitoring channel: {}",
             e.user_message()
         )
     })?;
-    // Normalized bytes, never the raw embed: a CRLF checkout would
-    // otherwise send \r to the server's sh and kill the collector.
-    exec.write(&collector_script_bytes()).await.map_err(|e| {
-        format!(
-            "Could not start the monitoring collector: {}",
-            e.user_message()
-        )
-    })?;
+    if !windows {
+        // Normalized bytes, never the raw embed: a CRLF checkout
+        // would otherwise send \r to the server's sh and kill
+        // the collector.
+        exec.write(&collector_script_bytes_with_interval(interval_secs))
+            .await
+            .map_err(|e| {
+                format!(
+                    "Could not start the monitoring collector: {}",
+                    e.user_message()
+                )
+            })?;
+    }
     exec.eof().await.map_err(|e| {
         format!(
             "Could not start the monitoring collector: {}",
@@ -1344,6 +1499,8 @@ async fn start_collector(connection: &SshConnection) -> Result<MonitorChannel, S
         bad_lines: 0,
         exit_status: None,
         first_sample_deadline: Instant::now() + COLLECTOR_FIRST_SAMPLE_TIMEOUT,
+        windows,
+        interval_secs,
     })
 }
 
@@ -1471,6 +1628,9 @@ async fn run_session(
         event_tx: event_tx.clone(),
     }));
     let mut docker_tasks: Vec<tokio::task::JoinHandle<()>> = Vec::new();
+    // Windows collector fallback tried at most once per session
+    // (issue #11); reset when the user restarts monitoring.
+    let mut tried_windows_collector = false;
     let mut docker_logs_task: Option<tokio::task::JoinHandle<()>> = None;
     // Ops fetches/actions/snippet runs, plus the one log-follow
     // stream this connection may carry.
@@ -1519,6 +1679,10 @@ async fn run_session(
             } => {
                 let Some(mut channel) = monitor.take() else { continue 'session };
                 let mut keep_channel = true;
+                // Set instead of sending immediately so the
+                // Windows fallback (issue #11) can replace a
+                // Linux collector that produced nothing.
+                let mut failure_message: Option<String> = None;
                 match monitor_event {
                     Some(ExecEvent::Data(bytes)) => {
                         channel.buffer.extend_from_slice(&bytes);
@@ -1556,11 +1720,8 @@ async fn run_session(
                                     }
                                 }
                                 Err(ParseError::Collector(message)) => {
-                                    let _ = event_tx.unbounded_send(SessionEvent::MonitorError {
-                                        id,
-                                        host_id,
-                                        message: format!("Monitoring unavailable: {message}"),
-                                    });
+                                    failure_message =
+                                        Some(format!("Monitoring unavailable: {message}"));
                                     let _ = channel.exec.close().await;
                                     keep_channel = false;
                                     break;
@@ -1568,11 +1729,9 @@ async fn run_session(
                                 Err(_) => {
                                     channel.bad_lines += 1;
                                     if channel.bad_lines >= 3 {
-                                        let _ = event_tx.unbounded_send(SessionEvent::MonitorError {
-                                            id,
-                                            host_id,
-                                            message: "Monitoring collector sent data Veyhost could not parse; stopped it. The server may not be Linux or may lack awk.".into(),
-                                        });
+                                        failure_message = Some(
+                                            "Monitoring collector sent data Veyhost could not parse; stopped it. The server may not be Linux or Windows, or may lack awk/PowerShell.".into(),
+                                        );
                                         let _ = channel.exec.close().await;
                                         keep_channel = false;
                                         break;
@@ -1595,17 +1754,13 @@ async fn run_session(
                             let detail = sanitize_collector_stderr(&channel.stderr_tail);
                             let message = if detail.is_empty() {
                                 format!(
-                                    "Monitoring collector exited{} before delivering data. Agentless monitoring needs a Linux server with sh, awk and df.",
+                                    "Monitoring collector exited{} before delivering data. Agentless monitoring needs a Linux server with sh, awk and df, or a Windows server with PowerShell.",
                                     channel.exit_status.map(|c| format!(" with status {c}")).unwrap_or_default()
                                 )
                             } else {
                                 format!("Monitoring collector failed: {detail}")
                             };
-                            let _ = event_tx.unbounded_send(SessionEvent::MonitorError {
-                                id,
-                                host_id,
-                                message,
-                            });
+                            failure_message = Some(message);
                         } else {
                             let _ = event_tx.unbounded_send(SessionEvent::MonitorClosed {
                                 id,
@@ -1617,21 +1772,60 @@ async fn run_session(
                 }
                 if keep_channel {
                     monitor = Some(channel);
+                } else if let Some(message) = failure_message {
+                    // Windows fallback (issue #11): the Linux
+                    // collector produced no sample at all, so
+                    // this may be a Windows OpenSSH server. Try
+                    // the PowerShell collector once before
+                    // reporting failure.
+                    if !channel.windows && channel.samples == 0 && !tried_windows_collector {
+                        tried_windows_collector = true;
+                        match start_collector_kind(&connection, channel.interval_secs, true).await {
+                            Ok(windows_channel) => monitor = Some(windows_channel),
+                            Err(_) => {
+                                let _ = event_tx.unbounded_send(SessionEvent::MonitorError {
+                                    id,
+                                    host_id,
+                                    message,
+                                });
+                            }
+                        }
+                    } else {
+                        let _ = event_tx.unbounded_send(SessionEvent::MonitorError {
+                            id,
+                            host_id,
+                            message,
+                        });
+                    }
                 }
             },
             _ = tokio::time::sleep_until(deadline.into()) => {
                 if let Some(channel) = monitor.take() {
                     let detail = sanitize_collector_stderr(&channel.stderr_tail);
+                    let windows = channel.windows;
+                    let interval_secs = channel.interval_secs;
                     let _ = channel.exec.close().await;
-                    let _ = event_tx.unbounded_send(SessionEvent::MonitorError {
-                        id,
-                        host_id,
-                        message: if detail.is_empty() {
-                            "No monitoring data arrived. Agentless monitoring needs a Linux server with sh, awk and df; the terminal is unaffected.".into()
-                        } else {
-                            format!("Monitoring collector did not start: {detail}")
-                        },
-                    });
+                    let mut fell_back = false;
+                    if !windows && !tried_windows_collector {
+                        tried_windows_collector = true;
+                        if let Ok(windows_channel) =
+                            start_collector_kind(&connection, interval_secs, true).await
+                        {
+                            monitor = Some(windows_channel);
+                            fell_back = true;
+                        }
+                    }
+                    if !fell_back {
+                        let _ = event_tx.unbounded_send(SessionEvent::MonitorError {
+                            id,
+                            host_id,
+                            message: if detail.is_empty() {
+                                "No monitoring data arrived. Agentless monitoring needs a Linux server with sh, awk and df, or a Windows server with PowerShell; the terminal is unaffected.".into()
+                            } else {
+                                format!("Monitoring collector did not start: {detail}")
+                            },
+                        });
+                    }
                 }
             },
             cmd = cmd_rx.next() => match cmd {
@@ -1644,11 +1838,12 @@ async fn run_session(
                 Some(SessionCmd::Resize(cols, rows)) => {
                     let _ = pty.resize(cols, rows).await;
                 }
-                Some(SessionCmd::StartMonitor) => {
+                Some(SessionCmd::StartMonitor { interval_secs }) => {
+                    tried_windows_collector = false;
                     if let Some(old) = monitor.take() {
                         let _ = old.exec.close().await;
                     }
-                    match start_collector(&connection).await {
+                    match start_collector(&connection, interval_secs).await {
                         Ok(channel) => monitor = Some(channel),
                         Err(message) => {
                             let _ = event_tx.unbounded_send(SessionEvent::MonitorError {
@@ -2284,6 +2479,20 @@ async fn run_session(
                         });
                     }));
                 }
+                Some(SessionCmd::OpsRun { op, command }) => {
+                    ops_tasks.retain(|task| !task.is_finished());
+                    let connection = connection.clone();
+                    let event_tx = event_tx.clone();
+                    ops_tasks.push(tokio::spawn(async move {
+                        let result = run_ops_command(&connection, &command).await;
+                        let _ = event_tx.unbounded_send(SessionEvent::OpsRunDone {
+                            id,
+                            host_id,
+                            op,
+                            result,
+                        });
+                    }));
+                }
                 Some(SessionCmd::FleetProbe { op }) => {
                     ops_tasks.retain(|task| !task.is_finished());
                     let connection = connection.clone();
@@ -2647,6 +2856,74 @@ async fn run_ops_fetch(
                 result,
             });
         }
+        OpsFetchKind::Center(fetch) => {
+            let result = async {
+                let (command, stdin): (String, Option<Vec<u8>>) = match &fetch {
+                    OpsCenterFetch::DiskUsage { path } => (
+                        veyhost_ops::file_tools::build_disk_usage_command(path, 100)
+                            .map_err(|e| e.to_string())?,
+                        None,
+                    ),
+                    OpsCenterFetch::Users => (
+                        veyhost_ops::SH_EXEC_COMMAND.to_string(),
+                        Some(veyhost_ops::users::users_script_bytes().into_owned()),
+                    ),
+                    OpsCenterFetch::Packages => (
+                        veyhost_ops::SH_EXEC_COMMAND.to_string(),
+                        Some(veyhost_ops::packages::packages_script_bytes().into_owned()),
+                    ),
+                    OpsCenterFetch::Certs => (
+                        veyhost_ops::SH_EXEC_COMMAND.to_string(),
+                        Some(veyhost_ops::certs::certs_script_bytes().into_owned()),
+                    ),
+                    OpsCenterFetch::WebK8s => (
+                        veyhost_ops::SH_EXEC_COMMAND.to_string(),
+                        Some(veyhost_ops::web_k8s::web_k8s_script_bytes().into_owned()),
+                    ),
+                };
+                let captured = run_exec_capture(
+                    &connection,
+                    &command,
+                    stdin.as_deref(),
+                    OPS_FETCH_TIMEOUT,
+                    OPS_CAPTURE_CAP,
+                )
+                .await?;
+                if captured.timed_out {
+                    return Err(format!(
+                        "The ops snapshot did not finish within {} seconds.",
+                        OPS_FETCH_TIMEOUT.as_secs()
+                    ));
+                }
+                let stdout = captured_text(&captured.stdout);
+                let snapshot = match fetch {
+                    OpsCenterFetch::DiskUsage { .. } => OpsCenterSnapshot::DiskUsage(
+                        veyhost_ops::file_tools::parse_disk_usage(&stdout),
+                    ),
+                    OpsCenterFetch::Users => {
+                        OpsCenterSnapshot::Users(veyhost_ops::users::parse_users_output(&stdout))
+                    }
+                    OpsCenterFetch::Packages => OpsCenterSnapshot::Packages(
+                        veyhost_ops::packages::parse_packages_output(&stdout),
+                    ),
+                    OpsCenterFetch::Certs => {
+                        OpsCenterSnapshot::Certs(veyhost_ops::certs::parse_certs_output(&stdout))
+                    }
+                    OpsCenterFetch::WebK8s => {
+                        let (k8s, web) = veyhost_ops::web_k8s::parse_web_k8s_output(&stdout);
+                        OpsCenterSnapshot::WebK8s(k8s, web)
+                    }
+                };
+                Ok::<_, String>(Box::new(snapshot))
+            }
+            .await;
+            let _ = event_tx.unbounded_send(SessionEvent::OpsCenter {
+                id,
+                host_id,
+                op,
+                result,
+            });
+        }
     }
 }
 
@@ -2760,6 +3037,33 @@ async fn run_log_follow(
 /// One systemctl action. Exit 0 is reported as accepted, not as
 /// proof of the final state — the shell refreshes the snapshot
 /// right after, which is where the truth is read back.
+/// One ops command capture (issues #14/#15/#19): stdout+stderr
+/// merged for display; non-zero exit is an Err carrying the
+/// output so permission failures read honestly.
+async fn run_ops_command(connection: &SshConnection, command: &str) -> Result<String, String> {
+    let captured =
+        run_exec_capture(connection, command, None, OPS_ACTION_TIMEOUT, 256 * 1024).await?;
+    let mut text = captured_text(&captured.stdout);
+    let stderr = captured_text(&captured.stderr);
+    if !stderr.trim().is_empty() {
+        if !text.is_empty() && !text.ends_with('\n') {
+            text.push('\n');
+        }
+        text.push_str(&stderr);
+    }
+    if captured.timed_out {
+        return Err(format!("Timed out. Output so far:\n{text}"));
+    }
+    match captured.exit_code {
+        Some(0) | None => Ok(text),
+        Some(code) => Err(if text.trim().is_empty() {
+            format!("Command exited with status {code}")
+        } else {
+            format!("Exited with status {code}:\n{text}")
+        }),
+    }
+}
+
 async fn run_service_action(
     connection: &SshConnection,
     action: ServiceAction,
@@ -2986,473 +3290,6 @@ async fn ensure_sftp(
         .map_err(|e| format!("SFTP handshake failed: {}", e.user_message()))?;
     *slot = Some(client.clone());
     Ok(client)
-}
-
-/// Input forwarded from a container-exec tab to its owner worker.
-enum ExecInput {
-    Bytes(Vec<u8>),
-    Resize(u32, u32),
-    Close,
-}
-
-/// Stream factory that opens one `direct-streamlocal` channel to
-/// `socket_path` on the existing SSH connection per request.
-fn ssh_docker_factory(
-    connection: Arc<SshConnection>,
-    socket_path: String,
-) -> Arc<dyn StreamFactory> {
-    Arc::new(move || {
-        let connection = connection.clone();
-        let socket_path = socket_path.clone();
-        Box::pin(async move {
-            let stream = connection
-                .open_streamlocal(&socket_path)
-                .await
-                .map_err(|e| DockerError::Transport(e.user_message()))?;
-            Ok(Box::pin(stream) as BoxStream)
-        }) as Pin<Box<dyn Future<Output = Result<BoxStream, DockerError>> + Send>>
-    })
-}
-
-/// Per-connection Docker state shared by the refresh/action/
-/// inspect/logs/exec tasks. `cached_socket_path` starts as the
-/// host record's persisted path (issue #120) and tracks what the
-/// shell has been told to persist, so a change is reported exactly
-/// once; `client` is the verified client for this connection.
-struct DockerState {
-    client: Option<DockerClient>,
-    /// Cached `GET /info` (audit section 2.2): daemon info changes
-    /// rarely, so polls reuse it for 60 s instead of opening a
-    /// fresh SSH channel for it every poll.
-    info_cache: Option<(Instant, veyhost_docker::EngineInfo)>,
-    cached_socket_path: Option<String>,
-    host_id: Uuid,
-    event_tx: mpsc::UnboundedSender<SessionEvent>,
-}
-
-type DockerSlot = Arc<std::sync::Mutex<DockerState>>;
-
-impl DockerState {
-    /// Drop the verified client after a failed fetch. The cached
-    /// socket path is kept: the next `ensure_docker` re-verifies
-    /// it with one `/version` and only re-discovers if that fails.
-    fn invalidate_client(slot: &DockerSlot) {
-        let mut state = slot.lock().unwrap();
-        state.client = None;
-        state.info_cache = None;
-    }
-
-    /// Record a newly discovered (or cleared) socket path in
-    /// memory and tell the shell to persist it in the vault.
-    /// A no-op when nothing changed, so steady-state reconnects
-    /// never touch the vault.
-    fn report_socket_path(slot: &DockerSlot, path: Option<String>) {
-        let (event_tx, event) = {
-            let mut state = slot.lock().unwrap();
-            if state.cached_socket_path == path {
-                return;
-            }
-            state.cached_socket_path = path.clone();
-            (
-                state.event_tx.clone(),
-                SessionEvent::DockerSocketPath {
-                    host_id: state.host_id,
-                    path,
-                },
-            )
-        };
-        let _ = event_tx.unbounded_send(event);
-    }
-}
-
-/// Get the Docker/Podman client for this connection, discovering
-/// it on first use. The host's cached socket path (issue #120) is
-/// verified with one `/version` over streamlocal and normally
-/// answers, so a reconnect skips the exec-channel probe entirely;
-/// the probe runs only with no cache or when the cached socket no
-/// longer answers, and the path it finds (or its failure to find
-/// one) is reported to the shell for the vault. Missing daemon,
-/// permission denied and refused forwarding are distinct,
-/// user-facing errors from `veyhost-docker`.
-async fn ensure_docker(
-    connection: &Arc<SshConnection>,
-    slot: &DockerSlot,
-) -> Result<DockerClient, String> {
-    let cached = {
-        let state = slot.lock().unwrap();
-        if let Some(client) = &state.client {
-            return Ok(client.clone());
-        }
-        state.cached_socket_path.clone()
-    };
-    // A cached value that is not even path-shaped (synced from
-    // another device, hand-edited record) is never dialled; it is
-    // treated as no cache and overwritten/cleared by the outcome.
-    let cached_valid = cached
-        .as_deref()
-        .filter(|path| veyhost_core::valid_docker_socket_path(path));
-    let probe_connection = connection.clone();
-    let factory_connection = connection.clone();
-    let outcome = discover_cached(
-        cached_valid,
-        Duration::from_secs(10),
-        |path| ssh_docker_factory(factory_connection.clone(), path.to_string()),
-        || async move {
-            let probe_output = async {
-                let mut exec = probe_connection
-                    .open_exec(&discovery_script())
-                    .await
-                    .map_err(|e| {
-                        format!(
-                            "Could not probe for a Docker socket on this server: {}",
-                            e.user_message()
-                        )
-                    })?;
-                let _ = exec.eof().await;
-                let mut stdout = Vec::new();
-                while let Some(event) = exec.next_event().await {
-                    match event {
-                        ExecEvent::Data(bytes) => stdout.extend_from_slice(&bytes),
-                        ExecEvent::Closed => break,
-                        _ => {}
-                    }
-                    if stdout.len() > 64 * 1024 {
-                        break;
-                    }
-                }
-                Ok::<_, String>(stdout)
-            };
-            let probe_output = tokio::time::timeout(Duration::from_secs(10), probe_output)
-                .await
-                .map_err(|_| "Docker socket probe timed out on this server.".to_string())??;
-            Ok(parse_discovery(&String::from_utf8_lossy(&probe_output)))
-        },
-    )
-    .await;
-    match outcome {
-        Ok(found) => {
-            if !found.from_cache {
-                DockerState::report_socket_path(slot, Some(found.socket_path.clone()));
-            }
-            slot.lock().unwrap().client = Some(found.client.clone());
-            Ok(found.client)
-        }
-        Err(failure) => {
-            // Clear the persisted cache when re-discovery proved
-            // it stale, or when it was malformed to begin with. A
-            // probe that could not run keeps a well-formed cache.
-            if failure.clear_cached_path || cached_valid.is_none() && cached.is_some() {
-                DockerState::report_socket_path(slot, None);
-            }
-            Err(failure.message)
-        }
-    }
-}
-
-async fn docker_snapshot(
-    connection: &Arc<SshConnection>,
-    slot: &DockerSlot,
-) -> Result<Box<DockerSnapshot>, String> {
-    let client = ensure_docker(connection, slot).await?;
-    let cached_info = {
-        let state = slot.lock().unwrap();
-        state
-            .info_cache
-            .as_ref()
-            .filter(|(at, _)| at.elapsed() < Duration::from_secs(60))
-            .map(|(_, info)| info.clone())
-    };
-    let result = async {
-        match cached_info {
-            Some(info) => {
-                let containers = client.list_with_stats().await?;
-                Ok::<_, DockerError>((info, containers))
-            }
-            None => {
-                // Concurrent: one round-trip of latency, not two.
-                let (info, containers) = tokio::join!(client.info(), client.list_with_stats());
-                Ok((info?, containers?))
-            }
-        }
-    }
-    .await;
-    if let Ok((info, _)) = &result {
-        slot.lock().unwrap().info_cache = Some((Instant::now(), info.clone()));
-    }
-    match result {
-        Ok((info, containers)) => Ok(Box::new(DockerSnapshot {
-            engine: client
-                .engine()
-                .cloned()
-                .unwrap_or_else(|| veyhost_docker::EngineVersion {
-                    kind: veyhost_docker::EngineKind::Docker,
-                    version: String::new(),
-                    api_version: String::new(),
-                    os: String::new(),
-                    arch: String::new(),
-                }),
-            socket_path: client.socket_path().to_string(),
-            info,
-            containers,
-        })),
-        Err(e) => {
-            // Daemon may have restarted or the socket moved;
-            // re-verify (and if needed re-discover) on the next
-            // refresh instead of failing forever on a stale client.
-            DockerState::invalidate_client(slot);
-            Err(e.user_message())
-        }
-    }
-}
-
-/// Images + volumes + networks with in-use marking from a fresh
-/// container list (Stage F). Any failure fails the whole fetch:
-/// a half-marked list would misstate what prune would delete.
-async fn docker_resources(
-    connection: &Arc<SshConnection>,
-    slot: &DockerSlot,
-) -> Result<Box<DockerResources>, String> {
-    let client = ensure_docker(connection, slot).await?;
-    let result = async {
-        let containers = client.list_containers().await?;
-        let mut images = client.list_images().await?;
-        let mut volumes = client.list_volumes().await?;
-        let mut networks = client.list_networks().await?;
-        mark_image_usage(&mut images, &containers);
-        mark_volume_usage(&mut volumes, &containers);
-        mark_network_usage(&mut networks, &containers);
-        Ok::<_, DockerError>(Box::new(DockerResources {
-            images,
-            volumes,
-            networks,
-        }))
-    }
-    .await;
-    match result {
-        Ok(resources) => Ok(resources),
-        Err(e) => {
-            DockerState::invalidate_client(slot);
-            Err(e.user_message())
-        }
-    }
-}
-
-fn compose_results_summary(title: &str, results: &[veyhost_docker::ComposeActionResult]) -> String {
-    if results.is_empty() {
-        return format!("{title}: nothing to do (no containers).");
-    }
-    let mut lines = vec![format!("{title}:")];
-    for result in results {
-        lines.push(format!(
-            "{} {} — {}",
-            if result.ok { "✓" } else { "✕" },
-            result.container,
-            result.message
-        ));
-    }
-    lines.join("\n")
-}
-
-/// Execute one Stage F mutation; the returned message is the
-/// exact report shown to the user (prune lists what the daemon
-/// deleted, Compose lists every container's outcome).
-async fn run_docker_resource_action(
-    client: &DockerClient,
-    action: DockerResourceAction,
-) -> Result<String, String> {
-    let fmt = crate::monitor::fmt_bytes;
-    match action {
-        DockerResourceAction::RemoveImage { reference, label } => {
-            let deleted = client
-                .remove_image(&reference)
-                .await
-                .map_err(|e| e.user_message())?;
-            let mut parts = Vec::new();
-            for entry in &deleted {
-                if let Some(untagged) = &entry.untagged {
-                    parts.push(format!("untagged {untagged}"));
-                }
-                if let Some(id) = &entry.deleted {
-                    let short: String = id.chars().take(19).collect();
-                    parts.push(format!("deleted {short}"));
-                }
-            }
-            Ok(format!(
-                "Removed image {label}: {}",
-                if parts.is_empty() {
-                    "done".into()
-                } else {
-                    parts.join(", ")
-                }
-            ))
-        }
-        DockerResourceAction::PruneImages { all_unused } => {
-            let report = client
-                .prune_images(all_unused)
-                .await
-                .map_err(|e| e.user_message())?;
-            Ok(report.summary(fmt))
-        }
-        DockerResourceAction::CreateVolume { name, driver } => {
-            let volume = client
-                .create_volume(&name, &driver)
-                .await
-                .map_err(|e| e.user_message())?;
-            Ok(format!(
-                "Created volume {} ({}) at {}",
-                volume.name, volume.driver, volume.mountpoint
-            ))
-        }
-        DockerResourceAction::RemoveVolume { name } => {
-            client
-                .remove_volume(&name)
-                .await
-                .map_err(|e| e.user_message())?;
-            Ok(format!("Removed volume {name} and its data"))
-        }
-        DockerResourceAction::PruneVolumes => {
-            let report = client.prune_volumes().await.map_err(|e| e.user_message())?;
-            Ok(report.summary(fmt))
-        }
-        DockerResourceAction::CreateNetwork {
-            name,
-            driver,
-            internal,
-            subnet,
-        } => {
-            let id = client
-                .create_network(&name, &driver, internal, subnet.as_deref())
-                .await
-                .map_err(|e| e.user_message())?;
-            let short: String = id.chars().take(12).collect();
-            Ok(format!(
-                "Created network {name} ({driver}{}) · {short}",
-                if internal { ", internal" } else { "" }
-            ))
-        }
-        DockerResourceAction::RemoveNetwork { id, name } => {
-            client
-                .remove_network(&id)
-                .await
-                .map_err(|e| e.user_message())?;
-            Ok(format!("Removed network {name}"))
-        }
-        DockerResourceAction::PruneNetworks => {
-            let report = client
-                .prune_networks()
-                .await
-                .map_err(|e| e.user_message())?;
-            Ok(report.summary(fmt))
-        }
-        DockerResourceAction::Compose {
-            label,
-            containers,
-            action,
-            project_networks,
-        } => {
-            let results = client.compose_action(&containers, action).await;
-            let mut summary =
-                compose_results_summary(&format!("{} {label}", action.label()), &results);
-            if action == ComposeAction::Down {
-                // Project networks go with down (compose semantics);
-                // volumes never do. A network still in use by
-                // something else is reported, not forced.
-                for (id, name) in project_networks {
-                    match client.remove_network(&id).await {
-                        Ok(()) => summary.push_str(&format!("\n✓ network {name} — removed")),
-                        Err(e) => summary
-                            .push_str(&format!("\n✕ network {name} — kept: {}", e.user_message())),
-                    }
-                }
-                summary.push_str("\nVolumes were kept.");
-            }
-            Ok(summary)
-        }
-    }
-}
-
-/// One container exec session: hijacked stream <-> terminal tab
-/// events. Resize goes through the Engine API; close drops the
-/// stream, which ends the exec on the daemon.
-#[allow(clippy::too_many_arguments)]
-async fn run_container_exec(
-    exec_session: u64,
-    container_id: String,
-    container_name: String,
-    cols: u32,
-    rows: u32,
-    connection: Arc<SshConnection>,
-    slot: DockerSlot,
-    mut input_rx: mpsc::UnboundedReceiver<ExecInput>,
-    event_tx: mpsc::UnboundedSender<SessionEvent>,
-) {
-    use futures::StreamExt as _;
-    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-    let opened = async {
-        let client = ensure_docker(&connection, &slot).await?;
-        let (exec_id, stream) = client
-            .exec_shell(&container_id, cols, rows)
-            .await
-            .map_err(|e| {
-                format!(
-                    "Could not open a shell in {container_name}: {}. The container may have no /bin/sh (distroless/scratch image) or may have stopped.",
-                    e.user_message()
-                )
-            })?;
-        Ok::<_, String>((client, exec_id, stream))
-    }
-    .await;
-    let (client, exec_id, mut stream) = match opened {
-        Ok(opened) => opened,
-        Err(message) => {
-            let _ = event_tx.unbounded_send(SessionEvent::Failed {
-                id: exec_session,
-                message,
-            });
-            return;
-        }
-    };
-    let _ = event_tx.unbounded_send(SessionEvent::Connected { id: exec_session });
-    let mut buf = [0u8; 8192];
-    let reason = loop {
-        tokio::select! {
-            read = stream.read(&mut buf) => match read {
-                Ok(0) | Err(_) => break Some(format!("Shell in {container_name} exited.")),
-                Ok(n) => {
-                    if event_tx
-                        .unbounded_send(SessionEvent::Output {
-                            id: exec_session,
-                            bytes: buf[..n].to_vec(),
-                        })
-                        .is_err()
-                    {
-                        break None;
-                    }
-                }
-            },
-            input = input_rx.next() => match input {
-                Some(ExecInput::Bytes(bytes)) => {
-                    if stream.write_all(&bytes).await.is_err() {
-                        break Some(format!("Shell in {container_name} exited."));
-                    }
-                    let _ = stream.flush().await;
-                }
-                Some(ExecInput::Resize(cols, rows)) => {
-                    let client = client.clone();
-                    let exec_id = exec_id.clone();
-                    tokio::spawn(async move {
-                        let _ = client.exec_resize(&exec_id, cols, rows).await;
-                    });
-                }
-                Some(ExecInput::Close) | None => break None,
-            },
-        }
-    };
-    let _ = stream.shutdown().await;
-    let _ = event_tx.unbounded_send(SessionEvent::Closed {
-        id: exec_session,
-        reason,
-    });
 }
 
 async fn run_files_op(client: &SftpClient, kind: FilesOpKind) -> Result<String, String> {
@@ -3785,7 +3622,6 @@ async fn run_remote_edit(
         }
     }
 }
-
 
 #[cfg(test)]
 mod tests {

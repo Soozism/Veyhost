@@ -15,7 +15,7 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use rand::RngCore as _;
+use rand::Rng as _;
 use russh::server::{Auth, Config as ServerConfig, Handler as ServerHandler, Msg, Session};
 use russh::{Channel, ChannelId, Pty};
 use ssh_key::private::{Ed25519Keypair, KeypairData};

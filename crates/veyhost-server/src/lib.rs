@@ -52,8 +52,8 @@ use axum::{
     routing::{delete, get, post, put},
 };
 use base64::{Engine, engine::general_purpose::STANDARD as BASE64};
-use db::{Db, OptionalExtension};
-use rand::RngCore;
+use db::{Db, DbPool, OptionalExtension};
+use rand::Rng as _;
 
 mod db;
 pub use db::{Backend, DatabaseConfig, DbError};
@@ -65,8 +65,9 @@ use veyhost_sync::{
     InviteMemberRequest, MemberInfo, MemberStatus, PublishSharingKeyRequest, PullRequest,
     PullResponse, PushOutcome, PushRequest, PushResponse, RecordEnvelope, RecordKind,
     RecordRevision, RegisterDeviceRequest, RemoveMemberRequest, RemoveMemberResponse,
-    RewrapMemberKeyRequest, Role, SharingKeyResponse, TeamVaultInfo, TeamVaultListResponse,
-    VaultInfo, VaultListResponse, is_conflict,
+    RewrapMemberKeyRequest, Role, SharingKeyResponse, SyncNotice, TeamVaultInfo,
+    TeamVaultListResponse, TotpCodeRequest, TotpEnrollResponse, TotpStatusResponse, VaultInfo,
+    VaultListResponse, is_conflict,
 };
 
 const SESSION_TTL_DAYS: i64 = 30;
@@ -109,7 +110,7 @@ pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 #[derive(Clone)]
 pub struct AppState {
-    db: Arc<Mutex<Db>>,
+    db: DbPool,
     login_failures: Arc<Mutex<HashMap<String, Vec<Instant>>>>,
     register_attempts: Arc<Mutex<HashMap<String, Vec<Instant>>>>,
     argon2_permits: Arc<tokio::sync::Semaphore>,
@@ -122,6 +123,11 @@ pub struct AppState {
     /// `VEYHOST_RP_ORIGIN`) for a canonical public deployment.
     rp_id: Option<String>,
     rp_origin: Option<String>,
+    /// Realtime change notices (issue #10): every accepted push
+    /// broadcasts (pusher account, notice); WebSocket subscribers
+    /// get the notices for their account's vaults and team vaults
+    /// they belong to. Notices carry no record data.
+    notices: tokio::sync::broadcast::Sender<(Uuid, SyncNotice)>,
 }
 
 impl AppState {
@@ -133,6 +139,7 @@ impl AppState {
 }
 
 mod passkey;
+mod totp;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ServerError {
@@ -163,11 +170,14 @@ pub fn open_database(
     config: &DatabaseConfig,
     allow_registration: bool,
 ) -> Result<AppState, ServerError> {
-    let mut db = Db::open(config)?;
-    init_schema(&mut db, config.backend())?;
+    let pool = DbPool::open(config)?;
+    {
+        let mut db = pool.checkout();
+        init_schema(&mut db, config.backend())?;
+    }
     let dummy_hash = hash_password(&BASE64.encode(random_bytes()))?;
     Ok(AppState {
-        db: Arc::new(Mutex::new(db)),
+        db: pool,
         login_failures: Arc::new(Mutex::new(HashMap::new())),
         register_attempts: Arc::new(Mutex::new(HashMap::new())),
         argon2_permits: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_ARGON2)),
@@ -175,6 +185,7 @@ pub fn open_database(
         dummy_hash: Arc::new(dummy_hash),
         rp_id: None,
         rp_origin: None,
+        notices: tokio::sync::broadcast::channel(256).0,
     })
 }
 
@@ -272,6 +283,12 @@ fn init_schema(db: &mut Db, backend: Backend) -> Result<(), ServerError> {
     add_column_if_missing(db, backend, "vaults", "wrapped_key", "TEXT")?;
     add_column_if_missing(db, backend, "vaults", "recovery_wrapped", "TEXT")?;
     add_column_if_missing(db, backend, "accounts", "sharing_public_key", "TEXT")?;
+    // TOTP two-factor (issue #9): confirmed secret, pending
+    // enrollment secret, and the last accepted time step
+    // (replay refusal). Secrets are base64 raw bytes.
+    add_column_if_missing(db, backend, "accounts", "totp_secret", "TEXT")?;
+    add_column_if_missing(db, backend, "accounts", "totp_pending_secret", "TEXT")?;
+    add_column_if_missing(db, backend, "accounts", "totp_last_step", &format!("{int}"))?;
     // Passkey confirmation code (issue #54): hash only, plus the
     // wrong-code attempt count that burns the ticket.
     add_column_if_missing(db, backend, "passkey_tickets", "confirm_code_hash", "TEXT")?;
@@ -375,6 +392,11 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/accounts/register", post(register))
         .route("/v1/accounts/login", post(login))
         .route("/v1/accounts/logout", post(logout))
+        .route("/v1/accounts/session/rotate", post(rotate_session))
+        .route("/v1/accounts/totp", get(totp_status))
+        .route("/v1/accounts/totp/enroll", post(totp_enroll))
+        .route("/v1/accounts/totp/confirm", post(totp_confirm))
+        .route("/v1/accounts/totp/disable", post(totp_disable))
         .route("/v1/devices", post(register_device).get(list_devices))
         .route("/v1/devices/{device_id}", delete(revoke_device))
         .route("/v1/vaults", post(create_vault).get(list_vaults))
@@ -408,6 +430,7 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/v1/sync/push", post(push))
         .route("/v1/sync/pull", post(pull))
+        .route("/v1/sync/events", get(sync_events))
         // Passkey login (issue #3): browser ceremony page + ticket API.
         .route("/passkey", get(passkey::page))
         .route("/v1/passkeys/login-ticket", post(passkey::login_ticket))
@@ -449,7 +472,7 @@ async fn security_headers(req: axum::extract::Request, next: Next) -> axum::resp
 /// healthchecks (issue #85): a server whose database is gone is
 /// not healthy, however happily the process itself is running.
 async fn health(State(state): State<AppState>) -> (StatusCode, Json<serde_json::Value>) {
-    let mut db = lock(&state.db);
+    let mut db = state.db.checkout();
     match db.ping() {
         Ok(()) => (
             StatusCode::OK,
@@ -458,6 +481,7 @@ async fn health(State(state): State<AppState>) -> (StatusCode, Json<serde_json::
                 "service": "veyhost-server",
                 "version": env!("CARGO_PKG_VERSION"),
                 "database": db.backend().name(),
+                "pool_size": state.db.size(),
             })),
         ),
         Err(e) => {
@@ -672,7 +696,7 @@ async fn register(
     .map_err(|_| internal(ServerError::Hashing))?
     .map_err(internal)?;
     let account_id = Uuid::new_v4();
-    let mut db = lock(&state.db);
+    let mut db = state.db.checkout();
     let inserted = db.execute(
         "INSERT INTO accounts (id, email, password_hash, created_at) VALUES (?1, ?2, ?3, ?4)",
         params![
@@ -720,19 +744,20 @@ async fn login(
     // Fetch the hash, then release the DB lock before Argon2:
     // holding the global lock across verification serialized the
     // whole server behind every login attempt (issue #55).
-    let row: Option<(String, String)> = {
-        let mut db = lock(&state.db);
+    let row: Option<(String, String, Option<String>, Option<i64>)> = {
+        let mut db = state.db.checkout();
         db.query_row(
-            "SELECT id, password_hash FROM accounts WHERE email = ?1",
+            "SELECT id, password_hash, totp_secret, totp_last_step \
+             FROM accounts WHERE email = ?1",
             params![email],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )
         .optional()
         .map_err(|e| internal(ServerError::Db(e)))?
     };
-    let (account_id, password_hash) = match row {
-        Some((id, hash)) => (Some(id), hash),
-        None => (None, state.dummy_hash.as_ref().clone()),
+    let (account_id, password_hash, totp_secret, totp_last_step) = match row {
+        Some((id, hash, secret, last)) => (Some(id), hash, secret, last),
+        None => (None, state.dummy_hash.as_ref().clone(), None, None),
     };
     let permit = state
         .argon2_permits
@@ -747,7 +772,26 @@ async fn login(
     })
     .await
     .unwrap_or(false);
-    if !verified || account_id.is_none() {
+    // TOTP second factor (issue #9): checked only after the
+    // password verifies, and a missing/wrong/replayed code gets
+    // the same generic error + rate-limit record as a bad
+    // password, so the response never reveals which factor
+    // failed or whether 2FA is enabled.
+    let totp_step = match (&totp_secret, verified) {
+        (Some(secret_b64), true) => {
+            let secret = BASE64.decode(secret_b64).unwrap_or_default();
+            creds.totp_code.as_deref().and_then(|code| {
+                totp::verify(
+                    &secret,
+                    code,
+                    chrono::Utc::now().timestamp(),
+                    totp_last_step,
+                )
+            })
+        }
+        _ => None,
+    };
+    if !verified || account_id.is_none() || (totp_secret.is_some() && totp_step.is_none()) {
         rate_limited(
             &state.login_failures,
             &key,
@@ -761,15 +805,177 @@ async fn login(
         .and_then(|id| Uuid::parse_str(&id).ok())
         .ok_or_else(|| error(StatusCode::UNAUTHORIZED, "invalid credentials"))?;
     lock(&state.login_failures).remove(&key);
-    let mut db = lock(&state.db);
+    let mut db = state.db.checkout();
+    if let Some(step) = totp_step {
+        // Record the accepted step: the same code can never be
+        // replayed inside its validity window.
+        db.execute(
+            "UPDATE accounts SET totp_last_step = ?1 WHERE id = ?2",
+            params![step, account_id.to_string()],
+        )
+        .map_err(|e| internal(ServerError::Db(e)))?;
+    }
     let token = new_session(&mut db, account_id).map_err(internal)?;
     Ok(Json(AuthResponse { account_id, token }))
+}
+
+/// Rotate the caller's session token (issue #9): mint a fresh
+/// token bound to the same device/account and delete the old
+/// one in the same lock, so the old token stops working the
+/// moment the new one exists.
+async fn rotate_session(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> ApiResult<AuthResponse> {
+    let session = authenticate(&state, &headers)?;
+    let old_token = bearer_token(&headers).expect("authenticated");
+    let mut db = state.db.checkout();
+    let token = new_session(&mut db, session.account_id).map_err(internal)?;
+    if let Some(device_id) = session.device_id {
+        db.execute(
+            "UPDATE sessions SET device_id = ?1 WHERE token_hash = ?2",
+            params![device_id.to_string(), token_hash(&token)],
+        )
+        .map_err(|e| internal(ServerError::Db(e)))?;
+    }
+    db.execute(
+        "DELETE FROM sessions WHERE token_hash = ?1",
+        params![token_hash(old_token)],
+    )
+    .map_err(|e| internal(ServerError::Db(e)))?;
+    Ok(Json(AuthResponse {
+        account_id: session.account_id,
+        token,
+    }))
+}
+
+fn totp_state(
+    db: &mut Db,
+    account_id: Uuid,
+) -> Result<(Option<String>, Option<String>, Option<i64>), (StatusCode, Json<serde_json::Value>)> {
+    db.query_row(
+        "SELECT totp_secret, totp_pending_secret, totp_last_step \
+         FROM accounts WHERE id = ?1",
+        params![account_id.to_string()],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )
+    .optional()
+    .map_err(|e| internal(ServerError::Db(e)))?
+    .ok_or_else(|| error(StatusCode::UNAUTHORIZED, "invalid token"))
+}
+
+async fn totp_status(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> ApiResult<TotpStatusResponse> {
+    let session = authenticate(&state, &headers)?;
+    let mut db = state.db.checkout();
+    let (secret, pending, _) = totp_state(&mut db, session.account_id)?;
+    Ok(Json(TotpStatusResponse {
+        enabled: secret.is_some(),
+        pending: pending.is_some(),
+    }))
+}
+
+/// Issue a fresh enrollment secret. Re-enrolling replaces any
+/// pending secret; an already-enabled secret stays active until
+/// the new one is confirmed, so enrollment can never lock the
+/// account out or silently drop the second factor.
+async fn totp_enroll(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> ApiResult<TotpEnrollResponse> {
+    let session = authenticate(&state, &headers)?;
+    let mut secret = vec![0u8; totp::SECRET_BYTES];
+    rand::rng().fill_bytes(&mut secret);
+    let mut db = state.db.checkout();
+    let email: Option<String> = db
+        .query_row(
+            "SELECT email FROM accounts WHERE id = ?1",
+            params![session.account_id.to_string()],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| internal(ServerError::Db(e)))?;
+    db.execute(
+        "UPDATE accounts SET totp_pending_secret = ?1 WHERE id = ?2",
+        params![BASE64.encode(&secret), session.account_id.to_string()],
+    )
+    .map_err(|e| internal(ServerError::Db(e)))?;
+    let base32 = totp::base32_encode(&secret);
+    let label = email.unwrap_or_else(|| "account".to_string());
+    Ok(Json(TotpEnrollResponse {
+        otpauth_url: format!(
+            "otpauth://totp/Veyhost:{label}?secret={base32}&issuer=Veyhost&digits=6&period=30"
+        ),
+        secret: base32,
+    }))
+}
+
+async fn totp_confirm(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<TotpCodeRequest>,
+) -> ApiResult<TotpStatusResponse> {
+    let session = authenticate(&state, &headers)?;
+    let mut db = state.db.checkout();
+    let (_, pending, _) = totp_state(&mut db, session.account_id)?;
+    let Some(pending) = pending else {
+        return Err(error(
+            StatusCode::BAD_REQUEST,
+            "no TOTP enrollment in progress",
+        ));
+    };
+    let secret = BASE64.decode(&pending).unwrap_or_default();
+    let Some(step) = totp::verify(&secret, &req.code, chrono::Utc::now().timestamp(), None) else {
+        return Err(error(StatusCode::UNAUTHORIZED, "invalid code"));
+    };
+    db.execute(
+        "UPDATE accounts SET totp_secret = ?1, totp_pending_secret = NULL, \
+         totp_last_step = ?2 WHERE id = ?3",
+        params![pending, step, session.account_id.to_string()],
+    )
+    .map_err(|e| internal(ServerError::Db(e)))?;
+    Ok(Json(TotpStatusResponse {
+        enabled: true,
+        pending: false,
+    }))
+}
+
+async fn totp_disable(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<TotpCodeRequest>,
+) -> ApiResult<TotpStatusResponse> {
+    let session = authenticate(&state, &headers)?;
+    let mut db = state.db.checkout();
+    let (secret, _, last) = totp_state(&mut db, session.account_id)?;
+    let Some(secret) = secret else {
+        return Ok(Json(TotpStatusResponse {
+            enabled: false,
+            pending: false,
+        }));
+    };
+    let secret = BASE64.decode(&secret).unwrap_or_default();
+    if totp::verify(&secret, &req.code, chrono::Utc::now().timestamp(), last).is_none() {
+        return Err(error(StatusCode::UNAUTHORIZED, "invalid code"));
+    }
+    db.execute(
+        "UPDATE accounts SET totp_secret = NULL, totp_pending_secret = NULL, \
+         totp_last_step = NULL WHERE id = ?1",
+        params![session.account_id.to_string()],
+    )
+    .map_err(|e| internal(ServerError::Db(e)))?;
+    Ok(Json(TotpStatusResponse {
+        enabled: false,
+        pending: false,
+    }))
 }
 
 async fn logout(State(state): State<AppState>, headers: HeaderMap) -> ApiResult<serde_json::Value> {
     let _ = authenticate(&state, &headers)?;
     let token = bearer_token(&headers).expect("authenticated");
-    let mut db = lock(&state.db);
+    let mut db = state.db.checkout();
     db.execute(
         "DELETE FROM sessions WHERE token_hash = ?1",
         params![token_hash(token)],
@@ -798,7 +1004,7 @@ fn authenticate(
     let token = bearer_token(headers)
         .ok_or_else(|| error(StatusCode::UNAUTHORIZED, "missing bearer token"))?;
     let hash = token_hash(token);
-    let mut db = lock(&state.db);
+    let mut db = state.db.checkout();
     let row: Option<(String, Option<String>, Option<String>)> = db
         .query_row(
             "SELECT account_id, device_id, expires_at FROM sessions WHERE token_hash = ?1",
@@ -879,7 +1085,7 @@ async fn register_device(
             "device name must be 1-80 characters",
         ));
     }
-    let mut db = lock(&state.db);
+    let mut db = state.db.checkout();
     let now = chrono::Utc::now().to_rfc3339();
     let device_id = match req.device_id {
         Some(existing) => {
@@ -954,7 +1160,7 @@ async fn list_devices(
     headers: HeaderMap,
 ) -> ApiResult<DeviceListResponse> {
     let session = authenticate(&state, &headers)?;
-    let mut db = lock(&state.db);
+    let mut db = state.db.checkout();
     let rows = db
         .query_all(
             "SELECT id, name, created_at, last_seen_at, revoked FROM devices
@@ -996,7 +1202,7 @@ async fn revoke_device(
     Path(device_id): Path<Uuid>,
 ) -> ApiResult<serde_json::Value> {
     let session = authenticate(&state, &headers)?;
-    let mut db = lock(&state.db);
+    let mut db = state.db.checkout();
     let updated = db
         .execute(
             "UPDATE devices SET revoked = 1 WHERE id = ?1 AND account_id = ?2",
@@ -1038,7 +1244,7 @@ async fn create_vault(
     Json(req): Json<CreateVaultRequest>,
 ) -> ApiResult<VaultInfo> {
     let session = authenticate(&state, &headers)?;
-    let mut db = lock(&state.db);
+    let mut db = state.db.checkout();
     // Ownership pre-check: never touch another account's vault row,
     // and never let the personal wrapped-key slots land on a team
     // vault (team keys are wrapped per member, not by password).
@@ -1125,7 +1331,7 @@ async fn list_vaults(
     headers: HeaderMap,
 ) -> ApiResult<VaultListResponse> {
     let session = authenticate(&state, &headers)?;
-    let mut db = lock(&state.db);
+    let mut db = state.db.checkout();
     let ids: Vec<String> = db
         .query_all(
             "SELECT id FROM vaults WHERE account_id = ?1 AND kind = 'personal'
@@ -1413,7 +1619,7 @@ async fn publish_sharing_key(
             "sharing public key must be 32 bytes, base64",
         ));
     }
-    let mut db = lock(&state.db);
+    let mut db = state.db.checkout();
     let (email, existing): (String, Option<String>) = db
         .query_row(
             "SELECT email, sharing_public_key FROM accounts WHERE id = ?1",
@@ -1473,7 +1679,7 @@ async fn sharing_key_for_email(
 ) -> ApiResult<SharingKeyResponse> {
     let _session = authenticate(&state, &headers)?;
     let email = query.email.trim().to_lowercase();
-    let mut db = lock(&state.db);
+    let mut db = state.db.checkout();
     let row: Option<(String, Option<String>)> = db
         .query_row(
             "SELECT id, sharing_public_key FROM accounts WHERE email = ?1",
@@ -1506,7 +1712,7 @@ async fn create_team_vault(
     if !valid_member_wrapped_key(&req.wrapped_key) {
         return Err(error(StatusCode::BAD_REQUEST, "malformed wrapped key"));
     }
-    let mut db = lock(&state.db);
+    let mut db = state.db.checkout();
     let mut tx = db.transaction().map_err(|e| internal(ServerError::Db(e)))?;
     let exists: Option<String> = tx
         .query_row(
@@ -1572,7 +1778,7 @@ async fn list_team_vaults(
     headers: HeaderMap,
 ) -> ApiResult<TeamVaultListResponse> {
     let session = authenticate(&state, &headers)?;
-    let mut db = lock(&state.db);
+    let mut db = state.db.checkout();
     let ids: Vec<String> = db
         .query_all(
             "SELECT m.vault_id FROM vault_members m
@@ -1599,7 +1805,7 @@ async fn get_team_vault(
     Path(vault_id): Path<Uuid>,
 ) -> ApiResult<TeamVaultInfo> {
     let session = authenticate(&state, &headers)?;
-    let mut db = lock(&state.db);
+    let mut db = state.db.checkout();
     match team_vault_info(&mut db, session.account_id, vault_id).map_err(internal)? {
         Some(info) => Ok(Json(info)),
         None => Err(error(StatusCode::FORBIDDEN, "vault not accessible")),
@@ -1620,7 +1826,7 @@ async fn invite_member(
     if !valid_email(&email) {
         return Err(error(StatusCode::BAD_REQUEST, "invite email is not valid"));
     }
-    let mut db = lock(&state.db);
+    let mut db = state.db.checkout();
     let actor_role = require_active_member(&mut db, session.account_id, vault_id)?;
     if !actor_role.can_assign(None, req.role) {
         return Err(error(
@@ -1696,7 +1902,7 @@ async fn accept_invite(
     Path(vault_id): Path<Uuid>,
 ) -> ApiResult<TeamVaultInfo> {
     let session = authenticate(&state, &headers)?;
-    let mut db = lock(&state.db);
+    let mut db = state.db.checkout();
     let updated = db
         .execute(
             "UPDATE vault_members SET status = 'active'
@@ -1722,7 +1928,7 @@ async fn decline_invite(
     Path(vault_id): Path<Uuid>,
 ) -> ApiResult<serde_json::Value> {
     let session = authenticate(&state, &headers)?;
-    let mut db = lock(&state.db);
+    let mut db = state.db.checkout();
     // Declining deletes the invite row and its wrapped key. The
     // key was never released, so no rotation is needed.
     let deleted = db
@@ -1756,7 +1962,7 @@ async fn change_member_role(
     } else {
         (authenticate(&state, &headers)?.account_id, None)
     };
-    let mut db = lock(&state.db);
+    let mut db = state.db.checkout();
     let actor_role = require_active_member(&mut db, actor_id, vault_id)?;
     let Some((target_role, target_status)) =
         member_row(&mut db, vault_id, account_id).map_err(internal)?
@@ -1849,7 +2055,7 @@ async fn rewrap_member_key(
             "you cannot re-wrap the team key for yourself; ask another owner or admin",
         ));
     }
-    let mut db = lock(&state.db);
+    let mut db = state.db.checkout();
     let actor_role = require_active_member(&mut db, session.account_id, vault_id)?;
     if !actor_role.can_manage_members() {
         return Err(error(
@@ -1882,7 +2088,7 @@ async fn cancel_invite(
     Path((vault_id, account_id)): Path<(Uuid, Uuid)>,
 ) -> ApiResult<TeamVaultInfo> {
     let session = authenticate(&state, &headers)?;
-    let mut db = lock(&state.db);
+    let mut db = state.db.checkout();
     let actor_role = require_active_member(&mut db, session.account_id, vault_id)?;
     let Some((target_role, target_status)) =
         member_row(&mut db, vault_id, account_id).map_err(internal)?
@@ -1925,7 +2131,7 @@ async fn remove_member(
 ) -> ApiResult<RemoveMemberResponse> {
     let (actor_id, device_id) = authenticate_device(&state, &headers)?;
     validate_rotation_payload(&req, vault_id, device_id)?;
-    let mut db = lock(&state.db);
+    let mut db = state.db.checkout();
     let actor_role = require_active_member(&mut db, actor_id, vault_id)?;
     let Some((target_role, target_status)) =
         member_row(&mut db, vault_id, account_id).map_err(internal)?
@@ -2257,7 +2463,7 @@ async fn push(
             ));
         }
     }
-    let mut db = lock(&state.db);
+    let mut db = state.db.checkout();
     // Transaction + vault row lock before the access/epoch
     // checks: on PostgreSQL another server process cannot rotate
     // the key or allocate revisions between our checks and our
@@ -2395,10 +2601,86 @@ async fn push(
     )
     .map_err(|e| internal(ServerError::Db(e)))?;
     tx.commit().map_err(|e| internal(ServerError::Db(e)))?;
+    // Realtime notice (issue #10): other devices of this account
+    // (and team members) pull immediately instead of waiting for
+    // their periodic sync. Best-effort: no subscribers is fine.
+    let _ = state.notices.send((
+        account_id,
+        SyncNotice {
+            vault_id: req.vault_id,
+            revision: vault_revision as u64,
+        },
+    ));
     Ok(Json(PushResponse {
         outcomes,
         vault_revision: vault_revision as u64,
     }))
+}
+
+/// WebSocket change feed (issue #10). Authenticated with the
+/// same bearer token as the REST API (the desktop client sets
+/// the header; this is not a browser endpoint). Each message is
+/// a JSON [`SyncNotice`]; the client answers by delta-pulling.
+/// A subscriber only receives notices for its own account's
+/// vaults and team vaults it is an active member of.
+async fn sync_events(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    ws: axum::extract::ws::WebSocketUpgrade,
+) -> Result<axum::response::Response, (StatusCode, Json<serde_json::Value>)> {
+    let session = authenticate(&state, &headers)?;
+    let account_id = session.account_id;
+    let mut rx = state.notices.subscribe();
+    Ok(ws.on_upgrade(move |mut socket| async move {
+        use axum::extract::ws::Message;
+        loop {
+            tokio::select! {
+                notice = rx.recv() => {
+                    let (pusher, notice) = match notice {
+                        Ok(pair) => pair,
+                        // Lagged: some notices were dropped; tell
+                        // the client to pull anyway via a notice
+                        // for its own account is impossible (vault
+                        // unknown), so close — the client
+                        // reconnects and syncs on reconnect.
+                        Err(_) => break,
+                    };
+                    if pusher != account_id
+                        && !is_active_member(&state, notice.vault_id, account_id)
+                    {
+                        continue;
+                    }
+                    let Ok(text) = serde_json::to_string(&notice) else {
+                        continue;
+                    };
+                    if socket.send(Message::Text(text.into())).await.is_err() {
+                        break;
+                    }
+                }
+                incoming = socket.recv() => {
+                    match incoming {
+                        // Client pings/close: axum answers pings;
+                        // anything else ends the feed.
+                        Some(Ok(Message::Ping(_))) | Some(Ok(Message::Pong(_))) => {}
+                        _ => break,
+                    }
+                }
+            }
+        }
+    }))
+}
+
+fn is_active_member(state: &AppState, vault_id: Uuid, account_id: Uuid) -> bool {
+    let mut db = state.db.checkout();
+    db.query_row(
+        "SELECT 1 FROM vault_members \
+         WHERE vault_id = ?1 AND account_id = ?2 AND status = 'active'",
+        params![vault_id.to_string(), account_id.to_string()],
+        |_| Ok(()),
+    )
+    .optional()
+    .map(|row| row.is_some())
+    .unwrap_or(false)
 }
 
 async fn pull(
@@ -2407,7 +2689,7 @@ async fn pull(
     Json(req): Json<PullRequest>,
 ) -> ApiResult<PullResponse> {
     let (account_id, _device_id) = authenticate_device(&state, &headers)?;
-    let mut db = lock(&state.db);
+    let mut db = state.db.checkout();
     let access = vault_access(&mut db, account_id, req.vault_id)?;
     let vault_revision: i64 = db
         .query_row(
@@ -2814,7 +3096,7 @@ mod tests {
 
         // Corrupt expiry: session is dead, not immortal (#55).
         {
-            let mut db = lock(&state.db);
+            let mut db = state.db.checkout();
             db.execute("UPDATE sessions SET expires_at = 'garbage'", params![])
                 .unwrap();
         }
@@ -2839,7 +3121,7 @@ mod tests {
         .await;
         let token = auth["token"].as_str().unwrap().to_string();
         {
-            let mut db = lock(&state.db);
+            let mut db = state.db.checkout();
             for _ in 0..MAX_DEVICES_PER_ACCOUNT {
                 db.execute(
                     "INSERT INTO devices (id, account_id, name, created_at) VALUES (?1, ?2, 'd', 'now')",
@@ -3388,5 +3670,220 @@ mod tests {
         ];
         revisions.sort_unstable();
         assert_eq!(revisions, vec![3, 4]);
+    }
+
+    fn base32_decode(text: &str) -> Vec<u8> {
+        let mut bits = 0u32;
+        let mut count = 0;
+        let mut out = Vec::new();
+        for c in text.chars() {
+            let value = match c {
+                'A'..='Z' => c as u32 - 'A' as u32,
+                '2'..='7' => c as u32 - '2' as u32 + 26,
+                _ => panic!("bad base32 {c}"),
+            };
+            bits = (bits << 5) | value;
+            count += 5;
+            if count >= 8 {
+                count -= 8;
+                out.push((bits >> count) as u8);
+            }
+        }
+        out
+    }
+
+    #[tokio::test]
+    async fn totp_enrollment_login_replay_and_session_rotation() {
+        let app = router(open_db(":memory:").unwrap());
+        let creds = serde_json::json!({"email": "totp@example.com", "password": "long-password-1"});
+        let (status, auth) = call(&app, "POST", "/v1/accounts/register", None, creds.clone()).await;
+        assert_eq!(status, StatusCode::OK);
+        let token = auth["token"].as_str().unwrap().to_string();
+
+        let (status, state) = call(
+            &app,
+            "GET",
+            "/v1/accounts/totp",
+            Some(&token),
+            serde_json::json!({}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(state["enabled"], false);
+
+        let (status, enroll) = call(
+            &app,
+            "POST",
+            "/v1/accounts/totp/enroll",
+            Some(&token),
+            serde_json::json!({}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{enroll}");
+        let secret = base32_decode(enroll["secret"].as_str().unwrap());
+        assert_eq!(secret.len(), totp::SECRET_BYTES);
+        assert!(
+            enroll["otpauth_url"]
+                .as_str()
+                .unwrap()
+                .starts_with("otpauth://totp/Veyhost:")
+        );
+
+        // Login still works without a code until enrollment is
+        // confirmed (pending must not lock the account out).
+        let (status, _) = call(&app, "POST", "/v1/accounts/login", None, creds.clone()).await;
+        assert_eq!(status, StatusCode::OK);
+
+        let step = chrono::Utc::now().timestamp() / totp::STEP_SECS;
+        let code = |offset: i64| totp::code_for_step(&secret, step + offset);
+        // Confirm with the previous step's code so the current
+        // one remains usable for the login below (single-use).
+        let (status, state) = call(
+            &app,
+            "POST",
+            "/v1/accounts/totp/confirm",
+            Some(&token),
+            serde_json::json!({"code": code(-1)}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{state}");
+        assert_eq!(state["enabled"], true);
+
+        // Password alone no longer logs in; wrong code neither.
+        let (status, body) = call(&app, "POST", "/v1/accounts/login", None, creds.clone()).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert_eq!(body["error"], "invalid credentials");
+        let mut wrong = creds.clone();
+        wrong["totp_code"] = serde_json::json!("000000");
+        if code(0) != "000000" {
+            let (status, _) = call(&app, "POST", "/v1/accounts/login", None, wrong).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED);
+        }
+        let mut with_code = creds.clone();
+        with_code["totp_code"] = serde_json::json!(code(0));
+        let (status, auth) =
+            call(&app, "POST", "/v1/accounts/login", None, with_code.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{auth}");
+        let token2 = auth["token"].as_str().unwrap().to_string();
+        // Replay of the same code is refused.
+        let (status, _) = call(&app, "POST", "/v1/accounts/login", None, with_code).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+        // Session rotation: new token works, old one dies.
+        let (status, rotated) = call(
+            &app,
+            "POST",
+            "/v1/accounts/session/rotate",
+            Some(&token2),
+            serde_json::json!({}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{rotated}");
+        let token3 = rotated["token"].as_str().unwrap().to_string();
+        assert_ne!(token3, token2);
+        let (status, _) = call(
+            &app,
+            "GET",
+            "/v1/devices",
+            Some(&token2),
+            serde_json::json!({}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        let (status, _) = call(
+            &app,
+            "GET",
+            "/v1/devices",
+            Some(&token3),
+            serde_json::json!({}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+
+        // Disable requires a fresh code (next step, in skew window).
+        let (status, _) = call(
+            &app,
+            "POST",
+            "/v1/accounts/totp/disable",
+            Some(&token3),
+            serde_json::json!({"code": "000000"}),
+        )
+        .await;
+        if code(1) != "000000" {
+            assert_eq!(status, StatusCode::UNAUTHORIZED);
+        }
+        let (status, state) = call(
+            &app,
+            "POST",
+            "/v1/accounts/totp/disable",
+            Some(&token3),
+            serde_json::json!({"code": code(1)}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{state}");
+        assert_eq!(state["enabled"], false);
+        let (status, _) = call(&app, "POST", "/v1/accounts/login", None, creds).await;
+        assert_eq!(status, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn websocket_change_feed_notifies_after_push() {
+        // Issue #10: a subscriber gets a notice when a push lands.
+        let app = router(open_db(":memory:").unwrap());
+        let creds = serde_json::json!({"email": "ws@example.com", "password": "long-password-1"});
+        let (status, auth) = call(&app, "POST", "/v1/accounts/register", None, creds).await;
+        assert_eq!(status, StatusCode::OK);
+        let token = auth["token"].as_str().unwrap().to_string();
+        let (status, device) = call(
+            &app,
+            "POST",
+            "/v1/devices",
+            Some(&token),
+            serde_json::json!({"name": "laptop"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let device_id = device["device_id"].as_str().unwrap().to_string();
+        let vault_id = Uuid::new_v4();
+        let (status, _) = call(
+            &app,
+            "POST",
+            "/v1/vaults",
+            Some(&token),
+            serde_json::json!({"vault_id": vault_id}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let serve_app = app.clone();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, serve_app).await;
+        });
+
+        let client = veyhost_sync::client::SyncClient::new(&format!("http://{addr}")).unwrap();
+        // Bad token is refused at upgrade time.
+        assert!(client.events("not-a-token").await.is_err());
+        let mut stream = client.events(&token).await.unwrap();
+
+        let record_id = Uuid::new_v4();
+        let (status, pushed) = call(
+            &app,
+            "POST",
+            "/v1/sync/push",
+            Some(&token),
+            serde_json::json!({"vault_id": vault_id, "records": [record(vault_id, record_id, &device_id, 0)]}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{pushed}");
+
+        let notice = tokio::time::timeout(Duration::from_secs(5), stream.next_notice())
+            .await
+            .expect("notice within 5s")
+            .unwrap()
+            .expect("feed open");
+        assert_eq!(notice.vault_id, vault_id);
+        assert_eq!(notice.revision, 1);
     }
 }

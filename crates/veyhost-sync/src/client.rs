@@ -16,8 +16,8 @@ use crate::{
     PasskeyEnrollRequest, PasskeyListResponse, PasskeyPollRequest, PasskeyStatusResponse,
     PasskeyTicketResponse, PublishSharingKeyRequest, PullRequest, PullResponse, PushRequest,
     PushResponse, RegisterDeviceRequest, RemoveMemberRequest, RemoveMemberResponse,
-    RewrapMemberKeyRequest, SharingKeyResponse, TeamVaultInfo, TeamVaultListResponse, VaultInfo,
-    VaultListResponse,
+    RewrapMemberKeyRequest, SharingKeyResponse, SyncNotice, TeamVaultInfo, TeamVaultListResponse,
+    TotpCodeRequest, TotpEnrollResponse, TotpStatusResponse, VaultInfo, VaultListResponse,
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -112,6 +112,50 @@ pub fn normalize_server_url(raw: &str) -> Result<String> {
     Ok(url.to_string())
 }
 
+fn host_of(base: &str) -> String {
+    base.split("://")
+        .nth(1)
+        .unwrap_or(base)
+        .split('/')
+        .next()
+        .unwrap_or_default()
+        .to_string()
+}
+
+/// Live change feed; see [`SyncClient::events`].
+pub struct SyncEventStream {
+    socket: tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >,
+}
+
+impl SyncEventStream {
+    /// Next notice, or `None` when the feed closed. Ping frames
+    /// are answered; malformed frames are skipped, never fatal
+    /// to the caller's sync loop.
+    pub async fn next_notice(&mut self) -> Result<Option<SyncNotice>> {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+        loop {
+            match self.socket.next().await {
+                Some(Ok(Message::Text(text))) => {
+                    if let Ok(notice) = serde_json::from_str::<SyncNotice>(&text) {
+                        return Ok(Some(notice));
+                    }
+                }
+                Some(Ok(Message::Ping(payload))) => {
+                    let _ = self.socket.send(Message::Pong(payload)).await;
+                }
+                Some(Ok(Message::Close(_))) | None => return Ok(None),
+                Some(Ok(_)) => {}
+                Some(Err(e)) => {
+                    return Err(ClientError::Offline(format!("change feed: {e}")));
+                }
+            }
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct SyncClient {
     base: String,
@@ -184,6 +228,37 @@ impl SyncClient {
         decode(response).await
     }
 
+    /// Open the realtime change feed (issue #10): a WebSocket
+    /// that yields a [`SyncNotice`] whenever another device (or
+    /// a team member) pushes. The caller reacts by syncing;
+    /// periodic sync remains the fallback when the feed drops.
+    pub async fn events(&self, token: &str) -> Result<SyncEventStream> {
+        let ws_base = if let Some(rest) = self.base.strip_prefix("https://") {
+            format!("wss://{rest}")
+        } else if let Some(rest) = self.base.strip_prefix("http://") {
+            format!("ws://{rest}")
+        } else {
+            return Err(ClientError::InvalidUrl(self.base.clone()));
+        };
+        let request = tokio_tungstenite::tungstenite::http::Request::builder()
+            .uri(format!("{ws_base}/v1/sync/events"))
+            .header("authorization", format!("Bearer {token}"))
+            .header("host", host_of(&self.base))
+            .header("connection", "Upgrade")
+            .header("upgrade", "websocket")
+            .header("sec-websocket-version", "13")
+            .header(
+                "sec-websocket-key",
+                tokio_tungstenite::tungstenite::handshake::client::generate_key(),
+            )
+            .body(())
+            .map_err(|e| ClientError::BadResponse(e.to_string()))?;
+        let (socket, _response) = tokio_tungstenite::connect_async(request)
+            .await
+            .map_err(|e| ClientError::Offline(format!("change feed: {e}")))?;
+        Ok(SyncEventStream { socket })
+    }
+
     pub async fn health(&self) -> Result<()> {
         let response = self
             .http
@@ -202,18 +277,83 @@ impl SyncClient {
             &Credentials {
                 email: email.to_string(),
                 password: account_password.to_string(),
+                totp_code: None,
             },
         )
         .await
     }
 
     pub async fn login(&self, email: &str, account_password: &str) -> Result<AuthResponse> {
+        self.login_with_totp(email, account_password, None).await
+    }
+
+    /// Login with an optional TOTP code (issue #9). When the
+    /// account has 2FA enabled the server refuses a missing or
+    /// wrong code with the same generic error as a bad password.
+    pub async fn login_with_totp(
+        &self,
+        email: &str,
+        account_password: &str,
+        totp_code: Option<&str>,
+    ) -> Result<AuthResponse> {
         self.post(
             "/v1/accounts/login",
             None,
             &Credentials {
                 email: email.to_string(),
                 password: account_password.to_string(),
+                totp_code: totp_code.map(str::to_string),
+            },
+        )
+        .await
+    }
+
+    /// Rotate the session token (issue #9): the server mints a
+    /// fresh token bound to the same device and deletes the old
+    /// one atomically, so a leaked old token dies at rotation.
+    pub async fn rotate_session(&self, token: &str) -> Result<AuthResponse> {
+        self.post(
+            "/v1/accounts/session/rotate",
+            Some(token),
+            &serde_json::json!({}),
+        )
+        .await
+    }
+
+    pub async fn totp_status(&self, token: &str) -> Result<TotpStatusResponse> {
+        self.get("/v1/accounts/totp", token).await
+    }
+
+    /// Start TOTP enrollment: returns the secret to put in an
+    /// authenticator app. 2FA is not active until confirmed.
+    pub async fn totp_enroll(&self, token: &str) -> Result<TotpEnrollResponse> {
+        self.post(
+            "/v1/accounts/totp/enroll",
+            Some(token),
+            &serde_json::json!({}),
+        )
+        .await
+    }
+
+    pub async fn totp_confirm(&self, token: &str, code: &str) -> Result<TotpStatusResponse> {
+        self.post(
+            "/v1/accounts/totp/confirm",
+            Some(token),
+            &TotpCodeRequest {
+                code: code.to_string(),
+            },
+        )
+        .await
+    }
+
+    /// Disable 2FA; requires a current code so a stolen session
+    /// alone cannot strip the second factor.
+    pub async fn totp_disable(&self, token: &str, code: &str) -> Result<TotpStatusResponse> {
+        self.post(
+            "/v1/accounts/totp/disable",
+            Some(token),
+            &TotpCodeRequest {
+                code: code.to_string(),
             },
         )
         .await

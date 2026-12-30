@@ -208,6 +208,59 @@ pub struct PullResponse {
 pub struct Credentials {
     pub email: String,
     pub password: String,
+    /// TOTP code (issue #9), required at login when the account
+    /// has two-factor enabled; ignored on register and when 2FA
+    /// is off. Serde-defaulted so older clients still parse.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub totp_code: Option<String>,
+}
+
+/// TOTP two-factor state for the signed-in account (issue #9).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TotpStatusResponse {
+    pub enabled: bool,
+    /// An enrollment secret was issued but not yet confirmed
+    /// with a code; login does not require a code until then.
+    pub pending: bool,
+}
+
+/// A fresh TOTP enrollment secret. Shown once for the user to
+/// put in an authenticator app; confirming with a code from it
+/// enables 2FA. Secret-bearing: redacted Debug, zeroized drop.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct TotpEnrollResponse {
+    /// Base32 secret for manual entry.
+    pub secret: String,
+    /// `otpauth://totp/...` URL for QR/manual import.
+    pub otpauth_url: String,
+}
+
+impl std::fmt::Debug for TotpEnrollResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TotpEnrollResponse")
+            .field("secret", &"[redacted]")
+            .field("otpauth_url", &"[redacted]")
+            .finish()
+    }
+}
+
+impl Drop for TotpEnrollResponse {
+    fn drop(&mut self) {
+        self.secret.zeroize();
+        self.otpauth_url.zeroize();
+    }
+}
+
+/// Confirm enrollment / disable 2FA with a current code.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct TotpCodeRequest {
+    pub code: String,
+}
+
+impl Drop for TotpCodeRequest {
+    fn drop(&mut self) {
+        self.code.zeroize();
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -288,6 +341,16 @@ pub struct VaultInfo {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VaultListResponse {
     pub vaults: Vec<VaultInfo>,
+}
+
+/// Realtime change notification (issue #10): pushed over the
+/// WebSocket at `/v1/sync/events` after a push lands. Carries
+/// only the vault id and new revision — never record data; the
+/// client reacts by running a normal delta pull.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncNotice {
+    pub vault_id: Uuid,
+    pub revision: u64,
 }
 
 // ---------- passkey login (issue #3) ----------
@@ -887,6 +950,7 @@ mod tests {
         let creds = Credentials {
             email: "a@example.com".into(),
             password: "account-secret".into(),
+            totp_code: Some("123456".into()),
         };
         assert!(!format!("{creds:?}").contains("account-secret"));
         let auth = AuthResponse {

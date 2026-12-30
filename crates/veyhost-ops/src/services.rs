@@ -601,6 +601,100 @@ pub fn build_user_crontab_install_command(text: &str) -> Result<String> {
     Ok(format!("printf %s {} | crontab -", shell_escape(&text)))
 }
 
+/// Validate one cron entry line the user typed (issue #14):
+/// exactly one entry, no newline/NUL smuggling.
+fn validate_cron_line(line: &str, system: bool) -> Result<String> {
+    let line = line.trim();
+    if line.is_empty() || line.contains('\n') || line.contains('\0') {
+        return Err(OpsError::InvalidValue {
+            field: "cron entry",
+            value: line.to_string(),
+            reason: "expected one non-empty line",
+        });
+    }
+    if parse_crontab(line, "user", system).len() != 1 {
+        return Err(OpsError::InvalidValue {
+            field: "cron entry",
+            value: line.to_string(),
+            reason: "not a valid cron entry (schedule + command)",
+        });
+    }
+    Ok(line.to_string())
+}
+
+/// Append one entry to the login user's crontab, preserving
+/// existing comments/environment (issue #14). The line is
+/// validated and single-quote escaped; it runs as the login
+/// user, never sudo.
+pub fn build_cron_add_command(line: &str) -> Result<String> {
+    let line = validate_cron_line(line, false)?;
+    Ok(format!(
+        "(crontab -l 2>/dev/null; printf '%s\\n' {}) | crontab -",
+        shell_escape(&line)
+    ))
+}
+
+/// Remove the exact entry line from the user's crontab
+/// (issue #14). Matching is whole-line fixed-string; an entry
+/// whose original spacing differed from the reconstructed
+/// `schedule command` form will not match and nothing is
+/// removed — the refresh shows the truth either way.
+pub fn build_cron_remove_command(entry: &CronEntry) -> Result<String> {
+    let line = format!("{} {}", entry.schedule, entry.command);
+    let line = validate_cron_line(&line, false)?;
+    Ok(format!(
+        "crontab -l 2>/dev/null | grep -vxF {} | crontab -",
+        shell_escape(&line)
+    ))
+}
+
+/// Append one system cron entry to `/etc/cron.d/veyhost`
+/// (issue #14). The line must carry the user column. Without
+/// root this fails honestly with the shell's permission error;
+/// Veyhost never sudo-escalates silently.
+pub fn build_system_cron_add_command(line: &str) -> Result<String> {
+    let line = validate_cron_line(line, true)?;
+    Ok(format!(
+        "printf '%s\\n' {} >> /etc/cron.d/veyhost",
+        shell_escape(&line)
+    ))
+}
+
+/// Override a systemd timer's schedule via a drop-in
+/// (issue #14): `OnCalendar=` resets, then the new expression.
+/// Needs root for system timers and fails honestly without it.
+pub fn build_timer_override_command(unit: &str, on_calendar: &str) -> Result<String> {
+    let unit = validate_unit_name(unit)?;
+    if !unit.ends_with(".timer") {
+        return Err(OpsError::InvalidValue {
+            field: "timer unit",
+            value: unit.to_string(),
+            reason: "expected a .timer unit",
+        });
+    }
+    let expr = on_calendar.trim();
+    let ok = !expr.is_empty()
+        && expr.len() <= 128
+        && expr.chars().all(|c| {
+            c.is_ascii_alphanumeric() || matches!(c, ' ' | '*' | '/' | '-' | ':' | '.' | ',' | '~')
+        });
+    if !ok {
+        return Err(OpsError::InvalidValue {
+            field: "OnCalendar",
+            value: expr.to_string(),
+            reason: "expected a calendar expression like 'Mon *-*-* 02:30:00'",
+        });
+    }
+    let dir = format!("/etc/systemd/system/{unit}.d");
+    let content = format!("[Timer]\nOnCalendar=\nOnCalendar={expr}\n");
+    Ok(format!(
+        "mkdir -p {} && printf %s {} > {}/veyhost-override.conf && systemctl daemon-reload",
+        shell_escape(&dir),
+        shell_escape(&content),
+        shell_escape(&dir)
+    ))
+}
+
 /// A service action the UI can offer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -913,6 +1007,32 @@ Tue 2026-12-29 03:00:00 UTC 12h 3min -                              - logrotate.
 
         let empty = parse_services_output("");
         assert!(matches!(empty.failure, Some(ServiceFailure::Unknown(_))));
+    }
+
+    #[test]
+    fn cron_and_timer_edit_builders_validate() {
+        let add = build_cron_add_command("30 2 * * * /usr/bin/backup --full").unwrap();
+        assert!(add.contains("crontab -l 2>/dev/null"), "{add}");
+        assert!(add.ends_with("| crontab -"), "{add}");
+        // Injection / garbage refused, never a second command.
+        assert!(build_cron_add_command("not a cron line").is_err());
+        assert!(build_cron_add_command("30 2 * * * x\n30 3 * * * y").is_err());
+        let entry = CronEntry {
+            schedule: "@daily".into(),
+            user: None,
+            command: "/usr/bin/backup".into(),
+            source: "user".into(),
+        };
+        let remove = build_cron_remove_command(&entry).unwrap();
+        assert!(remove.contains("grep -vxF"), "{remove}");
+        let system = build_system_cron_add_command("30 2 * * * root /usr/bin/backup").unwrap();
+        assert!(system.contains(">> /etc/cron.d/veyhost"), "{system}");
+        let timer = build_timer_override_command("backup.timer", "Mon *-*-* 02:30:00").unwrap();
+        assert!(timer.contains("veyhost-override.conf"), "{timer}");
+        assert!(timer.contains("systemctl daemon-reload"), "{timer}");
+        assert!(build_timer_override_command("backup.service", "daily").is_err());
+        assert!(build_timer_override_command("backup.timer", "daily; rm -rf /").is_err());
+        assert!(build_timer_override_command("../evil.timer", "daily").is_err());
     }
 
     #[test]

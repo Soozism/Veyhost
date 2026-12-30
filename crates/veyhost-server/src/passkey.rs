@@ -160,7 +160,7 @@ fn check_confirm_code(
     if ok {
         return Ok(());
     }
-    let mut db = lock(&state.db);
+    let mut db = state.db.checkout();
     let _ = db.execute(
         "UPDATE passkey_tickets SET code_attempts = code_attempts + 1 WHERE id = ?1",
         params![ticket_id.to_string()],
@@ -185,7 +185,7 @@ fn check_confirm_code(
 }
 
 fn load_ticket(state: &AppState, ticket_id: Uuid) -> Result<Option<Ticket>, ServerError> {
-    let mut db = lock(&state.db);
+    let mut db = state.db.checkout();
     type TicketRow = (
         String,
         Option<String>,
@@ -243,7 +243,7 @@ fn create_ticket(
         u32::from_be_bytes(random_bytes()[..4].try_into().unwrap()) % 1_000_000
     );
     let now = chrono::Utc::now();
-    let mut db = lock(&state.db);
+    let mut db = state.db.checkout();
     // Opportunistic cleanup so expired tickets never accumulate.
     let _ = db.execute(
         "DELETE FROM passkey_tickets WHERE expires_at <= ?1",
@@ -336,7 +336,7 @@ pub async fn ticket_options(
             .account_id
             .ok_or_else(|| error(StatusCode::INTERNAL_SERVER_ERROR, "internal error"))?;
         let (email, existing) = {
-            let mut db = lock(&state.db);
+            let mut db = state.db.checkout();
             let email: Option<String> = db
                 .query_row(
                     "SELECT email FROM accounts WHERE id = ?1",
@@ -443,7 +443,7 @@ pub async fn ticket_verify(
     let result = verify_ceremony(&state, &ticket, &rp_id, &origins, &req.credential);
     match result {
         Ok(account_id) => {
-            let mut db = lock(&state.db);
+            let mut db = state.db.checkout();
             db.execute(
                 "UPDATE passkey_tickets SET status = 'complete', account_id = ?1 WHERE id = ?2",
                 params![account_id.to_string(), ticket_id.to_string()],
@@ -454,7 +454,7 @@ pub async fn ticket_verify(
         Err(message) => {
             // Single-use: a failed ceremony burns the ticket so the
             // challenge cannot be probed repeatedly.
-            let mut db = lock(&state.db);
+            let mut db = state.db.checkout();
             let _ = db.execute(
                 "DELETE FROM passkey_tickets WHERE id = ?1",
                 params![ticket_id.to_string()],
@@ -469,7 +469,7 @@ pub async fn ticket_poll(
     Path(ticket_id): Path<Uuid>,
     Json(req): Json<PasskeyPollRequest>,
 ) -> ApiResult<PasskeyStatusResponse> {
-    let mut db = lock(&state.db);
+    let mut db = state.db.checkout();
     let row: Option<(String, Option<String>, String, String)> = db
         .query_row(
             "SELECT kind, account_id, status, expires_at FROM passkey_tickets \
@@ -542,7 +542,7 @@ pub async fn list_passkeys(
     headers: HeaderMap,
 ) -> ApiResult<PasskeyListResponse> {
     let session = authenticate(&state, &headers)?;
-    let mut db = lock(&state.db);
+    let mut db = state.db.checkout();
     let rows = db
         .query_all(
             "SELECT id, label, created_at, last_used_at FROM passkey_credentials \
@@ -581,7 +581,7 @@ pub async fn delete_passkey(
     Path(credential_id): Path<String>,
 ) -> ApiResult<serde_json::Value> {
     let session = authenticate(&state, &headers)?;
-    let mut db = lock(&state.db);
+    let mut db = state.db.checkout();
     let deleted = db
         .execute(
             "DELETE FROM passkey_credentials WHERE id = ?1 AND account_id = ?2",
@@ -672,7 +672,7 @@ fn verify_ceremony(
                 ));
             }
         }
-        let mut db = lock(&state.db);
+        let mut db = state.db.checkout();
         let existing: i64 = db
             .query_row(
                 "SELECT COUNT(*) FROM passkey_credentials WHERE account_id = ?1",
@@ -717,7 +717,7 @@ fn verify_ceremony(
                 .ok_or("missing signature")?,
         )?;
         let parsed = parse_auth_data(&auth_data, rp_id)?;
-        let mut db = lock(&state.db);
+        let mut db = state.db.checkout();
         let row: Option<(String, String, i64)> = db
             .query_row(
                 "SELECT account_id, public_key_cose, sign_count FROM passkey_credentials \

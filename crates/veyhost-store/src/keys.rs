@@ -15,7 +15,7 @@
 use std::convert::Infallible;
 use std::path::Path;
 
-use rand::RngCore as _;
+use rand::Rng as _;
 use ssh_key::certificate::CertType;
 use ssh_key::private::{Ed25519Keypair, KeypairData, RsaKeypair};
 use ssh_key::{Algorithm, Certificate, HashAlg, LineEnding, PrivateKey, PublicKey};

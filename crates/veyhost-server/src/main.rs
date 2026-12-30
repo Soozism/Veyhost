@@ -11,6 +11,8 @@
 //!   as a fallback spelling. Unset means SQLite at `VEYHOST_DB`.
 //! - `VEYHOST_DB` — SQLite path when no database URL is set,
 //!   default `veyhost-server.db`.
+//! - `VEYHOST_DB_POOL_SIZE` — PostgreSQL pool size, default 4
+//!   (1–16); SQLite always uses one connection.
 //! - `VEYHOST_TLS_CERT` + `VEYHOST_TLS_KEY` — PEM certificate chain
 //!   and private key; when both are set the server terminates TLS
 //!   itself (rustls). Setting only one is a startup error, never a

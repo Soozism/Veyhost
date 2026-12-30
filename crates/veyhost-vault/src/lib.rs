@@ -23,7 +23,7 @@ use chacha20poly1305::{
     KeyInit, XChaCha20Poly1305, XNonce,
     aead::{Aead, Payload},
 };
-use rand::RngCore;
+use rand::Rng as _;
 use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, Zeroizing};
 
@@ -352,6 +352,53 @@ pub fn unwrap_vault_key_with_recovery(
     Ok(SecretKey(key))
 }
 
+// ---------- biometric / device-secret slot (issue #103) ----------
+
+const BIOMETRIC_WRAP_AAD: &[u8] = b"veyhost/vault-key-wrap/biometric/v1";
+
+/// Wrap the vault key under a random per-device secret. The
+/// device secret itself must live in an OS credential store that
+/// only releases it after a biometric prompt (Windows Hello,
+/// Touch ID, fprintd/polkit); this crate only owns the wrap, so
+/// a copied vault file alone never unlocks. The AAD differs from
+/// the password/recovery slots, so slots cannot be transplanted
+/// into each other.
+pub fn wrap_vault_key_with_device_secret(
+    vault_key: &SecretKey,
+    device_secret: &SecretKey,
+) -> EncryptedRecord {
+    encrypt_record(device_secret, &vault_key.0, BIOMETRIC_WRAP_AAD)
+}
+
+pub fn unwrap_vault_key_with_device_secret(
+    wrapped: &EncryptedRecord,
+    device_secret: &SecretKey,
+) -> Result<SecretKey> {
+    let bytes = decrypt_record(device_secret, wrapped, BIOMETRIC_WRAP_AAD)?;
+    let key: [u8; KEY_LEN] = bytes
+        .as_slice()
+        .try_into()
+        .map_err(|_| VaultError::DecryptionFailed)?;
+    Ok(SecretKey(key))
+}
+
+/// Encode a device secret for the OS credential store (base64).
+/// The store, not this string, is the security boundary: it must
+/// gate release on the biometric prompt.
+pub fn device_secret_to_b64(secret: &SecretKey) -> String {
+    BASE64.encode(secret.0)
+}
+
+pub fn device_secret_from_b64(text: &str) -> Result<SecretKey> {
+    let bytes = BASE64
+        .decode(text.trim())
+        .map_err(|e| VaultError::InvalidEncoding(e.to_string()))?;
+    let key: [u8; KEY_LEN] = bytes
+        .try_into()
+        .map_err(|_| VaultError::InvalidEncoding("bad device secret length".into()))?;
+    Ok(SecretKey(key))
+}
+
 // ---------- team sharing keys (issue #24) ----------
 
 /// Per-account X25519 keypair used to receive wrapped team vault
@@ -604,6 +651,28 @@ mod tests {
         let unwrapped = unwrap_vault_key_with_recovery(&wrapped, &parsed).unwrap();
         assert_eq!(unwrapped.0, vault_key.0);
         assert!(parse_recovery_key("not-a-key").is_err());
+    }
+
+    #[test]
+    fn biometric_slot_round_trip_and_slot_isolation() {
+        let vault_key = SecretKey::generate();
+        let device = SecretKey::generate();
+        let wrapped = wrap_vault_key_with_device_secret(&vault_key, &device);
+        let restored = device_secret_from_b64(&device_secret_to_b64(&device)).unwrap();
+        assert_eq!(
+            unwrap_vault_key_with_device_secret(&wrapped, &restored)
+                .unwrap()
+                .0,
+            vault_key.0
+        );
+        // Wrong device secret fails; the recovery slot cannot open
+        // a biometric wrap (different AAD) and vice versa.
+        assert!(unwrap_vault_key_with_device_secret(&wrapped, &SecretKey::generate()).is_err());
+        assert!(unwrap_vault_key_with_recovery(&wrapped, &device).is_err());
+        let recovery_wrapped = wrap_vault_key_with_recovery(&vault_key, &device);
+        assert!(unwrap_vault_key_with_device_secret(&recovery_wrapped, &device).is_err());
+        assert!(device_secret_from_b64("not-base64!!").is_err());
+        assert!(device_secret_from_b64("AAAA").is_err());
     }
 
     #[test]

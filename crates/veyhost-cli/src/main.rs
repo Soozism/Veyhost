@@ -52,11 +52,36 @@ impl McpBackend for CliBackend {
                 )
             })
     }
-    fn run_command(&mut self, _host_id: &str, _command: &str) -> Result<String, String> {
-        Err(
-            "the CLI MCP server cannot run commands (no live SSH session); use the desktop app"
-                .into(),
-        )
+    fn run_command(&mut self, host_id: &str, command: &str) -> Result<String, String> {
+        // Only reached after the permission check in veyhost-ops
+        // (read-only refuses, approve-writes asked on the tty,
+        // full is the user's opt-in; read-only hosts always
+        // refuse). Runs via the system ssh with the stored
+        // address/user/port only — vault credentials are never
+        // extracted; ssh-agent / the user's keys authenticate.
+        let host = self.hosts.iter().find(|h| h.id == host_id)
+            .ok_or_else(|| format!("no host {host_id:?}"))?;
+        if host.hostname.starts_with('-')
+            || host.username.as_deref().is_some_and(|u| u.starts_with('-') || u.contains('@'))
+        {
+            return Err("host address/user would be read as an ssh flag; refusing".into());
+        }
+        let target = match &host.username {
+            Some(user) => format!("{user}@{}", host.hostname),
+            None => host.hostname.clone(),
+        };
+        let output = std::process::Command::new("ssh")
+            .arg("-p").arg(host.port.to_string())
+            .arg("-o").arg("BatchMode=yes")
+            .arg("--").arg(&target).arg(command)
+            .output()
+            .map_err(|e| format!("could not run ssh: {e}"))?;
+        let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+        if output.status.success() {
+            Ok(stdout)
+        } else {
+            Err(format!("ssh/command exited with {}: {}{}", output.status, stdout, String::from_utf8_lossy(&output.stderr)))
+        }
     }
 }
 
@@ -230,12 +255,19 @@ fn run(args: &[String]) -> Result<(), String> {
             }
         }
         Some("mcp") => {
+            let vault = unlock()?;
+            // Configured in the app (Ops → Automation, issue #29);
+            // --approve can only raise read-only to approve-writes
+            // for this run, never silently to full.
             let permission = if args.iter().any(|a| a == "--approve") {
                 McpPermission::ApproveWrites
             } else {
-                McpPermission::ReadOnly
+                match vault.data.settings.mcp_permission.as_str() {
+                    "approve_writes" => McpPermission::ApproveWrites,
+                    "full" => McpPermission::Full,
+                    _ => McpPermission::ReadOnly,
+                }
             };
-            let vault = unlock()?;
             serve_mcp(&vault, permission)
         }
         _ => {

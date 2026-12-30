@@ -112,7 +112,7 @@ impl Shell {
     /// session chips in the title bar are layer one, these
     /// underlined sections layer two, and in-view sub-views are
     /// plain text toggles; no pill-in-pill nesting). Focus
-    /// handles follow the canonical TABS order so Ctrl+1..7 and
+    /// handles follow the canonical TABS order so Ctrl+1..8 and
     /// Tab order agree.
     pub(crate) fn segmented_tabs(
         &self,
@@ -126,7 +126,7 @@ impl Shell {
             .flex()
             .items_center()
             .gap_1();
-        // All seven sections always render (there is no right
+        // All eight sections always render (there is no right
         // rail to carry Services/Logs/Network); on a narrow
         // window the pills tighten instead of dropping tabs.
         let compact = self.viewport_w < breakpoints::MEDIUM;
@@ -139,10 +139,7 @@ impl Shell {
                     .id(("workspace-tab", focus_index))
                     .role(Role::Tab)
                     .aria_selected(active)
-                    .aria_keyshortcuts(SharedString::from(format!(
-                        "Ctrl+{}",
-                        focus_index + 1
-                    )))
+                    .aria_keyshortcuts(SharedString::from(format!("Ctrl+{}", focus_index + 1)))
                     .aria_label(self.t(label))
                     .flex()
                     .items_center()
@@ -614,7 +611,7 @@ impl Shell {
             );
 
         // All seven workspace sections in the sub-tabs at every
-        // width (there is no right rail); Ctrl+1..7 mirrors
+        // width (there is no right rail); Ctrl+1..8 mirrors
         // them and the focus switcher covers the four focus
         // views. Narrow windows tighten the pills (see
         // `segmented_tabs`) instead of dropping sections.
@@ -634,6 +631,7 @@ impl Shell {
             Tab::Services => return page.child(self.real_services_view(cx, host)),
             Tab::Logs => return page.child(self.real_logs_view(cx, host)),
             Tab::Network => return page.child(self.real_network_view(cx, host)),
+            Tab::Ops => return page.child(self.ops_center_view(cx, host)),
             Tab::Terminal => {}
         }
 

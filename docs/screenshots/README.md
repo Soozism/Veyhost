@@ -1,8 +1,9 @@
 # Screenshots policy (issue #82)
 
-This directory is ~20 MB across ~140 PNGs and every clone pays for
-it, including for shots nobody references any more. History cannot
-shrink without a rewrite, so the rule is one-directional:
+This directory is ~16 MB across 112 PNGs (29 unreferenced shots,
+~3.6 MB, deleted under issue #82) and every clone pays for it.
+History cannot shrink without a rewrite, so the rule is
+one-directional:
 
 - **Replace, don't accumulate.** When a surface changes, overwrite
   its existing screenshot (same filename) instead of adding a new
@@ -16,5 +17,7 @@ shrink without a rewrite, so the rule is one-directional:
   Aim under 300 KB per file.
 - **Never screenshot a real vault.** Throwaway vaults and test
   servers only; no real hostnames, IPs, usernames or key material.
-- `scripts/check-screenshots.sh` enforces the size ratchet in CI:
-  total size and per-file size may only go down.
+- `scripts/check-screenshots.sh` enforces the size ratchet in CI
+  (total and per-file size may only go down) and runs
+  `scripts/check-screenshots.py`, which fails on any shot no doc
+  references (exact name, glob or brace pattern).

@@ -585,6 +585,33 @@ impl ScrollState {
             grab: Rc::new(Cell::new(None)),
         }
     }
+
+    /// Same overlay scrollbar, driven by an existing handle —
+    /// a `uniform_list`'s base handle (issue #89), so virtualized
+    /// lists keep the app scrollbar instead of GPUI's bare one.
+    pub(crate) fn with_handle(id: impl Into<SharedString>, handle: ScrollHandle) -> Self {
+        Self {
+            id: id.into(),
+            handle,
+            hovered: Rc::new(Cell::new(false)),
+            grab: Rc::new(Cell::new(None)),
+        }
+    }
+}
+
+/// Frame for a virtualized `uniform_list` (issue #89): the list
+/// fills the frame and only builds visible rows; the overlay
+/// scrollbar reads the list's base handle via `state`.
+pub(crate) fn virtual_scroll_area(state: &ScrollState, list: gpui::UniformList) -> Div {
+    div()
+        .relative()
+        .flex()
+        .flex_col()
+        .flex_1()
+        .min_h(px(0.))
+        .min_w(px(0.))
+        .child(list.flex_1().min_h(px(0.)).w_full())
+        .child(scrollbar(state))
 }
 
 /// Drag payload for a scrollbar thumb. `on_drag_move` fires on
@@ -722,6 +749,43 @@ where
         .flex_col()
         .child(viewport)
         .child(scrollbar(state))
+}
+
+impl crate::shell::Shell {
+    /// The persistent scroll state for the region with element
+    /// id `id`, created on first render (issue #121). Pass the
+    /// result to `scroll_area`; the id must name one rendered
+    /// instance — regions rendered twice key by instance
+    /// (`files-list-local`/`-remote`, `snippet-output-{n}`).
+    pub(crate) fn scroll_state(&self, id: &str) -> ScrollState {
+        self.scroll_states
+            .borrow_mut()
+            .entry(id.to_string())
+            .or_insert_with(|| ScrollState::new(SharedString::from(id.to_string())))
+            .clone()
+    }
+
+    /// Like `scroll_state`, but the overlay scrollbar drives a
+    /// `uniform_list`'s base handle (issue #89). The registry
+    /// entry persists hover/drag cells across renders; the
+    /// handle is captured on first render, so each id must keep
+    /// the same list handle for its lifetime.
+    pub(crate) fn virtual_scroll_state(
+        &self,
+        id: &str,
+        handle: &gpui::UniformListScrollHandle,
+    ) -> ScrollState {
+        self.scroll_states
+            .borrow_mut()
+            .entry(id.to_string())
+            .or_insert_with(|| {
+                ScrollState::with_handle(
+                    SharedString::from(id.to_string()),
+                    handle.0.borrow().base_handle.clone(),
+                )
+            })
+            .clone()
+    }
 }
 
 /// The overlay scrollbar track + thumb for [`scroll_area`].

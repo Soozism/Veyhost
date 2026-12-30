@@ -4,23 +4,70 @@
 //! beneath the numeric reading. We reproduce that with a canvas element:
 //! a soft area fill under a smooth line, repainted on every data tick.
 
-use gpui::{Bounds, PathBuilder, Pixels, Point, canvas, point, prelude::*, px, rgb};
+use gpui::{
+    Bounds, Context, PathBuilder, Pixels, Point, Render, Window, canvas, point, prelude::*, px, rgb,
+};
 
 use crate::theme;
 
-/// A flowing area/line chart over `series` (values in `0.0..=1.0`).
-/// `None` points are gaps — history before monitoring started is
-/// empty space, never a fabricated flat line. `height` is the canvas
-/// height; width follows the parent.
-pub fn flow_chart(series: Vec<Option<f32>>, color: u32, height: f32) -> impl IntoElement {
-    canvas(
-        |_, _, _| (),
-        move |bounds, _, window, _| {
-            paint_series(bounds, &series, color, window);
-        },
-    )
-    .w_full()
-    .h(px(height))
+/// One live chart as its own GPUI entity (issue #86).
+///
+/// Before this, chart interpolation repainted the whole shell at
+/// 10 fps: every frame rebuilt the sidebar, process table and
+/// detail cards just to move five chart lines. Now the ticker
+/// updates only these entities between samples and GPUI repaints
+/// only them; the shell itself re-renders on new samples (2 s),
+/// the 1 s data-age tick, and real interactions.
+pub struct FlowChart {
+    series: Vec<Option<f32>>,
+    color: u32,
+    height: f32,
+}
+
+impl FlowChart {
+    pub fn new(height: f32) -> Self {
+        Self {
+            series: Vec::new(),
+            color: 0,
+            height,
+        }
+    }
+
+    /// Replace series/color; returns whether anything changed.
+    /// Pure so the change detection is testable without GPUI.
+    pub fn apply(&mut self, series: Vec<Option<f32>>, color: u32) -> bool {
+        if self.series == series && self.color == color {
+            return false;
+        }
+        self.series = series;
+        self.color = color;
+        true
+    }
+
+    /// Apply and notify only on change (ticker path).
+    pub fn set(&mut self, series: Vec<Option<f32>>, color: u32, cx: &mut Context<Self>) {
+        if self.apply(series, color) {
+            cx.notify();
+        }
+    }
+}
+
+impl Render for FlowChart {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        // `series` values are in `0.0..=1.0`; `None` points are
+        // gaps — history before monitoring started is empty
+        // space, never a fabricated flat line.
+        let series = self.series.clone();
+        let color = self.color;
+        canvas(
+            |_, _, _| (),
+            move |bounds, _, window, _| {
+                paint_series(bounds, &series, color, window);
+            },
+        )
+        .w_full()
+        .h(px(self.height))
+    }
 }
 
 fn points(bounds: Bounds<Pixels>, series: &[Option<f32>]) -> Vec<Option<Point<Pixels>>> {
@@ -112,4 +159,19 @@ fn paint_series(
         rgb(theme::surface()),
         gpui::BorderStyle::Solid,
     ));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn apply_reports_only_real_changes() {
+        let mut chart = FlowChart::new(38.);
+        assert!(chart.apply(vec![Some(0.5), None], 0x112233));
+        assert!(!chart.apply(vec![Some(0.5), None], 0x112233));
+        assert!(chart.apply(vec![Some(0.5), None], 0x445566));
+        assert!(chart.apply(vec![Some(0.6), None], 0x445566));
+        assert!(chart.apply(Vec::new(), 0x445566));
+    }
 }

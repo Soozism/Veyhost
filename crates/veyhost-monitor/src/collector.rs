@@ -21,6 +21,8 @@
 //! "disk":[[name,reads,sectors_read,writes,sectors_written,io_ms]],
 //! "fs":[[source,total_kb,used_kb,avail_kb,mount]],
 //! "temp":[[label,millidegrees_c]], "freq_khz":…|null,
+//! "users":[name], "reboot_required":bool,
+//! "pending_updates":…|null, "smart":[[device,1|0|null]],
 //! "host":[hostname,kernel,os,cpu_model,os_id,os_id_like,os_version],
 //! "procs":[[pid,ppid,uid,user,state,utime,stime,threads,rss_kb,command]]}`
 //! A fatal collector problem is `{"v":1,"error":"…"}` and exit code 3.
@@ -60,10 +62,76 @@ pub fn collector_script_bytes() -> Cow<'static, [u8]> {
     normalize_script_line_endings(COLLECTOR_SCRIPT)
 }
 
+/// Sample cadences the collector accepts (issue #90): 2 s while
+/// the user watches, slower in the background. The script
+/// re-validates against the same allowlist.
+pub const SAMPLE_INTERVALS_SECS: [u64; 3] = [2, 10, 15];
+
+/// Collector script bytes for a sample cadence: an assignment
+/// line the script reads, then the LF-normalized script.
+/// Values outside [`SAMPLE_INTERVALS_SECS`] fall back to 2 s —
+/// a cadence bug must never become a busy loop on the server.
+pub fn collector_script_bytes_with_interval(secs: u64) -> Vec<u8> {
+    let secs = if SAMPLE_INTERVALS_SECS.contains(&secs) {
+        secs
+    } else {
+        2
+    };
+    let mut bytes = format!("veyhost_interval={secs}\n").into_bytes();
+    bytes.extend_from_slice(&collector_script_bytes());
+    bytes
+}
+
 /// Exec command that runs the collector: the user's shell only has to
 /// parse `exec sh` (works in sh/bash/zsh/fish/csh), then the script
 /// arrives on stdin and EOF marks its end.
 pub const COLLECTOR_COMMAND: &str = "exec sh";
+
+/// Windows collector (issue #11): PowerShell/CIM script emitting
+/// the same wire format. Delivered as `-EncodedCommand`
+/// (base64 UTF-16LE) so no quoting survives the SSH exec string
+/// and nothing is written on the server.
+pub const WINDOWS_COLLECTOR_SCRIPT: &str = include_str!("collector.ps1");
+
+/// Exec command that runs the Windows collector.
+pub fn windows_collector_command() -> String {
+    let utf16: Vec<u8> = WINDOWS_COLLECTOR_SCRIPT
+        .encode_utf16()
+        .flat_map(|unit| unit.to_le_bytes())
+        .collect();
+    format!(
+        "powershell -NoProfile -NonInteractive -EncodedCommand {}",
+        base64_encode(&utf16)
+    )
+}
+
+/// RFC 4648 base64 with padding (for `-EncodedCommand` only;
+/// small enough to keep in-tree instead of a dependency).
+fn base64_encode(data: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+    for chunk in data.chunks(3) {
+        let b = [
+            chunk[0],
+            *chunk.get(1).unwrap_or(&0),
+            *chunk.get(2).unwrap_or(&0),
+        ];
+        let n = u32::from(b[0]) << 16 | u32::from(b[1]) << 8 | u32::from(b[2]);
+        out.push(TABLE[(n >> 18) as usize & 63] as char);
+        out.push(TABLE[(n >> 12) as usize & 63] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[(n >> 6) as usize & 63] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[n as usize & 63] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
 
 /// Sample cadence of the collector script.
 pub const SAMPLE_INTERVAL: Duration = Duration::from_secs(2);
@@ -95,6 +163,44 @@ pub struct Sample {
     /// `/var/run/reboot-required` present (Debian/Ubuntu).
     #[serde(default)]
     pub reboot_required: bool,
+    /// Pending package updates when the server reports them
+    /// cheaply (update-notifier stamp); `None` = unknown, never
+    /// invented as zero (issue #11).
+    #[serde(default)]
+    pub pending_updates: Option<u32>,
+    /// SMART health per device when `smartctl` exists:
+    /// `(device, Some(true)=PASSED, Some(false)=FAILED,
+    /// None=verdict unreadable)`. Empty when absent (#11).
+    #[serde(default, deserialize_with = "de_smart")]
+    pub smart: Vec<(String, Option<bool>)>,
+}
+
+/// SMART wire form is `[[device, 1|0|null]]` (awk-friendly);
+/// JSON booleans are accepted too (PowerShell collector).
+fn de_smart<'de, D>(deserializer: D) -> std::result::Result<Vec<(String, Option<bool>)>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Verdict {
+        Bool(bool),
+        Num(i64),
+        Null,
+    }
+    let rows = Vec::<(String, Verdict)>::deserialize(deserializer)?;
+    Ok(rows
+        .into_iter()
+        .map(|(device, verdict)| {
+            let verdict = match verdict {
+                Verdict::Bool(b) => Some(b),
+                Verdict::Num(1) => Some(true),
+                Verdict::Num(0) => Some(false),
+                _ => None,
+            };
+            (device, verdict)
+        })
+        .collect())
 }
 
 /// `/proc/meminfo` figures in kB, in wire order.
@@ -188,6 +294,14 @@ pub struct ProcSample {
     pub rss_kb: u64,
     /// Full command line, or `[comm]` for kernel threads.
     pub command: String,
+    /// Cumulative bytes read from storage (`/proc/<pid>/io`
+    /// read_bytes); `None` when unreadable (other users'
+    /// processes without privilege) or from an older collector
+    /// (issue #12).
+    #[serde(default)]
+    pub io_read_bytes: Option<u64>,
+    #[serde(default)]
+    pub io_write_bytes: Option<u64>,
 }
 
 /// Parse one collector output line. Non-JSON noise (a login shell's
@@ -262,6 +376,13 @@ pub struct ProcessInfo {
     pub cpu_percent: Option<f64>,
     /// RSS as a percent of total memory.
     pub mem_percent: f64,
+    /// Cumulative storage I/O, when readable (issue #12).
+    pub io_read_bytes: Option<u64>,
+    pub io_write_bytes: Option<u64>,
+    /// Storage I/O rates since the previous sample (B/s);
+    /// `None` on first sighting, never faked.
+    pub io_read_rate: Option<f64>,
+    pub io_write_rate: Option<f64>,
 }
 
 impl ProcessInfo {
@@ -310,6 +431,10 @@ pub struct Snapshot {
     pub users: Vec<String>,
     /// A reboot is pending (package updates require it).
     pub reboot_required: bool,
+    /// Pending package updates, when reported (issue #11).
+    pub pending_updates: Option<u32>,
+    /// SMART health per device, when smartctl exists (#11).
+    pub smart: Vec<(String, Option<bool>)>,
 }
 
 impl Snapshot {
@@ -534,6 +659,15 @@ pub fn derive(prev: Option<&Sample>, cur: &Sample, elapsed: Duration) -> Snapsho
             } else {
                 None
             };
+            let io_rate = |cur_v: Option<u64>, prev_v: Option<u64>| -> Option<f64> {
+                match (have_prev, cur_v, prev_v) {
+                    (true, Some(c), Some(o)) if secs > 0.0 => {
+                        Some(c.saturating_sub(o) as f64 / secs)
+                    }
+                    _ => None,
+                }
+            };
+            let old = prev_procs.get(&p.pid);
             ProcessInfo {
                 pid: p.pid,
                 ppid: p.ppid,
@@ -549,6 +683,10 @@ pub fn derive(prev: Option<&Sample>, cur: &Sample, elapsed: Duration) -> Snapsho
                 } else {
                     p.rss_kb as f64 * 1024.0 / mem.total_bytes as f64 * 100.0
                 },
+                io_read_bytes: p.io_read_bytes,
+                io_write_bytes: p.io_write_bytes,
+                io_read_rate: io_rate(p.io_read_bytes, old.and_then(|o| o.io_read_bytes)),
+                io_write_rate: io_rate(p.io_write_bytes, old.and_then(|o| o.io_write_bytes)),
             }
         })
         .collect();
@@ -572,6 +710,8 @@ pub fn derive(prev: Option<&Sample>, cur: &Sample, elapsed: Duration) -> Snapsho
         processes,
         users: cur.users.clone(),
         reboot_required: cur.reboot_required,
+        pending_updates: cur.pending_updates,
+        smart: cur.smart.clone(),
     }
 }
 
@@ -807,6 +947,72 @@ mod tests {
     }
 
     #[test]
+    fn pending_updates_and_smart_parse() {
+        let sample = parse_sample_line(SAMPLE_JSON).unwrap();
+        assert_eq!(sample.pending_updates, None);
+        assert!(sample.smart.is_empty());
+        let with = SAMPLE_JSON.replace(
+            r#""procs":"#,
+            r#""pending_updates":17,"smart":[["sda",1],["nvme0n1",0],["sdb",null]],"procs":"#,
+        );
+        let sample = parse_sample_line(&with).unwrap();
+        assert_eq!(sample.pending_updates, Some(17));
+        assert_eq!(
+            sample.smart,
+            vec![
+                ("sda".to_string(), Some(true)),
+                ("nvme0n1".to_string(), Some(false)),
+                ("sdb".to_string(), None),
+            ]
+        );
+        let snap = derive(None, &sample, Duration::from_secs(2));
+        assert_eq!(snap.pending_updates, Some(17));
+        assert_eq!(snap.smart.len(), 3);
+    }
+
+    #[test]
+    fn windows_collector_sample_parses_and_derives() {
+        let json = r#"{"v":1,"hz":100,"uptime":86400.0,"load":[2.0,2.0,2.0,0,180],"cpu":[[120,0,0,80,0,0,0,0],[60,0,0,40,0,0,0,0],[60,0,0,40,0,0,0,0]],"mem":[16777216,8388608,8388608,0,0,4194304,4194304],"net":[["Intel NIC",1000000,1000,0,500000,500,0]],"disk":[["0 C:",1000,200000,500,100000,30000]],"fs":[["C:",104857600,52428800,52428800,"C:"]],"temp":[],"freq_khz":3400000,"host":["WIN-SRV","10.0.20348","Microsoft Windows Server 2022","Intel Xeon","windows","","10.0.20348"],"procs":[[4,0,0,"-","R",5000,0,120,8192,"System"],[1234,900,0,"-","S",250,0,12,512000,"server.exe --run"]],"users":[],"reboot_required":true}"#;
+        let first = parse_sample_line(json).unwrap();
+        assert_eq!(first.host.os_id, "windows");
+        assert!(first.reboot_required);
+        let second = parse_sample_line(&json.replace("[120,0,0,80", "[240,0,0,160")).unwrap();
+        let snap = derive(Some(&first), &second, Duration::from_secs(2));
+        assert_eq!(snap.core_count, 2);
+        assert!(snap.cpu_percent.is_some_and(|p| (p - 60.0).abs() < 0.1));
+        assert_eq!(snap.filesystems[0].mount_point, "C:");
+    }
+
+    #[test]
+    fn windows_collector_command_is_encoded() {
+        assert_eq!(base64_encode(b"foobar"), "Zm9vYmFy");
+        assert_eq!(base64_encode(b"f"), "Zg==");
+        let command = windows_collector_command();
+        assert!(command.starts_with("powershell -NoProfile -NonInteractive -EncodedCommand "));
+        assert!(!command.contains('\n'));
+    }
+
+    #[test]
+    fn process_io_rates_derive_and_old_shape_parses() {
+        // Old collector shape (no io fields) still parses (#12).
+        let first = parse_sample_line(SAMPLE_JSON).unwrap();
+        assert!(first.procs.iter().all(|p| p.io_read_bytes.is_none()));
+        let with_io = SAMPLE_JSON.replace(r#"app.toml"]"#, r#"app.toml",1000000,2000000]"#);
+        assert_ne!(with_io, SAMPLE_JSON, "fixture must contain the app proc");
+        let a = parse_sample_line(&with_io).unwrap();
+        let b =
+            parse_sample_line(&with_io.replace(",1000000,2000000]", ",3000000,2000000]")).unwrap();
+        let snap = derive(Some(&a), &b, Duration::from_secs(2));
+        let app = snap
+            .processes
+            .iter()
+            .find(|p| p.command.contains("app"))
+            .unwrap();
+        assert_eq!(app.io_read_rate, Some(1_000_000.0));
+        assert_eq!(app.io_write_rate, Some(0.0));
+    }
+
+    #[test]
     fn older_collector_host_array_still_parses() {
         // Samples from a collector without the distro fields
         // (4-element host array) parse with empty detection.
@@ -910,6 +1116,24 @@ mod tests {
             history.push(point(104.0 + i as f64, 0.5));
         }
         assert_eq!(history.len(), 10);
+    }
+
+    #[test]
+    fn interval_script_allowlist_and_fallback() {
+        for secs in SAMPLE_INTERVALS_SECS {
+            let bytes = collector_script_bytes_with_interval(secs);
+            let text = String::from_utf8(bytes).unwrap();
+            assert!(text.starts_with(&format!("veyhost_interval={secs}\n")));
+            assert!(text.contains("sleep \"$veyhost_interval\""));
+            assert!(!text.contains('\r'));
+        }
+        // Outside the allowlist: fall back to 2s, never busy-loop.
+        for bad in [0, 1, 3, 60, u64::MAX] {
+            let text = String::from_utf8(collector_script_bytes_with_interval(bad)).unwrap();
+            assert!(text.starts_with("veyhost_interval=2\n"), "secs={bad}");
+        }
+        // The script itself re-validates (defense in depth).
+        assert!(COLLECTOR_SCRIPT.contains("case ${veyhost_interval:-2} in 2|10|15)"));
     }
 
     #[test]

@@ -1,16 +1,36 @@
 # veyhost agentless collector v1: reads /proc + /sys, prints one JSON
-# object per line every 2 seconds. Installs nothing, writes nothing.
+# object per line every $veyhost_interval seconds (2, 10 or 15;
+# set by the client before this script, default 2). Installs
+# nothing, writes nothing.
 # Exits when the SSH channel closes (SIGPIPE on the next sample), when
 # the session process that launched it dies (parent check), or on
 # HUP/TERM/INT.
 export LC_ALL=C
 trap 'exit 0' TERM INT HUP PIPE
+# Cadence allowlist (issue #90): anything else falls back to 2s.
+case ${veyhost_interval:-2} in 2|10|15) ;; *) veyhost_interval=2 ;; esac
 orig_ppid=$PPID
 hz=$(getconf CLK_TCK 2>/dev/null || echo 100)
 case $hz in ''|*[!0-9]*) hz=100 ;; esac
 export VEYHOST_HZ=$hz
 failures=0
+# SMART verdicts cached and re-emitted every sample; smartctl
+# runs at most every 30 samples (~60s), only when present (#11).
+smart_lines=""
+loop_count=0
 while :; do
+  loop_count=$((loop_count + 1))
+  if [ $((loop_count % 30)) -eq 1 ] && command -v smartctl >/dev/null 2>&1; then
+    smart_lines=""
+    for dev in /dev/sd[a-z] /dev/nvme[0-9]n[0-9]; do
+      [ -e "$dev" ] || continue
+      verdict=$(smartctl -H "$dev" 2>/dev/null | awk '
+        /PASSED/ { print 1; exit }
+        /FAILED/ { print 0; exit }')
+      smart_lines="${smart_lines}S ${dev##*/} ${verdict:-null}
+"
+    done
+  fi
   # Parent-death check: if sshd/the session went away we were
   # reparented; do not linger as an orphan on someone's server.
   ppid_now=$(awk '{print $4}' /proc/$$/stat 2>/dev/null)
@@ -36,6 +56,13 @@ while :; do
     # Logged-in users (issue #11); who reads utmp, installs nothing.
     who 2>/dev/null | awk '{ print "U", $1 }'
     [ -e /var/run/reboot-required ] && printf 'R 1\n'
+    # Pending updates from the update-notifier stamp (cheap
+    # file read; no apt run per sample). Absent = unknown.
+    if [ -r /var/lib/update-notifier/updates-available ]; then
+      awk 'NR==1 && $1 ~ /^[0-9]+$/ { print "A", $1 }' \
+        /var/lib/update-notifier/updates-available 2>/dev/null
+    fi
+    printf '%s' "$smart_lines"
     printf '@@END@@\n'
   } | awk -f /dev/fd/3 3<<'VEYHOST_AWK'
 function esc(s,   out, i, c) {
@@ -76,6 +103,8 @@ state == 1 && $1 == "B" { block[$2] = 1; nblock++; next }
 state == 1 && $1 == "P" { npid++; pids[npid] = $2; next }
 state == 1 && $1 == "U" { if (!($2 in seen_user)) { seen_user[$2] = 1; nuser++; users[nuser] = $2 } next }
 state == 1 && $1 == "R" { reboot = 1; next }
+state == 1 && $1 == "A" { pending = $2; next }
+state == 1 && $1 == "S" { nsmart++; smart_dev[nsmart] = $2; smart_ok[nsmart] = $3; next }
 END {
   # /proc/stat: aggregate + per-core counters.
   ncpu = 0
@@ -219,8 +248,17 @@ END {
     close(cmdline_path)
     if (cmd == "") cmd = "[" comm "]"
     user = (uid in passwd) ? passwd[uid] : uid
+    # Per-process storage I/O (issue #12); unreadable for other
+    # users' processes without privilege -> null, never faked.
+    io_read = "null"; io_write = "null"
+    io_path = "/proc/" pid "/io"
+    while ((getline io_line < io_path) > 0) {
+      if (io_line ~ /^read_bytes:/) { split(io_line, io_f, " "); io_read = io_f[2] }
+      else if (io_line ~ /^write_bytes:/) { split(io_line, io_f, " "); io_write = io_f[2] }
+    }
+    close(io_path)
     nproc++
-    proc_line[nproc] = "[" pid "," ppid "," (uid == "" ? 0 : uid) "," qs(user) "," qs(state_c) "," utime "," stime "," threads "," rss "," qs(cmd) "]"
+    proc_line[nproc] = "[" pid "," ppid "," (uid == "" ? 0 : uid) "," qs(user) "," qs(state_c) "," utime "," stime "," threads "," rss "," qs(cmd) "," io_read "," io_write "]"
   }
   # Emit one JSON object.
   printf "{\"v\":1,\"hz\":%s,\"uptime\":%s,\"load\":[%s,%s,%s,%s,%s],\"cpu\":[", ENVIRON["VEYHOST_HZ"], up[1], load[1], load[2], load[3], lt[1], lt[2]
@@ -238,6 +276,12 @@ END {
   printf ",\"host\":[%s,%s,%s,%s,%s,%s,%s]", qs(hostname), qs(kernel), qs(os_name), qs(cpu_model), qs(os_id), qs(os_id_like), qs(os_version)
   printf ",\"procs\":["
   for (i = 1; i <= nproc; i++) printf "%s%s", (i > 1 ? "," : ""), proc_line[i]
+  printf "],\"users\":["
+  for (i = 1; i <= nuser; i++) printf "%s%s", (i > 1 ? "," : ""), qs(users[i])
+  printf "],\"reboot_required\":%s", (reboot ? "true" : "false")
+  printf ",\"pending_updates\":%s", (pending == "" ? "null" : pending)
+  printf ",\"smart\":["
+  for (i = 1; i <= nsmart; i++) printf "%s[%s,%s]", (i > 1 ? "," : ""), qs(smart_dev[i]), smart_ok[i]
   printf "]}\n"
   fflush()
 }
@@ -259,7 +303,7 @@ VEYHOST_AWK
   else
     failures=0
   fi
-  sleep 2 >/dev/null 2>&1 &
+  sleep "$veyhost_interval" >/dev/null 2>&1 &
   sleep_pid=$!
   wait $sleep_pid 2>/dev/null
 done

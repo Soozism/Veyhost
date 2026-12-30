@@ -18,3 +18,8 @@ portable-pty = "0.9"
 
 [lints]
 workspace = true
+
+# Serial termios configuration (issue #104); already in the
+# lockfile transitively, Unix only.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

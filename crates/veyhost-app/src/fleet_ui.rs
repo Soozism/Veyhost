@@ -95,6 +95,101 @@ impl Shell {
         }
     }
 
+    /// Desktop notification for a fired/resolved alert (issue
+    /// #13): exactly one per crossing because the engine fires
+    /// once; the tag makes a resolve replace the firing notice
+    /// where the platform supports it.
+    pub(crate) fn notify_alert(
+        &self,
+        event: &veyhost_monitor::fleet::AlertEvent,
+        cx: &mut gpui::Context<Self>,
+    ) {
+        cx.show_system_notification(gpui::SystemNotification {
+            tag: format!("veyhost-alert-{}-{:?}", event.host, event.kind).into(),
+            title: if event.firing {
+                format!("Veyhost alert — {}", event.host).into()
+            } else {
+                format!("Veyhost alert resolved — {}", event.host).into()
+            },
+            body: event.message.clone().into(),
+            actions: Vec::new(),
+        });
+    }
+
+    /// Service-down / container-restarting flag alerts (issue
+    /// #13), evaluated when those snapshots refresh. Only
+    /// evaluates a flag whose data has actually loaded, so a
+    /// never-opened tab cannot resolve a real alert.
+    pub(crate) fn evaluate_flag_alerts(&mut self, host_id: Uuid, cx: &mut gpui::Context<Self>) {
+        let Some(host_name) = self
+            .vault
+            .as_ref()
+            .and_then(|v| v.data.host(host_id))
+            .map(|h| h.name.clone())
+        else {
+            return;
+        };
+        let mut events = Vec::new();
+        if let Some(snapshot) = self
+            .ops
+            .get(&host_id)
+            .and_then(|ops| ops.services.snapshot.as_ref())
+        {
+            let failed: Vec<&str> = snapshot
+                .services
+                .iter()
+                .filter(|s| s.active == "failed" || s.sub == "failed")
+                .map(|s| s.name.as_str())
+                .collect();
+            if let Some(event) = self.alert_engine.evaluate_flag(
+                &host_name,
+                veyhost_monitor::fleet::AlertKind::ServiceDown,
+                !failed.is_empty(),
+                &format!("{}: failed service(s): {}", host_name, failed.join(", ")),
+            ) {
+                events.push(event);
+            }
+        }
+        if let Some(snapshot) = self
+            .docker
+            .get(&host_id)
+            .and_then(|docker| docker.snapshot.as_ref())
+        {
+            let restarting: Vec<&str> = snapshot
+                .containers
+                .iter()
+                .filter(|c| c.state == veyhost_docker::ContainerState::Restarting)
+                .map(|c| c.name.as_str())
+                .collect();
+            if let Some(event) = self.alert_engine.evaluate_flag(
+                &host_name,
+                veyhost_monitor::fleet::AlertKind::ContainerRestarting,
+                !restarting.is_empty(),
+                &format!(
+                    "{}: restarting container(s): {}",
+                    host_name,
+                    restarting.join(", ")
+                ),
+            ) {
+                events.push(event);
+            }
+        }
+        for event in events {
+            self.status_message = Some(event.message.clone());
+            self.notify_alert(&event, cx);
+            self.record_incident(
+                &host_name,
+                if event.firing {
+                    IncidentKind::AlertFired
+                } else {
+                    IncidentKind::AlertResolved
+                },
+                event.message,
+                "monitor",
+            );
+        }
+    }
+
     pub(crate) fn record_incident(
         &mut self,
         host: &str,
@@ -176,7 +271,16 @@ impl Shell {
 
     pub(crate) fn fleet_exceptions_now(&self) -> Vec<FleetException> {
         let health: Vec<HostHealth> = self.fleet_health().into_iter().map(|(_, h)| h).collect();
-        fleet_exceptions(&health, &AlertThresholds::default(), now_unix())
+        fleet_exceptions(
+            &health,
+            &AlertThresholds {
+                cpu_percent: f64::from(self.alert_cpu_percent),
+                memory_percent: f64::from(self.alert_memory_percent),
+                disk_percent: f64::from(self.alert_disk_percent),
+                hysteresis_percent: 5.0,
+            },
+            now_unix(),
+        )
     }
 
     // ---------- probe (#111/#114) ----------

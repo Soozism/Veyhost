@@ -53,6 +53,8 @@ pub enum ValidationError {
     InvalidEnvironment(String),
     #[error("startup command must not be empty when set")]
     EmptyStartupCommand,
+    #[error("invalid connection protocol configuration: {0}")]
+    InvalidProtocol(String),
 }
 
 pub type Result<T> = std::result::Result<T, ValidationError>;
@@ -670,6 +672,90 @@ pub struct HostInventory {
     pub notes: Option<String>,
 }
 
+/// How a host session is transported (issue #104). SSH is the
+/// full operations path (monitor/files/docker); Telnet and
+/// Serial are plain terminal transports with no encryption and
+/// no agentless ops; Mosh rides the system `mosh` client over
+/// SSH bootstrap + UDP state sync.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HostProtocol {
+    #[default]
+    Ssh,
+    Telnet,
+    Serial,
+    Mosh,
+}
+
+impl HostProtocol {
+    pub const ALL: [HostProtocol; 4] = [
+        HostProtocol::Ssh,
+        HostProtocol::Telnet,
+        HostProtocol::Serial,
+        HostProtocol::Mosh,
+    ];
+    pub fn label(self) -> &'static str {
+        match self {
+            HostProtocol::Ssh => "SSH",
+            HostProtocol::Telnet => "Telnet",
+            HostProtocol::Serial => "Serial",
+            HostProtocol::Mosh => "Mosh",
+        }
+    }
+    pub fn default_port(self) -> u16 {
+        match self {
+            HostProtocol::Telnet => 23,
+            _ => 22,
+        }
+    }
+    pub fn is_ssh(self) -> bool {
+        matches!(self, HostProtocol::Ssh)
+    }
+}
+
+/// Serial line settings for `HostProtocol::Serial` (issue #104):
+/// 8N1 framing, the console default everywhere.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SerialSettings {
+    /// `/dev/ttyUSB0`, `/dev/cu.usbserial…` or `COM3`.
+    pub device: String,
+    pub baud: u32,
+}
+
+impl SerialSettings {
+    pub const BAUDS: [u32; 10] = [
+        9600, 19200, 38400, 57600, 115200, 230400, 460800, 921600, 1500000, 3000000,
+    ];
+    pub fn validate(&self) -> Result<()> {
+        let device = self.device.trim();
+        let device_ok = (device.starts_with("/dev/tty")
+            || device.starts_with("/dev/cu.")
+            || (device.starts_with("COM")
+                && device.len() > 3
+                && device[3..].chars().all(|c| c.is_ascii_digit())))
+            && !device.contains("..")
+            && device
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '-' | '_'));
+        if !device_ok {
+            return Err(ValidationError::InvalidProtocol(format!(
+                "serial device {device:?} is not /dev/tty*, /dev/cu.* or COM<n>"
+            )));
+        }
+        if !Self::BAUDS.contains(&self.baud) {
+            return Err(ValidationError::InvalidProtocol(format!(
+                "unsupported serial baud rate {}",
+                self.baud
+            )));
+        }
+        Ok(())
+    }
+}
+
+fn default_x11_display() -> String {
+    ":0".into()
+}
+
 /// A server the user connects to.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Host {
@@ -690,6 +776,22 @@ pub struct Host {
     pub environment: Vec<(String, String)>,
     pub keepalive_secs: Option<u32>,
     pub agent_forwarding: bool,
+    /// Session transport (issue #104). Serde-defaulted so hosts
+    /// written before it existed stay SSH.
+    #[serde(default)]
+    pub protocol: HostProtocol,
+    /// Serial line settings; required for `Serial`, ignored otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub serial: Option<SerialSettings>,
+    /// X11 forwarding for SSH shells (issue #104). Off by default.
+    #[serde(default)]
+    pub x11_forwarding: bool,
+    /// Trusted X11 (`-Y`) vs untrusted (`-X`, the default).
+    #[serde(default)]
+    pub x11_trusted: bool,
+    /// Local X display to forward, e.g. ":0" or "host:0".
+    #[serde(default = "default_x11_display")]
+    pub x11_display: String,
     /// When true, destructive operations are refused for this host.
     pub read_only: bool,
     pub inventory: HostInventory,
@@ -751,6 +853,11 @@ impl std::fmt::Debug for Host {
             )
             .field("keepalive_secs", &self.keepalive_secs)
             .field("agent_forwarding", &self.agent_forwarding)
+            .field("protocol", &self.protocol)
+            .field("serial", &self.serial)
+            .field("x11_forwarding", &self.x11_forwarding)
+            .field("x11_trusted", &self.x11_trusted)
+            .field("x11_display", &self.x11_display)
             .field("read_only", &self.read_only)
             .field("inventory", &self.inventory)
             .field("last_connected_at", &self.last_connected_at)
@@ -805,6 +912,11 @@ impl Host {
             environment: Vec::new(),
             keepalive_secs: Some(30),
             agent_forwarding: false,
+            protocol: HostProtocol::Ssh,
+            serial: None,
+            x11_forwarding: false,
+            x11_trusted: false,
+            x11_display: default_x11_display(),
             read_only: false,
             inventory: HostInventory::default(),
             last_connected_at: None,
@@ -841,6 +953,26 @@ impl Host {
             && command.trim().is_empty()
         {
             return Err(ValidationError::EmptyStartupCommand);
+        }
+        // Issue #104: protocol config is honoured or refused,
+        // never silently downgraded to SSH.
+        match self.protocol {
+            HostProtocol::Serial => match &self.serial {
+                Some(serial) => serial.validate()?,
+                None => {
+                    return Err(ValidationError::InvalidProtocol(
+                        "serial host has no device/baud settings".into(),
+                    ));
+                }
+            },
+            HostProtocol::Telnet | HostProtocol::Mosh => {
+                if self.x11_forwarding {
+                    return Err(ValidationError::InvalidProtocol(
+                        "X11 forwarding needs an SSH session".into(),
+                    ));
+                }
+            }
+            HostProtocol::Ssh => {}
         }
         let mut seen_env: Vec<&str> = Vec::new();
         for (name, _) in &self.environment {
@@ -1148,6 +1280,43 @@ mod tests {
         assert!(!host.read_only);
         assert!(!host.agent_forwarding);
         host.validate().unwrap();
+    }
+
+    #[test]
+    fn host_protocol_defaults_and_validation() {
+        let mut host = Host::new(Uuid::new_v4(), "web", "example.com", 22).unwrap();
+        assert_eq!(host.protocol, HostProtocol::Ssh);
+        assert!(!host.x11_forwarding && !host.x11_trusted);
+        let mut value = serde_json::to_value(&host).unwrap();
+        for field in ["protocol", "serial", "x11_forwarding", "x11_trusted"] {
+            value.as_object_mut().unwrap().remove(field);
+        }
+        let back: Host = serde_json::from_value(value).unwrap();
+        assert_eq!(back.protocol, HostProtocol::Ssh);
+        host.protocol = HostProtocol::Serial;
+        assert!(host.validate().is_err());
+        host.serial = Some(SerialSettings {
+            device: "/dev/ttyUSB0".into(),
+            baud: 115200,
+        });
+        host.validate().unwrap();
+        host.serial = Some(SerialSettings {
+            device: "/dev/tty../../etc/passwd".into(),
+            baud: 115200,
+        });
+        assert!(host.validate().is_err());
+        host.serial = Some(SerialSettings {
+            device: "COM3".into(),
+            baud: 12345,
+        });
+        assert!(host.validate().is_err());
+        host.protocol = HostProtocol::Telnet;
+        host.serial = None;
+        host.x11_forwarding = true;
+        assert!(host.validate().is_err());
+        host.protocol = HostProtocol::Ssh;
+        host.validate().unwrap();
+        assert_eq!(HostProtocol::Telnet.default_port(), 23);
     }
 
     #[test]

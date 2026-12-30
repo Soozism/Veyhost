@@ -68,10 +68,12 @@ monitor chart flow.
 - **Argon2id** parameters are the crate defaults
   (m=19 MiB, t=2, p=1) = OWASP first recommendation. Unlock
   latency is the security budget; not weakened.
-- **Docker poll 2 s / monitor collector 2 s** while their tab
-  is open: freshness is the feature; both stop when the tab
-  closes (logs) or are event-driven (daemon events). Stats
-  fan-out is bounded instead.
+- **Docker poll / monitor collector** while their tab is open:
+  freshness is the feature. Since issue #90 the collector
+  cadence follows attention — 2 s for the watched host on the
+  Monitor tab, 10 s for other hosts/tabs, 15 s while the
+  window is inactive (slow-down debounced 3 s, speed-up
+  immediate; stale threshold scales with cadence).
 - **Chart flow 33 ms** while the monitor/demo is visible and
   the window active: the Argus flow is the product feel. The
   cost is bounded by pausing when inactive/reduced-motion.
@@ -96,8 +98,12 @@ containers, startup from a cold disk cache.
 
 Implemented on `feat/86-117-optimizations`:
 
-- Monitor chart flow 30 fps -> 10 fps interpolation (data is 2 s);
-  full-shell repaint cost cut ~3x while visible.
+- Monitor chart flow 30 fps -> 10 fps interpolation (data is 2 s).
+  Since issue #86 the five overview charts are separate GPUI
+  entities: interpolation repaints only the charts, the shell
+  re-renders on samples (2 s) / the 1 s age tick / interaction.
+  Sorted process rows are cached between samples (keyed by
+  sample, query, sort, tree mode) instead of re-sorting per frame.
 - Docker poll 2 s -> 5 s (daemon events still refresh instantly),
   `GET /info` cached 60 s in the session worker, info+containers
   fetched concurrently when the cache is stale, no polling while
@@ -107,6 +113,16 @@ Implemented on `feat/86-117-optimizations`:
   was O(rows x selected)), Docker containers capped at 200 rows,
   Docker logs render the last 300 lines. True totals stay visible.
   GPUI `uniform_list` remains deferred (needs entity restructure).
+  Superseded by issue #89 below for Files/Docker logs.
+- Issue #89: Files panes and Docker logs are true `uniform_list`
+  virtualization — only visible rows are built, every entry/line
+  is reachable by scrolling, and the app overlay scrollbar drives
+  the list handle. Rows are fixed-height: symlink targets ride
+  inline after the file name, long log lines truncate (search
+  still matches full text). Filtered log lines are cached between
+  renders keyed by stream/line-count/query; follow mode pins to
+  the bottom, keyboard cursor movement scrolls the cursor into
+  view. Docker containers keep the 200-row cap.
 - Terminal output feed capped at 256 KiB per frame with a bounded
   8 MiB pending queue drained by the ticker; input stays
   responsive under an output flood.
@@ -122,3 +138,14 @@ Implemented on `feat/86-117-optimizations`:
 Not yet measured: dist-profile binary size and chart-flow CPU on
 Windows/real GPU — the size gate will report the first number in
 CI; do not quote an improvement until then.
+
+Issue #91 follow-up: sha2/hkdf/hmac/digest unified to one
+version each (vault hkdf 0.12->0.13, sha2 0.10->0.11), guarded
+by `scripts/check-duplicate-deps.py` in CI. Workspace rand
+0.9->0.10 aligns with russh/postgres; rand 0.9 (gpui) and 0.8
+(zed-scap) remain transitive-only, as do ring's getrandom 0.2
+and x25519-dalek's rand_core 0.6. Release Android now ships
+split-per-ABI APKs like mobile CI already did; Android
+minify/shrink-resources were already on. Binary-size delta not
+measured locally (fat-LTO dist build); the 48 MiB gate reports
+it in CI.

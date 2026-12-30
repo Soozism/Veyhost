@@ -29,6 +29,7 @@ services:
       # Open so the first account can register; set to 0 in .env
       # once your accounts exist (private install).
       VEYHOST_ALLOW_REGISTRATION: ${VEYHOST_ALLOW_REGISTRATION:-1}
+      VEYHOST_DB_POOL_SIZE: ${VEYHOST_DB_POOL_SIZE:-4}
       # Passkeys (optional): set both to your public origin, e.g.
       # sync.example.com / https://sync.example.com.
       VEYHOST_RP_ID: ${VEYHOST_RP_ID:-}

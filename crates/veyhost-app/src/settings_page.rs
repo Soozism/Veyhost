@@ -14,6 +14,70 @@ use crate::shell::Shell;
 use crate::theme::*;
 
 impl Shell {
+    /// One alert-threshold picker row (issue #13): preset
+    /// percentages, persisted with the appearance settings.
+    fn alert_threshold_row(
+        &self,
+        label: &'static str,
+        hint: &'static str,
+        current: u8,
+        set: fn(&mut Self, u8),
+        cx: &mut Context<Self>,
+    ) -> Div {
+        div()
+            .flex()
+            .items_center()
+            .gap_4()
+            .child(
+                div()
+                    .flex_1()
+                    .child(div().text_size(px(13.)).child(self.t(label).to_string()))
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(rgb(text_muted()))
+                            .child(hint),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .gap_2()
+                    .children([70_u8, 80, 85, 90, 95].into_iter().enumerate().map(
+                        |(index, value)| {
+                            let active = current == value;
+                            div()
+                                .id((label, index))
+                                .role(Role::Button)
+                                .aria_selected(active)
+                                .aria_label(format!("{label} {value} percent"))
+                                .px(px(12.))
+                                .py(px(6.))
+                                .rounded(px(radius::CONTROL))
+                                .cursor_pointer()
+                                .text_size(px(12.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .when(active, |el| {
+                                    el.bg(rgb(accent_deep())).text_color(rgb(on_accent()))
+                                })
+                                .when(!active, |el| {
+                                    el.bg(rgb(surface()))
+                                        .border_1()
+                                        .border_color(stroke())
+                                        .text_color(rgb(text_secondary()))
+                                        .hover(|el| el.bg(rgb(raised())))
+                                })
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    set(this, value);
+                                    this.save_appearance();
+                                    cx.notify();
+                                }))
+                                .child(format!("{value}%"))
+                        },
+                    )),
+            )
+    }
+
     pub(crate) fn settings_page(&self, cx: &mut Context<Self>) -> Div {
         let theme_btn = |label: &'static str, pref: ThemePref, cx: &mut Context<Self>| {
             let active = self.theme_pref == pref;
@@ -581,6 +645,27 @@ impl Shell {
                                 ),
                             )),
                     )
+                    .child(self.alert_threshold_row(
+                        "CPU alert",
+                        "Notify when a host's CPU stays above this.",
+                        self.alert_cpu_percent,
+                        |s, v| s.alert_cpu_percent = v,
+                        cx,
+                    ))
+                    .child(self.alert_threshold_row(
+                        "Memory alert",
+                        "Notify when a host's memory stays above this.",
+                        self.alert_memory_percent,
+                        |s, v| s.alert_memory_percent = v,
+                        cx,
+                    ))
+                    .child(self.alert_threshold_row(
+                        "Disk alert",
+                        "Notify when a host's fullest disk passes this.",
+                        self.alert_disk_percent,
+                        |s, v| s.alert_disk_percent = v,
+                        cx,
+                    ))
                     .child(
                         div()
                             .flex()
@@ -664,6 +749,7 @@ impl Shell {
             .child(self.shortcuts_card(cx))
             .child(self.vault_settings_card(cx))
             .child(self.audit_log_card())
+            .child(self.ai_settings_card(cx))
             .child(self.update_settings_card(cx))
             .child(self.sync_settings_card(cx))
             .child(self.team_settings_card(cx));
@@ -860,9 +946,44 @@ impl Shell {
                     .text_size(px(scaled(type_scale::META)))
                     .text_color(rgb(text_muted()))
                     .child(format!(
-                        "Encrypted vault file: {}. Ctrl+L locks immediately.",
+                        "Encrypted vault file: {}. Ctrl+L locks immediately. Re-unlock uses your master password or recovery key; Windows Hello / Touch ID unlock is not available yet, so no biometric copy of the vault key exists.",
                         self.vault_path.display()
                     )),
+            )
+            .child(
+                div()
+                    .text_size(px(scaled(type_scale::META)))
+                    .text_color(rgb(text_muted()))
+                    .child(self.biometric_status_line()),
+            )
+            .child(
+                div()
+                    .flex()
+                    .gap_2()
+                    .child(
+                        action_button(
+                            "settings-biometric-enable",
+                            IconName::ShieldCheck,
+                            "Enable biometric unlock",
+                            ButtonVariant::Secondary,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.biometric_enable();
+                            cx.notify();
+                        })),
+                    )
+                    .child(
+                        action_button(
+                            "settings-biometric-disable",
+                            IconName::Trash,
+                            "Remove biometric unlock",
+                            ButtonVariant::Secondary,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.biometric_disable();
+                            cx.notify();
+                        })),
+                    ),
             )
             .child(
                 div().flex().child(

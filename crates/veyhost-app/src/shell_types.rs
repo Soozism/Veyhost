@@ -62,6 +62,9 @@ pub(crate) enum Tab {
     Services,
     Logs,
     Network,
+    /// Ops center (issues #20-#31): file tools, users, updates,
+    /// certificates, automation, health, k8s/web, protocols.
+    Ops,
 }
 
 /// The four workspace views that support focus (fullscreen)
@@ -78,7 +81,7 @@ pub(crate) fn is_focus_tab(tab: Tab) -> bool {
     FOCUS_TABS.iter().any(|(t, _, _)| *t == tab)
 }
 
-pub(crate) const TABS: [(Tab, &str, IconName); 7] = [
+pub(crate) const TABS: [(Tab, &str, IconName); 8] = [
     (Tab::Terminal, "Terminal", IconName::SquareTerminal),
     (Tab::Files, "Files", IconName::Folder),
     (Tab::Monitor, "Monitor", IconName::Activity),
@@ -86,12 +89,13 @@ pub(crate) const TABS: [(Tab, &str, IconName); 7] = [
     (Tab::Services, "Services", IconName::Layers),
     (Tab::Logs, "Logs", IconName::ScrollText),
     (Tab::Network, "Network", IconName::Network),
+    (Tab::Ops, "Ops", IconName::ListChecks),
 ];
 
 /// Left sidebar navigation. Monitor/Docker/Files are workspace
 /// sections, not top-level destinations: they live in the
-/// workspace sub-tabs (all seven sections, always rendered),
-/// the focus-mode switcher and Ctrl+1..7, so they are
+/// workspace sub-tabs (all eight sections, always rendered),
+/// the focus-mode switcher and Ctrl+1..8, so they are
 /// deliberately absent here. There is no right sidebar rail
 /// (removed at sooz's direction, 2026-12-28). Snippets is not
 /// a sidebar page either: it opens as a panel from the Zap
@@ -233,6 +237,16 @@ pub(crate) enum Confirm {
         unit: String,
         action: veyhost_ops::services::ServiceAction,
     },
+    /// Mutating ops command (cron/timer edit #14, firewall
+    /// #19): consequence named in `body`, command built by
+    /// veyhost-ops validators before confirmation.
+    OpsRun {
+        host_id: Uuid,
+        label: String,
+        body: String,
+        command: String,
+        refresh: u8,
+    },
     /// Delete a saved snippet from the vault (issue #8).
     DeleteSnippet(Uuid, String),
     /// Destructive Git action (issue #122): pull/push/checkout/
@@ -248,6 +262,21 @@ pub(crate) enum Confirm {
         pid: u32,
         command: String,
         kill: bool,
+        /// Descendants to signal first (issue #12 tree
+        /// terminate); empty = single process.
+        tree_pids: Vec<u32>,
+    },
+    /// Generic confirm-gated mutating remote command (ops
+    /// center, issues #20-#31): dialog names the consequence in
+    /// `detail`; read-only hosts refuse before any server call.
+    RemoteAction {
+        host_id: Uuid,
+        label: String,
+        detail: String,
+        command: String,
+        /// Stream in the terminal instead of captured exec
+        /// (package upgrades, pod exec).
+        in_terminal: bool,
     },
 }
 

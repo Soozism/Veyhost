@@ -18,7 +18,7 @@ use gpui::{
 };
 use gpui_kit_assets::IconName;
 use uuid::Uuid;
-use veyhost_ops::logs::{LogEntry, LogFailure, LogQuery, priority_label};
+use veyhost_ops::logs::{LogEntry, LogFailure, LogQuery};
 use veyhost_ops::network::{FirewallStatus, NetworkSnapshot, SocketEntry};
 use veyhost_ops::services::{ServiceAction, ServiceFailure, ServicesSnapshot};
 
@@ -33,7 +33,7 @@ use crate::theme::*;
 pub(crate) const LOG_ENTRY_CAP: usize = 2000;
 /// Rows actually rendered (newest first). Rendering thousands of
 /// rows per frame is the kind of cost issue #38 removed.
-const LOG_RENDER_CAP: usize = 400;
+pub(crate) const LOG_RENDER_CAP: usize = 400;
 const SOCKET_RENDER_CAP: usize = 300;
 const SERVICE_RENDER_CAP: usize = 300;
 
@@ -104,6 +104,12 @@ pub(crate) struct OpsUi {
     pub services_search: String,
     pub services_cursor: usize,
     pub services_filter: ServiceFilter,
+    /// Shared ops form fields (issues #14/#15/#19): only one
+    /// ops page shows at a time, so pages reuse the pair.
+    pub form: String,
+    pub form_cursor: usize,
+    pub form2: String,
+    pub form2_cursor: usize,
 }
 
 impl Default for OpsUi {
@@ -121,6 +127,10 @@ impl Default for OpsUi {
             services_search: String::new(),
             services_cursor: 0,
             services_filter: ServiceFilter::All,
+            form: String::new(),
+            form_cursor: 0,
+            form2: String::new(),
+            form2_cursor: 0,
         }
     }
 }
@@ -199,6 +209,15 @@ pub(crate) struct HostOps {
     pub logs: LogsPage,
     pub network: NetworkPage,
     pub services: ServicesPage,
+    /// One ops command in flight (issues #14/#15/#19).
+    pub run_busy: bool,
+    pub run_op: u64,
+    pub run_label: String,
+    pub run_output: Option<String>,
+    pub run_error: Option<String>,
+    /// Page to refresh after the run: 0 none, 1 services,
+    /// 2 network.
+    pub run_refresh: u8,
 }
 
 impl Shell {
@@ -206,7 +225,7 @@ impl Shell {
         self.host().and_then(|h| h.id)
     }
 
-    fn ops_owner(&self, host_id: Uuid) -> Option<u64> {
+    pub(crate) fn ops_owner(&self, host_id: Uuid) -> Option<u64> {
         self.term_sessions
             .iter()
             .find(|s| s.host_id == host_id && s.is_shell() && s.state == SessionState::Connected)
@@ -287,7 +306,7 @@ impl Shell {
     /// channels do not linger (returning restarts follow when
     /// the toggle is still on).
     pub(crate) fn ops_tick(&mut self) -> bool {
-        let mut changed = false;
+        let mut changed = self.ops_center_tick();
         // Follow streams only run for the host on screen.
         let shown = if self.tab == Tab::Logs {
             self.ops_host_id()
@@ -312,6 +331,13 @@ impl Shell {
             && let Some(host_id) = self.ops_host_id()
         {
             changed |= self.ensure_ops(host_id);
+        }
+        if self.tab == Tab::Ops
+            && self.main_view == crate::shell::MainView::Workspace
+            && self.nav == 0
+            && let Some(host_id) = self.ops_host_id()
+        {
+            changed |= self.ensure_ops_center(host_id);
         }
         changed
     }
@@ -461,6 +487,83 @@ impl Shell {
         }
     }
 
+    /// Run one ops command (issues #14/#15/#19). Mutating runs
+    /// refuse on read-only hosts and audit, like service
+    /// actions; read-only tools (ping, log file) do neither.
+    pub(crate) fn ops_run(
+        &mut self,
+        host_id: Uuid,
+        label: &str,
+        command: String,
+        mutating: bool,
+        refresh: u8,
+    ) {
+        if mutating {
+            if self.refuse_if_read_only(host_id, label) {
+                return;
+            }
+            self.audit_destructive(host_id, label);
+        }
+        let Some(owner) = self.ops_owner(host_id) else {
+            self.status_message = Some("Not connected — connect to the host first".into());
+            return;
+        };
+        if self.ops.get(&host_id).is_some_and(|ops| ops.run_busy) {
+            self.status_message = Some("Another ops command is still running".into());
+            return;
+        }
+        let op = self.next_ops_op();
+        let ops = self.ops.entry(host_id).or_default();
+        ops.owner_session = Some(owner);
+        ops.run_busy = true;
+        ops.run_op = op;
+        ops.run_label = label.to_string();
+        ops.run_output = None;
+        ops.run_error = None;
+        ops.run_refresh = refresh;
+        self.status_message = Some(format!("{label}…"));
+        if let Some(session) = self.term_sessions.iter().find(|s| s.id == owner) {
+            session.ops_run(op, command);
+        }
+    }
+
+    pub(crate) fn on_ops_run_done(
+        &mut self,
+        session_id: u64,
+        host_id: Uuid,
+        op: u64,
+        result: Result<String, String>,
+    ) {
+        let refresh = {
+            let Some(ops) = self.ops.get_mut(&host_id) else {
+                return;
+            };
+            if ops.owner_session != Some(session_id) || ops.run_op != op {
+                return;
+            }
+            ops.run_busy = false;
+            let label = ops.run_label.clone();
+            match result {
+                Ok(output) => {
+                    self.status_message = Some(format!("{label}: done"));
+                    ops.run_output = Some(output);
+                    ops.run_error = None;
+                }
+                Err(message) => {
+                    self.status_message = Some(format!("{label} failed"));
+                    ops.run_error = Some(message);
+                    ops.run_output = None;
+                }
+            }
+            ops.run_refresh
+        };
+        match refresh {
+            1 => self.ops_fetch_services(host_id),
+            2 => self.ops_fetch_network(host_id),
+            _ => {}
+        }
+    }
+
     /// A session died: its ops pages lose their owner (last data
     /// stays, labelled disconnected) and hand over to another
     /// live session for the same host when there is one.
@@ -594,6 +697,7 @@ impl Shell {
         host_id: Uuid,
         op: u64,
         result: Result<Box<ServicesSnapshot>, String>,
+        cx: &mut gpui::Context<Self>,
     ) {
         let Some(ops) = self.ops.get_mut(&host_id) else {
             return;
@@ -610,6 +714,7 @@ impl Shell {
             }
             Err(message) => ops.services.error = Some(message),
         }
+        self.evaluate_flag_alerts(host_id, cx);
     }
 
     pub(crate) fn on_service_action_done(
@@ -649,7 +754,7 @@ pub(crate) fn capitalize(text: &str) -> String {
 /// Priority chip colour: errors and worse are danger, warning
 /// is warning, notice/info recede. The label always carries the
 /// meaning; colour is never the only signal.
-fn priority_color(priority: u8) -> u32 {
+pub(crate) fn priority_color(priority: u8) -> u32 {
     match priority {
         0..=3 => danger(),
         4 => warning(),
@@ -659,7 +764,7 @@ fn priority_color(priority: u8) -> u32 {
     }
 }
 
-fn log_failure_text(failure: &LogFailure) -> (String, String) {
+pub(crate) fn log_failure_text(failure: &LogFailure) -> (String, String) {
     match failure {
         LogFailure::NoSystemd => (
             "No systemd journal on this host".into(),
@@ -697,7 +802,11 @@ fn service_failure_text(failure: &ServiceFailure) -> (String, String) {
 
 /// A selectable filter chip. `id` names the instance, never the
 /// label alone.
-fn filter_chip(id: impl Into<gpui::ElementId>, label: String, active: bool) -> Stateful<Div> {
+pub(crate) fn filter_chip(
+    id: impl Into<gpui::ElementId>,
+    label: String,
+    active: bool,
+) -> Stateful<Div> {
     div()
         .id(id)
         .role(Role::Button)
@@ -726,7 +835,7 @@ fn filter_chip(id: impl Into<gpui::ElementId>, label: String, active: bool) -> S
 /// A plain text field bound to a shell string through the key
 /// router (focus handle + typing), for values that are not a
 /// search query (the journal unit filter).
-fn text_field(
+pub(crate) fn text_field(
     id: &'static str,
     handle: &FocusHandle,
     value: &str,
@@ -761,7 +870,7 @@ fn text_field(
 }
 
 /// Honest not-connected page for an ops tab with no snapshot.
-fn ops_not_connected(
+pub(crate) fn ops_not_connected(
     cx: &mut Context<Shell>,
     host_id: Uuid,
     connect_id: &'static str,
@@ -809,7 +918,7 @@ fn ops_not_connected(
 
 /// Centered honest state (loading / failure) with an optional
 /// retry action.
-fn ops_state_card(
+pub(crate) fn ops_state_card(
     cx: &mut Context<Shell>,
     ic: IconName,
     title: String,
@@ -857,7 +966,7 @@ fn ops_state_card(
     card
 }
 
-fn banner(message: String, color: u32) -> Div {
+pub(crate) fn banner(message: String, color: u32) -> Div {
     div()
         .flex()
         .items_center()
@@ -874,448 +983,6 @@ fn banner(message: String, color: u32) -> Div {
         .text_color(rgb(text()))
         .child(icon(IconName::TriangleAlert, 15., color))
         .child(div().flex_1().min_w(px(0.)).child(message))
-}
-
-impl Shell {
-    // ---------- Logs page (issue #15) ----------
-
-    pub(crate) fn real_logs_view(&self, cx: &mut Context<Self>, host: &HostInfo) -> Div {
-        let Some(host_id) = host.id else {
-            return div().flex_1();
-        };
-        let connected = self.ops_owner(host_id).is_some();
-        let page = self.ops.get(&host_id).map(|ops| &ops.logs);
-        let has_data = page.is_some_and(|p| p.loaded || !p.entries.is_empty());
-        if !connected && !has_data {
-            return ops_not_connected(
-                cx,
-                host_id,
-                "logs-connect",
-                IconName::ScrollText,
-                "Journal logs",
-                "Connect to this host and Veyhost reads its systemd journal over the SSH connection (journalctl) — nothing is installed on the server.",
-            );
-        }
-
-        let follow = page.is_some_and(|p| p.follow);
-        let following = page.is_some_and(|p| p.following);
-        let paused = page.is_some_and(|p| p.paused);
-        let loading = page.is_some_and(|p| p.loading);
-
-        // Toolbar: unit filter, client-side search, refresh,
-        // follow/pause. Priority/since/lines chips below refetch
-        // immediately (the server applies them).
-        let mut toolbar = div()
-            .flex()
-            .items_center()
-            .flex_wrap()
-            .gap_2()
-            .px_5()
-            .pb_2()
-            .child(text_field(
-                "logs-unit",
-                &self.logs_unit_focus,
-                &self.ops_ui.logs_unit,
-                "Unit (e.g. nginx.service)",
-                210.,
-                self.input_caret(
-                    "logs-unit",
-                    &self.ops_ui.logs_unit,
-                    self.ops_ui.logs_unit_cursor,
-                ),
-            ))
-            .child(search_field(
-                "logs-search",
-                &self.logs_search_focus,
-                &self.ops_ui.logs_search,
-                "Filter entries…",
-                220.,
-                false,
-                self.input_caret(
-                    "logs-search",
-                    &self.ops_ui.logs_search,
-                    self.ops_ui.logs_search_cursor,
-                ),
-            ))
-            .child(
-                tool_button("logs-refresh", IconName::RefreshCw, "Refresh").on_click(cx.listener(
-                    move |this, _, _, cx| {
-                        this.ops_fetch_logs(host_id);
-                        cx.notify();
-                    },
-                )),
-            )
-            .child(
-                tool_button(
-                    "logs-follow",
-                    if follow {
-                        IconName::Square
-                    } else {
-                        IconName::Play
-                    },
-                    if follow { "Stop following" } else { "Follow" },
-                )
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.logs_toggle_follow(host_id);
-                    cx.notify();
-                })),
-            );
-        if following || paused {
-            toolbar = toolbar.child(
-                tool_button(
-                    "logs-pause",
-                    if paused {
-                        IconName::Play
-                    } else {
-                        IconName::Pause
-                    },
-                    if paused { "Resume" } else { "Pause" },
-                )
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.logs_toggle_pause(host_id);
-                    cx.notify();
-                })),
-            );
-        }
-        if loading {
-            toolbar = toolbar.child(busy_chip("Loading…"));
-        } else if following && paused {
-            let buffered = page.map(|p| p.paused_buffer.len()).unwrap_or(0);
-            toolbar = toolbar.child(chip(format!("⏸ Paused · {buffered} buffered"), warning()));
-        } else if following {
-            toolbar = toolbar.child(chip("● Following", success()));
-        }
-        if !connected {
-            toolbar = toolbar.child(chip("○ Disconnected — last entries", warning()));
-        }
-
-        // Filter chips: priority (All + 0..7), since, lines.
-        let mut priority_row = div()
-            .flex()
-            .items_center()
-            .flex_wrap()
-            .gap_1()
-            .child(
-                div()
-                    .w(px(62.))
-                    .text_size(px(scaled(type_scale::META)))
-                    .text_color(rgb(text_muted()))
-                    .child("Priority"),
-            )
-            .child(
-                filter_chip(
-                    "logs-priority-all",
-                    "All".into(),
-                    self.ops_ui.logs_priority.is_none(),
-                )
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.ops_ui.logs_priority = None;
-                    this.ops_fetch_logs(host_id);
-                    cx.notify();
-                })),
-            );
-        for priority in 0..=7u8 {
-            let active = self.ops_ui.logs_priority == Some(priority);
-            priority_row = priority_row.child(
-                filter_chip(
-                    ("logs-priority", priority as usize),
-                    format!("≤{priority} {}", priority_label(priority)),
-                    active,
-                )
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.ops_ui.logs_priority = Some(priority);
-                    this.ops_fetch_logs(host_id);
-                    cx.notify();
-                })),
-            );
-        }
-        let mut since_row = div().flex().items_center().flex_wrap().gap_1().child(
-            div()
-                .w(px(62.))
-                .text_size(px(scaled(type_scale::META)))
-                .text_color(rgb(text_muted()))
-                .child("Since"),
-        );
-        for (index, (label, _)) in LOG_SINCE.iter().enumerate() {
-            since_row = since_row.child(
-                filter_chip(
-                    ("logs-since", index),
-                    label.to_string(),
-                    self.ops_ui.logs_since == index,
-                )
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.ops_ui.logs_since = index;
-                    this.ops_fetch_logs(host_id);
-                    cx.notify();
-                })),
-            );
-        }
-        since_row = since_row.child(
-            div()
-                .pl_3()
-                .text_size(px(scaled(type_scale::META)))
-                .text_color(rgb(text_muted()))
-                .child("Lines"),
-        );
-        for (index, lines) in LOG_LINES.iter().enumerate() {
-            let lines = *lines;
-            since_row = since_row.child(
-                filter_chip(
-                    ("logs-lines", index),
-                    lines.to_string(),
-                    self.ops_ui.logs_lines == lines,
-                )
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.ops_ui.logs_lines = lines;
-                    this.ops_fetch_logs(host_id);
-                    cx.notify();
-                })),
-            );
-        }
-
-        let mut view = div()
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_h(px(0.))
-            .child(toolbar)
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .px_5()
-                    .pb_2()
-                    .child(priority_row)
-                    .child(since_row),
-            );
-
-        if let Some(error) = page.and_then(|p| p.error.clone()) {
-            view = view.child(banner(error, danger()));
-        }
-        if let Some(hint) = page.and_then(|p| p.hint.clone()) {
-            view = view.child(banner(single_line(&hint), warning()));
-        }
-
-        // Entries, newest first.
-        let query = self.ops_ui.logs_search.to_lowercase();
-        let entries: Vec<&LogEntry> = page.map(|p| p.entries.iter().collect()).unwrap_or_default();
-        let matching: Vec<&LogEntry> = entries
-            .iter()
-            .rev()
-            .filter(|entry| {
-                query.is_empty()
-                    || entry.message.to_lowercase().contains(&query)
-                    || entry
-                        .unit
-                        .as_deref()
-                        .is_some_and(|unit| unit.to_lowercase().contains(&query))
-            })
-            .copied()
-            .collect();
-        let total = entries.len();
-        let shown = matching.len().min(LOG_RENDER_CAP);
-
-        let mut table = card()
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_h(px(0.))
-            .mx_5()
-            .mb_4()
-            .overflow_hidden()
-            .child(table_header(&[
-                ("Time", 150.),
-                ("Priority", 96.),
-                ("Unit", 210.),
-                ("Message", 0.),
-            ]));
-        let mut rows = div().flex().flex_col();
-        if matching.is_empty() {
-            let (title, body) = if loading || (connected && !has_data) {
-                (
-                    "Loading journal entries…".to_string(),
-                    "Running journalctl on the host over the SSH connection.".to_string(),
-                )
-            } else if !query.is_empty() && total > 0 {
-                (
-                    format!("No entries match “{}”.", self.ops_ui.logs_search),
-                    "The filter only narrows entries already loaded; clear it or widen the journal filters above.".to_string(),
-                )
-            } else if let Some(failure) = page.and_then(|p| p.failure.as_ref()) {
-                log_failure_text(failure)
-            } else {
-                (
-                    "No entries".to_string(),
-                    "The journal returned nothing for the current filters.".to_string(),
-                )
-            };
-            rows = rows.child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .justify_center()
-                    .gap_2()
-                    .py_8()
-                    .px_5()
-                    .child(
-                        div()
-                            .text_size(px(scaled(type_scale::BODY_STRONG)))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(title),
-                    )
-                    .child(
-                        div()
-                            .max_w(px(520.))
-                            .text_size(px(scaled(type_scale::BODY)))
-                            .text_color(rgb(text_muted()))
-                            .text_center()
-                            .child(body),
-                    ),
-            );
-        }
-        for entry in matching.iter().take(LOG_RENDER_CAP) {
-            let time = entry
-                .timestamp
-                .with_timezone(&chrono::Local)
-                .format("%m-%d %H:%M:%S")
-                .to_string();
-            rows = rows.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .px_4()
-                    .py(px(5.))
-                    .border_b_1()
-                    .border_color(stroke())
-                    .text_size(px(12.5))
-                    .child(
-                        div()
-                            .w(px(142.))
-                            .flex_shrink_0()
-                            .font_family(MONO_FONT)
-                            .text_size(px(11.5))
-                            .text_color(rgb(text_muted()))
-                            .child(time),
-                    )
-                    .child(div().w(px(88.)).flex().flex_shrink_0().child(chip(
-                        format!("{} {}", entry.priority, entry.priority_label()),
-                        priority_color(entry.priority),
-                    )))
-                    .child(
-                        div()
-                            .w(px(202.))
-                            .flex_shrink_0()
-                            .truncate()
-                            .text_color(rgb(text_secondary()))
-                            .child(entry.unit.clone().unwrap_or_else(|| "—".into())),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(0.))
-                            .truncate()
-                            .child(single_line(&entry.message)),
-                    ),
-            );
-        }
-        table = table.child(scroll_area(
-            &self.scroll_state("logs-rows"),
-            div().flex_1().min_h(px(0.)),
-            rows,
-        ));
-        // Footer: counts and the storage cap, stated plainly.
-        let mut footer = format!("{total} entries loaded · newest first");
-        if matching.len() > shown {
-            footer.push_str(&format!(
-                " · showing newest {shown} of {} matching",
-                matching.len()
-            ));
-        } else if !query.is_empty() {
-            footer.push_str(&format!(" · {} matching the filter", matching.len()));
-        }
-        if page.is_some_and(|p| p.dropped_oldest) {
-            footer.push_str(&format!(" · older entries dropped (cap {LOG_ENTRY_CAP})"));
-        }
-        table = table.child(
-            div()
-                .px_4()
-                .py_2()
-                .border_t_1()
-                .border_color(stroke())
-                .text_size(px(scaled(type_scale::META)))
-                .text_color(rgb(text_muted()))
-                .child(footer),
-        );
-        // Fleet log search (#113): same query across other hosts'
-        // already-loaded journals; nothing is pulled unopened.
-        if self.ops_ui.logs_search.trim().len() >= 2 {
-            let owned: Vec<(String, Vec<String>)> = self
-                .ops
-                .iter()
-                .filter(|(id, _)| **id != host_id)
-                .filter_map(|(id, ops)| {
-                    if ops.logs.entries.is_empty() {
-                        return None;
-                    }
-                    Some((
-                        self.host_name(*id),
-                        ops.logs
-                            .entries
-                            .iter()
-                            .map(|entry| {
-                                format!("{} {}", entry.unit.as_deref().unwrap_or(""), entry.message)
-                            })
-                            .collect(),
-                    ))
-                })
-                .collect();
-            let refs: Vec<(&str, &[String])> =
-                owned.iter().map(|(h, l)| (h.as_str(), l.as_slice())).collect();
-            let hits =
-                veyhost_monitor::fleet::search_fleet_logs(refs, self.ops_ui.logs_search.trim(), 20);
-            if !hits.is_empty() {
-                let mut section = card()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .mx_5()
-                    .mb_3()
-                    .px_4()
-                    .py_3()
-                    .child(
-                        div()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_size(px(scaled(type_scale::BODY_STRONG)))
-                            .child(format!(
-                                "Fleet log search — {} hit(s) on other hosts",
-                                hits.len()
-                            )),
-                    );
-                for hit in hits {
-                    section = section.child(
-                        div()
-                            .flex()
-                            .gap_2()
-                            .text_size(px(12.5))
-                            .child(chip(hit.host, info()))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w(px(0.))
-                                    .truncate()
-                                    .text_color(rgb(text_secondary()))
-                                    .child(single_line(&hit.line)),
-                            ),
-                    );
-                }
-                view = view.child(section);
-            }
-        }
-        view.child(table)
-    }
 }
 
 fn socket_process_text(entry: &SocketEntry) -> String {
@@ -1471,7 +1138,11 @@ impl Shell {
         use std::collections::HashSet;
         let mut ufw_allowed: Option<HashSet<u16>> = None;
         for status in &snapshot.firewalls {
-            if let FirewallStatus::Ufw { active: true, rules } = status {
+            if let FirewallStatus::Ufw {
+                active: true,
+                rules,
+            } = status
+            {
                 ufw_allowed = Some(
                     rules
                         .iter()
@@ -1664,7 +1335,10 @@ impl Shell {
             for row in port_rows.iter().take(100) {
                 let owner = [
                     row.binding.process.clone(),
-                    row.binding.container.as_ref().map(|c| format!("container {c}")),
+                    row.binding
+                        .container
+                        .as_ref()
+                        .map(|c| format!("container {c}")),
                     row.binding.service.as_ref().map(|s| format!("service {s}")),
                 ]
                 .into_iter()
@@ -1700,7 +1374,11 @@ impl Shell {
                                 .min_w(px(0.))
                                 .truncate()
                                 .text_color(rgb(text_secondary()))
-                                .child(if owner.is_empty() { "—".to_string() } else { owner }),
+                                .child(if owner.is_empty() {
+                                    "—".to_string()
+                                } else {
+                                    owner
+                                }),
                         )
                         .child(cell(
                             match row.binding.firewall_open {
@@ -2046,6 +1724,184 @@ impl Shell {
             body = body.child(table);
         }
 
+        // Network tools + firewall edit (issue #19): tools run
+        // from the server; firewall changes confirm first and
+        // never sudo-escalate silently.
+        let backend = snapshot.firewalls.iter().find_map(|status| match status {
+            veyhost_ops::network::FirewallStatus::Ufw { .. } => {
+                Some(veyhost_ops::network::FirewallBackend::Ufw)
+            }
+            veyhost_ops::network::FirewallStatus::Firewalld { .. } => {
+                Some(veyhost_ops::network::FirewallBackend::Firewalld)
+            }
+            _ => None,
+        });
+        let mut tools = card()
+            .flex()
+            .flex_col()
+            .px_4()
+            .py_3()
+            .gap_2()
+            .child(
+                div()
+                    .text_size(px(12.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child("Network tools (from this server)"),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .flex_wrap()
+                    .gap_2()
+                    .child(text_field(
+                        "ops-form",
+                        &self.ops_form_focus,
+                        &self.ops_ui.form,
+                        "Target host or IP",
+                        260.,
+                        self.input_caret("ops-form", &self.ops_ui.form, self.ops_ui.form_cursor),
+                    ))
+                    .child(text_field(
+                        "ops-form2",
+                        &self.ops_form2_focus,
+                        &self.ops_ui.form2,
+                        "Port (port test / firewall)",
+                        200.,
+                        self.input_caret("ops-form2", &self.ops_ui.form2, self.ops_ui.form2_cursor),
+                    )),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .flex_wrap()
+                    .gap_2()
+                    .children(
+                        [
+                            ("Ping", veyhost_ops::network::NetworkTool::Ping),
+                            ("Dig", veyhost_ops::network::NetworkTool::Dig),
+                            ("Traceroute", veyhost_ops::network::NetworkTool::Traceroute),
+                        ]
+                        .into_iter()
+                        .map(|(label, tool)| {
+                            tool_button(format!("net-tool-{label}"), IconName::Network, label)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    let target = this.ops_ui.form.trim().to_string();
+                                    match veyhost_ops::network::build_network_tool_command(
+                                        tool, &target,
+                                    ) {
+                                        Ok(command) => this.ops_run(
+                                            host_id,
+                                            &format!("{label} {target}"),
+                                            command,
+                                            false,
+                                            0,
+                                        ),
+                                        Err(error) => {
+                                            this.status_message =
+                                                Some(format!("Invalid target: {error}"));
+                                        }
+                                    }
+                                    cx.notify();
+                                }))
+                        }),
+                    )
+                    .child(
+                        tool_button("net-tool-port", IconName::Network, "Port test").on_click(
+                            cx.listener(move |this, _, _, cx| {
+                                let target = this.ops_ui.form.trim().to_string();
+                                let port: u16 = this.ops_ui.form2.trim().parse().unwrap_or(0);
+                                match veyhost_ops::network::build_network_tool_command(
+                                    veyhost_ops::network::NetworkTool::PortCheck { port },
+                                    &target,
+                                ) {
+                                    Ok(command) => this.ops_run(
+                                        host_id,
+                                        &format!("Port test {target}:{port}"),
+                                        command,
+                                        false,
+                                        0,
+                                    ),
+                                    Err(error) => {
+                                        this.status_message =
+                                            Some(format!("Invalid port test: {error}"));
+                                    }
+                                }
+                                cx.notify();
+                            }),
+                        ),
+                    ),
+            );
+        if let Some(backend) = backend {
+            let backend_name = match backend {
+                veyhost_ops::network::FirewallBackend::Ufw => "ufw",
+                veyhost_ops::network::FirewallBackend::Firewalld => "firewalld",
+            };
+            tools = tools.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .flex_wrap()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(format!("Firewall ({backend_name}, TCP port above)")),
+                    )
+                    .children(
+                        [("Allow", true, false), ("Deny", false, false), ("Remove allow", true, true)]
+                            .into_iter()
+                            .map(|(label, allow, remove)| {
+                                tool_button(
+                                    format!("fw-{label}"),
+                                    IconName::Shield,
+                                    label,
+                                )
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    let port: u16 =
+                                        this.ops_ui.form2.trim().parse().unwrap_or(0);
+                                    match veyhost_ops::network::build_firewall_rule_command(
+                                        backend, allow, remove, port, "tcp",
+                                    ) {
+                                        Ok(command) => {
+                                            this.confirm =
+                                                Some(crate::shell::Confirm::OpsRun {
+                                                    host_id,
+                                                    label: format!(
+                                                        "Firewall {label} {port}/tcp"
+                                                    ),
+                                                    body: format!(
+                                                        "{label} TCP port {port} in {backend_name} on this host? {} Needs root; without it this fails and nothing changes.",
+                                                        if allow && !remove {
+                                                            "The port becomes reachable from anywhere the firewall applies."
+                                                        } else if remove {
+                                                            "The allow rule is removed; the port may become unreachable."
+                                                        } else {
+                                                            "Traffic to the port is blocked, including possibly your own access if this is the SSH port."
+                                                        }
+                                                    ),
+                                                    command,
+                                                    refresh: 2,
+                                                });
+                                        }
+                                        Err(error) => {
+                                            this.status_message =
+                                                Some(format!("Invalid firewall rule: {error}"));
+                                        }
+                                    }
+                                    cx.notify();
+                                }))
+                            }),
+                    ),
+            );
+        }
+        body = body.child(tools);
+        if let Some(output) = self.ops_run_output_card(host_id) {
+            body = body.child(output);
+        }
+
         div()
             .flex()
             .flex_col()
@@ -2060,6 +1916,62 @@ impl Shell {
     }
 
     // ---------- Services page (issue #14) ----------
+
+    /// Output/error of the last ops command on this host
+    /// (issues #14/#15/#19), when there is one.
+    pub(crate) fn ops_run_output_card(&self, host_id: Uuid) -> Option<Div> {
+        let ops = self.ops.get(&host_id)?;
+        let (title, body, color) = if ops.run_busy {
+            (ops.run_label.clone(), "Running…".to_string(), info())
+        } else if let Some(error) = &ops.run_error {
+            (format!("{} failed", ops.run_label), error.clone(), danger())
+        } else if let Some(output) = &ops.run_output {
+            (
+                ops.run_label.clone(),
+                if output.trim().is_empty() {
+                    "(no output)".to_string()
+                } else {
+                    output.clone()
+                },
+                success(),
+            )
+        } else {
+            return None;
+        };
+        Some(
+            card()
+                .flex()
+                .flex_col()
+                .mx_5()
+                .mt_2()
+                .mb_4()
+                .px_4()
+                .py_3()
+                .gap_2()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(icon(IconName::Terminal, 15., color))
+                        .child(
+                            div()
+                                .text_size(px(12.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(title),
+                        ),
+                )
+                .child(scroll_area(
+                    &self.scroll_state("ops-run-output"),
+                    div().max_h(px(220.)),
+                    div()
+                        .font_family(MONO_FONT)
+                        .text_size(px(11.5))
+                        .text_color(rgb(text_secondary()))
+                        .child(body),
+                )),
+        )
+    }
 
     pub(crate) fn real_services_view(&self, cx: &mut Context<Self>, host: &HostInfo) -> Div {
         let Some(host_id) = host.id else {
@@ -2327,6 +2239,42 @@ impl Shell {
                                 .truncate()
                                 .text_color(rgb(text_muted()))
                                 .child(timer.last.clone().unwrap_or_else(|| "—".into())),
+                        )
+                        .child(
+                            tool_button(
+                                format!("timer-override-{}", timer.unit),
+                                IconName::Timer,
+                                "Override schedule",
+                            )
+                            .on_click(cx.listener({
+                                let unit = timer.unit.clone();
+                                move |this, _, _, cx| {
+                                    let expr = this.ops_ui.form2.trim().to_string();
+                                    match veyhost_ops::services::build_timer_override_command(
+                                        &unit, &expr,
+                                    ) {
+                                        Ok(command) => {
+                                            this.confirm = Some(
+                                                crate::shell::Confirm::OpsRun {
+                                                    host_id,
+                                                    label: format!("Override {unit}"),
+                                                    body: format!(
+                                                        "Write a drop-in overriding {unit} to OnCalendar={expr} and reload systemd? Needs root; without it this fails and nothing changes."
+                                                    ),
+                                                    command,
+                                                    refresh: 1,
+                                                },
+                                            );
+                                        }
+                                        Err(error) => {
+                                            this.status_message = Some(format!(
+                                                "Enter an OnCalendar expression first (e.g. Mon *-*-* 02:30:00): {error}"
+                                            ));
+                                        }
+                                    }
+                                    cx.notify();
+                                }
+                            })),
                         ),
                 );
             }
@@ -2413,7 +2361,42 @@ impl Shell {
                                 .text_size(px(11.5))
                                 .text_color(rgb(text_secondary()))
                                 .child(entry.command.clone()),
-                        ),
+                        )
+                        .when(entry.source == "user", |row| {
+                            let entry = entry.clone();
+                            row.child(
+                                tool_button(
+                                    format!("cron-remove-{}-{}", entry.schedule, entry.command),
+                                    IconName::X,
+                                    "Remove",
+                                )
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    match veyhost_ops::services::build_cron_remove_command(
+                                        &entry,
+                                    ) {
+                                        Ok(command) => {
+                                            this.confirm = Some(
+                                                crate::shell::Confirm::OpsRun {
+                                                    host_id,
+                                                    label: "Remove cron entry".into(),
+                                                    body: format!(
+                                                        "Remove '{} {}' from your crontab on this host? It will no longer run on schedule.",
+                                                        entry.schedule, entry.command
+                                                    ),
+                                                    command,
+                                                    refresh: 1,
+                                                },
+                                            );
+                                        }
+                                        Err(error) => {
+                                            this.status_message =
+                                                Some(format!("Cannot remove entry: {error}"));
+                                        }
+                                    }
+                                    cx.notify();
+                                })),
+                            )
+                        }),
                 );
             }
             cron_card = cron_card.child(scroll_area(
@@ -2424,6 +2407,116 @@ impl Shell {
             view = view.child(cron_card);
         } else if snapshot.timers.is_empty() {
             view = view.child(div().h(px(16.)));
+        }
+        // Edit schedules (issue #14): add user/system cron,
+        // timer OnCalendar expression for the row buttons.
+        view = view.child(
+            card()
+                .flex()
+                .flex_col()
+                .mx_5()
+                .mt_2()
+                .mb_4()
+                .px_4()
+                .py_3()
+                .gap_2()
+                .child(
+                    div()
+                        .text_size(px(12.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child("Edit schedules"),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .flex_wrap()
+                        .gap_2()
+                        .child(text_field(
+                            "ops-form",
+                            &self.ops_form_focus,
+                            &self.ops_ui.form,
+                            "Cron line, e.g. 30 2 * * * /usr/bin/backup",
+                            420.,
+                            self.input_caret("ops-form", &self.ops_ui.form, self.ops_ui.form_cursor),
+                        ))
+                        .child(
+                            tool_button("cron-add-user", IconName::Plus, "Add to my crontab")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    let line = this.ops_ui.form.trim().to_string();
+                                    match veyhost_ops::services::build_cron_add_command(&line) {
+                                        Ok(command) => {
+                                            this.confirm = Some(
+                                                crate::shell::Confirm::OpsRun {
+                                                    host_id,
+                                                    label: "Add cron entry".into(),
+                                                    body: format!(
+                                                        "Add '{line}' to your crontab on this host? It will run on that schedule as your login user."
+                                                    ),
+                                                    command,
+                                                    refresh: 1,
+                                                },
+                                            );
+                                        }
+                                        Err(error) => {
+                                            this.status_message =
+                                                Some(format!("Invalid cron entry: {error}"));
+                                        }
+                                    }
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            tool_button(
+                                "cron-add-system",
+                                IconName::Plus,
+                                "Add to /etc/cron.d/veyhost",
+                            )
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                let line = this.ops_ui.form.trim().to_string();
+                                match veyhost_ops::services::build_system_cron_add_command(&line)
+                                {
+                                    Ok(command) => {
+                                        this.confirm = Some(crate::shell::Confirm::OpsRun {
+                                            host_id,
+                                            label: "Add system cron entry".into(),
+                                            body: format!(
+                                                "Append '{line}' to /etc/cron.d/veyhost? Include the user column (e.g. root). Needs root; without it this fails and nothing changes."
+                                            ),
+                                            command,
+                                            refresh: 1,
+                                        });
+                                    }
+                                    Err(error) => {
+                                        this.status_message =
+                                            Some(format!("Invalid system cron entry: {error}"));
+                                    }
+                                }
+                                cx.notify();
+                            })),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(text_field(
+                            "ops-form2",
+                            &self.ops_form2_focus,
+                            &self.ops_ui.form2,
+                            "Timer OnCalendar, e.g. Mon *-*-* 02:30:00 — then Override schedule on a timer",
+                            420.,
+                            self.input_caret(
+                                "ops-form2",
+                                &self.ops_ui.form2,
+                                self.ops_ui.form2_cursor,
+                            ),
+                        )),
+                ),
+        );
+        if let Some(output) = self.ops_run_output_card(host_id) {
+            view = view.child(output);
         }
         view
     }
@@ -2569,6 +2662,7 @@ fn empty_row(message: String) -> Div {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ops_logs::match_ranges;
     use veyhost_ops::services::ServiceInfo;
 
     fn service(active: &str, sub: &str, enabled: Option<&str>) -> ServiceInfo {
@@ -2617,6 +2711,17 @@ mod tests {
         page.resume();
         assert_eq!(page.entries.len(), 2);
         assert_eq!(page.entries[1].message, "two");
+    }
+
+    #[test]
+    fn match_ranges_highlight_case_insensitively() {
+        assert_eq!(
+            match_ranges("Error: error ERROR", "error"),
+            vec![0..5, 7..12, 13..18]
+        );
+        assert!(match_ranges("hello", "").is_empty());
+        assert!(match_ranges("hello", "xyz").is_empty());
+        assert_eq!(match_ranges("aaaa", "aa"), vec![0..2, 2..4]);
     }
 
     #[test]

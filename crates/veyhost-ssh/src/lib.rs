@@ -2,7 +2,7 @@
 //!
 //! One connection per host carries many channels (PTY, SFTP, exec for
 //! monitoring/ops, Docker socket forwarding, tunnels). This layer
-//! implements connect (direct or through one jump host) + host-key
+//! implements connect (direct, through jump hosts, and through a proxy inside a jump tunnel) + host-key
 //! verification + password / keyboard-interactive / private-key /
 //! OpenSSH-certificate / FIDO2 security-key / ssh-agent auth (issue
 //! #3) + PTY shell channels + exec channels. SFTP and forwarding build on the
@@ -286,6 +286,140 @@ impl SshAuth {
 }
 
 /// Everything needed to open one SSH connection.
+/// X11 forwarding for interactive shells (issue #104). The
+/// local display comes from `$DISPLAY` (default `:0`; on Windows
+/// that means a local X server such as VcXsrv on localhost:6000).
+/// `trusted` mirrors `ssh -Y` (real cookie, full access);
+/// untrusted (`-X`) asks `xauth generate` for a SECURITY-
+/// extension cookie and refuses if that is unavailable rather
+/// than silently upgrading to trusted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct X11Params {
+    pub trusted: bool,
+    /// Local display to forward (issue #31 host setting); falls
+    /// back to `$DISPLAY` / `:0` when the host setting is empty
+    /// or unparseable.
+    pub display: X11Display,
+}
+
+/// Parsed local X display: host (empty = local) + display number.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct X11Display {
+    pub host: String,
+    pub display: u32,
+    pub screen: u32,
+}
+
+pub fn parse_x11_display(text: &str) -> Option<X11Display> {
+    let text = text.trim();
+    let (host, rest) = text.rsplit_once(':')?;
+    let mut parts = rest.split('.');
+    let display: u32 = parts.next()?.parse().ok()?;
+    let screen: u32 = match parts.next() {
+        Some(screen) => screen.parse().ok()?,
+        None => 0,
+    };
+    if parts.next().is_some()
+        || !host
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_'))
+    {
+        return None;
+    }
+    Some(X11Display {
+        host: host.to_string(),
+        display,
+        screen,
+    })
+}
+
+pub fn local_x11_display() -> X11Display {
+    std::env::var("DISPLAY")
+        .ok()
+        .and_then(|d| parse_x11_display(&d))
+        .unwrap_or(X11Display {
+            host: String::new(),
+            display: 0,
+            screen: 0,
+        })
+}
+
+/// Extract the MIT-MAGIC-COOKIE-1 value from `xauth list` output.
+pub fn parse_xauth_cookie(output: &str) -> Option<String> {
+    for line in output.lines() {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        if fields.len() >= 3
+            && fields[1] == "MIT-MAGIC-COOKIE-1"
+            && fields[2].len() == 32
+            && fields[2].chars().all(|c| c.is_ascii_hexdigit())
+        {
+            return Some(fields[2].to_string());
+        }
+    }
+    None
+}
+
+fn xauth_display_name(display: &X11Display) -> String {
+    if display.host.is_empty() {
+        format!(":{}", display.display)
+    } else {
+        format!("{}:{}", display.host, display.display)
+    }
+}
+
+fn xauth_list_cookie(display: &X11Display) -> Option<String> {
+    let output = std::process::Command::new("xauth")
+        .args(["list", &xauth_display_name(display)])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    parse_xauth_cookie(&String::from_utf8_lossy(&output.stdout))
+}
+
+/// Cookie to present in the x11-req. Trusted: the real cookie
+/// when xauth knows one, else a placeholder for auth-less local
+/// servers (VcXsrv default). Untrusted: `xauth generate …
+/// untrusted` must succeed, else refuse.
+fn x11_cookie(display: &X11Display, trusted: bool) -> Result<String> {
+    if trusted {
+        if let Some(cookie) = xauth_list_cookie(display) {
+            return Ok(cookie);
+        }
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let mixed = nanos ^ ((std::process::id() as u128) << 64) ^ nanos.rotate_left(37);
+        return Ok(format!("{mixed:032x}"));
+    }
+    let generated = std::process::Command::new("xauth")
+        .args([
+            "generate",
+            &xauth_display_name(display),
+            ".",
+            "untrusted",
+            "timeout",
+            "0",
+        ])
+        .output();
+    match generated {
+        Ok(output) if output.status.success() => xauth_list_cookie(display).ok_or_else(|| {
+            SshError::InvalidConfig(
+                "xauth generated an untrusted cookie but listing it failed; \
+                 enable trusted X11 for this host or fix xauth"
+                    .into(),
+            )
+        }),
+        _ => Err(SshError::InvalidConfig(
+            "untrusted X11 needs `xauth generate` (xauth not found or refused); \
+             install xauth or enable trusted X11 for this host"
+                .into(),
+        )),
+    }
+}
+
 pub struct ConnectParams {
     pub hostname: String,
     pub port: u16,
@@ -311,6 +445,8 @@ pub struct ConnectParams {
     /// it: anyone with root on the server can then use the agent
     /// for the life of the session.
     pub agent_forwarding: bool,
+    /// X11 forwarding for interactive shells (issue #104).
+    pub x11: Option<X11Params>,
 }
 
 impl ConnectParams {
@@ -335,6 +471,7 @@ impl ConnectParams {
             startup_command: None,
             environment: Vec::new(),
             agent_forwarding: false,
+            x11: None,
         }
     }
 
@@ -410,6 +547,10 @@ impl ConnectParams {
                 .map(|(name, value)| (name.clone(), Zeroizing::new(value.clone())))
                 .collect(),
             agent_forwarding: host.agent_forwarding,
+            x11: host.x11_forwarding.then(|| X11Params {
+                trusted: host.x11_trusted,
+                display: parse_x11_display(&host.x11_display).unwrap_or_else(local_x11_display),
+            }),
         })
     }
 }
@@ -441,6 +582,9 @@ struct Handler {
     /// Issue #80: relay server-opened agent channels to the local
     /// ssh-agent. False (the default) rejects them, as before.
     agent_forwarding: bool,
+    /// Issue #104: relay server-opened X11 channels to this
+    /// local display. `None` rejects them.
+    x11_display: Option<X11Display>,
 }
 
 impl client::Handler for Handler {
@@ -517,11 +661,10 @@ impl client::Handler for Handler {
         reply: russh::client::ChannelOpenHandle,
         _session: &mut client::Session,
     ) -> std::result::Result<(), Self::Error> {
-        let sink = self
-            .forwarded
-            .lock()
-            .ok()
-            .and_then(|map| map.get(&(connected_address.to_string(), connected_port)).cloned());
+        let sink = self.forwarded.lock().ok().and_then(|map| {
+            map.get(&(connected_address.to_string(), connected_port))
+                .cloned()
+        });
         match sink {
             Some(sink) if sink.send(channel).is_ok() => reply.accept().await,
             _ => {
@@ -532,6 +675,42 @@ impl client::Handler for Handler {
         }
         Ok(())
     }
+
+    async fn server_channel_open_x11(
+        &mut self,
+        channel: russh::Channel<client::Msg>,
+        _originator_address: &str,
+        _originator_port: u32,
+        reply: client::ChannelOpenHandle,
+        _session: &mut client::Session,
+    ) -> std::result::Result<(), Self::Error> {
+        let Some(display) = self.x11_display.clone() else {
+            return Ok(());
+        };
+        reply.accept().await;
+        tokio::spawn(async move {
+            let mut channel_stream = channel.into_stream();
+            #[cfg(unix)]
+            if display.host.is_empty() || display.host == "localhost" {
+                let socket = format!("/tmp/.X11-unix/X{}", display.display);
+                if let Ok(mut stream) = tokio::net::UnixStream::connect(&socket).await {
+                    let _ = tokio::io::copy_bidirectional(&mut channel_stream, &mut stream).await;
+                    return;
+                }
+            }
+            let host = if display.host.is_empty() {
+                "127.0.0.1".to_string()
+            } else {
+                display.host.clone()
+            };
+            if let Ok(mut stream) =
+                tokio::net::TcpStream::connect((host.as_str(), 6000 + display.display as u16)).await
+            {
+                let _ = tokio::io::copy_bidirectional(&mut channel_stream, &mut stream).await;
+            }
+        });
+        Ok(())
+    }
 }
 
 /// An authenticated SSH connection to one host.
@@ -539,6 +718,7 @@ pub struct SshConnection {
     handle: client::Handle<Handler>,
     forwarded: ForwardedRegistry,
     agent_forwarding: bool,
+    x11: Option<X11Params>,
     /// When reached through a jump host, the jump connection must stay
     /// alive for the tunnelled stream to keep working.
     _jump: Option<Box<SshConnection>>,
@@ -592,44 +772,55 @@ impl SshConnection {
         verifier: Arc<dyn HostKeyVerifier>,
         log: Option<ConnectLog>,
     ) -> Result<Self> {
-        if params.proxy.is_some() {
-            // A proxy *inside* a jump tunnel is not implemented;
-            // tunnelling without it would silently bypass the
-            // configured proxy (issue #80), so refuse instead.
-            // (A proxy on the jump hop itself works: that hop is
-            // dialled directly.)
-            return Err(SshError::InvalidConfig(
-                "this host sets both a proxy and a jump host; that combination \
-                 is not supported yet, and the proxy will not be bypassed. \
-                 Remove one of them to connect."
-                    .into(),
-            ));
-        }
+        // Issue #4: a proxy inside the jump tunnel. The jump
+        // host dials the proxy (so the proxy only ever sees the
+        // jump host), the proxy handshake runs over that channel
+        // for the real target, and SSH runs over both. Fail-
+        // closed: a refused proxy tunnel never falls back to a
+        // direct jump tunnel that would bypass the proxy (#80).
+        let (dial_host, dial_port) = match &params.proxy {
+            Some(proxy) => {
+                let (host, port, _, _) = proxy.endpoint();
+                (host.to_string(), port)
+            }
+            None => (params.hostname.clone(), params.port),
+        };
         log_line(
             &log,
-            format!(
-                "Opening tunnel through jump host to {}:{}...",
-                params.hostname, params.port
-            ),
+            format!("Opening tunnel through jump host to {dial_host}:{dial_port}...",),
         );
         let channel = jump
             .handle
-            .channel_open_direct_tcpip(params.hostname.clone(), params.port as u32, "127.0.0.1", 0)
+            .channel_open_direct_tcpip(dial_host.clone(), dial_port as u32, "127.0.0.1", 0)
             .await
             .map_err(|e| {
                 SshError::Transport(format!(
-                    "jump host refused a tunnel to {}:{}: {e}",
-                    params.hostname, params.port
+                    "jump host refused a tunnel to {dial_host}:{dial_port}: {e}"
                 ))
             })?;
-        Self::connect_over_stream(
-            params,
-            verifier,
-            channel.into_stream(),
-            Some(Box::new(jump)),
-            log,
-        )
-        .await
+        let mut stream = channel.into_stream();
+        if let Some(proxy) = &params.proxy {
+            log_line(
+                &log,
+                format!(
+                    "Connecting to {}:{} via {} proxy {dial_host}:{dial_port} inside the jump tunnel...",
+                    params.hostname,
+                    params.port,
+                    proxy.kind_label()
+                ),
+            );
+            proxy::proxy_handshake(
+                &mut stream,
+                proxy,
+                &params.hostname,
+                params.port,
+                params.connect_timeout,
+            )
+            .await
+            .map_err(SshError::Proxy)?;
+            log_line(&log, "Proxy tunnel established".into());
+        }
+        Self::connect_over_stream(params, verifier, stream, Some(Box::new(jump)), log).await
     }
 
     async fn connect_over_stream<S>(
@@ -661,6 +852,7 @@ impl SshConnection {
             prompt_pending: prompt_pending.clone(),
             log: log.clone(),
             agent_forwarding: params.agent_forwarding,
+            x11_display: params.x11.as_ref().map(|x| x.display.clone()),
         };
         log_line(
             &log,
@@ -721,6 +913,7 @@ impl SshConnection {
             handle,
             forwarded,
             agent_forwarding: params.agent_forwarding,
+            x11: params.x11,
             _jump: jump,
             startup_command: params.startup_command,
             environment: params.environment,
@@ -766,6 +959,34 @@ impl SshConnection {
                             "the server refused agent forwarding \
                              (AllowAgentForwarding); disable it for this host \
                              or allow it on the server"
+                                .into(),
+                        )
+                    })?,
+            );
+        }
+        if let Some(x11) = &self.x11 {
+            let display = &x11.display;
+            let cookie = x11_cookie(display, x11.trusted)?;
+            // Untrusted forwarding asks for a single connection
+            // window in OpenSSH terms; russh exposes the
+            // single-connection flag, the closest honest mapping.
+            channel
+                .request_x11(
+                    true,
+                    !x11.trusted,
+                    "MIT-MAGIC-COOKIE-1",
+                    cookie,
+                    display.screen,
+                )
+                .await?;
+            pending.extend(
+                await_channel_success(&mut channel, "X11 forwarding request")
+                    .await
+                    .map_err(|_| {
+                        SshError::InvalidConfig(
+                            "the server refused X11 forwarding (X11Forwarding / \
+                             xauth on the server); disable X11 for this host or \
+                             enable it on the server"
                                 .into(),
                         )
                     })?,
@@ -889,7 +1110,11 @@ impl SshConnection {
         if let Ok(mut map) = self.forwarded.lock() {
             map.insert((address.to_string(), port as u32), tx);
         }
-        match self.handle.tcpip_forward(address.to_string(), port as u32).await {
+        match self
+            .handle
+            .tcpip_forward(address.to_string(), port as u32)
+            .await
+        {
             Ok(bound) => {
                 if bound != port as u32
                     && let Ok(mut map) = self.forwarded.lock()
@@ -1693,6 +1918,37 @@ impl ExecSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn x11_display_and_cookie_parsing() {
+        assert_eq!(
+            parse_x11_display(":0"),
+            Some(X11Display {
+                host: String::new(),
+                display: 0,
+                screen: 0
+            })
+        );
+        assert_eq!(
+            parse_x11_display("localhost:10.1"),
+            Some(X11Display {
+                host: "localhost".into(),
+                display: 10,
+                screen: 1
+            })
+        );
+        assert!(parse_x11_display("nonsense").is_none());
+        assert!(parse_x11_display(":x").is_none());
+        assert!(parse_x11_display("bad host:0").is_none());
+        assert_eq!(
+            parse_xauth_cookie(
+                "host/unix:0  MIT-MAGIC-COOKIE-1  0123456789abcdef0123456789abcdef\n"
+            )
+            .as_deref(),
+            Some("0123456789abcdef0123456789abcdef")
+        );
+        assert!(parse_xauth_cookie("nothing here").is_none());
+    }
 
     #[tokio::test]
     async fn pinned_fingerprint_only_accepts_exact_match() {

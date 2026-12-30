@@ -25,7 +25,30 @@ if (keyPropertiesFile.exists()) {
 fun signingValue(property: String, env: String): String? =
     keyProperties.getProperty(property) ?: System.getenv(env)
 val releaseStoreFile = signingValue("storeFile", "ANDROID_KEYSTORE_PATH")
-val hasReleaseSigning = !releaseStoreFile.isNullOrBlank()
+val releaseStorePassword = signingValue("storePassword", "ANDROID_KEYSTORE_PASSWORD")
+val releaseKeyAlias = signingValue("keyAlias", "ANDROID_KEY_ALIAS")
+val releaseKeyPassword = signingValue("keyPassword", "ANDROID_KEY_PASSWORD")
+// All-or-none (issue #67): a half-configured keystore must fail
+// loudly naming the missing fields, never silently debug-sign a
+// build that looks release-signed. Field names only, no values.
+val signingFields = listOf(
+    "storeFile/ANDROID_KEYSTORE_PATH" to releaseStoreFile,
+    "storePassword/ANDROID_KEYSTORE_PASSWORD" to releaseStorePassword,
+    "keyAlias/ANDROID_KEY_ALIAS" to releaseKeyAlias,
+    "keyPassword/ANDROID_KEY_PASSWORD" to releaseKeyPassword,
+)
+val missingSigningFields = signingFields.filter { it.second.isNullOrBlank() }.map { it.first }
+if (missingSigningFields.isNotEmpty() && missingSigningFields.size < signingFields.size) {
+    throw GradleException(
+        "Android release signing is partially configured; missing: " +
+            missingSigningFields.joinToString(", ") +
+            " (set all of them or none — see docs/mobile.md)")
+}
+val hasReleaseSigning = missingSigningFields.isEmpty()
+if (hasReleaseSigning && !file(releaseStoreFile!!).exists()) {
+    throw GradleException(
+        "Android release keystore not found at the configured storeFile path")
+}
 
 android {
     namespace = "app.veyhost.mobile"
@@ -55,9 +78,9 @@ android {
         if (hasReleaseSigning) {
             create("release") {
                 storeFile = file(releaseStoreFile!!)
-                storePassword = signingValue("storePassword", "ANDROID_KEYSTORE_PASSWORD")
-                keyAlias = signingValue("keyAlias", "ANDROID_KEY_ALIAS")
-                keyPassword = signingValue("keyPassword", "ANDROID_KEY_PASSWORD")
+                storePassword = releaseStorePassword
+                keyAlias = releaseKeyAlias
+                keyPassword = releaseKeyPassword
             }
         }
     }

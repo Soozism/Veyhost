@@ -21,7 +21,7 @@
 //! the server and disconnected hosts show no invented numbers.
 //!
 //! Dev affordances for screenshot evaluation: `VEYHOST_TAB=monitor|
-//! terminal|docker|files|services|logs|network`,
+//! terminal|docker|files|services|logs|network|ops`,
 //! `VEYHOST_DOCKER_VIEW=containers|images|volumes|networks|compose`,
 //! `VEYHOST_FILES_VIEW=sftp|git|editor` (issue #124 sub-tabs),
 //! `VEYHOST_THEME=dark|light|system`,
@@ -67,28 +67,39 @@
 //! verification against
 //! throwaway vaults/servers only — never set them for a real vault.
 
+mod ai_ui;
+mod biometric;
 mod charts;
 mod components;
 mod crash;
 mod distro;
 mod docker;
+mod docker_logs;
 mod docker_resources;
 mod editor;
 mod files;
+mod files_dialogs;
 mod fleet_ui;
 mod forms;
 mod git_ui;
 mod hosts_page;
-mod parity_ui;
 mod i18n;
 mod inspector;
+mod keys_page;
 mod monitor;
 mod ops;
+mod ops_center;
+mod ops_center_sections;
+mod ops_logs;
+mod parity_ui;
 mod session;
+mod session_docker;
 mod session_local;
+mod session_protocols;
 mod settings;
 mod settings_page;
 mod shell;
+mod shell_dialogs;
 mod shell_types;
 mod shortcuts;
 mod snippets;
@@ -226,6 +237,7 @@ actions!(
         TabServices,
         TabLogs,
         TabNetwork,
+        TabOps,
         ToggleTheme,
         Quit
     ]
@@ -277,7 +289,7 @@ fn main() {
     }
     application().with_assets(AppAssets).run(|cx: &mut App| {
         // Keyboard is a first-class citizen: Tab order is explicit on every
-        // interactive element, Ctrl+1..7 switch workspace tabs (Argus uses
+        // interactive element, Ctrl+1..8 switch workspace tabs (Argus uses
         // Ctrl+1..9 for pages), Ctrl+K focuses search. Keyboard-initiated
         // actions never animate. Tab/Shift-Tab are bound unconditionally;
         // while the terminal captures the keyboard their handlers
@@ -302,6 +314,7 @@ fn main() {
             KeyBinding::new("ctrl-5", TabServices, None),
             KeyBinding::new("ctrl-6", TabLogs, None),
             KeyBinding::new("ctrl-7", TabNetwork, None),
+            KeyBinding::new("ctrl-8", TabOps, None),
             KeyBinding::new("ctrl-shift-l", ToggleTheme, None),
             KeyBinding::new("ctrl-q", Quit, None),
         ]);

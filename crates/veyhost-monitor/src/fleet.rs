@@ -1246,6 +1246,44 @@ pub fn process_action_command(pid: u32, action: ProcessAction) -> String {
     }
 }
 
+/// Descendant pids of `root` (excluding root), deepest first so
+/// children are signalled before parents that might respawn
+/// them (issue #12 terminate-tree). Cycle-safe.
+pub fn descendant_pids(processes: &[crate::ProcessInfo], root: u32) -> Vec<u32> {
+    let mut children: std::collections::HashMap<u32, Vec<u32>> = std::collections::HashMap::new();
+    for proc in processes {
+        children.entry(proc.ppid).or_default().push(proc.pid);
+    }
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::from([root]);
+    fn walk(
+        pid: u32,
+        children: &std::collections::HashMap<u32, Vec<u32>>,
+        seen: &mut std::collections::HashSet<u32>,
+        out: &mut Vec<u32>,
+    ) {
+        if let Some(kids) = children.get(&pid) {
+            for kid in kids {
+                if seen.insert(*kid) {
+                    walk(*kid, children, seen, out);
+                    out.push(*kid);
+                }
+            }
+        }
+    }
+    walk(root, &children, &mut seen, &mut out);
+    out
+}
+
+/// Signal a whole process tree: descendants first, root last,
+/// one `kill` invocation (issue #12). Empty tree = root only.
+pub fn process_tree_command(root: u32, descendants: &[u32], kill: bool) -> String {
+    let signal = if kill { "-KILL" } else { "-TERM" };
+    let mut pids: Vec<String> = descendants.iter().map(u32::to_string).collect();
+    pids.push(root.to_string());
+    format!("kill {signal} {}", pids.join(" "))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProcessAction {
     Terminate,
@@ -1292,6 +1330,41 @@ pub fn parse_listening_ports(ss_output: &str) -> Vec<PortBinding> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn descendant_pids_deepest_first_and_tree_command() {
+        let mk = |pid: u32, ppid: u32| crate::ProcessInfo {
+            pid,
+            ppid,
+            uid: 0,
+            user: "root".into(),
+            state: "S".into(),
+            threads: 1,
+            rss_bytes: 0,
+            command: "x".into(),
+            cpu_percent: None,
+            mem_percent: 0.0,
+            io_read_bytes: None,
+            io_write_bytes: None,
+            io_read_rate: None,
+            io_write_rate: None,
+        };
+        let procs = vec![mk(1, 0), mk(2, 1), mk(3, 2), mk(4, 1), mk(9, 0)];
+        let desc = super::descendant_pids(&procs, 1);
+        assert_eq!(desc.len(), 3);
+        assert!(desc.iter().position(|p| *p == 3) < desc.iter().position(|p| *p == 2));
+        assert_eq!(
+            super::process_tree_command(1, &desc, false),
+            format!(
+                "kill -TERM {} 1",
+                desc.iter()
+                    .map(u32::to_string)
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            )
+        );
+        assert_eq!(super::process_tree_command(9, &[], true), "kill -KILL 9");
+    }
+
     use super::*;
     use crate::collector::tests_support::sample_snapshot;
 

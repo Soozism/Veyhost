@@ -70,6 +70,12 @@ impl PaneSide {
             PaneSide::Remote => PaneSide::Local,
         }
     }
+    pub(crate) fn index(self) -> usize {
+        match self {
+            PaneSide::Local => 0,
+            PaneSide::Remote => 1,
+        }
+    }
     fn key(self) -> &'static str {
         match self {
             PaneSide::Local => "local",
@@ -765,6 +771,7 @@ impl Shell {
             pane.cursor = 0;
             pane.anchor = None;
         }
+        self.files_scroll[side.index()].scroll_to_item(0, gpui::ScrollStrategy::Top);
         match kind {
             Some(PaneKind::Remote) => self.files_list_remote(host_id, side, path),
             _ => self.files_list_local(host_id, path),
@@ -1573,6 +1580,8 @@ impl Shell {
                         _ => len - 1,
                     };
                     pane.cursor = next;
+                    self.files_scroll[active.index()]
+                        .scroll_to_item(next, gpui::ScrollStrategy::Nearest);
                     let visible = pane.visible(show_hidden);
                     if shift {
                         let anchor = *pane.anchor.get_or_insert(next);
@@ -1699,6 +1708,213 @@ impl Shell {
 }
 
 // ---------- view ----------
+
+/// One Files-pane row for the virtualized list (issue #89).
+/// Fixed height (`uniform_list` measures one row): the symlink
+/// target rides inline after the name instead of on a second
+/// line. Actions go through a weak shell handle because the
+/// list closure cannot borrow the shell.
+#[allow(clippy::too_many_arguments)]
+fn file_row(
+    entry: &FileEntry,
+    index: usize,
+    side: PaneSide,
+    side_key: &'static str,
+    host_id: Uuid,
+    is_cursor: bool,
+    active: bool,
+    is_selected: bool,
+    selected: &HashSet<String>,
+    selected_paths: &[String],
+    show_modified: bool,
+    show_permissions: bool,
+    weak: gpui::WeakEntity<Shell>,
+) -> gpui::Stateful<Div> {
+    let (entry_ic, entry_color) = entry_icon(entry);
+    let entry_clone = entry.clone();
+    let entry_menu = entry.clone();
+    let drag_paths: Vec<String> = if is_selected && selected.len() > 1 {
+        selected_paths.to_vec()
+    } else {
+        vec![entry.path.clone()]
+    };
+    let drag_label = if drag_paths.len() == 1 {
+        entry.name.clone()
+    } else {
+        format!("{} items", drag_paths.len())
+    };
+    let weak_click = weak.clone();
+    let weak_menu = weak;
+    div()
+        .id(SharedString::from(format!("files-row-{side_key}-{index}")))
+        .role(Role::ListItem)
+        .aria_label(SharedString::from(format!(
+            "{}{}",
+            entry.name,
+            if entry.is_dir() { ", folder" } else { "" }
+        )))
+        .flex()
+        .items_center()
+        .gap_3()
+        .h(px(30.))
+        .mx(px(6.))
+        .px_2()
+        .rounded(px(7.))
+        .cursor_pointer()
+        .text_size(px(12.5))
+        .when(is_selected, |el| el.bg(selection()))
+        .when(is_cursor && active, |el| {
+            el.border_1().border_color(tint(accent(), 0.65))
+        })
+        .when(is_cursor && !active, |el| {
+            el.border_1().border_color(stroke())
+        })
+        .when(!is_cursor, |el| el.border_1().border_color(rgb(surface())))
+        .hover(|el| el.bg(hover()))
+        .on_click(move |event: &gpui::ClickEvent, _, cx| {
+            let entry = entry_clone.clone();
+            let _ = weak_click.update(cx, |this, cx| {
+                if let Some(files) = this.files.get_mut(&host_id) {
+                    files.active = side;
+                    let show_hidden = files.show_hidden;
+                    let pane = files.pane_mut(side);
+                    let visible = pane.visible(show_hidden);
+                    let Some(index) = visible.iter().position(|e| e.path == entry.path) else {
+                        return;
+                    };
+                    pane.cursor = index;
+                    let mods = event.modifiers();
+                    if mods.control || mods.platform {
+                        if !pane.selected.remove(&entry.path) {
+                            pane.selected.insert(entry.path.clone());
+                        }
+                        pane.anchor = Some(index);
+                    } else if mods.shift {
+                        let anchor = *pane.anchor.get_or_insert(index);
+                        let (lo, hi) = if anchor <= index {
+                            (anchor, index)
+                        } else {
+                            (index, anchor)
+                        };
+                        pane.selected = visible[lo..=hi].iter().map(|e| e.path.clone()).collect();
+                    } else {
+                        pane.anchor = Some(index);
+                        pane.selected.clear();
+                        pane.selected.insert(entry.path.clone());
+                    }
+                }
+                if event.click_count() >= 2 {
+                    this.files_open_entry(host_id, side, &entry);
+                }
+                cx.notify();
+            });
+        })
+        .on_mouse_down(MouseButton::Right, move |event: &MouseDownEvent, _, cx| {
+            let (path, name, is_dir) = (
+                entry_menu.path.clone(),
+                entry_menu.name.clone(),
+                entry_menu.is_dir(),
+            );
+            let (x, y) = (event.position.x.as_f32(), event.position.y.as_f32());
+            let _ = weak_menu.update(cx, |this, cx| {
+                if let Some(files) = this.files.get_mut(&host_id) {
+                    files.active = side;
+                    let pane = files.pane_mut(side);
+                    if !pane.selected.contains(&path) {
+                        pane.selected.clear();
+                        pane.selected.insert(path.clone());
+                    }
+                }
+                this.files_dialog = Some(FilesDialog::ContextMenu {
+                    host_id,
+                    side,
+                    path,
+                    name,
+                    is_dir,
+                    x,
+                    y,
+                });
+                cx.notify();
+            });
+        })
+        .on_drag(
+            DraggedFiles {
+                host_id,
+                side,
+                paths: drag_paths,
+                label: drag_label,
+            },
+            |dragged, _, _, cx| {
+                cx.new(|_| DragGhost {
+                    label: dragged.label.clone(),
+                })
+            },
+        )
+        .child(icon(entry_ic, 16., entry_color))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .flex_1()
+                .min_w(px(0.))
+                .child(
+                    div()
+                        .truncate()
+                        .text_color(rgb(if entry.is_hidden() {
+                            text_muted()
+                        } else {
+                            text()
+                        }))
+                        .child(entry.name.clone()),
+                )
+                .when_some(entry.link_target.clone(), |el, target| {
+                    el.child(
+                        div()
+                            .truncate()
+                            .text_size(px(11.))
+                            .text_color(rgb(text_faint()))
+                            .child(format!("\u{2192} {target}")),
+                    )
+                }),
+        )
+        .child(
+            div()
+                .w(px(76.))
+                .flex_shrink_0()
+                .text_right()
+                .font_family(MONO_FONT)
+                .text_size(px(11.5))
+                .text_color(rgb(text_muted()))
+                .child(if entry.is_dir() {
+                    "\u{2014}".to_string()
+                } else {
+                    format_size(entry.size)
+                }),
+        )
+        .when(show_modified, |el| {
+            el.child(
+                div()
+                    .w(px(112.))
+                    .flex_shrink_0()
+                    .font_family(MONO_FONT)
+                    .text_size(px(11.5))
+                    .text_color(rgb(text_muted()))
+                    .child(fmt_modified(entry.modified_unix)),
+            )
+        })
+        .when(show_permissions, |el| {
+            el.child(
+                div()
+                    .w(px(92.))
+                    .flex_shrink_0()
+                    .font_family(MONO_FONT)
+                    .text_size(px(11.5))
+                    .text_color(rgb(text_muted()))
+                    .child(entry.permissions_string()),
+            )
+        })
+}
 
 struct DragGhost {
     label: String,
@@ -2694,7 +2910,12 @@ impl Shell {
                         }
                         _ => IconName::ArrowRight,
                     },
-                    match (side, kind, peer_host.is_some(), self.viewport_w < breakpoints::NARROW) {
+                    match (
+                        side,
+                        kind,
+                        peer_host.is_some(),
+                        self.viewport_w < breakpoints::NARROW,
+                    ) {
                         (PaneSide::Local, PaneKind::LocalFs, _, false) => "Upload selected",
                         (PaneSide::Local, PaneKind::LocalFs, _, true) => "Upload",
                         (PaneSide::Remote, _, false, false) => "Download selected",
@@ -2857,16 +3078,17 @@ impl Shell {
         }
 
         let cursor = pane.map(|p| p.cursor).unwrap_or(0);
-        let selected: HashSet<String> = pane.map(|p| p.selected.clone()).unwrap_or_default();
-        let mut list = div().flex().flex_col().py(px(4.));
+        let selected: Rc<HashSet<String>> =
+            Rc::new(pane.map(|p| p.selected.clone()).unwrap_or_default());
+        let mut banner: Option<Div> = None;
         if kind == PaneKind::Remote && !connected {
-            list = list.child(
+            banner = Some(
                 div()
                     .flex()
                     .items_center()
                     .gap_2()
                     .mx_3()
-                    .mb_2()
+                    .mt_2()
                     .px_3()
                     .py_2()
                     .rounded(px(radius::CONTROL))
@@ -2877,33 +3099,18 @@ impl Shell {
                     .text_color(rgb(text()))
                     .child(icon(IconName::TriangleAlert, 14., warning()))
                     .child(
-                        "Disconnected — showing the last listing. Reconnect to browse or transfer.",
+                        "Disconnected \u{2014} showing the last listing. Reconnect to browse or transfer.",
                     ),
             );
         }
-        // Render window (audit section 2.4): at most 300 rows around
-        // the cursor, however large the directory. Keyboard/mouse
-        // selection still operate on the full visible list.
-        const MAX_FILE_ROWS: usize = 300;
-        let window_start = cursor
-            .saturating_sub(MAX_FILE_ROWS / 2)
-            .min(visible.len().saturating_sub(MAX_FILE_ROWS));
-        let window_end = (window_start + MAX_FILE_ROWS).min(visible.len());
-        if window_start > 0 {
-            list = list.child(
-                div()
-                    .px_3()
-                    .py_1()
-                    .text_size(px(11.))
-                    .text_color(rgb(text_muted()))
-                    .child(format!(
-                        "… {window_start} entries above (arrow keys move the window)"
-                    )),
-            );
-        }
+        // Virtualized list (issue #89): only visible rows are
+        // built, however large the directory (the old 300-row
+        // window around the cursor is gone; mouse wheel reaches
+        // every entry). The closure owns Rc row data and a weak
+        // shell handle for click/drag/context-menu actions.
         // Selected paths in visible order, computed once (was
         // O(rows x selected) recomputed per row).
-        let selected_paths: Vec<String> = if selected.len() > 1 {
+        let selected_paths: Rc<Vec<String>> = Rc::new(if selected.len() > 1 {
             visible
                 .iter()
                 .filter(|e| selected.contains(&e.path))
@@ -2911,219 +3118,48 @@ impl Shell {
                 .collect()
         } else {
             Vec::new()
-        };
-        for (index, entry) in visible
-            .iter()
-            .enumerate()
-            .take(window_end)
-            .skip(window_start)
-        {
-            let is_cursor = index == cursor;
-            let is_selected = selected.contains(&entry.path);
-            let (entry_ic, entry_color) = entry_icon(entry);
-            let entry_clone = entry.clone();
-            let entry_menu = entry.clone();
-            let drag_paths: Vec<String> = if is_selected && selected.len() > 1 {
-                selected_paths.clone()
-            } else {
-                vec![entry.path.clone()]
-            };
-            let drag_label = if drag_paths.len() == 1 {
-                entry.name.clone()
-            } else {
-                format!("{} items", drag_paths.len())
-            };
-            let row = div()
-                .id(SharedString::from(format!("files-row-{side_key}-{index}")))
-                .role(Role::ListItem)
-                .aria_label(SharedString::from(format!(
-                    "{}{}",
-                    entry.name,
-                    if entry.is_dir() { ", folder" } else { "" }
-                )))
-                .flex()
-                .items_center()
-                .gap_3()
-                .mx(px(6.))
-                .px_2()
-                .py(px(5.))
-                .rounded(px(7.))
-                .cursor_pointer()
-                .text_size(px(12.5))
-                .when(is_selected, |el| el.bg(selection()))
-                .when(is_cursor && active, |el| {
-                    el.border_1().border_color(tint(accent(), 0.65))
-                })
-                .when(is_cursor && !active, |el| {
-                    el.border_1().border_color(stroke())
-                })
-                .when(!is_cursor, |el| el.border_1().border_color(rgb(surface())))
-                .hover(|el| el.bg(hover()))
-                .on_click(cx.listener(move |this, event: &gpui::ClickEvent, _, cx| {
-                    let entry = entry_clone.clone();
-                    if let Some(files) = this.files.get_mut(&host_id) {
-                        files.active = side;
-                        let show_hidden = files.show_hidden;
-                        let pane = files.pane_mut(side);
-                        let visible = pane.visible(show_hidden);
-                        let Some(index) = visible.iter().position(|e| e.path == entry.path) else {
-                            return;
-                        };
-                        pane.cursor = index;
-                        let mods = event.modifiers();
-                        if mods.control || mods.platform {
-                            if !pane.selected.remove(&entry.path) {
-                                pane.selected.insert(entry.path.clone());
-                            }
-                            pane.anchor = Some(index);
-                        } else if mods.shift {
-                            let anchor = *pane.anchor.get_or_insert(index);
-                            let (lo, hi) = if anchor <= index {
-                                (anchor, index)
-                            } else {
-                                (index, anchor)
-                            };
-                            pane.selected =
-                                visible[lo..=hi].iter().map(|e| e.path.clone()).collect();
-                        } else {
-                            pane.anchor = Some(index);
-                            pane.selected.clear();
-                            pane.selected.insert(entry.path.clone());
-                        }
-                    }
-                    if event.click_count() >= 2 {
-                        this.files_open_entry(host_id, side, &entry);
-                    }
-                    cx.notify();
-                }))
-                .on_mouse_down(
-                    MouseButton::Right,
-                    cx.listener(move |this, event: &MouseDownEvent, _, cx| {
-                        let (path, name, is_dir) = (
-                            entry_menu.path.clone(),
-                            entry_menu.name.clone(),
-                            entry_menu.is_dir(),
-                        );
-                        if let Some(files) = this.files.get_mut(&host_id) {
-                            files.active = side;
-                            let pane = files.pane_mut(side);
-                            if !pane.selected.contains(&path) {
-                                pane.selected.clear();
-                                pane.selected.insert(path.clone());
-                            }
-                        }
-                        this.files_dialog = Some(FilesDialog::ContextMenu {
-                            host_id,
+        });
+        let rows = visible; // already Rc<Vec<FileEntry>> (cached view)
+        let weak = cx.weak_entity();
+        let count = rows.len();
+        let list = gpui::uniform_list(
+            SharedString::from(format!("files-list-{side_key}")),
+            count,
+            move |range, _, _| {
+                range
+                    .map(|index| {
+                        file_row(
+                            &rows[index],
+                            index,
                             side,
-                            path,
-                            name,
-                            is_dir,
-                            x: event.position.x.as_f32(),
-                            y: event.position.y.as_f32(),
-                        });
-                        cx.notify();
-                    }),
-                )
-                .on_drag(
-                    DraggedFiles {
-                        host_id,
-                        side,
-                        paths: drag_paths,
-                        label: drag_label,
-                    },
-                    |dragged, _, _, cx| {
-                        cx.new(|_| DragGhost {
-                            label: dragged.label.clone(),
-                        })
-                    },
-                )
-                .child(icon(entry_ic, 16., entry_color))
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .flex_1()
-                        .min_w(px(0.))
-                        .child(
-                            div()
-                                .truncate()
-                                .text_color(rgb(if entry.is_hidden() {
-                                    text_muted()
-                                } else {
-                                    text()
-                                }))
-                                .child(entry.name.clone()),
+                            side_key,
+                            host_id,
+                            index == cursor,
+                            active,
+                            selected.contains(&rows[index].path),
+                            &selected,
+                            &selected_paths,
+                            show_modified,
+                            show_permissions,
+                            weak.clone(),
                         )
-                        .when_some(entry.link_target.clone(), |el, target| {
-                            el.child(
-                                div()
-                                    .truncate()
-                                    .text_size(px(11.))
-                                    .text_color(rgb(text_faint()))
-                                    .child(format!("→ {target}")),
-                            )
-                        }),
-                )
-                .child(
-                    div()
-                        .w(px(76.))
-                        .flex_shrink_0()
-                        .text_right()
-                        .font_family(MONO_FONT)
-                        .text_size(px(11.5))
-                        .text_color(rgb(text_muted()))
-                        .child(if entry.is_dir() {
-                            "—".to_string()
-                        } else {
-                            format_size(entry.size)
-                        }),
-                )
-                .when(show_modified, |el| {
-                    el.child(
-                        div()
-                            .w(px(112.))
-                            .flex_shrink_0()
-                            .font_family(MONO_FONT)
-                            .text_size(px(11.5))
-                            .text_color(rgb(text_muted()))
-                            .child(fmt_modified(entry.modified_unix)),
-                    )
-                })
-                .when(show_permissions, |el| {
-                    el.child(
-                        div()
-                            .w(px(92.))
-                            .flex_shrink_0()
-                            .font_family(MONO_FONT)
-                            .text_size(px(11.5))
-                            .text_color(rgb(text_muted()))
-                            .child(entry.permissions_string()),
-                    )
-                });
-            list = list.child(row);
-        }
-        if window_end < visible.len() {
-            list = list.child(
-                div()
-                    .px_3()
-                    .py_1()
-                    .text_size(px(11.))
-                    .text_color(rgb(text_muted()))
-                    .child(format!(
-                        "… {} entries below (arrow keys move the window)",
-                        visible.len() - window_end
-                    )),
-            );
-        }
+                    })
+                    .collect::<Vec<_>>()
+            },
+        )
+        .track_scroll(&self.files_scroll[side.index()]);
         div()
             .id(SharedString::from(format!("files-{side_key}-body")))
             .flex()
             .flex_col()
             .flex_1()
             .min_h(px(0.))
-            .child(scroll_area(
-                &self.scroll_state(&format!("files-list-{side_key}")),
-                div().flex_1().min_h(px(0.)),
+            .when_some(banner, |el, banner| el.child(banner))
+            .child(virtual_scroll_area(
+                &self.virtual_scroll_state(
+                    &format!("files-list-{side_key}"),
+                    &self.files_scroll[side.index()],
+                ),
                 list,
             ))
     }
@@ -3347,801 +3383,6 @@ impl Shell {
             }
         }
         row
-    }
-
-    // ---------- dialogs ----------
-
-    fn files_dialog_shell(&self, title: &str, body: Div, actions: Div) -> Div {
-        div()
-            .absolute()
-            .inset_0()
-            .flex()
-            .items_center()
-            .justify_center()
-            .bg(scrim())
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_3()
-                    .w(px(460.))
-                    .p_5()
-                    .rounded(px(radius::PANEL))
-                    .bg(rgb(popover()))
-                    .border_1()
-                    .border_color(stroke_strong())
-                    .child(
-                        div()
-                            .text_size(px(15.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(title.to_string()),
-                    )
-                    .child(body)
-                    .child(actions),
-            )
-    }
-
-    fn files_text_input(
-        &self,
-        id: &'static str,
-        label: &'static str,
-        value: &str,
-        placeholder_text: &str,
-        cursor: usize,
-    ) -> gpui::Stateful<Div> {
-        div()
-            .id(id)
-            .role(Role::TextInput)
-            .aria_label(label)
-            .flex()
-            .items_center()
-            .px_3()
-            .py(px(8.))
-            .rounded(px(radius::CONTROL))
-            .bg(rgb(inset()))
-            .border_1()
-            .border_color(tint(accent(), 0.55))
-            .text_size(px(13.))
-            .font_family(MONO_FONT)
-            .cursor_text()
-            .child(div().flex_1().min_w(px(0.)).child(input_text(
-                value,
-                placeholder_text,
-                Some(cursor),
-            )))
-    }
-
-    pub(crate) fn files_dialog_view(&self, cx: &mut Context<Self>) -> Option<Div> {
-        // Conflict prompt first: a transfer is waiting on it.
-        if let Some(pending) = &self.pending_conflict {
-            return Some(self.conflict_dialog(cx, pending));
-        }
-        let dialog = self.files_dialog.as_ref()?;
-        match dialog {
-            FilesDialog::NewFolder {
-                side,
-                input,
-                cursor,
-                error,
-                ..
-            } => {
-                let body = div()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .child(
-                        div()
-                            .text_size(px(scaled(type_scale::BODY)))
-                            .text_color(rgb(text_secondary()))
-                            .child(match side {
-                                PaneSide::Local => {
-                                    "Create a folder in the current local directory."
-                                }
-                                PaneSide::Remote => {
-                                    "Create a folder in the current remote directory."
-                                }
-                            }),
-                    )
-                    .child(self.files_text_input(
-                        "files-new-folder-input",
-                        "Folder name",
-                        input,
-                        "Folder name",
-                        *cursor,
-                    ))
-                    .when_some(error.clone(), |el, error| {
-                        el.child(
-                            div()
-                                .text_size(px(scaled(type_scale::META)))
-                                .text_color(rgb(danger()))
-                                .child(error),
-                        )
-                    });
-                let actions = div()
-                    .flex()
-                    .justify_end()
-                    .gap_2()
-                    .child(
-                        action_button(
-                            "files-dialog-cancel",
-                            IconName::X,
-                            "Cancel",
-                            ButtonVariant::Secondary,
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.files_dialog = None;
-                            cx.notify();
-                        })),
-                    )
-                    .child(
-                        action_button(
-                            "files-dialog-create",
-                            IconName::FolderPlus,
-                            "Create folder",
-                            ButtonVariant::Primary,
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.submit_files_dialog();
-                            cx.notify();
-                        })),
-                    );
-                Some(self.files_dialog_shell("New folder", body, actions))
-            }
-            FilesDialog::Rename {
-                input,
-                cursor,
-                error,
-                ..
-            } => {
-                let body = div()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .child(self.files_text_input(
-                        "files-rename-input",
-                        "New name",
-                        input,
-                        "New name",
-                        *cursor,
-                    ))
-                    .when_some(error.clone(), |el, error| {
-                        el.child(
-                            div()
-                                .text_size(px(scaled(type_scale::META)))
-                                .text_color(rgb(danger()))
-                                .child(error),
-                        )
-                    });
-                let actions = div()
-                    .flex()
-                    .justify_end()
-                    .gap_2()
-                    .child(
-                        action_button(
-                            "files-dialog-cancel",
-                            IconName::X,
-                            "Cancel",
-                            ButtonVariant::Secondary,
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.files_dialog = None;
-                            cx.notify();
-                        })),
-                    )
-                    .child(
-                        action_button(
-                            "files-dialog-rename",
-                            IconName::Pencil,
-                            "Rename",
-                            ButtonVariant::Primary,
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.submit_files_dialog();
-                            cx.notify();
-                        })),
-                    );
-                Some(self.files_dialog_shell("Rename", body, actions))
-            }
-            FilesDialog::Chmod {
-                host_id,
-                name,
-                input,
-                cursor,
-                error,
-                side,
-                ..
-            } => {
-                let mode = veyhost_sftp::parse_octal_mode(input).ok();
-                let preview = mode
-                    .map(|m| {
-                        format!(
-                            "{}  ({:03o})",
-                            veyhost_sftp::format_permissions(Some(m), EntryKind::File),
-                            m & 0o7777
-                        )
-                    })
-                    .unwrap_or_else(|| "Enter 3–4 octal digits".into());
-                let body = div()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .child(
-                        div()
-                            .text_size(px(scaled(type_scale::BODY)))
-                            .text_color(rgb(text_secondary()))
-                            .child(format!(
-                                "Permissions for {name} ({}). Octal, e.g. 755 for a folder, 644 for a file.",
-                                self.files_pane_where(*host_id, *side)
-                            )),
-                    )
-                    .child(self.files_text_input(
-                        "files-chmod-input",
-                        "Octal permissions",
-                        input,
-                        "755",
-                        *cursor,
-                    ))
-                    .child(
-                        div()
-                            .text_size(px(scaled(type_scale::META)))
-                            .font_family(MONO_FONT)
-                            .text_color(rgb(text_muted()))
-                            .child(preview),
-                    )
-                    .when_some(error.clone(), |el, error| {
-                        el.child(
-                            div()
-                                .text_size(px(scaled(type_scale::META)))
-                                .text_color(rgb(danger()))
-                                .child(error),
-                        )
-                    });
-                let actions = div()
-                    .flex()
-                    .justify_end()
-                    .gap_2()
-                    .child(
-                        action_button(
-                            "files-dialog-cancel",
-                            IconName::X,
-                            "Cancel",
-                            ButtonVariant::Secondary,
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.files_dialog = None;
-                            cx.notify();
-                        })),
-                    )
-                    .child(
-                        action_button(
-                            "files-dialog-chmod",
-                            IconName::ShieldCheck,
-                            "Apply permissions",
-                            ButtonVariant::Primary,
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.submit_files_dialog();
-                            cx.notify();
-                        })),
-                    );
-                Some(self.files_dialog_shell("Permissions", body, actions))
-            }
-            FilesDialog::Delete {
-                host_id,
-                side,
-                targets,
-            } => {
-                let where_text = self.files_pane_where(*host_id, *side);
-                let mut list = div().flex().flex_col().gap(px(2.));
-                for (_, name, is_dir) in targets.iter().take(8) {
-                    list = list.child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .text_size(px(12.5))
-                            .font_family(MONO_FONT)
-                            .child(icon(
-                                if *is_dir {
-                                    IconName::Folder
-                                } else {
-                                    IconName::File
-                                },
-                                14.,
-                                danger(),
-                            ))
-                            .child(name.clone()),
-                    );
-                }
-                if targets.len() > 8 {
-                    list = list.child(
-                        div()
-                            .text_size(px(scaled(type_scale::META)))
-                            .text_color(rgb(text_muted()))
-                            .child(format!("…and {} more", targets.len() - 8)),
-                    );
-                }
-                let body = div()
-                    .flex()
-                    .flex_col()
-                    .gap_3()
-                    .child(
-                        div()
-                            .text_size(px(scaled(type_scale::BODY)))
-                            .text_color(rgb(text_secondary()))
-                            .child(format!(
-                                "Permanently delete {} item{} from {where_text}? Folders are deleted with everything inside them. This cannot be undone.",
-                                targets.len(),
-                                if targets.len() == 1 { "" } else { "s" }
-                            )),
-                    )
-                    .child(list);
-                let actions = div()
-                    .flex()
-                    .justify_end()
-                    .gap_2()
-                    .child(
-                        action_button(
-                            "files-dialog-cancel",
-                            IconName::X,
-                            "Cancel",
-                            ButtonVariant::Secondary,
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.files_dialog = None;
-                            cx.notify();
-                        })),
-                    )
-                    .child(
-                        action_button(
-                            "files-dialog-delete",
-                            IconName::Trash,
-                            "Delete permanently",
-                            ButtonVariant::Danger,
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.submit_files_dialog();
-                            cx.notify();
-                        })),
-                    );
-                Some(self.files_dialog_shell("Delete", body, actions))
-            }
-            FilesDialog::ContextMenu {
-                host_id,
-                side,
-                path,
-                name,
-                is_dir,
-                x,
-                y,
-            } => Some(self.files_context_menu(
-                cx,
-                *host_id,
-                *side,
-                path.clone(),
-                name.clone(),
-                *is_dir,
-                *x,
-                *y,
-            )),
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn files_context_menu(
-        &self,
-        cx: &mut Context<Self>,
-        host_id: Uuid,
-        side: PaneSide,
-        path: String,
-        name: String,
-        is_dir: bool,
-        x: f32,
-        y: f32,
-    ) -> Div {
-        let kind = self
-            .files
-            .get(&host_id)
-            .map(|f| f.pane_kind(side))
-            .unwrap_or(PaneKind::Remote);
-        let peer_is_host = self
-            .files
-            .get(&host_id)
-            .is_some_and(|f| f.peer.host_id().is_some());
-        let item =
-            |id: &'static str,
-             ic: IconName,
-             label: String,
-             destructive: bool,
-             cx: &mut Context<Self>,
-             action: fn(&mut Shell, &mut Context<Shell>, Uuid, PaneSide, &str, bool)| {
-                let path = path.clone();
-                div()
-                    .id(id)
-                    .role(Role::Button)
-                    .aria_label(SharedString::from(label.clone()))
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .px_3()
-                    .py(px(7.))
-                    .rounded(px(7.))
-                    .cursor_pointer()
-                    .text_size(px(12.5))
-                    .text_color(rgb(if destructive { danger() } else { text() }))
-                    .hover(|el| el.bg(hover()))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.files_dialog = None;
-                        action(this, cx, host_id, side, &path, is_dir);
-                        cx.notify();
-                    }))
-                    .child(icon(
-                        ic,
-                        14.,
-                        if destructive {
-                            danger()
-                        } else {
-                            text_secondary()
-                        },
-                    ))
-                    .child(label)
-            };
-        div()
-            .absolute()
-            .inset_0()
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, _, cx| {
-                    this.files_dialog = None;
-                    cx.notify();
-                }),
-            )
-            .child(
-                div()
-                    .absolute()
-                    .left(px(x.min(self.viewport_w - 250.)))
-                    .top(px(y))
-                    .flex()
-                    .flex_col()
-                    .gap(px(1.))
-                    .w(px(240.))
-                    .p(px(6.))
-                    .rounded(px(radius::PANEL))
-                    .bg(rgb(popover()))
-                    .border_1()
-                    .border_color(stroke_strong())
-                    .child(
-                        div()
-                            .px_3()
-                            .py(px(5.))
-                            .text_size(px(11.5))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(text_muted()))
-                            .truncate()
-                            .child(name),
-                    )
-                    .child(item(
-                        "files-menu-open",
-                        if is_dir {
-                            IconName::FolderOpen
-                        } else {
-                            IconName::PencilLine
-                        },
-                        if is_dir {
-                            "Open folder".into()
-                        } else if kind == PaneKind::Remote {
-                            "Edit in system editor".into()
-                        } else {
-                            "Open".into()
-                        },
-                        false,
-                        cx,
-                        |this, _, host_id, side, path, is_dir| {
-                            if is_dir {
-                                this.files_navigate(host_id, side, path.to_string());
-                            } else if let Some(entry) = this.files.get(&host_id).and_then(|f| {
-                                f.pane(side)
-                                    .entries
-                                    .iter()
-                                    .find(|e| e.path == path)
-                                    .cloned()
-                            }) {
-                                this.files_open_entry(host_id, side, &entry);
-                            }
-                        },
-                    ))
-                    .when(kind == PaneKind::Remote && !is_dir, |el| {
-                        el.child(item(
-                            "files-menu-edit-in-app",
-                            IconName::FileCode,
-                            "Edit in app".into(),
-                            false,
-                            cx,
-                            |this, _, host_id, side, path, _| {
-                                if let Some(entry) = this.files.get(&host_id).and_then(|f| {
-                                    f.pane(side)
-                                        .entries
-                                        .iter()
-                                        .find(|e| e.path == path)
-                                        .cloned()
-                                }) {
-                                    this.editor_open(host_id, side, &entry);
-                                }
-                            },
-                        ))
-                    })
-                    .child(item(
-                        "files-menu-transfer",
-                        match (side, peer_is_host) {
-                            (_, true) => IconName::Waypoints,
-                            (PaneSide::Local, false) => IconName::HardDriveUpload,
-                            (PaneSide::Remote, false) => IconName::HardDriveDownload,
-                        },
-                        match (side, peer_is_host) {
-                            (_, true) => "Send selected to other server".into(),
-                            (PaneSide::Local, false) => "Upload selected".into(),
-                            (PaneSide::Remote, false) => "Download selected".into(),
-                        },
-                        false,
-                        cx,
-                        |this, _, host_id, side, _, _| this.files_transfer_selected(host_id, side),
-                    ))
-                    .child(item(
-                        "files-menu-rename",
-                        IconName::Pencil,
-                        "Rename…".into(),
-                        false,
-                        cx,
-                        |this, _, host_id, side, path, _| {
-                            this.files_ask_rename_path(host_id, side, Some(path))
-                        },
-                    ))
-                    .child(item(
-                        "files-menu-chmod",
-                        IconName::ShieldCheck,
-                        "Permissions…".into(),
-                        false,
-                        cx,
-                        |this, _, host_id, side, path, _| {
-                            this.files_ask_chmod_path(host_id, side, Some(path))
-                        },
-                    ))
-                    .when(kind == PaneKind::Remote, |el| {
-                        el.child(item(
-                            "files-menu-preview",
-                            IconName::Eye,
-                            if is_dir {
-                                "Disk usage".into()
-                            } else {
-                                "Preview (first 64 KiB)".into()
-                            },
-                            false,
-                            cx,
-                            |this, _, host_id, _, path, is_dir| {
-                                this.files_tool(host_id, path, is_dir, "preview")
-                            },
-                        ))
-                        .child(item(
-                            "files-menu-archive",
-                            IconName::FileArchive,
-                            "Archive (.tar.gz)".into(),
-                            false,
-                            cx,
-                            |this, _, host_id, _, path, is_dir| {
-                                this.files_tool(host_id, path, is_dir, "archive")
-                            },
-                        ))
-                        .when(
-                            !is_dir
-                                && (path.ends_with(".tar.gz")
-                                    || path.ends_with(".tgz")
-                                    || path.ends_with(".zip")),
-                            |el| {
-                                el.child(item(
-                                    "files-menu-extract",
-                                    IconName::FolderOpen,
-                                    "Extract here".into(),
-                                    false,
-                                    cx,
-                                    |this, _, host_id, _, path, is_dir| {
-                                        this.files_tool(host_id, path, is_dir, "extract")
-                                    },
-                                ))
-                            },
-                        )
-                        .child(item(
-                            "files-menu-search-name",
-                            IconName::Search,
-                            "Search this name under parent".into(),
-                            false,
-                            cx,
-                            |this, _, host_id, _, path, is_dir| {
-                                this.files_tool(host_id, path, is_dir, "search")
-                            },
-                        ))
-                    })
-                    .child(item(
-                        "files-menu-copy-path",
-                        IconName::Copy,
-                        "Copy path".into(),
-                        false,
-                        cx,
-                        |this, cx, _, _, path, _| {
-                            cx.write_to_clipboard(gpui::ClipboardItem::new_string(
-                                path.to_string(),
-                            ));
-                            this.status_message = Some(format!("Copied path {path}"));
-                        },
-                    ))
-                    .child(item(
-                        "files-menu-delete",
-                        IconName::Trash,
-                        "Delete…".into(),
-                        true,
-                        cx,
-                        |this, _, host_id, side, _, _| this.files_ask_delete(host_id, side),
-                    )),
-            )
-    }
-
-    fn conflict_dialog(&self, cx: &mut Context<Self>, pending: &PendingConflict) -> Div {
-        let info = &pending.info;
-        let can_resume = info.dest_size > 0 && info.dest_size < info.source_size;
-        let mut body = div()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .child(
-                div()
-                    .text_size(px(scaled(type_scale::BODY)))
-                    .text_color(rgb(text_secondary()))
-                    .child(format!(
-                        "{} already exists at the destination ({} there, {} to transfer). What should happen?",
-                        info.file_name,
-                        format_size(info.dest_size),
-                        format_size(info.source_size)
-                    )),
-            )
-            .child(
-                div()
-                    .text_size(px(scaled(type_scale::META)))
-                    .font_family(MONO_FONT)
-                    .text_color(rgb(text_muted()))
-                    .child(info.dest_path.clone()),
-            );
-        if let Some(input) = &pending.rename_input {
-            body = body
-                .child(self.files_text_input(
-                    "files-conflict-rename-input",
-                    "New name",
-                    input,
-                    "New name",
-                    pending.rename_cursor,
-                ))
-                .child(
-                    div()
-                        .text_size(px(scaled(type_scale::META)))
-                        .text_color(rgb(text_muted()))
-                        .child("Enter to transfer under this name · Esc back"),
-                );
-        } else {
-            body = body.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        div()
-                            .id("conflict-apply-all")
-                            .role(Role::CheckBox)
-                            .aria_toggled(if pending.apply_all {
-                                gpui::Toggled::True
-                            } else {
-                                gpui::Toggled::False
-                            })
-                            .aria_label("Apply to all remaining conflicts in this transfer")
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .size(px(18.))
-                            .rounded(px(5.))
-                            .border_1()
-                            .border_color(stroke_strong())
-                            .cursor_pointer()
-                            .when(pending.apply_all, |el| {
-                                el.bg(rgb(accent_deep())).child(icon(
-                                    IconName::Check,
-                                    12.,
-                                    on_accent(),
-                                ))
-                            })
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                if let Some(pending) = &mut this.pending_conflict {
-                                    pending.apply_all = !pending.apply_all;
-                                }
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(scaled(type_scale::META)))
-                            .text_color(rgb(text_secondary()))
-                            .child("Apply to all remaining conflicts in this transfer"),
-                    ),
-            );
-        }
-        let mut actions = div().flex().flex_wrap().justify_end().gap_2();
-        if pending.rename_input.is_none() {
-            actions = actions
-                .child(
-                    action_button(
-                        "conflict-skip",
-                        IconName::X,
-                        "Skip (Enter)",
-                        ButtonVariant::Secondary,
-                    )
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.decide_conflict(ConflictDecision::Skip);
-                        cx.notify();
-                    })),
-                )
-                .child(
-                    action_button(
-                        "conflict-rename",
-                        IconName::Pencil,
-                        "Rename…",
-                        ButtonVariant::Secondary,
-                    )
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        if let Some(pending) = &mut this.pending_conflict {
-                            let name = pending.info.file_name.clone();
-                            pending.rename_cursor = name.len();
-                            pending.rename_input = Some(name);
-                        }
-                        cx.notify();
-                    })),
-                );
-            if can_resume {
-                actions = actions.child(
-                    action_button(
-                        "conflict-resume",
-                        IconName::Play,
-                        "Resume from partial",
-                        ButtonVariant::Secondary,
-                    )
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.decide_conflict(ConflictDecision::Resume);
-                        cx.notify();
-                    })),
-                );
-            }
-            actions = actions.child(
-                action_button(
-                    "conflict-overwrite",
-                    IconName::RefreshCw,
-                    "Overwrite",
-                    ButtonVariant::Danger,
-                )
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.decide_conflict(ConflictDecision::Overwrite);
-                    cx.notify();
-                })),
-            );
-        } else {
-            actions = actions.child(
-                action_button(
-                    "conflict-rename-apply",
-                    IconName::Check,
-                    "Transfer with this name",
-                    ButtonVariant::Primary,
-                )
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.files_dialog_on_key("enter", false);
-                    cx.notify();
-                })),
-            );
-        }
-        self.files_dialog_shell("File already exists", body, actions)
     }
 }
 

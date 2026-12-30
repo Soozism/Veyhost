@@ -11,6 +11,7 @@
 //! exec opens a terminal tab forwarded through that owner.
 
 use std::collections::{HashSet, VecDeque};
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use gpui::{Context, Div, FontWeight, Role, SharedString, Stateful, div, prelude::*, px, rgb};
@@ -18,8 +19,8 @@ use gpui_kit_assets::IconName;
 use uuid::Uuid;
 use veyhost_docker::{
     ComposeProject, ContainerAction, ContainerInspect, ContainerState, ContainerSummary, Health,
-    ImageInspect, ImageSummary, LogOptions, LogStreamKind, NetworkSummary, PrefixedLogLine,
-    PruneKind, PullProgress, VolumeSummary, group_compose_projects,
+    ImageInspect, ImageSummary, LogOptions, NetworkSummary, PrefixedLogLine, PruneKind,
+    PullProgress, VolumeSummary, group_compose_projects,
 };
 
 use crate::components::*;
@@ -36,11 +37,11 @@ use crate::theme::*;
 /// the poll only bounds stats staleness; this cuts SSH channels to
 /// the user's server ~2.5x (audit section 2.2).
 const DOCKER_POLL: Duration = Duration::from_secs(5);
-/// Render caps (audit section 2.4): GPUI builds a Div per row, so
-/// huge lists/logs render a window, not everything. The footer/
-/// header counts still show the true totals.
+/// Render cap (audit section 2.4): GPUI builds a Div per row, so
+/// the container table renders a window, not everything. The
+/// footer/header counts still show the true totals. Log lines
+/// are virtualized instead (issue #89, `uniform_list`).
 const MAX_CONTAINER_ROWS: usize = 200;
-const MAX_LOG_LINES_RENDERED: usize = 300;
 
 /// Case-insensitive contains without allocating a lowercase copy of
 /// the haystack per row per render (audit section 2.8). `query` must
@@ -74,6 +75,29 @@ pub(crate) struct LogState {
     pub streaming: bool,
     pub ended_error: Option<String>,
     pub op: u64,
+    /// Monotonic count of lines ever received (never reset;
+    /// `op` distinguishes streams). Keys the filtered-lines
+    /// cache for the virtualized log list (issue #89).
+    pub received: u64,
+}
+
+/// Filtered log lines for the virtualized list, cached between
+/// renders: the `uniform_list` closure must own its data, and
+/// re-cloning up to `LOG_BUFFER_MAX` lines per repaint would
+/// eat the win. Rebuilt only when host/stream/line-count/query
+/// changes.
+pub(crate) struct DockerLogCache {
+    pub(crate) host_id: Uuid,
+    pub(crate) op: u64,
+    pub(crate) received: u64,
+    pub(crate) query: String,
+    pub(crate) lines: Rc<Vec<PrefixedLogLine>>,
+}
+
+impl DockerLogCache {
+    pub(crate) fn matches(&self, host_id: Uuid, op: u64, received: u64, query: &str) -> bool {
+        self.host_id == host_id && self.op == op && self.received == received && self.query == query
+    }
 }
 
 impl LogState {
@@ -610,6 +634,7 @@ impl Shell {
         host_id: Uuid,
         op: u64,
         result: Result<Box<DockerSnapshot>, String>,
+        cx: &mut gpui::Context<Self>,
     ) {
         let Some(docker) = self.docker.get_mut(&host_id) else {
             return;
@@ -640,6 +665,7 @@ impl Shell {
                 docker.error = Some(message);
             }
         }
+        self.evaluate_flag_alerts(host_id, cx);
         // First snapshot with a selection: load inspect + logs.
         if self.tab == Tab::Docker && self.docker_host_id() == Some(host_id) {
             if self.docker_subview == DockerSubview::Compose {
@@ -730,6 +756,7 @@ impl Shell {
             && docker.logs.op == op
         {
             docker.logs.lines.push_back(line);
+            docker.logs.received += 1;
             while docker.logs.lines.len() > LOG_BUFFER_MAX {
                 docker.logs.lines.pop_front();
             }
@@ -2300,205 +2327,6 @@ impl Shell {
         )
     }
 
-    pub(crate) fn docker_logs_pane(
-        &self,
-        cx: &mut Context<Self>,
-        host_id: Uuid,
-        docker: &HostDocker,
-    ) -> Div {
-        let logs = &docker.logs;
-        let query = self.docker_log_query.to_lowercase();
-        let mut pane = card()
-            .flex()
-            .flex_col()
-            .mx_5()
-            .mt_3()
-            .mb_4()
-            // Fixed drawer height: the table keeps the rest
-            // (issue 3); close with the X, the toolbar toggle
-            // or key L.
-            .h(px(240.))
-            .flex_shrink_0()
-            .overflow_hidden()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .px_3()
-                    .py_2()
-                    .border_b_1()
-                    .border_color(stroke())
-                    .child(icon(IconName::ScrollText, 15., text_muted()))
-                    .child(
-                        div()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_size(px(12.5))
-                            .child(if logs.title.is_empty() {
-                                "Logs".to_string()
-                            } else {
-                                format!("Logs · {}", logs.title)
-                            }),
-                    )
-                    .when(logs.streaming && logs.follow, |el| {
-                        el.child(chip("● Following", success()))
-                    })
-                    .when(!logs.streaming && !logs.targets.is_empty(), |el| {
-                        el.child(chip("○ Stream ended", text_muted()))
-                    })
-                    .child(div().flex_1())
-                    .child(search_field(
-                        "docker-log-search",
-                        &self.docker_log_search_focus,
-                        &self.docker_log_query,
-                        "Search logs…",
-                        190.,
-                        false,
-                        self.input_caret(
-                            "docker-log",
-                            &self.docker_log_query,
-                            self.docker_log_cursor,
-                        ),
-                    ))
-                    .child(
-                        tool_button(
-                            "docker-log-follow",
-                            if logs.follow {
-                                IconName::Pause
-                            } else {
-                                IconName::Play
-                            },
-                            if logs.follow { "Following" } else { "Follow" },
-                        )
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            if let Some(docker) = this.docker.get_mut(&host_id) {
-                                docker.logs.follow = !docker.logs.follow;
-                            }
-                            this.docker_restart_logs(host_id);
-                            cx.notify();
-                        })),
-                    )
-                    .child(
-                        tool_button(
-                            "docker-log-tail",
-                            IconName::List,
-                            &format!("Tail {}", logs.tail),
-                        )
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            if let Some(docker) = this.docker.get_mut(&host_id) {
-                                docker.logs.tail = match docker.logs.tail {
-                                    50 => 200,
-                                    200 => 1000,
-                                    1000 => 5000,
-                                    _ => 50,
-                                };
-                            }
-                            this.docker_restart_logs(host_id);
-                            cx.notify();
-                        })),
-                    )
-                    .child(
-                        tool_button(
-                            "docker-log-timestamps",
-                            IconName::Clock,
-                            if logs.timestamps {
-                                "Timestamps on"
-                            } else {
-                                "Timestamps"
-                            },
-                        )
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            if let Some(docker) = this.docker.get_mut(&host_id) {
-                                docker.logs.timestamps = !docker.logs.timestamps;
-                            }
-                            this.docker_restart_logs(host_id);
-                            cx.notify();
-                        })),
-                    )
-                    .child(
-                        row_action("docker-log-close", IconName::X, "Close logs (L)", false)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.docker_close_logs(host_id);
-                                cx.notify();
-                            })),
-                    ),
-            );
-        let mut lines = div()
-            .flex()
-            .flex_col()
-            .px_3()
-            .py_2()
-            .font_family("monospace")
-            .text_size(px(11.5));
-        let visible: Vec<&PrefixedLogLine> = logs
-            .lines
-            .iter()
-            .filter(|entry| {
-                query.is_empty()
-                    || contains_ci(&entry.line.text, &query)
-                    || contains_ci(&entry.prefix, &query)
-            })
-            .collect();
-        if visible.is_empty() {
-            lines = lines.child(div().text_color(rgb(text_muted())).child(
-                if logs.targets.is_empty() {
-                    "Select a container or Compose project, then open Logs.".to_string()
-                } else if !query.is_empty() {
-                    format!("No log lines match “{}”.", self.docker_log_query)
-                } else if logs.streaming {
-                    "Waiting for log output…".to_string()
-                } else {
-                    "No log output.".to_string()
-                },
-            ));
-        }
-        let skip = visible.len().saturating_sub(MAX_LOG_LINES_RENDERED);
-        if skip > 0 {
-            lines = lines.child(div().text_color(rgb(text_muted())).child(format!(
-                "… {skip} earlier lines not rendered (search to narrow)"
-            )));
-        }
-        for entry in visible.into_iter().skip(skip) {
-            let line = &entry.line;
-            lines = lines.child(
-                div()
-                    .flex()
-                    .gap_2()
-                    .when(!entry.prefix.is_empty(), |el| {
-                        el.child(chip(entry.prefix.clone(), info()))
-                    })
-                    .when(line.stream == LogStreamKind::Stderr, |el| {
-                        el.child(chip("stderr", danger()))
-                    })
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(0.))
-                            .text_color(rgb(if line.stream == LogStreamKind::Stderr {
-                                danger()
-                            } else {
-                                text_secondary()
-                            }))
-                            .child(line.text.clone()),
-                    ),
-            );
-        }
-        if let Some(error) = &logs.ended_error {
-            lines = lines.child(
-                div()
-                    .pt_2()
-                    .text_color(rgb(danger()))
-                    .child(format!("Log stream ended: {error}")),
-            );
-        }
-        pane = pane.child(scroll_area(
-            &self.scroll_state("docker-log-lines"),
-            div().flex_1().min_h(px(0.)),
-            lines,
-        ));
-        pane
-    }
-
     /// Inspector title/subtitle/icon for the current Docker
     /// sub-view selection (used by `inspector.rs`).
     pub(crate) fn docker_inspector_title(
@@ -2868,7 +2696,26 @@ pub(crate) fn inspector_section(title: &str, rows: Vec<(String, String)>) -> Div
 
 #[cfg(test)]
 mod tests {
-    use super::fmt_percent;
+    use super::{DockerLogCache, fmt_percent};
+    use std::rc::Rc;
+    use uuid::Uuid;
+
+    #[test]
+    fn log_cache_key_covers_stream_lines_and_query() {
+        let host = Uuid::new_v4();
+        let cache = DockerLogCache {
+            host_id: host,
+            op: 7,
+            received: 42,
+            query: "err".to_string(),
+            lines: Rc::new(Vec::new()),
+        };
+        assert!(cache.matches(host, 7, 42, "err"));
+        assert!(!cache.matches(Uuid::new_v4(), 7, 42, "err"));
+        assert!(!cache.matches(host, 8, 42, "err"));
+        assert!(!cache.matches(host, 7, 43, "err"));
+        assert!(!cache.matches(host, 7, 42, ""));
+    }
 
     #[test]
     fn percent_keeps_idle_values_visible() {

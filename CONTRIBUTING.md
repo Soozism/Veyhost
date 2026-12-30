@@ -34,7 +34,16 @@ speed.
 - Set a real git identity before committing
   (`git config user.name` / `user.email`); placeholder identities
   (`…@localhost`) make history impossible to attribute or verify.
-  Signed commits are welcome.
+  Historical `sooz@localhost` commits are mapped to the owner's
+  GitHub identity in `.mailmap` (history itself is not rewritten).
+- Sign commits (SSH signing is enough; add the same public key to
+  GitHub as a *signing* key so they show as Verified):
+
+  ```sh
+  git config gpg.format ssh
+  git config user.signingkey ~/.ssh/id_ed25519.pub
+  git config commit.gpgsign true
+  ```
 - Do not burn CI minutes: audit and simulate build/packaging steps
   locally first, batch changes, and let one run verify the batch.
   The release workflow runs on version tags, not on every push.
@@ -50,6 +59,7 @@ cargo check --locked -p veyhost-app
 ./scripts/check-focus-handles.sh
 ./scripts/check-tokens.sh
 ./scripts/check-file-size.sh
+./scripts/check-screenshots.sh
 ```
 
 Say exactly what you tested and what you did not (for example:

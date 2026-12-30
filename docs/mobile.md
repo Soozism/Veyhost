@@ -78,10 +78,13 @@ conflict surface.
   unlock. No push/realtime sync; pull on unlock, on demand, and
   pull-to-refresh.
 - Not store-ready: no store listing or privacy labels. Android
-  release signing is wired (below) but no keystore/secrets are
-  configured yet, so APKs are debug-signed with a build warning;
-  iOS builds are unsigned (`--no-codesign`) until Apple Developer
-  signing/TestFlight is set up.
+  and iOS release signing are both wired (below) but no
+  keystore/certificate/secrets are configured yet, so APKs are
+  debug-signed with a build warning and iOS builds are unsigned
+  (`--no-codesign`) compile checks. The blocker is external
+  material only the owner can create (keystore, Apple Developer
+  certificate/profile) — see "Release signing" for exactly what
+  to configure; nothing else in the pipeline is missing.
 
 ## Layout
 
@@ -115,14 +118,28 @@ fake sync server.
 CI: `.github/workflows/mobile.yml` runs analyze + tests, builds an
 Android APK and an unsigned iOS build on changes under `mobile/`.
 The release workflow (`.github/workflows/release.yml`, issue #67)
-also builds mobile on a version tag: the APK
-(`veyhost-<version>-android.apk`, version from the root
-`Cargo.toml` — `scripts/check-version.py`) is a checksummed
-release asset; iOS compiles unsigned and the `.app` is kept as a
+also builds mobile on a version tag: per-ABI APKs
+(`veyhost-<version>-android-<abi>.apk`, split-per-ABI since
+issue #91, version from the root `Cargo.toml` —
+`scripts/check-version.py`) are checksummed release assets; iOS compiles unsigned and the `.app` is kept as a
 workflow artifact only, never a release download, because it is
 not installable without Apple signing.
 
-## Release signing (Android)
+## Release signing (issue #67)
+
+Both platforms are wired end to end; what is missing is external
+signing material that only the owner can create. **Never send a
+keystore, certificate, password or API key in chat or commit it** —
+set the values directly as GitHub Actions secrets
+(Settings → Secrets and variables → Actions). Each group is
+all-or-none: `scripts/check-mobile-signing.py` runs before any
+build in `release.yml`/`mobile.yml` and fails the run naming the
+missing variables if a group is half-configured, instead of
+silently shipping a debug-signed/unsigned build. With no group
+configured the pipelines keep working exactly as today
+(debug-signed APK with a warning, unsigned iOS compile check).
+
+### Android
 
 Until this is configured, every APK is **debug-signed**: fine for
 sideload testing, not store-ready, and a later properly signed
@@ -147,21 +164,58 @@ build may not upgrade over it in place. To configure:
    keyPassword=…
    ```
 
+   A half-filled `key.properties` (or half-set `ANDROID_*` env)
+   fails the Gradle build naming the missing fields.
+
 3. CI/release: set repository secrets
    `ANDROID_KEYSTORE_BASE64` (`base64 -w0 veyhost-release.jks`),
    `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS`,
-   `ANDROID_KEY_PASSWORD`. The release workflow decodes the
-   keystore to runner-temp and passes passwords only to the build
-   step; `mobile/android/app/build.gradle.kts` picks them up from
-   the environment. A configured-but-broken keystore fails the
+   `ANDROID_KEY_PASSWORD`. Both workflows decode the keystore to
+   runner-temp and pass passwords only to the build step;
+   `mobile/android/app/build.gradle.kts` picks them up from the
+   environment. A configured-but-broken keystore fails the
    build — it never silently falls back to the debug key.
 
 For Play Store distribution, enroll in Play App Signing and treat
-the keystore above as the upload key. iOS distribution needs an
-Apple Developer account, a distribution certificate + provisioning
-profile (or Xcode automatic signing with a team), and TestFlight/
-App Store Connect setup; none of that exists yet, which is why
-there is no iOS download.
+the keystore above as the upload key.
+
+### iOS
+
+Needs an Apple Developer account. To configure:
+
+1. Create an **Apple Distribution** certificate for the team and
+   an **App Store** provisioning profile for bundle id
+   `app.veyhost.mobile`; export the certificate + private key as
+   a `.p12` with a password.
+2. Set repository secrets `IOS_CERTIFICATE_P12_BASE64`
+   (`base64 -i cert.p12`), `IOS_CERTIFICATE_PASSWORD`,
+   `IOS_PROVISIONING_PROFILE_BASE64`
+   (`base64 -i profile.mobileprovision`) and `IOS_TEAM_ID`
+   (the 10-character team id).
+3. The release workflow then imports the certificate into a
+   throwaway keychain, installs the profile (UUID/name read from
+   the profile itself), generates `ExportOptions.plist`
+   (manual signing, `app-store-connect` method) and builds a
+   signed IPA, kept as the `veyhost-ios-signed-ipa` workflow
+   artifact. It is deliberately not a GitHub Release download:
+   an App Store IPA is not directly installable.
+4. Optional TestFlight/App Store upload: create an App Store
+   Connect API key (Users and Access → Integrations) and set
+   `APP_STORE_CONNECT_API_KEY_ID`,
+   `APP_STORE_CONNECT_API_ISSUER_ID` and
+   `APP_STORE_CONNECT_API_KEY_P8_BASE64` (`base64 -i AuthKey_*.p8`).
+   The workflow uploads the signed IPA with `xcrun altool`.
+   Configuring the upload key without iOS signing fails the
+   signing check — there would be nothing signed to upload.
+
+**Blocker status:** no keystore, Apple certificate/profile or
+App Store Connect key exists yet, so none of the signed paths
+above has run. They are wired and fail loudly on partial/broken
+configuration, but the first real run after the owner adds the
+secrets is the verification — in particular that the profile
+matches the bundle id/team and that `flutter build ipa` accepts
+the generated export options on the runner's Xcode version.
+Store listings, privacy labels and review remain owner tasks.
 
 ## Verification state (Stage 6)
 

@@ -260,19 +260,21 @@ Required repo configuration before the first real release:
 
 ## Honest limits (Windows / macOS)
 
-- **No code signing yet.** There is no Authenticode certificate and
-  no Apple Developer ID: Windows installers are unsigned
-  (SmartScreen warning) and the macOS bundle is ad-hoc signed, not
-  notarized (Gatekeeper blocks it on other Macs; right-click →
-  Open is the workaround). The scripts already accept
-  `SIGN_CERT_THUMBPRINT` (Windows, signtool) and
-  `SIGN_IDENTITY`/`NOTARY_PROFILE` (macOS, codesign + notarytool)
-  so wiring real certificates is configuration, not code. Users
-  are told this up front: the README download section and every
-  GitHub Release (`.github/release-notes.md`, prepended by the
-  release workflow) carry the SmartScreen/Gatekeeper/Android
-  debug-key warnings and the `SHA256SUMS.txt` verification step
-  (issue #64). Update those the day real signing lands.
+- **Code signing is wired but no certificates exist yet**
+  (issue #117). The release workflow imports certificates from
+  repository secrets when they are configured and verifies the
+  signatures it produced; until sooz provides the certificates
+  below, Windows installers stay unsigned (SmartScreen warning),
+  the macOS bundle stays ad-hoc signed and unnotarized
+  (Gatekeeper blocks it on other Macs; right-click → Open is the
+  workaround), and Android APKs stay debug-signed. A partially
+  configured secret group fails the release step instead of
+  silently shipping unsigned. Users are told this up front: the
+  README download section and every GitHub Release
+  (`.github/release-notes.md`, prepended by the release workflow)
+  carry the SmartScreen/Gatekeeper/Android debug-key warnings
+  and the `SHA256SUMS.txt` verification step (issue #64). Update
+  those warnings the day real signing lands.
 - **Published assets are allowlisted** (issue #63):
   `packaging/release-assets.py` defines exactly what a release
   contains per platform; `.wixpdb`, stray files and per-platform
@@ -293,3 +295,82 @@ Required repo configuration before the first real release:
   dependencies properly.
 - No delta updates, no background download, no update for the sync
   server binary — whole-artifact download, explicit clicks only.
+
+
+## Code signing (issue #117): secrets to configure
+
+The workflow side is done; what is missing is the certificates
+themselves, which only the project owner can obtain. Each group
+is all-or-none: configure the whole group or leave it unset
+(unsigned + warning). Certificate material exists only in the
+import step's environment and a runner-temp file that is deleted
+after import — never during `cargo build` — matching the
+update-manifest signing isolation above.
+
+### Windows (Authenticode)
+
+Secrets: `WINDOWS_CERTIFICATE_PFX_BASE64`,
+`WINDOWS_CERTIFICATE_PASSWORD`.
+
+1. Obtain a code-signing certificate: an OV certificate from a
+   CA (identity validation; SmartScreen reputation still builds
+   over downloads), an EV certificate (hardware token / cloud
+   HSM — note a token-bound EV key cannot be exported as a PFX,
+   so it needs the CA's cloud-signing integration instead of
+   this PFX flow), or Azure Trusted Signing (Microsoft-managed;
+   also a different integration than PFX import). The PFX flow
+   wired here fits an exportable OV certificate.
+2. Export it as a password-protected `.pfx`, then
+   `base64 -w0 veyhost-signing.pfx` into the secret; the PFX
+   password is the second secret. Keep the original PFX + password
+   backed up offline; never commit either.
+3. The workflow imports it into the runner's certificate store,
+   exports only the thumbprint as `SIGN_CERT_THUMBPRINT` for
+   `packaging/windows/build-windows.ps1` (signs exe, MSI and NSIS
+   setup with SHA-256 + RFC 3161 timestamp), then runs
+   `signtool verify /pa` on every `.exe`/`.msi` artifact.
+
+### macOS (Developer ID + notarization)
+
+Secrets: `MACOS_CERTIFICATE_P12_BASE64`,
+`MACOS_CERTIFICATE_PASSWORD`, variable `MACOS_SIGN_IDENTITY`;
+optional notarization secrets `MACOS_NOTARY_KEY_P8_BASE64`,
+`MACOS_NOTARY_KEY_ID`, `MACOS_NOTARY_ISSUER_ID`.
+
+1. Join the Apple Developer Program (paid, owner identity).
+2. Create a **Developer ID Application** certificate in the
+   developer portal / Xcode, export it with its private key as a
+   password-protected `.p12`, base64 it into the secret, and set
+   `vars.MACOS_SIGN_IDENTITY` to the exact identity string, e.g.
+   `Developer ID Application: Name (TEAMID)`.
+3. For notarization, create an App Store Connect API key
+   (Users and Access → Integrations; Developer role is enough
+   for notarytool), download the `.p8` once, base64 it, and set
+   the key ID + issuer ID secrets. The workflow stores a
+   `veyhost-notary` notarytool keychain profile from it.
+4. The workflow imports the `.p12` into a temporary keychain,
+   `packaging/macos/build-macos.sh` signs the `.app` (hardened
+   runtime + entitlements) and DMG, notarizes + staples the DMG
+   when the notary group is set, and the workflow then runs
+   `codesign --verify --deep --strict`, plus `spctl` assessment
+   and `stapler validate` when notarized. The same Apple account
+   also unblocks iOS/TestFlight and the macOS biometric keychain
+   ACL (issue #103).
+
+### Android
+
+Already wired (issue #67); see `docs/mobile.md` "Release signing
+(Android)" for keystore generation. The four `ANDROID_*` secrets
+are now all-or-none in the workflow. Losing the keystore means
+losing the ability to update the app identity — back it up
+offline before first use.
+
+### Remaining blocker
+
+No certificate, Apple Developer account, or Android keystore
+exists yet, and none can be created from this repo. Until sooz
+provides them, releases stay unsigned/ad-hoc/debug-signed with
+the warnings above, and issue #117 stays open. The first signed
+release must be verified on real Windows/macOS machines
+(SmartScreen/Gatekeeper behaviour) before the user-facing
+warnings are removed.

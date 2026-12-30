@@ -59,9 +59,13 @@ def platform_assets(version):
             # Raw binary: portable self-update artifact (manifest).
             f"veyhost-{v}-macos-{arch}-portable",
         ]
-    # Android joins the release in issue #67; iOS has no installable
-    # artifact until store signing exists, so it is not allowlisted.
-    assets["android"] = [f"veyhost-{v}-android.apk"]
+    # Android joins the release in issue #67, split per ABI in
+    # issue #91; iOS has no installable artifact until store
+    # signing exists, so it is not allowlisted.
+    assets["android"] = [
+        f"veyhost-{v}-android-{abi}.apk"
+        for abi in ("arm64-v8a", "armeabi-v7a", "x86_64")
+    ]
     return assets
 
 

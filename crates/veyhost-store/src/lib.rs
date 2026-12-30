@@ -37,9 +37,9 @@ mod sync_snapshot;
 pub mod team;
 
 pub use data::{
-    HostDraft, HostsView, IdentityAuthDraft, IdentityDraft, MemberInfo, MemberStatus, Role,
-    SnippetDraft, TeamIdentity, TeamInvite, TeamKeyPin, TeamVaultState, VaultData, VaultSettings,
-    normalize_pin_hostname,
+    AiSettings, HostDraft, HostsView, IdentityAuthDraft, IdentityDraft, MemberInfo, MemberStatus,
+    Role, ScheduledRunSetting, SnippetDraft, TeamIdentity, TeamInvite, TeamKeyPin, TeamVaultState,
+    VaultData, VaultSettings, normalize_pin_hostname,
 };
 pub use keys::{
     CertificateInfo, GeneratedKey, SecurityKeyInfo, auth_label, format_unix_utc, generate_ed25519,
@@ -60,6 +60,9 @@ pub use veyhost_sync::{DeviceInfo, PasskeyInfo, TeamVaultInfo, VaultInfo};
 /// SHA-256 fingerprint of a sharing public key (issue #44), for
 /// the confirmation UI.
 pub use veyhost_vault::sharing_key_fingerprint;
+/// Device-secret type + encoding for the biometric slot (#103):
+/// the app stores the encoded secret in the OS credential store.
+pub use veyhost_vault::{SecretKey, device_secret_from_b64, device_secret_to_b64};
 
 use std::fs;
 use std::io::Write;
@@ -68,9 +71,10 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use veyhost_vault::{
-    EncryptedRecord, SecretKey, VaultError, WrappedVaultKey, decrypt_record, encrypt_record,
-    generate_recovery_key, parse_recovery_key, unwrap_vault_key, unwrap_vault_key_with_recovery,
-    wrap_vault_key, wrap_vault_key_with_recovery,
+    EncryptedRecord, VaultError, WrappedVaultKey, decrypt_record, encrypt_record,
+    generate_recovery_key, parse_recovery_key, unwrap_vault_key,
+    unwrap_vault_key_with_device_secret, unwrap_vault_key_with_recovery, wrap_vault_key,
+    wrap_vault_key_with_device_secret, wrap_vault_key_with_recovery,
 };
 use zeroize::Zeroizing;
 
@@ -182,6 +186,12 @@ struct VaultFile {
     vault_id: Uuid,
     wrapped_key: WrappedVaultKey,
     recovery_wrapped: Option<EncryptedRecord>,
+    /// Biometric/device-secret slot (issue #103). Serde-defaulted
+    /// so vault files written before it existed still open; the
+    /// device secret itself lives in the OS credential store,
+    /// never in this file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    biometric_wrapped: Option<EncryptedRecord>,
     payload: EncryptedRecord,
 }
 
@@ -197,6 +207,7 @@ pub struct UnlockedVault {
     key: SecretKey,
     wrapped_key: WrappedVaultKey,
     recovery_wrapped: Option<EncryptedRecord>,
+    biometric_wrapped: Option<EncryptedRecord>,
     pub data: VaultData,
 }
 
@@ -226,6 +237,7 @@ impl UnlockedVault {
             vault_id: self.vault_id,
             wrapped_key: self.wrapped_key.clone(),
             recovery_wrapped: self.recovery_wrapped.clone(),
+            biometric_wrapped: self.biometric_wrapped.clone(),
             payload: encrypt_record(&self.key, &plaintext, &payload_aad(self.vault_id)),
         };
         // Compact, not pretty (#93): the payload is ciphertext, so
@@ -233,6 +245,60 @@ impl UnlockedVault {
         let json = serde_json::to_vec(&file).map_err(|e| StoreError::Io(e.to_string()))?;
         write_atomic(&self.path, &json)
     }
+}
+
+impl UnlockedVault {
+    /// True when a biometric/device-secret slot exists (#103).
+    pub fn biometric_enabled(&self) -> bool {
+        self.biometric_wrapped.is_some()
+    }
+
+    /// Create (or replace) the biometric slot. Returns the fresh
+    /// device secret, which the caller must store in an OS
+    /// credential store gated by the biometric prompt — it is
+    /// never written to the vault file. Replacing invalidates
+    /// any previously stored device secret. Call `save` after.
+    pub fn enable_biometric(&mut self) -> SecretKey {
+        let device_secret = SecretKey::generate();
+        self.biometric_wrapped = Some(wrap_vault_key_with_device_secret(&self.key, &device_secret));
+        device_secret
+    }
+
+    /// Remove the biometric slot. The caller must also delete
+    /// the device secret from the OS store. Call `save` after.
+    pub fn disable_biometric(&mut self) {
+        self.biometric_wrapped = None;
+    }
+}
+
+/// True when the vault file at `path` carries a biometric slot,
+/// without unlocking it (the gate decides whether to offer the
+/// biometric button). A missing/corrupt file reports false; the
+/// password path surfaces the real error.
+pub fn vault_has_biometric(path: &Path) -> bool {
+    read_vault_file(path)
+        .map(|file| file.biometric_wrapped.is_some())
+        .unwrap_or(false)
+}
+
+/// Unlock with the device secret released by the OS credential
+/// store after a biometric prompt (issue #103). A wrong secret
+/// (stale store entry, replaced slot) fails like a wrong
+/// password; there is no fallback.
+pub fn unlock_vault_with_biometric(
+    path: &Path,
+    device_secret: &SecretKey,
+) -> Result<UnlockedVault> {
+    let file = read_vault_file(path)?;
+    let wrapped = file
+        .biometric_wrapped
+        .as_ref()
+        .ok_or(StoreError::Validation(
+            "biometric unlock is not enabled for this vault".into(),
+        ))?;
+    let key = unwrap_vault_key_with_device_secret(wrapped, device_secret)
+        .map_err(|_| StoreError::WrongPassword)?;
+    decrypt_payload(path, file, key)
 }
 
 /// Create a new vault file protected by `master_password`.
@@ -262,6 +328,7 @@ pub fn create_vault(path: &Path, master_password: &str) -> Result<(UnlockedVault
         key,
         wrapped_key,
         recovery_wrapped,
+        biometric_wrapped: None,
         data,
     };
     unlocked.save()?;
@@ -321,6 +388,7 @@ fn decrypt_payload(path: &Path, file: VaultFile, key: SecretKey) -> Result<Unloc
         key,
         wrapped_key: file.wrapped_key,
         recovery_wrapped: file.recovery_wrapped,
+        biometric_wrapped: file.biometric_wrapped,
         data,
     })
 }
@@ -528,6 +596,41 @@ mod tests {
         assert_eq!(reopened.data.identities.len(), 1);
         assert_eq!(reopened.data.groups.len(), 1);
         assert_eq!(reopened.data.settings.auto_lock_minutes, Some(15));
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn biometric_slot_unlocks_and_disables() {
+        let path = temp_vault_path("biometric");
+        let (mut unlocked, _recovery) = create_vault(&path, "master-password-1").unwrap();
+        assert!(!unlocked.biometric_enabled());
+        assert!(!vault_has_biometric(&path));
+        // No slot yet: biometric unlock refuses, password works.
+        assert!(unlock_vault_with_biometric(&path, &SecretKey::generate()).is_err());
+
+        let device_secret = unlocked.enable_biometric();
+        unlocked.save().unwrap();
+        drop(unlocked);
+        assert!(vault_has_biometric(&path));
+        // The device secret is not in the vault file.
+        let raw = fs::read_to_string(&path).unwrap();
+        assert!(!raw.contains(&device_secret_to_b64(&device_secret)));
+
+        let reopened = unlock_vault_with_biometric(&path, &device_secret).unwrap();
+        assert!(reopened.biometric_enabled());
+        drop(reopened);
+        // Wrong/stale device secret fails like a wrong password.
+        assert!(matches!(
+            unlock_vault_with_biometric(&path, &SecretKey::generate()),
+            Err(StoreError::WrongPassword)
+        ));
+        // Password slot is untouched by the biometric slot.
+        let mut reopened = unlock_vault(&path, "master-password-1").unwrap();
+        reopened.disable_biometric();
+        reopened.save().unwrap();
+        drop(reopened);
+        assert!(!vault_has_biometric(&path));
+        assert!(unlock_vault_with_biometric(&path, &device_secret).is_err());
         let _ = fs::remove_dir_all(path.parent().unwrap());
     }
 

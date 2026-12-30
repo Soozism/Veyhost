@@ -12,9 +12,9 @@
 //! command is buffered (subnegotiation payload discarded as it
 //! arrives), so a hostile server cannot grow memory.
 //!
-//! Protocol core only: wiring a Telnet transport and
-//! serial/Mosh/X11 remain separate work (see
-//! docs/issues-86-104-verification.md).
+//! The app's Telnet transport (issue #104) drives this filter
+//! over a plain TCP session; NAWS window-size negotiation is
+//! supported so full-screen programs size correctly.
 
 const IAC: u8 = 255;
 const DONT: u8 = 254;
@@ -25,6 +25,7 @@ const SB: u8 = 250;
 const SE: u8 = 240;
 const OPT_ECHO: u8 = 1;
 const OPT_SGA: u8 = 3;
+const OPT_NAWS: u8 = 31;
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 enum State {
@@ -48,11 +49,49 @@ pub struct TelnetOutput {
 #[derive(Debug, Default)]
 pub struct TelnetFilter {
     state: State,
+    cols: u16,
+    rows: u16,
+    naws_negotiated: bool,
+}
+
+/// Escape outgoing data for Telnet (0xFF doubled).
+pub fn telnet_escape(data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(data.len());
+    for &byte in data {
+        out.push(byte);
+        if byte == IAC {
+            out.push(IAC);
+        }
+    }
+    out
+}
+
+fn naws_subnegotiation(cols: u16, rows: u16) -> Vec<u8> {
+    let mut out = vec![IAC, SB, OPT_NAWS];
+    for value in [cols, rows] {
+        for byte in value.to_be_bytes() {
+            out.push(byte);
+            if byte == IAC {
+                out.push(IAC);
+            }
+        }
+    }
+    out.extend_from_slice(&[IAC, SE]);
+    out
 }
 
 impl TelnetFilter {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Record the window size; returns the NAWS subnegotiation
+    /// to send when the server already negotiated NAWS.
+    pub fn set_window_size(&mut self, cols: u32, rows: u32) -> Option<Vec<u8>> {
+        self.cols = cols.clamp(1, u16::MAX as u32) as u16;
+        self.rows = rows.clamp(1, u16::MAX as u32) as u16;
+        self.naws_negotiated
+            .then(|| naws_subnegotiation(self.cols, self.rows))
     }
 
     pub fn feed(&mut self, bytes: &[u8]) -> TelnetOutput {
@@ -88,7 +127,17 @@ impl TelnetFilter {
                             };
                             out.replies.extend_from_slice(&[IAC, reply, byte]);
                         }
-                        // Server asks us to enable: always refuse.
+                        // Server asks us to enable: refuse
+                        // everything except NAWS, which we do
+                        // implement (window size).
+                        DO if byte == OPT_NAWS => {
+                            self.naws_negotiated = true;
+                            out.replies.extend_from_slice(&[IAC, WILL, OPT_NAWS]);
+                            if self.cols > 0 && self.rows > 0 {
+                                out.replies
+                                    .extend_from_slice(&naws_subnegotiation(self.cols, self.rows));
+                            }
+                        }
                         DO => out.replies.extend_from_slice(&[IAC, WONT, byte]),
                         // WONT/DONT need no answer (avoids loops).
                         _ => {}
@@ -122,9 +171,9 @@ mod tests {
     #[test]
     fn strips_negotiation_and_replies() {
         let mut filter = TelnetFilter::new();
-        let out = filter.feed(&[IAC, WILL, 1, IAC, WILL, 24, IAC, DO, 31, b'h', b'i']);
+        let out = filter.feed(&[IAC, WILL, 1, IAC, WILL, 24, IAC, DO, 1, b'h', b'i']);
         assert_eq!(out.data, b"hi");
-        assert_eq!(out.replies, vec![IAC, DO, 1, IAC, DONT, 24, IAC, WONT, 31]);
+        assert_eq!(out.replies, vec![IAC, DO, 1, IAC, DONT, 24, IAC, WONT, 1]);
     }
 
     #[test]
@@ -133,6 +182,22 @@ mod tests {
         let out = filter.feed(&[b'a', IAC, IAC, b'b', IAC, SB, 24, 0, b'x', IAC, SE, b'c']);
         assert_eq!(out.data, vec![b'a', IAC, b'b', b'c']);
         assert!(out.replies.is_empty());
+    }
+
+    #[test]
+    fn naws_negotiation_and_resize() {
+        let mut filter = TelnetFilter::new();
+        assert!(filter.set_window_size(80, 24).is_none());
+        let out = filter.feed(&[IAC, DO, OPT_NAWS]);
+        assert_eq!(
+            out.replies,
+            [vec![IAC, WILL, OPT_NAWS], naws_subnegotiation(80, 24)].concat()
+        );
+        assert_eq!(
+            filter.set_window_size(120, 40),
+            Some(naws_subnegotiation(120, 40))
+        );
+        assert_eq!(telnet_escape(&[0xFF, b'a']), [0xFF, 0xFF, b'a']);
     }
 
     #[test]

@@ -318,6 +318,7 @@ VEYHOST_DATABASE_URL='postgres://veyhost:secret@db.internal:5432/veyhost?sslmode
 | `VEYHOST_BIND` | `127.0.0.1:8787` | Listen address |
 | `VEYHOST_DATABASE_URL` | unset | Database selection: `postgres://…` / `postgresql://…` (or libpq `host=… dbname=… user=…`) for PostgreSQL, `sqlite:///path` for SQLite. `DATABASE_URL` is a fallback spelling. The URL is never logged. |
 | `VEYHOST_DB` | `veyhost-server.db` | SQLite path, used when no database URL is set |
+| `VEYHOST_DB_POOL_SIZE` | `4` | PostgreSQL connection pool size (1–16); SQLite is always 1 (single writer) |
 | `VEYHOST_TLS_CERT` + `VEYHOST_TLS_KEY` | unset | PEM chain + key; both or neither (one alone is a startup error, never a silent downgrade). Terminates TLS natively (rustls). |
 | `VEYHOST_ALLOW_REGISTRATION` | open | `0`/`false`/`no` closes registration for private installs |
 | `VEYHOST_RP_ID` + `VEYHOST_RP_ORIGIN` | derived from Host | WebAuthn relying party for passkey login |
@@ -339,8 +340,12 @@ PostgreSQL notes:
   `sslmode=disable` is for private networks (the compose stack).
   A private CA (`sslrootcert`) is not supported yet — put the
   database on a private network instead of weakening verification.
-- One connection per server process, serialized exactly like
-  SQLite. Multiple server processes may share one PostgreSQL:
+- A connection pool per server process (`VEYHOST_DB_POOL_SIZE`,
+  default 4): each handler checks one connection out for its
+  whole unit of work, so transactions stay pinned to one
+  connection while independent handlers run concurrently. There
+  is no process-wide handler mutex any more. Multiple server
+  processes may share one PostgreSQL:
   push and key rotation lock the vault row (`SELECT … FOR
   UPDATE`) inside their transaction, so revision allocation and
   epoch checks stay correct across processes. Rate limits,

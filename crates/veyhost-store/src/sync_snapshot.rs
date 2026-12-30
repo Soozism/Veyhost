@@ -118,6 +118,12 @@ pub fn merge_snapshot_data(
         merged.workspace = current.workspace.clone();
         merged.audit_log = current.audit_log.clone();
     }
+    // Device-local state never comes from a sync snapshot: an AI
+    // key (#101), audit entry or workspace change made while sync
+    // ran must survive the merge-back.
+    merged.ai = current.ai.clone();
+    merged.audit_log = current.audit_log.clone();
+    merged.workspace = current.workspace.clone();
     merged
 }
 

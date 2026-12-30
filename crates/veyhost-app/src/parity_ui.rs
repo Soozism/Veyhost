@@ -69,12 +69,43 @@ impl Shell {
                 cx.notify();
             }))
         };
-        div()
+        let mut protocol_chips = div().flex().flex_wrap().gap_1();
+        for protocol in veyhost_core::HostProtocol::ALL {
+            protocol_chips = protocol_chips.child(
+                choice_chip(
+                    SharedString::from(format!("host-form-protocol-{}", protocol.label())),
+                    protocol.label().into(),
+                    form.protocol == protocol,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if let Some(form) = &mut this.host_form {
+                        form.protocol = protocol;
+                        if ["22", "23"].contains(&form.fields[2].trim()) {
+                            form.fields[2] = protocol.default_port().to_string();
+                        }
+                    }
+                    cx.notify();
+                })),
+            );
+        }
+        let mut section = div()
             .flex()
             .flex_col()
             .gap_2()
             .pt_1()
             .child(caption("Connection"))
+            .child(protocol_chips);
+        if form.protocol == veyhost_core::HostProtocol::Serial {
+            section = section
+                .child(self.host_auth_field(
+                    cx,
+                    11,
+                    "Serial device",
+                    "/dev/ttyUSB0, /dev/cu.usbserial-… or COM3",
+                ))
+                .child(self.host_auth_field(cx, 12, "Baud rate (8N1)", "115200"));
+        }
+        section
             .child(jump_chips)
             .child(self.host_auth_field(
                 cx,
@@ -89,13 +120,19 @@ impl Shell {
                     .gap_1()
                     .child(toggle("host-form-agent-fwd", "Agent forwarding", form.agent_forwarding, cx, |f| {
                         f.agent_forwarding = !f.agent_forwarding;
+                    }))
+                    .child(toggle("host-form-x11", "X11 forwarding", form.x11_forwarding, cx, |f| {
+                        f.x11_forwarding = !f.x11_forwarding;
+                    }))
+                    .child(toggle("host-form-x11-trusted", "Trusted X11 (-Y)", form.x11_trusted, cx, |f| {
+                        f.x11_trusted = !f.x11_trusted;
                     })),
             )
             .child(
                 div()
                     .text_size(px(scaled(type_scale::META)))
                     .text_color(rgb(text_muted()))
-                    .child("The read-only checkbox below refuses terminal input, snippet runs and container/service/Git changes on this host. Agent forwarding lets the server use your local ssh-agent — leave off unless needed."),
+                    .child("SSH is the full path (monitor/files/docker). Telnet and Serial are plain unencrypted terminals; Mosh uses the system mosh client (its own SSH config/agent). X11 forwarding lets the server talk to your local X server — untrusted unless Trusted is on. Agent forwarding lets the server use your local ssh-agent — leave off unless needed."),
             )
     }
 
@@ -128,7 +165,7 @@ impl Shell {
                             .map(|h| h.name.clone())
                             .unwrap_or_default();
                         format!(
-                            "{} · {:?}{}{}",
+                            "{} · {:?}{}{}{}",
                             entry.at.format("%Y-%m-%d %H:%M"),
                             entry.action,
                             if host.is_empty() {
@@ -140,7 +177,12 @@ impl Shell {
                                 String::new()
                             } else {
                                 format!(" · {}", entry.detail)
-                            }
+                            },
+                            entry
+                                .result
+                                .as_ref()
+                                .map(|r| format!(" · {r}"))
+                                .unwrap_or_default()
                         )
                     })
                     .collect()

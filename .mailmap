@@ -1,0 +1,7 @@
+# Historical placeholder identities mapped to their real owners
+# (issue #82). History is not rewritten; git log/blame/shortlog
+# apply this mapping for display and attribution.
+Soozism <93069255+Soozism@users.noreply.github.com> sooz <sooz@localhost>
+Muse <noreply@muse.dev> Muse <Muse@local>
+Muse <noreply@muse.dev> Muse <muse@local>
+Muse <noreply@muse.dev> Muse <sooz@localhost>

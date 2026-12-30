@@ -5,7 +5,9 @@ Reviewed with sooz's design skills: `gpui_ui_design`, `rust_ui_design`,
 `ui_motion_design`, `famous_product_design`. Scope: the GPUI shell
 (commit `9e71582`) plus a brief pass over the non-UI crates.
 Screenshots: `docs/screenshots/shell-*-{dark,light}.png`,
-`shell-narrow-dark.png` (960×640), `shell-large-dark.png` (1920×1080).
+`shell-narrow-dark.png` (960×640), `shell-large-dark.png` (1920×1080)
+(the unsuffixed `shell-*.png` originals were deleted as
+unreferenced under issue #82).
 
 > Superseded in part (2026-12-28): demo mode was removed entirely
 > (rows 2/5/8/11/12 describe the then-current opt-in demo), the left

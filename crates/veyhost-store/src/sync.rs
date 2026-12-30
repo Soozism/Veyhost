@@ -54,7 +54,18 @@ use serde::{Deserialize, Serialize};
 pub use serde_json::Value as JsonValue;
 use uuid::Uuid;
 use veyhost_core::{Group, Host, Identity, KnownHost, Snippet, Tag, TunnelRule, Vault, VaultKind};
+pub use veyhost_sync::SyncNotice;
 pub use veyhost_sync::client::ClientError;
+pub use veyhost_sync::client::SyncEventStream;
+
+/// Open the realtime change feed (issue #10) for a signed-in
+/// account. The app keeps one watcher task alive while signed
+/// in and syncs on every notice; periodic sync stays as the
+/// fallback when the feed is down.
+pub async fn sync_event_stream(server_url: &str, token: &str) -> Result<SyncEventStream> {
+    let client = SyncClient::new(server_url)?;
+    Ok(client.events(token).await?)
+}
 use veyhost_sync::client::{SyncClient, normalize_server_url};
 use veyhost_sync::{
     AuthResponse, CreateVaultRequest, DeviceInfo, PasskeyInfo, PullRequest, PushOutcome,
@@ -66,8 +77,8 @@ use zeroize::{Zeroize, Zeroizing};
 use crate::data::{TeamIdentity, VaultData, VaultSettings};
 use crate::{Result as StoreResult, StoreError, UnlockedVault};
 
-pub use veyhost_sync::DEFAULT_SERVER_URL;
 pub use crate::sync_snapshot::merge_snapshot_data;
+pub use veyhost_sync::DEFAULT_SERVER_URL;
 
 /// Scrub every string inside a JSON value (issue #58). Record
 /// JSON can carry passwords/keys (identity records), so sync
@@ -215,6 +226,11 @@ pub struct SyncState {
     /// encrypted payload; cleared on sign-out and on 401.
     #[serde(default)]
     pub token: Option<String>,
+    /// When the session token was last rotated (issue #9);
+    /// `None` for tokens issued before rotation existed, which
+    /// rotate on the next sync.
+    #[serde(default)]
+    pub token_rotated_at: Option<DateTime<Utc>>,
     /// Highest server revision this device has applied.
     #[serde(default)]
     pub last_revision: u64,
@@ -245,6 +261,7 @@ impl Default for SyncState {
             device_id: None,
             device_name: String::new(),
             token: None,
+            token_rotated_at: None,
             last_revision: 0,
             last_synced_at: None,
             records: BTreeMap::new(),
@@ -1430,16 +1447,72 @@ impl SyncSnapshot {
         account_password: &str,
         device_name: &str,
     ) -> Result<SignInOutcome> {
+        self.sign_in_with_totp(
+            register,
+            server_url,
+            email,
+            account_password,
+            None,
+            device_name,
+        )
+        .await
+    }
+
+    /// [`Self::sign_in`] with a TOTP code for accounts that have
+    /// two-factor enabled (issue #9).
+    pub async fn sign_in_with_totp(
+        &mut self,
+        register: bool,
+        server_url: &str,
+        email: &str,
+        account_password: &str,
+        totp_code: Option<&str>,
+        device_name: &str,
+    ) -> Result<SignInOutcome> {
         let server_url = normalize_server_url(server_url)?;
         self.data.sync.server_url = server_url;
         let client = self.client()?;
         let auth = if register {
             client.register(email, account_password).await
         } else {
-            client.login(email, account_password).await
+            client
+                .login_with_totp(email, account_password, totp_code)
+                .await
         }
         .map_err(map_client_err)?;
         self.finish_sign_in(&client, auth, email, device_name).await
+    }
+
+    pub async fn totp_status(&self) -> Result<veyhost_sync::TotpStatusResponse> {
+        let token = self.token()?;
+        self.client()?
+            .totp_status(&token)
+            .await
+            .map_err(map_client_err)
+    }
+
+    pub async fn totp_enroll(&self) -> Result<veyhost_sync::TotpEnrollResponse> {
+        let token = self.token()?;
+        self.client()?
+            .totp_enroll(&token)
+            .await
+            .map_err(map_client_err)
+    }
+
+    pub async fn totp_confirm(&self, code: &str) -> Result<veyhost_sync::TotpStatusResponse> {
+        let token = self.token()?;
+        self.client()?
+            .totp_confirm(&token, code)
+            .await
+            .map_err(map_client_err)
+    }
+
+    pub async fn totp_disable(&self, code: &str) -> Result<veyhost_sync::TotpStatusResponse> {
+        let token = self.token()?;
+        self.client()?
+            .totp_disable(&token, code)
+            .await
+            .map_err(map_client_err)
     }
 
     /// Passkey sign-in (issue #3): request a login ticket, hand the
@@ -1597,6 +1670,7 @@ impl SyncSnapshot {
     /// reported in `team_error`, not hidden and not fatal to the
     /// personal state already applied.
     pub async fn sync_now(&mut self) -> Result<SyncReport> {
+        self.rotate_session_if_due().await;
         let mut report = self.sync_personal().await?;
         if self.data.sync.signed_in() {
             match self.sync_team().await {
@@ -1626,6 +1700,32 @@ impl SyncSnapshot {
             }
         }
         Ok(report)
+    }
+
+    /// Rotating session tokens (issue #9): once a day, exchange
+    /// the stored token for a fresh one (the server deletes the
+    /// old). Best-effort by design — offline or an older server
+    /// without the endpoint must not block sync; the next round
+    /// retries because `token_rotated_at` only moves on success.
+    async fn rotate_session_if_due(&mut self) {
+        let Some(token) = self.data.sync.token.clone() else {
+            return;
+        };
+        let due = self
+            .data
+            .sync
+            .token_rotated_at
+            .is_none_or(|at| Utc::now() - at > chrono::Duration::hours(24));
+        if !due {
+            return;
+        }
+        let Ok(client) = self.client() else {
+            return;
+        };
+        if let Ok(auth) = client.rotate_session(&token).await {
+            self.data.sync.token = Some(auth.token.clone());
+            self.data.sync.token_rotated_at = Some(Utc::now());
+        }
     }
 
     /// One personal delta sync round: pull (merge), push dirty
@@ -1870,6 +1970,7 @@ impl SyncSnapshot {
             let _ = client.logout(&token).await;
         }
         self.data.sync.token = None;
+        self.data.sync.token_rotated_at = None;
         self.data.sync.account_id = None;
         self.data.sync.email = None;
     }
@@ -1936,6 +2037,7 @@ pub async fn adopt_remote_vault(req: AdoptRequest<'_>) -> StoreResult<UnlockedVa
         device_id: Some(device_id),
         device_name: device_name.to_string(),
         token: Some(token.to_string()),
+        token_rotated_at: None,
         last_revision: 0,
         last_synced_at: None,
         records: BTreeMap::new(),
@@ -2018,6 +2120,9 @@ pub async fn adopt_remote_vault(req: AdoptRequest<'_>) -> StoreResult<UnlockedVa
         key,
         wrapped_key: wrapped,
         recovery_wrapped: remote.recovery_wrapped.clone(),
+        // Adopted vault: no biometric slot on this device yet;
+        // the device secret never syncs (#103).
+        biometric_wrapped: None,
         data,
     };
     unlocked.save()?;

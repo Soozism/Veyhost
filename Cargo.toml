@@ -54,7 +54,7 @@ chrono = { version = "0.4", default-features = false, features = ["serde", "cloc
 # io-util for copy_bidirectional, macros/rt for #[tokio::main]/spawn.
 tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "macros", "time", "sync", "io-util", "net", "fs", "signal"] }
 base64 = "0.22"
-rand = "0.9"
+rand = "0.10"
 zeroize = { version = "1", features = ["derive"] }
 
 [workspace.lints.clippy]

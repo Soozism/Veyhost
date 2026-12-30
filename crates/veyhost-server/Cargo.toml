@@ -10,7 +10,7 @@ description = "Veyhost sync server: zero-knowledge encrypted record storage, acc
 veyhost-sync = { path = "../veyhost-sync" }
 # Wrapped-key blob shape validation only; the server never unwraps.
 veyhost-vault = { path = "../veyhost-vault" }
-axum = "0.8"
+axum = { version = "0.8", features = ["ws"] }
 tokio.workspace = true
 serde.workspace = true
 serde_json.workspace = true

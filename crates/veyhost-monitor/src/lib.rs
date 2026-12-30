@@ -15,8 +15,10 @@ pub mod fleet;
 
 pub use collector::{
     COLLECTOR_COMMAND, COLLECTOR_SCRIPT, DiskCounters, DiskRate, FsKb, History, HistoryPoint,
-    HostFacts, MemKb, Metric, NetRate, ProcSample, ProcessInfo, SAMPLE_INTERVAL, Sample, Snapshot,
-    TempReading, collector_script_bytes, derive, normalize_script_line_endings, parse_sample_line,
+    HostFacts, MemKb, Metric, NetRate, ProcSample, ProcessInfo, SAMPLE_INTERVAL,
+    SAMPLE_INTERVALS_SECS, Sample, Snapshot, TempReading, WINDOWS_COLLECTOR_SCRIPT,
+    collector_script_bytes, collector_script_bytes_with_interval, derive,
+    normalize_script_line_endings, parse_sample_line, windows_collector_command,
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -45,10 +47,12 @@ fn parse_u64(field: &'static str, value: &str) -> Result<u64> {
 fn parse_f64(field: &'static str, value: &str) -> Result<f64> {
     // Reject NaN/inf (issue #60): remote text like "inf" parses
     // as f64 and would poison every derived percentage/sort.
-    let parsed = value.parse::<f64>().map_err(|_| ParseError::InvalidNumber {
-        field,
-        value: value.to_string(),
-    })?;
+    let parsed = value
+        .parse::<f64>()
+        .map_err(|_| ParseError::InvalidNumber {
+            field,
+            value: value.to_string(),
+        })?;
     if parsed.is_finite() {
         Ok(parsed)
     } else {
@@ -653,7 +657,8 @@ tmpfs          8589934592           0  8589934592   0% /dev/shm
         assert!(parse_loadavg("inf 0.5 0.5 1/100 42\n").is_err());
         assert!(parse_loadavg("NaN 0.5 0.5 1/100 42\n").is_err());
         assert!(parse_meminfo("MemTotal: 18446744073709551615 kB\n").is_ok());
-        let stat = "1 (init) S 4294967296 1 1 0 -1 4194560 100 0 0 0 10 5 0 0 20 0 1 0 100 1000 100";
+        let stat =
+            "1 (init) S 4294967296 1 1 0 -1 4194560 100 0 0 0 10 5 0 0 20 0 1 0 100 1000 100";
         assert!(parse_proc_pid_stat(stat).is_err());
         assert!(parse_proc_status("Uid:\t4294967296\n").is_err());
         let cpu = CpuTimes {
@@ -664,5 +669,4 @@ tmpfs          8589934592           0  8589934592   0% /dev/shm
         assert_eq!(cpu.total(), u64::MAX);
         assert_eq!(cpu.busy(), 0);
     }
-
 }

@@ -94,6 +94,11 @@ pub struct AuditEntry {
     pub action: AuditAction,
     /// Short human detail (e.g. container name), no secrets.
     pub detail: String,
+    /// Outcome when known (issue #25: host, action and result),
+    /// e.g. "exit 0" / "failed: …". Serde-defaulted so audit logs
+    /// written before results existed still open.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -111,6 +116,9 @@ pub enum AuditAction {
     ReadOnlyRefusal,
     SnippetRun,
     FileTransfer,
+    /// AI BYOK command generated/confirmed (#101). Detail names
+    /// the model only — never the prompt, command, or key.
+    AiCommand,
 }
 
 /// Bounded in-memory audit log (oldest dropped past the cap).
@@ -123,11 +131,22 @@ pub const AUDIT_LOG_CAP: usize = 1_000;
 
 impl AuditLog {
     pub fn record(&mut self, action: AuditAction, host_id: Option<Id>, detail: impl Into<String>) {
+        self.record_result(action, host_id, detail, None);
+    }
+
+    pub fn record_result(
+        &mut self,
+        action: AuditAction,
+        host_id: Option<Id>,
+        detail: impl Into<String>,
+        result: Option<String>,
+    ) {
         self.entries.push(AuditEntry {
             at: Utc::now(),
             host_id,
             action,
             detail: detail.into(),
+            result,
         });
         if self.entries.len() > AUDIT_LOG_CAP {
             let excess = self.entries.len() - AUDIT_LOG_CAP;
@@ -143,6 +162,12 @@ impl AuditLog {
             .filter(|e| e.host_id == Some(host_id))
             .collect()
     }
+}
+
+/// Vault auto-lock decision (issue #25): due only when a limit
+/// is configured and idle time strictly exceeds it.
+pub fn auto_lock_due(idle: std::time::Duration, limit_minutes: Option<u32>) -> bool {
+    limit_minutes.is_some_and(|minutes| idle > std::time::Duration::from_secs(minutes as u64 * 60))
 }
 
 /// Local autocomplete candidates from history, snippet names and
@@ -196,6 +221,7 @@ pub const PALETTE_COMMANDS: &[(&str, &str)] = &[
     ("services", "Services"),
     ("logs", "Logs"),
     ("network", "Network"),
+    ("ops", "Ops"),
     ("tunnels", "Tunnels"),
     ("keys", "Keys"),
     ("snippets", "Snippets"),
@@ -280,6 +306,30 @@ mod tests {
     }
 
     #[test]
+    fn audit_result_and_auto_lock() {
+        // #25: host, action and result; old entries without a
+        // result still deserialize.
+        let host = Uuid::new_v4();
+        let mut log = AuditLog::default();
+        log.record_result(
+            AuditAction::DestructiveOp,
+            Some(host),
+            "Remove container web",
+            Some("exit 0".into()),
+        );
+        assert_eq!(log.entries[0].result.as_deref(), Some("exit 0"));
+        let old: AuditEntry = serde_json::from_str(&format!(
+            r#"{{"at":"2026-12-30T00:00:00Z","host_id":"{host}","action":"connect","detail":"x"}}"#
+        ))
+        .unwrap();
+        assert_eq!(old.result, None);
+        use std::time::Duration;
+        assert!(!auto_lock_due(Duration::from_secs(901), None));
+        assert!(!auto_lock_due(Duration::from_secs(900), Some(15)));
+        assert!(auto_lock_due(Duration::from_secs(901), Some(15)));
+    }
+
+    #[test]
     fn palette_command_matches() {
         assert_eq!(palette_command("docker"), Some("docker"));
         assert_eq!(palette_command("  Tunnels "), Some("tunnels"));
@@ -287,6 +337,7 @@ mod tests {
         assert_eq!(palette_command("s"), None, "too short");
         assert_eq!(palette_command("se"), None, "too short/ambiguous");
         assert_eq!(palette_command("nope"), None);
+        assert_eq!(palette_command("ops"), Some("ops"));
     }
 
     #[test]

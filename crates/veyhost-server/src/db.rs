@@ -2,17 +2,26 @@
 //! small synchronous interface, so the handlers in `lib.rs` and
 //! `passkey.rs` run unchanged on either backend.
 //!
-//! Why a dedicated thread: the sync `postgres` client blocks on its
+//! Why dedicated threads: the sync `postgres` client blocks on its
 //! own Tokio runtime, and calling it from an Axum handler (already
 //! inside a runtime) panics with "cannot start a runtime from
-//! within a runtime". All database work therefore runs on one
-//! `veyhost-db` thread that owns the connection; callers send a
-//! job and block on the reply, exactly as they blocked on the
-//! SQLite connection before. The process-wide mutex in `AppState`
-//! still serializes handlers, so a transaction (begin..commit
-//! across several jobs) can never interleave with another handler
-//! in this process. Across processes (PostgreSQL only), the vault
-//! row lock in `Db::lock_vault_row` serializes push/rotation.
+//! within a runtime". Database work therefore runs on `veyhost-db`
+//! threads that own connections; callers send a job and block on
+//! the reply, exactly as they blocked on the SQLite connection
+//! before.
+//!
+//! Pooling (issue #84): `DbPool` owns N connections (PostgreSQL:
+//! `VEYHOST_DB_POOL_SIZE`, default 4; SQLite: exactly 1, it is a
+//! single-writer file). A handler checks one connection out for
+//! its whole unit of work, so a transaction (begin..commit across
+//! several jobs) is pinned to one connection and can never
+//! interleave with another handler on that connection, while
+//! independent handlers run concurrently on the others. The old
+//! process-wide `AppState` mutex that serialized every handler is
+//! gone; cross-handler/cross-process correctness rests on the
+//! same mechanisms multi-process deployments already relied on:
+//! unique constraints (mapped to 409), transactions, and the
+//! vault row lock in `Db::lock_vault_row` for push/rotation.
 //!
 //! SQL dialect: handlers write SQLite-style `?1` placeholders and
 //! plain relational SQL (TEXT/BIGINT columns, `ON CONFLICT` upserts
@@ -25,6 +34,7 @@
 
 use std::fmt;
 use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use rusqlite::Connection;
@@ -447,8 +457,8 @@ enum Job {
     },
 }
 
-/// Handle to the database thread. Methods take `&mut self`:
-/// callers already hold the `AppState` mutex, and the borrow
+/// Handle to one database thread/connection. Methods take
+/// `&mut self`: a pooled checkout is exclusive, and the borrow
 /// checker then proves one handler drives the connection at a
 /// time (which is what makes multi-job transactions safe).
 pub(crate) struct Db {
@@ -571,6 +581,152 @@ impl Db {
 
     pub(crate) fn ping(&mut self) -> Result<(), DbError> {
         self.send(|reply| Job::Ping { reply })
+    }
+
+    /// Pool-return hygiene: a connection must never go back idle
+    /// inside a transaction (a panicking handler's `Tx` guard
+    /// already rolls back on drop; this is the belt to its
+    /// braces, so the next checkout starts clean either way).
+    fn rollback_if_needed(&mut self) {
+        if self.in_transaction {
+            self.in_transaction = false;
+            let _ = self.send(|reply| Job::Rollback { reply });
+        }
+    }
+}
+
+/// Default PostgreSQL pool size; SQLite is always 1.
+pub(crate) const DEFAULT_POOL_SIZE: usize = 4;
+/// Upper bound: each connection is a thread plus a server-side
+/// backend; beyond this the database, not the pool, is the limit.
+pub(crate) const MAX_POOL_SIZE: usize = 16;
+
+/// Parse `VEYHOST_DB_POOL_SIZE`. Pure for tests. SQLite ignores
+/// the value (single writer; extra connections to `:memory:`
+/// would be different databases), PostgreSQL validates it.
+pub(crate) fn parse_pool_size(value: Option<&str>, backend: Backend) -> Result<usize, DbError> {
+    if backend == Backend::Sqlite {
+        return Ok(1);
+    }
+    match value.map(str::trim).filter(|v| !v.is_empty()) {
+        None => Ok(DEFAULT_POOL_SIZE),
+        Some(raw) => {
+            let size: usize = raw
+                .parse()
+                .map_err(|_| DbError::config("VEYHOST_DB_POOL_SIZE must be a positive integer"))?;
+            if size == 0 || size > MAX_POOL_SIZE {
+                return Err(DbError::config(&format!(
+                    "VEYHOST_DB_POOL_SIZE must be between 1 and {MAX_POOL_SIZE}"
+                )));
+            }
+            Ok(size)
+        }
+    }
+}
+
+struct PoolInner {
+    idle: Mutex<Vec<Db>>,
+    available: Condvar,
+    size: usize,
+    backend: Backend,
+}
+
+/// Connection pool (issue #84): N database threads, checked out
+/// one handler at a time. Clone is cheap (shared inner).
+#[derive(Clone)]
+pub(crate) struct DbPool {
+    inner: Arc<PoolInner>,
+}
+
+impl DbPool {
+    pub(crate) fn open(config: &DatabaseConfig) -> Result<DbPool, DbError> {
+        let size = parse_pool_size(
+            std::env::var("VEYHOST_DB_POOL_SIZE").ok().as_deref(),
+            config.backend(),
+        )?;
+        Self::open_with_size(config, size)
+    }
+
+    pub(crate) fn open_with_size(config: &DatabaseConfig, size: usize) -> Result<DbPool, DbError> {
+        let size = size.clamp(1, MAX_POOL_SIZE);
+        let mut idle = Vec::with_capacity(size);
+        for _ in 0..size {
+            idle.push(Db::open(config)?);
+        }
+        Ok(DbPool {
+            inner: Arc::new(PoolInner {
+                idle: Mutex::new(idle),
+                available: Condvar::new(),
+                size,
+                backend: config.backend(),
+            }),
+        })
+    }
+
+    pub(crate) fn backend(&self) -> Backend {
+        self.inner.backend
+    }
+
+    pub(crate) fn size(&self) -> usize {
+        self.inner.size
+    }
+
+    /// Check one connection out, blocking while all are busy.
+    /// Holders are bounded by the statement timeout, and a nested
+    /// checkout deadlocks exactly as the old non-reentrant
+    /// `AppState` mutex did — handlers must not nest.
+    pub(crate) fn checkout(&self) -> PooledDb {
+        let mut idle = self
+            .inner
+            .idle
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        loop {
+            if let Some(db) = idle.pop() {
+                return PooledDb {
+                    db: Some(db),
+                    pool: self.inner.clone(),
+                };
+            }
+            idle = self
+                .inner
+                .available
+                .wait(idle)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
+    }
+}
+
+/// One checked-out connection; returns to the pool on drop
+/// (rolling back first if a transaction was left open).
+pub(crate) struct PooledDb {
+    db: Option<Db>,
+    pool: Arc<PoolInner>,
+}
+
+impl std::ops::Deref for PooledDb {
+    type Target = Db;
+    fn deref(&self) -> &Db {
+        self.db.as_ref().expect("pooled db present until drop")
+    }
+}
+impl std::ops::DerefMut for PooledDb {
+    fn deref_mut(&mut self) -> &mut Db {
+        self.db.as_mut().expect("pooled db present until drop")
+    }
+}
+impl Drop for PooledDb {
+    fn drop(&mut self) {
+        if let Some(mut db) = self.db.take() {
+            db.rollback_if_needed();
+            let mut idle = self
+                .pool
+                .idle
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            idle.push(db);
+            self.pool.available.notify_one();
+        }
     }
 }
 
@@ -1131,5 +1287,62 @@ mod tests {
             .unwrap();
         assert_eq!(missing, None);
         db.ping().unwrap();
+    }
+
+    #[test]
+    fn pool_size_parsing() {
+        assert_eq!(parse_pool_size(None, Backend::Postgres).unwrap(), 4);
+        assert_eq!(parse_pool_size(Some(" 8 "), Backend::Postgres).unwrap(), 8);
+        assert_eq!(parse_pool_size(Some(""), Backend::Postgres).unwrap(), 4);
+        assert!(parse_pool_size(Some("0"), Backend::Postgres).is_err());
+        assert!(parse_pool_size(Some("17"), Backend::Postgres).is_err());
+        assert!(parse_pool_size(Some("many"), Backend::Postgres).is_err());
+        assert_eq!(parse_pool_size(Some("8"), Backend::Sqlite).unwrap(), 1);
+        assert_eq!(parse_pool_size(None, Backend::Sqlite).unwrap(), 1);
+    }
+
+    #[test]
+    fn pool_checkouts_run_concurrently_and_return_clean() {
+        let path =
+            std::env::temp_dir().join(format!("veyhost-pool-test-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let config = DatabaseConfig::Sqlite(path.to_string_lossy().into_owned());
+        let pool = DbPool::open_with_size(&config, 3).unwrap();
+        assert_eq!(pool.size(), 3);
+        {
+            let mut db = pool.checkout();
+            db.execute_batch("CREATE TABLE t (id TEXT PRIMARY KEY)")
+                .unwrap();
+        }
+        // Three simultaneous checkouts: a size-1 pool (or the old
+        // global mutex) would deadlock here.
+        let mut held: Vec<PooledDb> = (0..3).map(|_| pool.checkout()).collect();
+        for (i, db) in held.iter_mut().enumerate() {
+            db.execute("INSERT INTO t VALUES (?1)", params![format!("row-{i}")])
+                .unwrap();
+        }
+        // A transaction left open at return is rolled back, so the
+        // next checkout of that connection starts clean.
+        {
+            let mut tx = held[0].transaction().unwrap();
+            tx.execute("INSERT INTO t VALUES (?1)", params!["rolled-back"])
+                .unwrap();
+            std::mem::forget(tx); // simulate a handler dying mid-tx
+        }
+        drop(held);
+        let mut db = pool.checkout();
+        let count: i64 = db
+            .query_row("SELECT COUNT(*) FROM t", params![], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 3);
+        let mut tx = db.transaction().unwrap();
+        tx.execute("INSERT INTO t VALUES (?1)", params!["after"])
+            .unwrap();
+        tx.commit().unwrap();
+        drop(db);
+        drop(pool);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("db-wal"));
+        let _ = std::fs::remove_file(path.with_extension("db-shm"));
     }
 }

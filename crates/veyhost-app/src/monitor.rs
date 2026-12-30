@@ -9,7 +9,9 @@
 
 use std::time::{Duration, Instant};
 
-use gpui::{AnyElement, Context, Div, FontWeight, Role, SharedString, div, prelude::*, px, rgb};
+use gpui::{
+    AnyElement, Context, Div, Entity, FontWeight, Role, SharedString, div, prelude::*, px, rgb,
+};
 use gpui_kit_assets::IconName;
 use uuid::Uuid;
 use veyhost_monitor::{History, HistoryPoint, Metric, ProcessInfo, Sample, Snapshot};
@@ -21,14 +23,117 @@ use crate::shell::{HostInfo, Shell, Tab};
 use crate::theme::*;
 
 /// A sample older than this (more than two missed 2 s samples) is
-/// stale: banner, muted values, age always visible.
+/// stale: banner, muted values, age always visible. At slower
+/// background cadences the threshold scales (see
+/// `HostMonitor::stale_after`).
 pub(crate) const STALE_AFTER: Duration = Duration::from_secs(5);
+
+/// Collector cadences (issue #90): 2 s for the host being
+/// watched on the Monitor tab, 10 s for other hosts / other
+/// tabs, 15 s while the window is inactive. History and alerts
+/// keep working at the slower cadence; rates derive from real
+/// elapsed time.
+pub(crate) const CADENCE_LIVE_SECS: u64 = 2;
+pub(crate) const CADENCE_BACKGROUND_SECS: u64 = 10;
+pub(crate) const CADENCE_INACTIVE_SECS: u64 = 15;
+/// Slowing down waits this long so brief focus/tab flips do not
+/// restart collectors; speeding up applies immediately.
+const CADENCE_SLOW_DEBOUNCE: Duration = Duration::from_secs(3);
+
+/// Desired collector cadence for one host. Pure for tests.
+pub(crate) fn desired_cadence(window_active: bool, watched: bool) -> u64 {
+    if !window_active {
+        CADENCE_INACTIVE_SECS
+    } else if watched {
+        CADENCE_LIVE_SECS
+    } else {
+        CADENCE_BACKGROUND_SECS
+    }
+}
+
+/// Stale threshold for a cadence: two missed samples plus slack,
+/// never tighter than the live-cadence threshold.
+pub(crate) fn stale_after(interval_secs: u64) -> Duration {
+    STALE_AFTER.max(Duration::from_secs(interval_secs * 2 + 1))
+}
 /// Chart history window shown in the overview band.
 const HISTORY_WINDOW_S: f64 = 180.0;
-/// Process rows rendered at once (sorted/filtered first). The footer
-/// says how many of how many are shown; full virtualization is a
-/// shell-wide follow-up (issue #1 acceptance).
-const MAX_PROCESS_ROWS: usize = 100;
+/// Fixed process-row height: the table is windowed (issue #1
+/// virtualization), so every row must measure the same for the
+/// spacer math in [`process_window`] to keep the scrollbar honest
+/// over 10,000+ rows while only the visible slice is rendered.
+pub(crate) const PROCESS_ROW_H: f32 = 32.0;
+/// Extra rows rendered above/below the viewport so a fast scroll
+/// does not flash blank space before the next frame.
+const PROCESS_OVERSCAN: usize = 8;
+
+/// Visible row range for the windowed process table. `offset_y`
+/// is the GPUI scroll offset (negative as content scrolls up);
+/// `viewport_h` may be 0 before first layout, in which case a
+/// conservative first screen is rendered. The range is clamped
+/// so a stale offset after the list shrinks (search, processes
+/// exiting) still shows the tail instead of blank space.
+pub(crate) fn process_window(
+    total: usize,
+    offset_y: f32,
+    viewport_h: f32,
+) -> std::ops::Range<usize> {
+    if total == 0 {
+        return 0..0;
+    }
+    let viewport = if viewport_h > 0.0 { viewport_h } else { 320.0 };
+    let visible = (viewport / PROCESS_ROW_H).ceil() as usize + 1;
+    let first = ((-offset_y).max(0.0) / PROCESS_ROW_H).floor() as usize;
+    let start = first
+        .saturating_sub(PROCESS_OVERSCAN)
+        .min(total.saturating_sub(1));
+    let end = (first + visible + PROCESS_OVERSCAN).min(total);
+    start..end.max(start + 1).min(total)
+}
+
+/// Overview-band charts in display order; index matches
+/// `Shell::chart_entities` (issue #86 separate chart entities).
+pub(crate) const CHART_METRICS: [Metric; 5] = [
+    Metric::Cpu,
+    Metric::Memory,
+    Metric::Disk,
+    Metric::Network,
+    Metric::Load,
+];
+
+/// Sorted/filtered process rows cached across frames (issue
+/// #86): re-sorting (with per-row lowercase allocations) on every
+/// repaint was pure waste between 2 s samples. Keyed by everything
+/// that can change the result; a hit reuses the owned rows.
+pub(crate) struct ProcRowsCache {
+    host_id: Option<Uuid>,
+    samples: u64,
+    query: String,
+    sort: ProcSort,
+    descending: bool,
+    tree: bool,
+    pub rows: std::rc::Rc<Vec<ProcessInfo>>,
+    pub depths: std::rc::Rc<std::collections::HashMap<u32, usize>>,
+}
+
+impl ProcRowsCache {
+    fn matches(
+        &self,
+        host_id: Option<Uuid>,
+        samples: u64,
+        query: &str,
+        sort: ProcSort,
+        descending: bool,
+        tree: bool,
+    ) -> bool {
+        self.host_id == host_id
+            && self.samples == samples
+            && self.query == query
+            && self.sort == sort
+            && self.descending == descending
+            && self.tree == tree
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum MonitorState {
@@ -52,6 +157,10 @@ pub(crate) struct HostMonitor {
     pub history: History,
     pub last_sample_at: Option<Instant>,
     pub samples: u64,
+    /// Applied collector cadence (issue #90).
+    pub interval_secs: u64,
+    /// Slower cadence waiting out the debounce, if any.
+    pending_interval: Option<(u64, Instant)>,
     prev_sample: Option<Sample>,
     prev_sample_at: Option<Instant>,
 }
@@ -65,6 +174,8 @@ impl HostMonitor {
             history: History::default(),
             last_sample_at: None,
             samples: 0,
+            interval_secs: CADENCE_LIVE_SECS,
+            pending_interval: None,
             prev_sample: None,
             prev_sample_at: None,
         }
@@ -102,7 +213,9 @@ impl HostMonitor {
 
     pub fn is_stale(&self, now: Instant) -> bool {
         match self.state {
-            MonitorState::Live => self.age(now).is_some_and(|age| age > STALE_AFTER),
+            MonitorState::Live => self
+                .age(now)
+                .is_some_and(|age| age > stale_after(self.interval_secs)),
             MonitorState::Disconnected | MonitorState::Error(_) | MonitorState::Paused => {
                 self.snapshot.is_some()
             }
@@ -278,6 +391,59 @@ impl Shell {
         host_id.and_then(|id| self.monitors.get(&id))
     }
 
+    /// Desired collector cadence for `host_id` right now
+    /// (issue #90): watched = selected host on the Monitor tab.
+    pub(crate) fn cadence_for(&self, host_id: Uuid) -> u64 {
+        let watched = self.tab == Tab::Monitor && self.host().and_then(|h| h.id) == Some(host_id);
+        desired_cadence(self.window_active, watched)
+    }
+
+    /// Apply cadence changes (called on the 1 s ticker): speed
+    /// up immediately when a host becomes watched/active, slow
+    /// down only after the debounce so focus flips do not
+    /// restart collectors. Restarting keeps the snapshot and
+    /// rate history; only the channel is replaced.
+    pub(crate) fn reconcile_monitor_cadence(&mut self) {
+        let now = Instant::now();
+        let mut restarts: Vec<(u64, u64)> = Vec::new();
+        let host_ids: Vec<Uuid> = self.monitors.keys().copied().collect();
+        for host_id in host_ids {
+            let desired = self.cadence_for(host_id);
+            let Some(monitor) = self.monitors.get_mut(&host_id) else {
+                continue;
+            };
+            if !matches!(monitor.state, MonitorState::Live | MonitorState::Starting) {
+                monitor.pending_interval = None;
+                continue;
+            }
+            if desired == monitor.interval_secs {
+                monitor.pending_interval = None;
+            } else if desired < monitor.interval_secs {
+                monitor.interval_secs = desired;
+                monitor.pending_interval = None;
+                restarts.push((monitor.owner_session, desired));
+            } else {
+                match monitor.pending_interval {
+                    Some((pending, since))
+                        if pending == desired
+                            && now.duration_since(since) >= CADENCE_SLOW_DEBOUNCE =>
+                    {
+                        monitor.interval_secs = desired;
+                        monitor.pending_interval = None;
+                        restarts.push((monitor.owner_session, desired));
+                    }
+                    Some((pending, _)) if pending == desired => {}
+                    _ => monitor.pending_interval = Some((desired, now)),
+                }
+            }
+        }
+        for (session_id, interval_secs) in restarts {
+            if let Some(session) = self.term_sessions.iter().find(|t| t.id == session_id) {
+                session.start_monitor(interval_secs);
+            }
+        }
+    }
+
     /// A session just connected: attach the host's collector to it
     /// unless another live session already carries it.
     pub(crate) fn ensure_monitor(&mut self, session_id: u64, host_id: Uuid) {
@@ -304,6 +470,7 @@ impl Shell {
         if already {
             return;
         }
+        let interval_secs = self.cadence_for(host_id);
         let monitor = self
             .monitors
             .entry(host_id)
@@ -312,8 +479,10 @@ impl Shell {
         if monitor.state != MonitorState::Live {
             monitor.state = MonitorState::Starting;
         }
+        monitor.interval_secs = interval_secs;
+        monitor.pending_interval = None;
         if let Some(session) = self.term_sessions.iter().find(|t| t.id == session_id) {
-            session.start_monitor();
+            session.start_monitor(interval_secs);
         }
     }
 
@@ -345,14 +514,17 @@ impl Shell {
                     .monitors
                     .get(&host_id)
                     .is_some_and(|m| m.state == MonitorState::Paused);
+                let interval_secs = self.cadence_for(host_id);
                 if let Some(monitor) = self.monitors.get_mut(&host_id) {
                     monitor.owner_session = next;
                     if !paused {
                         monitor.state = MonitorState::Starting;
+                        monitor.interval_secs = interval_secs;
+                        monitor.pending_interval = None;
                     }
                 }
                 if !paused && let Some(session) = self.term_sessions.iter().find(|t| t.id == next) {
-                    session.start_monitor();
+                    session.start_monitor(interval_secs);
                 }
             }
             None => {
@@ -377,13 +549,16 @@ impl Shell {
             .find(|t| t.host_id == host_id && t.is_shell() && t.state == SessionState::Connected)
         {
             let session_id = session.id;
-            session.start_monitor();
+            let interval_secs = self.cadence_for(host_id);
+            session.start_monitor(interval_secs);
             let monitor = self
                 .monitors
                 .entry(host_id)
                 .or_insert_with(|| HostMonitor::new(session_id));
             monitor.owner_session = session_id;
             monitor.state = MonitorState::Starting;
+            monitor.interval_secs = interval_secs;
+            monitor.pending_interval = None;
         }
     }
 
@@ -421,7 +596,6 @@ impl Shell {
             self.proc_sort_desc,
         )
         .into_iter()
-        .take(MAX_PROCESS_ROWS)
         .map(|p| p.pid)
         .collect()
     }
@@ -444,6 +618,35 @@ impl Shell {
                     .collect()
             }
             _ => raw,
+        }
+    }
+
+    /// Push the selected host's current series into the chart
+    /// entities (issue #86). The ticker calls this at chart-frame
+    /// cadence with `notify = true` so only the charts repaint;
+    /// `Shell::render` calls it with `notify = false` so a fresh
+    /// shell frame (new sample, host switch) never shows a stale
+    /// series for one frame. No monitor: charts clear.
+    pub(crate) fn refresh_chart_entities(&mut self, cx: &mut Context<Self>, notify: bool) {
+        let host_id = self.host().and_then(|h| h.id);
+        let stale = self
+            .monitor_for(host_id)
+            .is_some_and(|m| m.is_stale(Instant::now()));
+        let colors = [cpu(), memory(), disk(), network(), gpu()];
+        for (index, metric) in CHART_METRICS.into_iter().enumerate() {
+            let series = match self.monitor_for(host_id) {
+                Some(monitor) if monitor.snapshot.is_some() => self.live_series(monitor, metric),
+                _ => Vec::new(),
+            };
+            let color = if stale { text_faint() } else { colors[index] };
+            let entity = self.chart_entities[index].clone();
+            entity.update(cx, |chart, cx| {
+                if notify {
+                    chart.set(series, color, cx);
+                } else {
+                    chart.apply(series, color);
+                }
+            });
         }
     }
 
@@ -487,8 +690,9 @@ impl Shell {
             )),
             MonitorState::Live if stale => Some((
                 format!(
-                    "Stale data — no sample for {} (collector sends every 2s). The connection may be struggling.",
-                    fmt_age(age).trim_end_matches(" ago")
+                    "Stale data — no sample for {} (collector sends every {}s). The connection may be struggling.",
+                    fmt_age(age).trim_end_matches(" ago"),
+                    monitor.interval_secs
                 ),
                 warning(),
                 true,
@@ -579,7 +783,8 @@ impl Shell {
             .text_color(rgb(text_faint()))
             .child(icon(IconName::Activity, 12., text_faint()))
             .child(format!(
-                "Agentless collector over SSH · sample every 2s · updated {} · {} samples · nothing installed on the server",
+                "Agentless collector over SSH · sample every {}s · updated {} · {} samples · nothing installed on the server",
+                monitor.interval_secs,
                 fmt_age(age),
                 monitor.samples
             ))
@@ -623,7 +828,7 @@ impl Shell {
             ),
             Some(MonitorState::Starting) => (
                 "Waiting for the first sample",
-                "The agentless collector is starting over the SSH connection. It reads /proc and /sys on the server and streams a sample every 2 seconds; nothing is installed.".into(),
+                "The agentless collector is starting over the SSH connection. It reads /proc and /sys on the server and streams a sample every 2 seconds while you watch (slower in the background); nothing is installed.".into(),
                 info(),
             ),
             _ if connecting => (
@@ -633,7 +838,7 @@ impl Shell {
             ),
             _ if has_live_session => (
                 "Waiting for the first sample",
-                "The agentless collector runs over the existing SSH connection and streams a sample every 2 seconds; nothing is installed on the server.".into(),
+                "The agentless collector runs over the existing SSH connection and streams a sample every 2 seconds while you watch (slower in the background); nothing is installed on the server.".into(),
                 info(),
             ),
             _ => (
@@ -713,7 +918,7 @@ impl Shell {
         card.into_any_element()
     }
 
-    fn overview_band(&self, monitor: &HostMonitor, snapshot: &Snapshot, stale: bool) -> Div {
+    fn overview_band(&self, _monitor: &HostMonitor, snapshot: &Snapshot, stale: bool) -> Div {
         let cpu_value = snapshot
             .cpu_percent
             .map(|p| format!("{p:.0}%"))
@@ -771,7 +976,7 @@ impl Shell {
                 cpu(),
                 cpu_value,
                 cpu_sub,
-                self.live_series(monitor, Metric::Cpu),
+                self.chart_entities[0].clone(),
                 stale,
             ))
             .child(self.live_metric_card(
@@ -780,7 +985,7 @@ impl Shell {
                 memory(),
                 fmt_bytes(snapshot.mem.used_bytes()),
                 mem_sub,
-                self.live_series(monitor, Metric::Memory),
+                self.chart_entities[1].clone(),
                 stale,
             ))
             .child(self.live_metric_card(
@@ -789,7 +994,7 @@ impl Shell {
                 disk(),
                 disk_value,
                 disk_sub,
-                self.live_series(monitor, Metric::Disk),
+                self.chart_entities[2].clone(),
                 stale,
             ))
             .child(self.live_metric_card(
@@ -798,7 +1003,7 @@ impl Shell {
                 network(),
                 net_value,
                 net_sub,
-                self.live_series(monitor, Metric::Network),
+                self.chart_entities[3].clone(),
                 stale,
             ))
             .child(self.live_metric_card(
@@ -812,7 +1017,7 @@ impl Shell {
                     snapshot.load.fifteen,
                     fmt_uptime(snapshot.uptime_s)
                 ),
-                self.live_series(monitor, Metric::Load),
+                self.chart_entities[4].clone(),
                 stale,
             ))
     }
@@ -825,7 +1030,7 @@ impl Shell {
         color: u32,
         value: String,
         sub: String,
-        series: Vec<Option<f32>>,
+        chart: Entity<charts::FlowChart>,
         stale: bool,
     ) -> Div {
         let value_color = if stale { text_muted() } else { text() };
@@ -878,7 +1083,7 @@ impl Shell {
                             .child(sub),
                     ),
             )
-            .child(charts::flow_chart(series, chart_color, 38.))
+            .child(chart)
     }
 
     fn detail_card(&self, title: &str, ic: IconName, color: u32) -> Div {
@@ -1080,6 +1285,34 @@ impl Shell {
                 muted(warning()),
             ));
         }
+        if let Some(pending) = snapshot.pending_updates {
+            system = system.child(self.detail_row(
+                "Updates".into(),
+                if pending == 0 {
+                    "up to date".into()
+                } else {
+                    format!("{pending} pending")
+                },
+                None,
+                muted(if pending == 0 { success() } else { warning() }),
+            ));
+        }
+        for (device, verdict) in snapshot.smart.iter().take(4) {
+            system = system.child(self.detail_row(
+                format!("SMART {device}"),
+                match verdict {
+                    Some(true) => "PASSED".into(),
+                    Some(false) => "FAILED".into(),
+                    None => "unknown".into(),
+                },
+                None,
+                muted(match verdict {
+                    Some(true) => success(),
+                    Some(false) => danger(),
+                    None => info(),
+                }),
+            ));
+        }
 
         div()
             .flex()
@@ -1099,33 +1332,65 @@ impl Shell {
         snapshot: &Snapshot,
         stale: bool,
     ) -> Div {
-        let sorted = sorted_processes(
-            &snapshot.processes,
-            &self.process_query,
-            self.proc_sort,
-            self.proc_sort_desc,
-        );
-        // Tree view (#100): parent-before-children order with
-        // depth, only without a search query (a filtered tree
-        // would hide parents and mislead).
-        let (rows, depths): (Vec<&ProcessInfo>, std::collections::HashMap<u32, usize>) =
-            if self.proc_tree_view && self.process_query.trim().is_empty() {
-                let forest = veyhost_monitor::fleet::process_tree(&snapshot.processes);
-                let flat = veyhost_monitor::fleet::flatten_process_tree(&forest);
-                let by_pid: std::collections::HashMap<u32, &ProcessInfo> = snapshot
-                    .processes
-                    .iter()
-                    .map(|p| (p.pid, p))
-                    .collect();
-                (
-                    flat.iter()
-                        .filter_map(|(pid, _)| by_pid.get(pid).copied())
-                        .collect(),
-                    flat.into_iter().collect(),
+        // Cached sorted rows (issue #86): recomputed only when
+        // the sample, query, sort or tree mode changes, not on
+        // every repaint between samples.
+        let (rows, depths) = {
+            let mut cache = self.proc_rows_cache.borrow_mut();
+            let hit = cache.as_ref().is_some_and(|c| {
+                c.matches(
+                    host_id,
+                    monitor.samples,
+                    &self.process_query,
+                    self.proc_sort,
+                    self.proc_sort_desc,
+                    self.proc_tree_view,
                 )
-            } else {
-                (sorted, std::collections::HashMap::new())
-            };
+            });
+            if !hit {
+                // Tree view (#100): parent-before-children order
+                // with depth, only without a search query (a
+                // filtered tree would hide parents and mislead).
+                let (rows, depths): (Vec<ProcessInfo>, std::collections::HashMap<u32, usize>) =
+                    if self.proc_tree_view && self.process_query.trim().is_empty() {
+                        let forest = veyhost_monitor::fleet::process_tree(&snapshot.processes);
+                        let flat = veyhost_monitor::fleet::flatten_process_tree(&forest);
+                        let by_pid: std::collections::HashMap<u32, &ProcessInfo> =
+                            snapshot.processes.iter().map(|p| (p.pid, p)).collect();
+                        (
+                            flat.iter()
+                                .filter_map(|(pid, _)| by_pid.get(pid).copied().cloned())
+                                .collect(),
+                            flat.into_iter().collect(),
+                        )
+                    } else {
+                        (
+                            sorted_processes(
+                                &snapshot.processes,
+                                &self.process_query,
+                                self.proc_sort,
+                                self.proc_sort_desc,
+                            )
+                            .into_iter()
+                            .cloned()
+                            .collect(),
+                            std::collections::HashMap::new(),
+                        )
+                    };
+                *cache = Some(ProcRowsCache {
+                    host_id,
+                    samples: monitor.samples,
+                    query: self.process_query.clone(),
+                    sort: self.proc_sort,
+                    descending: self.proc_sort_desc,
+                    tree: self.proc_tree_view,
+                    rows: std::rc::Rc::new(rows),
+                    depths: std::rc::Rc::new(depths),
+                });
+            }
+            let cache = cache.as_ref().expect("cache filled above");
+            (cache.rows.clone(), cache.depths.clone())
+        };
         let total = rows.len();
         let narrow = self.viewport_w < breakpoints::COMPACT;
 
@@ -1178,10 +1443,12 @@ impl Shell {
                                             "Tree: off"
                                         },
                                     )
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.proc_tree_view = !this.proc_tree_view;
-                                        cx.notify();
-                                    })),
+                                    .on_click(cx.listener(
+                                        |this, _, _, cx| {
+                                            this.proc_tree_view = !this.proc_tree_view;
+                                            cx.notify();
+                                        },
+                                    )),
                                 )
                                 .when_some(host_id, |el, host_id| {
                                     el.child(
@@ -1284,7 +1551,16 @@ impl Shell {
         header = header.child(div().w(px(110.)).flex_shrink_0().child("State"));
         table = table.child(header);
 
+        let scroll = self.scroll_state("real-process-rows");
+        let window = process_window(total, scroll.offset_y(), scroll.viewport_height());
         let mut rows_div = div().flex().flex_col();
+        if window.start > 0 {
+            rows_div = rows_div.child(
+                div()
+                    .flex_shrink_0()
+                    .h(px(window.start as f32 * PROCESS_ROW_H)),
+            );
+        }
         if rows.is_empty() {
             rows_div = rows_div.child(
                 div()
@@ -1300,7 +1576,7 @@ impl Shell {
             );
         }
 
-        for process in rows.into_iter().take(MAX_PROCESS_ROWS) {
+        for process in rows.iter().skip(window.start).take(window.len()) {
             let pid = process.pid;
             let active = self.selected_pid == Some(pid);
             let state_color = match process.state.as_str() {
@@ -1319,8 +1595,9 @@ impl Shell {
                 .relative()
                 .flex()
                 .items_center()
+                .flex_shrink_0()
+                .h(px(PROCESS_ROW_H))
                 .px_4()
-                .py(px(7.))
                 .cursor_pointer()
                 .text_size(px(12.5))
                 .when(active, |el| el.bg(selection()))
@@ -1396,10 +1673,17 @@ impl Shell {
             );
             rows_div = rows_div.child(row);
         }
+        if window.end < total {
+            rows_div = rows_div.child(
+                div()
+                    .flex_shrink_0()
+                    .h(px((total - window.end) as f32 * PROCESS_ROW_H)),
+            );
+        }
 
         table
             .child(scroll_area(
-                &self.scroll_state("real-process-rows"),
+                &scroll,
                 div().flex_1().min_h(px(0.)),
                 rows_div,
             ))
@@ -1416,8 +1700,9 @@ impl Shell {
                     .text_size(px(scaled(type_scale::CAPTION)))
                     .text_color(rgb(text_faint()))
                     .child(format!(
-                        "Showing {} of {} processes · sorted by {}{}",
-                        total.min(MAX_PROCESS_ROWS),
+                        "Rows {}–{} of {} processes · sorted by {}{}",
+                        if total == 0 { 0 } else { window.start + 1 },
+                        window.end,
                         total,
                         self.proc_sort.label(),
                         if self.proc_sort_desc {
@@ -1436,6 +1721,12 @@ impl Shell {
                                 .unwrap_or_default();
                             let cmd_term = command.clone();
                             let cmd_kill = command.clone();
+                            let cmd_tree = command.clone();
+                            let tree_pids = veyhost_monitor::fleet::descendant_pids(
+                                &snapshot.processes,
+                                pid,
+                            );
+                            let tree_count = tree_pids.len();
                             div()
                                 .flex()
                                 .items_center()
@@ -1450,6 +1741,7 @@ impl Shell {
                                                     pid,
                                                     command: cmd_term.clone(),
                                                     kill: false,
+                                                    tree_pids: Vec::new(),
                                                 },
                                             );
                                             cx.notify();
@@ -1464,10 +1756,30 @@ impl Shell {
                                                     pid,
                                                     command: cmd_kill.clone(),
                                                     kill: true,
+                                                    tree_pids: Vec::new(),
                                                 },
                                             );
                                             cx.notify();
                                         })),
+                                )
+                                .child(
+                                    tool_button(
+                                        "proc-terminate-tree",
+                                        IconName::Square,
+                                        &format!("Terminate tree ({tree_count})"),
+                                    )
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.confirm = Some(
+                                            crate::shell::Confirm::ProcessAction {
+                                                host_id,
+                                                pid,
+                                                command: cmd_tree.clone(),
+                                                kill: false,
+                                                tree_pids: tree_pids.clone(),
+                                            },
+                                        );
+                                        cx.notify();
+                                    })),
                                 )
                                 .child(
                                     tool_button("proc-renice", IconName::ArrowDown, "Renice +5")
@@ -1523,5 +1835,62 @@ impl Shell {
             .iter()
             .find(|p| p.pid == pid)
             .cloned()
+    }
+}
+
+#[cfg(test)]
+mod process_window_tests {
+    use super::{PROCESS_ROW_H, process_window};
+
+    #[test]
+    fn ten_thousand_rows_render_only_a_window() {
+        // Issue #1 acceptance: a 10,000-row table. At the top and
+        // mid-scroll only viewport+overscan rows exist as elements.
+        let top = process_window(10_000, 0.0, 320.0);
+        assert_eq!(top.start, 0);
+        assert!(top.len() < 40, "{top:?}");
+        let mid = process_window(10_000, -5_000.0 * PROCESS_ROW_H, 320.0);
+        assert!(mid.contains(&5_000), "{mid:?}");
+        assert!(mid.len() < 40, "{mid:?}");
+        let bottom = process_window(10_000, -10_000.0 * PROCESS_ROW_H, 320.0);
+        assert_eq!(bottom.end, 10_000);
+    }
+
+    #[test]
+    fn stale_offset_and_empty_list_are_clamped() {
+        assert_eq!(process_window(0, -500.0, 320.0), 0..0);
+        let shrunk = process_window(3, -100_000.0, 320.0);
+        assert!(shrunk.end <= 3 && !shrunk.is_empty(), "{shrunk:?}");
+        // Before first layout the viewport is unknown: still a
+        // bounded first screen, never the whole list.
+        assert!(process_window(10_000, 0.0, 0.0).len() < 40);
+    }
+}
+
+#[cfg(test)]
+mod cadence_tests {
+    use super::*;
+
+    #[test]
+    fn cadence_policy() {
+        assert_eq!(desired_cadence(true, true), CADENCE_LIVE_SECS);
+        assert_eq!(desired_cadence(true, false), CADENCE_BACKGROUND_SECS);
+        assert_eq!(desired_cadence(false, true), CADENCE_INACTIVE_SECS);
+        assert_eq!(desired_cadence(false, false), CADENCE_INACTIVE_SECS);
+        // Every cadence the app can pick is collector-legal.
+        for secs in [
+            CADENCE_LIVE_SECS,
+            CADENCE_BACKGROUND_SECS,
+            CADENCE_INACTIVE_SECS,
+        ] {
+            assert!(veyhost_monitor::SAMPLE_INTERVALS_SECS.contains(&secs));
+        }
+    }
+
+    #[test]
+    fn stale_threshold_scales_with_cadence() {
+        assert_eq!(stale_after(2), Duration::from_secs(5));
+        assert_eq!(stale_after(10), Duration::from_secs(21));
+        assert_eq!(stale_after(15), Duration::from_secs(31));
     }
 }

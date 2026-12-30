@@ -73,6 +73,10 @@ pub struct AppearanceSettings {
     pub terminal_font_size: u8,
     pub terminal_cursor: TerminalCursor,
     pub ui_scale: u8,
+    /// Fleet alert thresholds, percent (issue #13).
+    pub alert_cpu_percent: u8,
+    pub alert_memory_percent: u8,
+    pub alert_disk_percent: u8,
 }
 
 impl Default for AppearanceSettings {
@@ -88,7 +92,10 @@ impl Default for AppearanceSettings {
             terminal_font_size: 13,
             terminal_cursor: TerminalCursor::Auto,
             ui_scale: 100,
-}
+            alert_cpu_percent: 90,
+            alert_memory_percent: 90,
+            alert_disk_percent: 85,
+        }
     }
 }
 
@@ -153,6 +160,21 @@ impl AppearanceSettings {
                         settings.ui_scale = scale;
                     }
                 }
+                "alert_cpu_percent" => {
+                    if let Ok(v) = value.parse::<u8>() {
+                        settings.alert_cpu_percent = v.clamp(50, 100);
+                    }
+                }
+                "alert_memory_percent" => {
+                    if let Ok(v) = value.parse::<u8>() {
+                        settings.alert_memory_percent = v.clamp(50, 100);
+                    }
+                }
+                "alert_disk_percent" => {
+                    if let Ok(v) = value.parse::<u8>() {
+                        settings.alert_disk_percent = v.clamp(50, 100);
+                    }
+                }
                 "window_x" => wx = value.parse().ok(),
                 "window_y" => wy = value.parse().ok(),
                 "window_w" => ww = value.parse().ok(),
@@ -199,7 +221,10 @@ impl AppearanceSettings {
              terminal_font={}\n\
              terminal_font_size={}\n\
              terminal_cursor={}\n\
-             ui_scale={}\n{window}",
+             ui_scale={}\n\
+             alert_cpu_percent={}\n\
+             alert_memory_percent={}\n\
+             alert_disk_percent={}\n{window}",
             self.theme_pref.id(),
             self.preset.id(),
             self.terminal_scheme.id(),
@@ -209,7 +234,20 @@ impl AppearanceSettings {
             self.terminal_font_size,
             self.terminal_cursor.id(),
             self.ui_scale,
+            self.alert_cpu_percent,
+            self.alert_memory_percent,
+            self.alert_disk_percent,
         )
+    }
+
+    /// Alert thresholds for the fleet engine (issue #13).
+    pub fn alert_thresholds(&self) -> veyhost_monitor::fleet::AlertThresholds {
+        veyhost_monitor::fleet::AlertThresholds {
+            cpu_percent: f64::from(self.alert_cpu_percent),
+            memory_percent: f64::from(self.alert_memory_percent),
+            disk_percent: f64::from(self.alert_disk_percent),
+            hysteresis_percent: 5.0,
+        }
     }
 
     /// Load from `path`; any error (missing file included) yields
@@ -253,6 +291,9 @@ mod tests {
             terminal_font_size: 15,
             terminal_cursor: TerminalCursor::Beam,
             ui_scale: 125,
+            alert_cpu_percent: 80,
+            alert_memory_percent: 75,
+            alert_disk_percent: 70,
             window: Some(WindowState {
                 x: -100.0,
                 y: 50.0,
@@ -262,6 +303,17 @@ mod tests {
             }),
         };
         assert_eq!(AppearanceSettings::parse(&settings.serialize()), settings);
+    }
+
+    #[test]
+    fn alert_thresholds_clamp_and_default() {
+        let settings = AppearanceSettings::parse(
+            "alert_cpu_percent=10\nalert_memory_percent=95\nalert_disk_percent=banana\n",
+        );
+        assert_eq!(settings.alert_cpu_percent, 50);
+        assert_eq!(settings.alert_memory_percent, 95);
+        assert_eq!(settings.alert_disk_percent, 85);
+        assert_eq!(settings.alert_thresholds().cpu_percent, 50.0);
     }
 
     #[test]

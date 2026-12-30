@@ -38,7 +38,9 @@ pub(crate) const TERM_LINE_HEIGHT: f32 = 18.0;
 /// Line height for a font size: 18px at the 13px default,
 /// scaling proportionally.
 pub(crate) fn term_line_height(font_size: f32) -> f32 {
-    (font_size * TERM_LINE_HEIGHT / TERM_FONT_SIZE).round().max(12.0)
+    (font_size * TERM_LINE_HEIGHT / TERM_FONT_SIZE)
+        .round()
+        .max(12.0)
 }
 /// Padding inside the terminal surface.
 const TERM_PADDING: f32 = 10.0;
@@ -75,12 +77,7 @@ impl TermGeometry {
 /// — window resize, entering focus mode, leaving it — so it is a
 /// pure function with tests pinning that a focus-mode surface
 /// yields strictly more columns and rows than the normal one.
-pub(crate) fn terminal_grid(
-    width: f32,
-    height: f32,
-    cell_w: f32,
-    cell_h: f32,
-) -> (usize, usize) {
+pub(crate) fn terminal_grid(width: f32, height: f32, cell_w: f32, cell_h: f32) -> (usize, usize) {
     let avail_w = width - TERM_PADDING * 2.0;
     let avail_h = height - TERM_PADDING * 2.0;
     let cols = ((avail_w / cell_w.max(1.0)).floor() as usize).clamp(2, 1000);
@@ -617,7 +614,7 @@ impl Shell {
                 success(),
                 format!(
                     "{} · {} · {}×{} · xterm-256color · UTF-8",
-                    if session.is_local() { "Local" } else { "SSH" },
+                    session.kind.label(),
                     session.address_label,
                     session.term.cols(),
                     session.term.rows()
@@ -655,6 +652,45 @@ impl Shell {
                             cx.notify();
                         })),
                     )
+            })
+            .when(session.shell_integration.prompts_seen > 0, |el| {
+                let integration = &session.shell_integration;
+                let label = if integration.command_running {
+                    "command running".to_string()
+                } else {
+                    format!(
+                        "{} command(s){}",
+                        integration.commands_completed,
+                        integration
+                            .last_exit_code
+                            .map(|c| format!(" · last exit {c}"))
+                            .unwrap_or_default()
+                    )
+                };
+                el.child(chip(label, info())).when(
+                    integration.last_block().is_some_and(|b| !b.output.is_empty()),
+                    |el| {
+                        el.child(
+                            tool_button(
+                                "terminal-copy-last-output",
+                                IconName::Copy,
+                                "Copy last output",
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if let Some(output) = this
+                                    .active_session()
+                                    .and_then(|s| s.shell_integration.last_block())
+                                    .map(|b| b.output.clone())
+                                {
+                                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(output));
+                                    this.status_message =
+                                        Some("Last command output copied".into());
+                                }
+                                cx.notify();
+                            })),
+                        )
+                    },
+                )
             })
             .child(div().flex_1())
             .when(self.viewport_w >= breakpoints::COMPACT, |el| {
@@ -722,7 +758,10 @@ mod tests {
         assert_eq!((fcols, frows), (182, 45));
         assert!(fcols > cols && frows > rows);
         // Shrinking back restores the smaller grid exactly.
-        assert_eq!(terminal_grid(810.0, 560.0, 7.8, TERM_LINE_HEIGHT), (cols, rows));
+        assert_eq!(
+            terminal_grid(810.0, 560.0, 7.8, TERM_LINE_HEIGHT),
+            (cols, rows)
+        );
     }
 
     #[test]

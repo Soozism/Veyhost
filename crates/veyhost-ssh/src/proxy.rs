@@ -44,18 +44,39 @@ pub async fn connect_via_proxy(
             proxy.kind_label()
         )
     })?;
+    proxy_handshake(&mut stream, proxy, target_host, target_port, timeout).await?;
+    Ok(stream)
+}
+
+/// Run the proxy handshake over an already-connected stream
+/// (issue #4): the stream may be a direct TCP socket or a
+/// `direct-tcpip` channel through a jump host, which is how a
+/// host that sets both a jump host and a proxy connects —
+/// jump tunnel to the proxy, proxy tunnel to the target, SSH
+/// over both. Fail-closed exactly like [`connect_via_proxy`]:
+/// any failure is an error, never a bypass.
+pub async fn proxy_handshake<S>(
+    stream: &mut S,
+    proxy: &Proxy,
+    target_host: &str,
+    target_port: u16,
+    timeout: Duration,
+) -> Result<(), String>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    proxy.validate().map_err(|e| e.to_string())?;
+    let (proxy_host, proxy_port, _, _) = proxy.endpoint();
     let handshake = async {
         match proxy {
-            Proxy::Socks5 { .. } => {
-                socks5_handshake(&mut stream, proxy, target_host, target_port).await
-            }
+            Proxy::Socks5 { .. } => socks5_handshake(stream, proxy, target_host, target_port).await,
             Proxy::HttpConnect { .. } => {
-                http_connect_handshake(&mut stream, proxy, target_host, target_port).await
+                http_connect_handshake(stream, proxy, target_host, target_port).await
             }
         }
     };
     match tokio::time::timeout(timeout, handshake).await {
-        Ok(Ok(())) => Ok(stream),
+        Ok(Ok(())) => Ok(()),
         Ok(Err(e)) => Err(format!(
             "{} proxy {proxy_host}:{proxy_port} refused the tunnel to {target_host}:{target_port}: {e}",
             proxy.kind_label()
@@ -89,12 +110,15 @@ async fn dial(host: &str, port: u16, timeout: Duration) -> Result<TcpStream, Str
     Err(last_err.unwrap_or_else(|| "no address to connect to".into()))
 }
 
-async fn socks5_handshake(
-    stream: &mut TcpStream,
+async fn socks5_handshake<S>(
+    stream: &mut S,
     proxy: &Proxy,
     target_host: &str,
     target_port: u16,
-) -> Result<(), String> {
+) -> Result<(), String>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
     let (_, _, username, password) = proxy.endpoint();
     // Greeting: version 5, offer no-auth and (when credentials are
     // configured) username/password. Offering only no-auth when we
@@ -233,12 +257,15 @@ fn socks5_reply_meaning(code: u8) -> &'static str {
     }
 }
 
-async fn http_connect_handshake(
-    stream: &mut TcpStream,
+async fn http_connect_handshake<S>(
+    stream: &mut S,
     proxy: &Proxy,
     target_host: &str,
     target_port: u16,
-) -> Result<(), String> {
+) -> Result<(), String>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
     let (_, _, username, password) = proxy.endpoint();
     // Authority form: bracket IPv6 literals.
     let authority = if target_host.contains(':') && !target_host.starts_with('[') {
@@ -532,6 +559,42 @@ mod tests {
         .await
         .unwrap_err();
         assert!(err.contains("oversized"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn handshake_runs_over_a_non_tcp_stream() {
+        // Issue #4: inside a jump tunnel the proxy stream is an
+        // SSH channel, not a TcpStream. A duplex pair stands in
+        // for that channel: the handshake must work unchanged
+        // and leave the following banner bytes untouched.
+        let (mut client, mut server) = tokio::io::duplex(4096);
+        let proxy_side = tokio::spawn(async move {
+            let mut greeting = [0u8; 3];
+            server.read_exact(&mut greeting).await.unwrap();
+            assert_eq!(greeting, [0x05, 1, 0x00]);
+            server.write_all(&[0x05, 0x00]).await.unwrap();
+            let mut req = [0u8; 10];
+            server.read_exact(&mut req).await.unwrap();
+            server
+                .write_all(&[0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 22])
+                .await
+                .unwrap();
+            server.write_all(b"SSH-2.0-fake\r\n").await.unwrap();
+            server
+        });
+        proxy_handshake(
+            &mut client,
+            &socks5(None, None, 1080),
+            "10.0.0.9",
+            22,
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+        let mut banner = [0u8; 14];
+        client.read_exact(&mut banner).await.unwrap();
+        assert_eq!(&banner, b"SSH-2.0-fake\r\n");
+        let _ = proxy_side.await.unwrap();
     }
 
     #[tokio::test]

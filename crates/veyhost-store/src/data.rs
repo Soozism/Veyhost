@@ -140,7 +140,26 @@ fn default_auto_lock_minutes() -> Option<u32> {
 /// leak in plaintext beside the vault file. Every field carries a serde
 /// default so settings written by an older build keep opening (missing
 /// field = the documented default, never a locked-out vault).
+/// One scheduled snippet/runbook execution (issue #26), stored
+/// in the encrypted vault. Client-side only: it fires from the
+/// app ticker while Veyhost is open, never on the server.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScheduledRunSetting {
+    pub id: String,
+    pub title: String,
+    pub command: String,
+    pub host_ids: Vec<String>,
+    pub interval_minutes: u32,
+    pub enabled: bool,
+    pub last_run_unix: Option<i64>,
+    pub created_unix: i64,
+}
+
+fn default_mcp_permission() -> String {
+    "read_only".to_string()
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VaultSettings {
     /// Lock automatically after this many idle minutes; `None` = never.
     #[serde(default = "default_auto_lock_minutes")]
@@ -152,6 +171,39 @@ pub struct VaultSettings {
     /// settings written before it existed open expanded.
     #[serde(default)]
     pub sidebar_collapsed: bool,
+    /// Scheduled runs (issue #26).
+    #[serde(default)]
+    pub scheduled_runs: Vec<ScheduledRunSetting>,
+    /// BYOK AI command generation (issue #28): endpoint, model
+    /// and key live only inside the encrypted vault.
+    #[serde(default)]
+    pub ai_base_url: Option<String>,
+    #[serde(default)]
+    pub ai_model: Option<String>,
+    #[serde(default)]
+    pub ai_api_key: Option<String>,
+    /// MCP permission level (issue #29): read_only (default),
+    /// approve_writes or full.
+    #[serde(default = "default_mcp_permission")]
+    pub mcp_permission: String,
+}
+
+impl std::fmt::Debug for VaultSettings {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VaultSettings")
+            .field("auto_lock_minutes", &self.auto_lock_minutes)
+            .field("hosts_view", &self.hosts_view)
+            .field("sidebar_collapsed", &self.sidebar_collapsed)
+            .field("scheduled_runs", &self.scheduled_runs.len())
+            .field("ai_base_url", &self.ai_base_url)
+            .field("ai_model", &self.ai_model)
+            .field(
+                "ai_api_key",
+                &self.ai_api_key.as_ref().map(|_| "[redacted]"),
+            )
+            .field("mcp_permission", &self.mcp_permission)
+            .finish()
+    }
 }
 
 impl Default for VaultSettings {
@@ -160,7 +212,65 @@ impl Default for VaultSettings {
             auto_lock_minutes: default_auto_lock_minutes(),
             hosts_view: HostsView::default(),
             sidebar_collapsed: false,
+            scheduled_runs: Vec::new(),
+            ai_base_url: None,
+            ai_model: None,
+            ai_api_key: None,
+            mcp_permission: default_mcp_permission(),
         }
+    }
+}
+
+/// AI command generation with the user's own API key (issue
+/// #101, BYOK). Device-local inside the encrypted payload: never
+/// a sync record, so the key never leaves this device except to
+/// the endpoint the user configured. `Debug` redacts the key and
+/// it is zeroized on drop.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AiSettings {
+    /// OpenAI-compatible base URL, e.g. `https://api.openai.com/v1`.
+    pub base_url: String,
+    pub model: String,
+    /// The user's own API key. Empty only for loopback endpoints
+    /// (local models) that need no key.
+    pub api_key: String,
+}
+
+impl AiSettings {
+    /// Same rule as `veyhost_ops::ai::AiEndpoint::validate`, kept
+    /// here so the store never persists a config the app would
+    /// refuse to call: https only, except http on loopback.
+    pub fn validate(&self) -> std::result::Result<(), String> {
+        let url = self.base_url.trim();
+        let loopback = url.starts_with("http://127.0.0.1")
+            || url.starts_with("http://localhost")
+            || url.starts_with("http://[::1]");
+        if !(url.starts_with("https://") || loopback) {
+            return Err("AI endpoint must be https (or http on loopback for a local model)".into());
+        }
+        if self.model.trim().is_empty() {
+            return Err("model name is empty".into());
+        }
+        if !loopback && self.api_key.trim().is_empty() {
+            return Err("API key is empty".into());
+        }
+        Ok(())
+    }
+}
+
+impl Drop for AiSettings {
+    fn drop(&mut self) {
+        self.api_key.zeroize();
+    }
+}
+
+impl std::fmt::Debug for AiSettings {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AiSettings")
+            .field("base_url", &self.base_url)
+            .field("model", &self.model)
+            .field("api_key", &"[redacted]")
+            .finish()
     }
 }
 
@@ -216,6 +326,10 @@ pub struct VaultData {
     /// Local audit log. Device-local, never synced.
     #[serde(default)]
     pub audit_log: AuditLog,
+    /// AI BYOK config (issue #101). Device-local, never synced:
+    /// the API key stays on this device.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ai: Option<AiSettings>,
 }
 
 impl std::fmt::Debug for VaultData {
@@ -261,11 +375,15 @@ impl VaultData {
             tunnels: Vec::new(),
             workspace: None,
             audit_log: AuditLog::default(),
+            ai: None,
         }
     }
 
     pub fn tunnels_for_host(&self, host_id: Uuid) -> Vec<&TunnelRule> {
-        self.tunnels.iter().filter(|t| t.host_id == host_id).collect()
+        self.tunnels
+            .iter()
+            .filter(|t| t.host_id == host_id)
+            .collect()
     }
 
     pub fn upsert_tunnel(&mut self, rule: TunnelRule) -> Result<()> {
@@ -721,6 +839,10 @@ impl VaultData {
         updated.keepalive_secs = slot.keepalive_secs;
         updated.agent_forwarding = slot.agent_forwarding;
         updated.read_only = slot.read_only;
+        updated.protocol = slot.protocol;
+        updated.serial = slot.serial.clone();
+        updated.x11_forwarding = slot.x11_forwarding;
+        updated.x11_trusted = slot.x11_trusted;
         updated.inventory = slot.inventory.clone();
         // The form does not edit connection history or the
         // detected distro (issue #35).
@@ -1965,6 +2087,45 @@ mod tests {
         let collapsed: VaultSettings =
             serde_json::from_str(r#"{"sidebar_collapsed":true}"#).unwrap();
         assert!(collapsed.sidebar_collapsed);
+    }
+
+    #[test]
+    fn ai_settings_validate_and_redact() {
+        let ok = AiSettings {
+            base_url: "https://api.example.com/v1".into(),
+            model: "m".into(),
+            api_key: "sk-secret".into(),
+        };
+        assert!(ok.validate().is_ok());
+        assert!(!format!("{ok:?}").contains("sk-secret"));
+        // Plain http off-loopback would leak the key: refused.
+        let bad = AiSettings {
+            base_url: "http://api.example.com/v1".into(),
+            model: ok.model.clone(),
+            api_key: ok.api_key.clone(),
+        };
+        assert!(bad.validate().is_err());
+        // Remote endpoint without a key: refused.
+        let no_key = AiSettings {
+            base_url: ok.base_url.clone(),
+            model: ok.model.clone(),
+            api_key: String::new(),
+        };
+        assert!(no_key.validate().is_err());
+        // Local model: http loopback, no key needed.
+        let local = AiSettings {
+            base_url: "http://127.0.0.1:11434/v1".into(),
+            model: "llama".into(),
+            api_key: String::new(),
+        };
+        assert!(local.validate().is_ok());
+        // Vaults written before #101 have no `ai` field.
+        let mut data = VaultData::new_personal();
+        assert!(data.ai.is_none());
+        data.ai = Some(ok);
+        let json = serde_json::to_string(&data).unwrap();
+        let back: VaultData = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.ai.as_ref().unwrap().model, "m");
     }
 
     fn snippet_draft(name: &str) -> SnippetDraft {

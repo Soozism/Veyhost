@@ -1,13 +1,15 @@
 #!/usr/bin/env bash
 # Screenshot size ratchet (issue #82, audit 2026-12-29): the
-# directory was ~20 MB / ~140 PNGs and every clone pays for it.
+# directory was ~24 MB at audit time; unreferenced shots were
+# deleted under issue #82 (now ~16 MB / 112 PNGs) and every clone
+# still pays for what remains.
 # Total and per-file caps only move down — replace a stale shot
 # (same filename) instead of adding another. See
 # docs/screenshots/README.md.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-total_cap_bytes=20000000
+total_cap_bytes=16500000
 file_cap_bytes=307200
 
 fail=0
@@ -31,3 +33,5 @@ if [ "$fail" -ne 0 ]; then
   exit 1
 fi
 echo "screenshot check ok: $total bytes of PNGs within caps"
+# Reference guard (issue #82): every shot referenced by a doc.
+python3 scripts/check-screenshots.py

@@ -9,6 +9,33 @@ use crate::shell::{Confirm, Shell, Tab};
 use crate::theme::*;
 
 impl Shell {
+    /// Listening ports owned by `pid` from the loaded Network
+    /// snapshot (issue #12); honest when not loaded yet.
+    pub(crate) fn process_open_ports(&self, host_id: Option<uuid::Uuid>, pid: u32) -> String {
+        let Some(snapshot) = host_id
+            .and_then(|id| self.ops.get(&id))
+            .and_then(|ops| ops.network.snapshot.as_ref())
+        else {
+            return "open the Network tab to load".into();
+        };
+        let mut ports: Vec<String> = snapshot
+            .listening
+            .iter()
+            .filter(|socket| socket.processes.iter().any(|proc| proc.pid == Some(pid)))
+            .map(|socket| {
+                let port = socket.local.rsplit(':').next().unwrap_or(&socket.local);
+                format!("{port}/{}", socket.protocol)
+            })
+            .collect();
+        ports.sort();
+        ports.dedup();
+        if ports.is_empty() {
+            "none listening".into()
+        } else {
+            ports.join(", ")
+        }
+    }
+
     // ---------- inspector ----------
 
     pub(crate) fn inspector(&self, cx: &mut Context<Self>) -> Div {
@@ -93,6 +120,25 @@ impl Shell {
                             ),
                         ),
                         ("Threads", format!("{}", p.threads)),
+                        (
+                            "Disk I/O",
+                            match (p.io_read_rate, p.io_write_rate) {
+                                (Some(r), Some(w)) => format!(
+                                    "read {}/s · write {}/s",
+                                    crate::monitor::fmt_bytes(r as u64),
+                                    crate::monitor::fmt_bytes(w as u64)
+                                ),
+                                _ => match (p.io_read_bytes, p.io_write_bytes) {
+                                    (Some(r), Some(w)) => format!(
+                                        "total read {} · write {}",
+                                        crate::monitor::fmt_bytes(r),
+                                        crate::monitor::fmt_bytes(w)
+                                    ),
+                                    _ => "not readable (privilege)".into(),
+                                },
+                            },
+                        ),
+                        ("Open ports", self.process_open_ports(host.id, p.pid)),
                         ("Parent PID", format!("{}", p.ppid)),
                         ("Sample", age),
                         ("Command", p.command.clone()),
@@ -145,16 +191,12 @@ impl Shell {
                 .justify_between()
                 .child(caption(self.t("Inspector")))
                 .child(
-                    row_action(
-                        "inspector-close",
-                        IconName::X,
-                        "Hide inspector",
-                        false,
-                    )
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.toggle_inspector();
-                        cx.notify();
-                    })),
+                    row_action("inspector-close", IconName::X, "Hide inspector", false).on_click(
+                        cx.listener(move |this, _, _, cx| {
+                            this.toggle_inspector();
+                            cx.notify();
+                        }),
+                    ),
                 ),
         );
         // Compact identity block on every tab (issue #71): the

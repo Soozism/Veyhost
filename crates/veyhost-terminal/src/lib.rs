@@ -17,6 +17,7 @@ pub mod cast;
 mod input;
 pub mod local;
 pub mod osc133;
+pub mod serial;
 pub mod telnet;
 
 pub use input::{KeyInput, MouseButton, encode_key, encode_mouse, encode_paste};

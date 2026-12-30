@@ -42,7 +42,8 @@ pub(crate) const SYNC_FIELD_DEVICE: usize = 3;
 pub(crate) const SYNC_FIELD_MASTER_PW: usize = 4;
 pub(crate) const SYNC_FIELD_TEAM_NAME: usize = 5;
 pub(crate) const SYNC_FIELD_INVITE_EMAIL: usize = 6;
-pub(crate) const SYNC_FIELDS: usize = 7;
+pub(crate) const SYNC_FIELD_TOTP: usize = 7;
+pub(crate) const SYNC_FIELDS: usize = 8;
 
 pub(crate) enum SyncTaskResult {
     SignIn {
@@ -78,6 +79,13 @@ pub(crate) enum SyncTaskResult {
     Passkeys {
         outcome: Result<(Vec<PasskeyInfo>, Option<String>), SyncFailure>,
     },
+    /// TOTP two-factor (issue #9): (enabled, enrollment secret to
+    /// show once, success notice).
+    Totp {
+        outcome: Result<(bool, Option<String>, Option<String>), SyncFailure>,
+    },
+    /// A realtime change notice arrived (issue #10): sync now.
+    RemoteChange,
     /// A sharing-key fingerprint check (issue #44) ready for the
     /// user's explicit confirmation before invite/accept/pin.
     KeyCheck {
@@ -158,6 +166,19 @@ pub(crate) struct SyncUi {
     /// Enrolled passkeys for the signed-in account (issue #3).
     pub passkeys: Vec<PasskeyInfo>,
     pub confirm_delete_passkey: Option<String>,
+    /// TOTP code form buffer (login + enroll/disable confirm).
+    pub totp_code: String,
+    /// Known 2FA state; `None` until first status load.
+    pub totp_enabled: Option<bool>,
+    /// Enrollment secret being shown for authenticator setup.
+    pub totp_secret: Option<String>,
+    /// Realtime watcher (issue #10): shared current
+    /// (server_url, token) the watcher task reads on each
+    /// reconnect, so token rotation/sign-out take effect
+    /// without restarting it.
+    pub events_credentials: std::sync::Arc<std::sync::Mutex<Option<(String, String)>>>,
+    pub events_started: bool,
+    pub remote_change_pending: bool,
     /// The account already syncs a different vault; adoption pending.
     pub remote_vault: Option<VaultInfo>,
     pub confirm_adopt: bool,
@@ -218,6 +239,12 @@ impl Default for SyncUi {
             devices: Vec::new(),
             passkeys: Vec::new(),
             confirm_delete_passkey: None,
+            totp_code: String::new(),
+            totp_enabled: None,
+            totp_secret: None,
+            events_credentials: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            events_started: false,
+            remote_change_pending: false,
             remote_vault: None,
             confirm_adopt: false,
             confirm_revoke: None,
@@ -249,6 +276,7 @@ impl SyncUi {
             SYNC_FIELD_DEVICE => &mut self.device_name,
             SYNC_FIELD_TEAM_NAME => &mut self.team_name,
             SYNC_FIELD_INVITE_EMAIL => &mut self.invite_email,
+            SYNC_FIELD_TOTP => &mut self.totp_code,
             _ => &mut self.master_password,
         };
         (buf, &mut self.cursors[index])
@@ -263,6 +291,14 @@ impl SyncUi {
         self.devices.clear();
         self.passkeys.clear();
         self.confirm_delete_passkey = None;
+        self.totp_code.zeroize();
+        self.totp_enabled = None;
+        if let Some(secret) = &mut self.totp_secret {
+            secret.zeroize();
+        }
+        self.totp_secret = None;
+        *self.events_credentials.lock().unwrap() = None;
+        self.remote_change_pending = false;
         self.remote_vault = None;
         self.confirm_adopt = false;
         self.confirm_revoke = None;
@@ -360,6 +396,7 @@ impl Shell {
     /// Start a background delta sync when signed in. `force` bypasses
     /// the pending/throttle checks (manual button, unlock, periodic).
     pub fn sync_schedule(&mut self, force: bool) {
+        self.ensure_sync_events();
         if self.sync_ui.busy || !self.sync_signed_in() {
             return;
         }
@@ -397,6 +434,60 @@ impl Shell {
         });
     }
 
+    /// Keep the realtime change watcher (issue #10) alive while
+    /// signed in: one background task reconnecting with backoff,
+    /// sending `RemoteChange` per notice. Credentials are read
+    /// from shared state on every reconnect so rotation and
+    /// sign-out apply without a restart; when signed out the
+    /// watcher idles instead of hammering the server.
+    pub fn ensure_sync_events(&mut self) {
+        let credentials = self.vault.as_ref().and_then(|v| {
+            let state = &v.data.sync;
+            state
+                .token
+                .clone()
+                .map(|token| (state.server_url.clone(), token))
+        });
+        *self.sync_ui.events_credentials.lock().unwrap() = credentials;
+        if self.sync_ui.events_started {
+            return;
+        }
+        self.sync_ui.events_started = true;
+        let shared = self.sync_ui.events_credentials.clone();
+        let tx = self.sync_ui.tx.clone();
+        runtime().spawn(async move {
+            let mut backoff = Duration::from_secs(2);
+            loop {
+                let credentials = shared.lock().unwrap().clone();
+                let Some((server_url, token)) = credentials else {
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                    continue;
+                };
+                match veyhost_store::sync::sync_event_stream(&server_url, &token).await {
+                    Ok(mut stream) => {
+                        backoff = Duration::from_secs(2);
+                        // Sync once on (re)connect: notices missed
+                        // while disconnected are caught by pull.
+                        let _ = tx.send(SyncTaskResult::RemoteChange);
+                        loop {
+                            match stream.next_notice().await {
+                                Ok(Some(_notice)) => {
+                                    if tx.send(SyncTaskResult::RemoteChange).is_err() {
+                                        return;
+                                    }
+                                }
+                                _ => break,
+                            }
+                        }
+                    }
+                    Err(_) => {}
+                }
+                tokio::time::sleep(backoff).await;
+                backoff = (backoff * 2).min(Duration::from_secs(60));
+            }
+        });
+    }
+
     pub fn sync_sign_in(&mut self) {
         if self.sync_ui.busy {
             return;
@@ -409,6 +500,8 @@ impl Shell {
         let server_url = self.sync_ui.server_url.trim().to_string();
         let email = self.sync_ui.email.trim().to_string();
         let device_name = self.sync_ui.device_name.trim().to_string();
+        let totp_code = std::mem::take(&mut self.sync_ui.totp_code);
+        self.sync_ui.cursors[SYNC_FIELD_TOTP] = 0;
         let account_password = Zeroizing::new(std::mem::take(&mut self.sync_ui.account_password));
         self.sync_ui.show_account_password = false;
         if email.is_empty() || account_password.is_empty() {
@@ -433,11 +526,12 @@ impl Shell {
         let tx = self.sync_ui.tx.clone();
         runtime().spawn(async move {
             let outcome = snapshot
-                .sign_in(
+                .sign_in_with_totp(
                     register,
                     &server_url,
                     &email,
                     &account_password,
+                    (!totp_code.trim().is_empty()).then_some(totp_code.trim()),
                     &device_name,
                 )
                 .await
@@ -590,6 +684,83 @@ impl Shell {
             .await
             .map_err(SyncFailure::from);
             let _ = tx.send(SyncTaskResult::Passkeys { outcome });
+        });
+    }
+
+    fn totp_task<F>(&mut self, label: &'static str, make: impl FnOnce(SyncSnapshot) -> F)
+    where
+        F: std::future::Future<Output = Result<(bool, Option<String>, Option<String>), SyncError>>
+            + Send
+            + 'static,
+    {
+        if self.sync_ui.busy || !self.sync_signed_in() {
+            return;
+        }
+        let Some(vault) = &self.vault else { return };
+        let snapshot = SyncSnapshot::new(vault);
+        self.sync_ui.busy = true;
+        self.sync_ui.busy_label = label;
+        let tx = self.sync_ui.tx.clone();
+        let future = make(snapshot);
+        runtime().spawn(async move {
+            let outcome = future.await.map_err(SyncFailure::from);
+            let _ = tx.send(SyncTaskResult::Totp { outcome });
+        });
+    }
+
+    pub fn sync_refresh_totp(&mut self) {
+        self.totp_task("Loading two-factor state", |snapshot| async move {
+            let status = snapshot.totp_status().await?;
+            Ok((status.enabled, None, None))
+        });
+    }
+
+    pub fn sync_enroll_totp(&mut self) {
+        self.totp_task("Starting two-factor enrollment", |snapshot| async move {
+            let enroll = snapshot.totp_enroll().await?;
+            Ok((
+                false,
+                Some(enroll.secret.clone()),
+                Some(
+                    "Add the secret to your authenticator app, then enter a code to confirm."
+                        .to_string(),
+                ),
+            ))
+        });
+    }
+
+    pub fn sync_confirm_totp(&mut self) {
+        let code = std::mem::take(&mut self.sync_ui.totp_code);
+        self.sync_ui.cursors[SYNC_FIELD_TOTP] = 0;
+        if code.trim().len() != 6 {
+            self.sync_ui.error = Some("Enter the 6-digit code from your authenticator app.".into());
+            return;
+        }
+        self.totp_task("Confirming two-factor", move |snapshot| async move {
+            let status = snapshot.totp_confirm(code.trim()).await?;
+            Ok((
+                status.enabled,
+                None,
+                Some("Two-factor authentication is on. Sign-in now needs a code.".to_string()),
+            ))
+        });
+    }
+
+    pub fn sync_disable_totp(&mut self) {
+        let code = std::mem::take(&mut self.sync_ui.totp_code);
+        self.sync_ui.cursors[SYNC_FIELD_TOTP] = 0;
+        if code.trim().len() != 6 {
+            self.sync_ui.error =
+                Some("Enter a current 6-digit code to turn two-factor off.".into());
+            return;
+        }
+        self.totp_task("Disabling two-factor", move |snapshot| async move {
+            let status = snapshot.totp_disable(code.trim()).await?;
+            Ok((
+                status.enabled,
+                None,
+                Some("Two-factor authentication is off.".to_string()),
+            ))
         });
     }
 
@@ -915,16 +1086,41 @@ impl Shell {
                     }
                     Err(failure) => self.handle_sync_failure(failure),
                 },
+                SyncTaskResult::Totp { outcome } => match outcome {
+                    Ok((enabled, secret, notice)) => {
+                        self.sync_ui.totp_enabled = Some(enabled);
+                        if secret.is_some() {
+                            self.sync_ui.totp_secret = secret;
+                        } else if enabled {
+                            self.sync_ui.totp_secret = None;
+                        }
+                        if let Some(notice) = notice {
+                            self.sync_ui.notice = Some(notice);
+                            self.sync_ui.error = None;
+                        }
+                    }
+                    Err(failure) => self.handle_sync_failure(failure),
+                },
+                SyncTaskResult::RemoteChange => {
+                    self.sync_ui.remote_change_pending = true;
+                }
                 SyncTaskResult::SignOut { baseline, data } => {
                     self.apply_sync_data(baseline, data);
                     self.sync_ui.devices.clear();
                     self.sync_ui.passkeys.clear();
+                    self.sync_ui.totp_enabled = None;
+                    self.sync_ui.totp_secret = None;
                     self.sync_ui.remote_vault = None;
                     self.sync_ui.error = None;
                     self.sync_ui.offline = false;
                     self.sync_ui.notice = Some("Signed out of sync on this device.".into());
                 }
             }
+        }
+        if self.sync_ui.remote_change_pending && !self.sync_ui.busy && self.sync_signed_in() {
+            self.sync_ui.remote_change_pending = false;
+            self.sync_schedule(true);
+            changed = true;
         }
         changed
     }
@@ -979,6 +1175,7 @@ impl Shell {
             SYNC_FIELD_DEVICE => &self.sync_ui.device_name,
             SYNC_FIELD_TEAM_NAME => &self.sync_ui.team_name,
             SYNC_FIELD_INVITE_EMAIL => &self.sync_ui.invite_email,
+            SYNC_FIELD_TOTP => &self.sync_ui.totp_code,
             _ => &self.sync_ui.master_password,
         };
         let key = [
@@ -989,6 +1186,7 @@ impl Shell {
             "sync-master-pw",
             "team-name",
             "team-invite-email",
+            "sync-totp",
         ][index];
         let caret = self.input_caret(key, value, self.sync_ui.cursors[index]);
         let field = focus_ring(
@@ -1190,6 +1388,15 @@ impl Shell {
                             })),
                         ),
                 )
+                .when(!self.sync_ui.mode_register, |el| {
+                    el.child(self.sync_text_field(
+                        SYNC_FIELD_TOTP,
+                        "Two-factor code (if enabled)",
+                        "123456",
+                        false,
+                        true,
+                    ))
+                })
                 .child(
                     div().flex().child(
                         action_button(
@@ -1761,6 +1968,116 @@ impl Shell {
                     cx.notify();
                 })),
             ),
+        );
+
+        // TOTP two-factor (issue #9).
+        let totp_enabled = self.sync_ui.totp_enabled;
+        card = card
+            .child(caption("Two-factor authentication"))
+            .child(
+                div()
+                    .text_size(px(scaled(type_scale::META)))
+                    .text_color(rgb(text_muted()))
+                    .child(match totp_enabled {
+                        Some(true) => {
+                            "On: sign-in needs a 6-digit code from your authenticator app."
+                        }
+                        Some(false) => {
+                            "Off: sign-in needs only the account password. Add an authenticator app code as a second factor."
+                        }
+                        None => "Loading two-factor state…",
+                    }),
+            );
+        if let Some(secret) = &self.sync_ui.totp_secret {
+            card = card.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .px_3()
+                    .py_2()
+                    .rounded(px(radius::CONTROL))
+                    .bg(rgb(inset()))
+                    .child(
+                        div()
+                            .text_size(px(scaled(type_scale::META)))
+                            .text_color(rgb(text_muted()))
+                            .child("Authenticator secret (shown once — store it in your app now):"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(scaled(type_scale::BODY)))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(secret.clone()),
+                    ),
+            );
+        }
+        card = card.child(
+            div()
+                .flex()
+                .items_end()
+                .gap_2()
+                .child(self.sync_text_field(
+                    SYNC_FIELD_TOTP,
+                    "Authenticator code",
+                    "123456",
+                    false,
+                    true,
+                ))
+                .when(totp_enabled != Some(true), |el| {
+                    el.child(
+                        action_button(
+                            "sync-totp-enroll",
+                            IconName::KeyRound,
+                            "Set up two-factor",
+                            ButtonVariant::Secondary,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.sync_enroll_totp();
+                            cx.notify();
+                        })),
+                    )
+                    .child(
+                        action_button(
+                            "sync-totp-confirm",
+                            IconName::Check,
+                            "Confirm code",
+                            ButtonVariant::Primary,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.sync_confirm_totp();
+                            cx.notify();
+                        })),
+                    )
+                })
+                .when(totp_enabled == Some(true), |el| {
+                    el.child(
+                        action_button(
+                            "sync-totp-disable",
+                            IconName::TriangleAlert,
+                            "Turn off with code",
+                            ButtonVariant::Danger,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.sync_disable_totp();
+                            cx.notify();
+                        })),
+                    )
+                })
+                .when(totp_enabled.is_none(), |el| {
+                    el.child(
+                        action_button(
+                            "sync-totp-refresh",
+                            IconName::RefreshCw,
+                            "Load state",
+                            ButtonVariant::Secondary,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.sync_refresh_totp();
+                            cx.notify();
+                        })),
+                    )
+                }),
         );
         card
     }
@@ -2407,13 +2724,15 @@ impl Shell {
                         .child(check.fingerprint.clone()),
                 );
             confirm = match &check.pin_status {
-                PinStatus::New => confirm.child(div().text_size(px(scaled(type_scale::META))).child(
-                    "First time this device sees this key. Ask the owner to read \
+                PinStatus::New => {
+                    confirm.child(div().text_size(px(scaled(type_scale::META))).child(
+                        "First time this device sees this key. Ask the owner to read \
                      their fingerprint to you through a channel the sync server \
                      does not control (in person, a call, another messenger) and \
                      compare every group. The server hands out these keys, so \
                      confirming a substituted key would hand it the vault key.",
-                )),
+                    ))
+                }
                 PinStatus::Pinned => {
                     confirm.child(div().text_size(px(scaled(type_scale::META))).child(
                         "This matches the key already pinned on this device for this account.",
@@ -2881,13 +3200,15 @@ impl Shell {
                                     .border_1()
                                     .border_color(tint(warning(), 0.55))
                                     .bg(tint(warning(), 0.08))
-                                    .child(div().text_size(px(scaled(type_scale::META))).child(format!(
-                                        "Copy “{host_name}” with its identity into “{}”? Every \
+                                    .child(div().text_size(px(scaled(type_scale::META))).child(
+                                        format!(
+                                            "Copy “{host_name}” with its identity into “{}”? Every \
                                      member will be able to connect with that identity, \
                                      including Viewers. Your personal original stays \
                                      private and the two copies diverge from here.",
-                                        state.name
-                                    )))
+                                            state.name
+                                        ),
+                                    ))
                                     .child(
                                         div()
                                             .flex()
@@ -3190,9 +3511,7 @@ impl Shell {
                         "Change {target_email} from {} to {}?{}",
                         member.role.label(),
                         new_role.label(),
-                        if new_role < member.role
-                            && member.status == MemberStatus::Active
-                        {
+                        if new_role < member.role && member.status == MemberStatus::Active {
                             " The vault key will be rotated and every record \
                              re-encrypted, so the key they hold now cannot \
                              decrypt or change anything written after this."

@@ -93,6 +93,17 @@ fn parse_marker(buffer: &[u8]) -> Option<ShellMark> {
     }
 }
 
+/// One finished command block (issue #28): its captured output
+/// (ANSI/OSC stripped, capped) and exit code, for jump/copy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommandBlock {
+    pub output: String,
+    pub exit_code: Option<i32>,
+}
+
+pub const COMMAND_BLOCK_CAP: usize = 50;
+pub const COMMAND_OUTPUT_CAP: usize = 64 * 1024;
+
 /// Command lifecycle tracked from marks.
 #[derive(Debug, Default)]
 pub struct ShellIntegration {
@@ -100,6 +111,8 @@ pub struct ShellIntegration {
     pub command_running: bool,
     pub commands_completed: u64,
     pub prompts_seen: u64,
+    pub blocks: std::collections::VecDeque<CommandBlock>,
+    current_output: String,
 }
 
 impl ShellIntegration {
@@ -107,16 +120,111 @@ impl ShellIntegration {
         match mark {
             ShellMark::PromptStart => self.prompts_seen += 1,
             ShellMark::CommandStart => {}
-            ShellMark::OutputStart => self.command_running = true,
+            ShellMark::OutputStart => {
+                self.command_running = true;
+                self.current_output.clear();
+            }
             ShellMark::CommandEnd { exit_code } => {
                 self.command_running = false;
                 self.commands_completed += 1;
                 if exit_code.is_some() {
                     self.last_exit_code = exit_code;
                 }
+                self.blocks.push_back(CommandBlock {
+                    output: std::mem::take(&mut self.current_output),
+                    exit_code,
+                });
+                while self.blocks.len() > COMMAND_BLOCK_CAP {
+                    self.blocks.pop_front();
+                }
             }
         }
     }
+}
+
+impl ShellIntegration {
+    /// Capture displayable output while a command runs. Escape
+    /// sequences (CSI/OSC/other) are stripped; the cap keeps a
+    /// noisy command from growing memory. Call with the same raw
+    /// chunks fed to the scanner, before applying their marks is
+    /// fine: output between C and D marks in one chunk is kept
+    /// approximately (the whole chunk), which is the honest
+    /// lightweight trade-off documented for #28.
+    pub fn feed_output(&mut self, bytes: &[u8]) {
+        if !self.command_running {
+            return;
+        }
+        let text = strip_escapes(bytes);
+        if self.current_output.len() < COMMAND_OUTPUT_CAP {
+            let room = COMMAND_OUTPUT_CAP - self.current_output.len();
+            self.current_output.push_str(&text.chars().take(room).collect::<String>());
+        }
+    }
+
+    pub fn last_block(&self) -> Option<&CommandBlock> {
+        self.blocks.back()
+    }
+}
+
+/// Strip ANSI CSI, OSC and other ESC sequences, keep printable
+/// text plus newline/tab.
+pub fn strip_escapes(bytes: &[u8]) -> String {
+    let mut out = String::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            0x1b => {
+                i += 1;
+                match bytes.get(i) {
+                    Some(b'[') => {
+                        i += 1;
+                        while i < bytes.len() && !(0x40..=0x7e).contains(&bytes[i]) {
+                            i += 1;
+                        }
+                        i += 1;
+                    }
+                    Some(b']') => {
+                        i += 1;
+                        while i < bytes.len() && bytes[i] != 0x07 {
+                            if bytes[i] == 0x1b && bytes.get(i + 1) == Some(&b'\\') {
+                                i += 1;
+                                break;
+                            }
+                            i += 1;
+                        }
+                        i += 1;
+                    }
+                    Some(_) => i += 1,
+                    None => {}
+                }
+            }
+            b'\n' | b'\t' => {
+                out.push(bytes[i] as char);
+                i += 1;
+            }
+            b'\r' => i += 1,
+            byte if byte >= 0x20 && byte != 0x7f => {
+                // Copy one UTF-8 char when valid, else skip byte.
+                let rest = &bytes[i..];
+                match std::str::from_utf8(rest) {
+                    Ok(text) => {
+                        let ch = text.chars().next().unwrap_or('\0');
+                        out.push(ch);
+                        i += ch.len_utf8();
+                    }
+                    Err(e) if e.valid_up_to() > 0 => {
+                        let text = std::str::from_utf8(&rest[..e.valid_up_to()]).unwrap_or("");
+                        let ch = text.chars().next().unwrap_or('\0');
+                        out.push(ch);
+                        i += ch.len_utf8();
+                    }
+                    Err(_) => i += 1,
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -142,5 +250,18 @@ mod tests {
         );
         let long_title = format!("\x1b]0;{}\x07", "x".repeat(500));
         assert!(scanner.feed(long_title.as_bytes()).is_empty());
+    }
+
+    #[test]
+    fn command_blocks_capture_output_and_exit() {
+        let mut integration = ShellIntegration::default();
+        integration.apply(ShellMark::PromptStart);
+        integration.apply(ShellMark::OutputStart);
+        integration.feed_output(b"\x1b[32mhello\x1b[0m\r\nworld\n");
+        integration.apply(ShellMark::CommandEnd { exit_code: Some(0) });
+        let block = integration.last_block().unwrap();
+        assert_eq!(block.output, "hello\nworld\n");
+        assert_eq!(block.exit_code, Some(0));
+        assert_eq!(strip_escapes(b"a\x1b]0;title\x07b"), "ab");
     }
 }

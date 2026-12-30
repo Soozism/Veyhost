@@ -301,9 +301,7 @@ impl Shell {
                 host_id: Some(host_id),
                 owner_session: None,
                 host_name: host.name.clone(),
-                state: SnippetResultState::Error(
-                    "Read-only host: command refused.".into(),
-                ),
+                state: SnippetResultState::Error("Read-only host: command refused.".into()),
                 expanded: true,
             });
             return;
@@ -397,7 +395,7 @@ impl Shell {
             SnippetTarget::Terminal | SnippetTarget::Insert => {
                 let insert_only = run.target == SnippetTarget::Insert;
                 let Some(session) = self.active_session().filter(|s| {
-                    (s.is_shell() || s.is_local()) && s.state == SessionState::Connected
+                    s.is_terminal_transport() && s.state == SessionState::Connected
                 }) else {
                     self.snippets_ui.run = Some(SnippetRunDialog {
                         error: Some(
@@ -420,13 +418,11 @@ impl Shell {
                         if let Some(session) =
                             self.term_sessions.iter().find(|s| s.id == session_id)
                         {
-                            session.send_input(
-                                if insert_only {
-                                    expanded.into_bytes()
-                                } else {
-                                    format!("{expanded}\n").into_bytes()
-                                },
-                            );
+                            session.send_input(if insert_only {
+                                expanded.into_bytes()
+                            } else {
+                                format!("{expanded}\n").into_bytes()
+                            });
                         }
                         self.snippets_open = false;
                         self.nav = 0;
@@ -519,12 +515,22 @@ impl Shell {
         op: u64,
         result: Result<Box<SnippetOutput>, String>,
     ) {
+        let label = self.snippets_ui.results_for.clone();
+        let mut outcome: Option<String> = None;
         if let Some(row) = self.snippets_ui.results.iter_mut().find(|row| {
             row.op == op
                 && op != 0
                 && row.host_id == Some(host_id)
                 && row.owner_session == Some(session_id)
         }) {
+            outcome = Some(match &result {
+                Ok(output) if output.timed_out => "timed out".to_string(),
+                Ok(output) => match output.exit_code {
+                    Some(code) => format!("exit {code}"),
+                    None => "no exit code".to_string(),
+                },
+                Err(message) => format!("failed: {message}"),
+            });
             row.state = match result {
                 Ok(output) => SnippetResultState::Done {
                     exit_code: output.exit_code,
@@ -535,6 +541,9 @@ impl Shell {
                 },
                 Err(message) => SnippetResultState::Error(message),
             };
+        }
+        if let (Some(label), Some(outcome)) = (label, outcome) {
+            self.audit_result(host_id, &label, outcome);
         }
     }
 
@@ -1347,11 +1356,7 @@ impl Shell {
                 "Current terminal",
                 IconName::SquareTerminal,
             ),
-            (
-                SnippetTarget::Insert,
-                "Insert only",
-                IconName::Pencil,
-            ),
+            (SnippetTarget::Insert, "Insert only", IconName::Pencil),
             (
                 SnippetTarget::ExecCurrent,
                 "Exec on current host",

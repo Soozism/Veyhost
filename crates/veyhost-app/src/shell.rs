@@ -21,9 +21,9 @@ use gpui_kit_assets::IconName;
 
 use uuid::Uuid;
 use veyhost_store::{
-    HostDraft, IdentityAuthDraft, IdentityDraft, UnlockedVault, create_vault, generate_ed25519, generate_rsa,
-    import_certificate_file, import_private_key_file, unlock_vault, unlock_vault_with_recovery,
-    vault_exists, vault_path,
+    HostDraft, IdentityAuthDraft, IdentityDraft, UnlockedVault, create_vault, generate_ed25519,
+    generate_rsa, import_certificate_file, import_private_key_file, unlock_vault,
+    unlock_vault_with_recovery, vault_exists, vault_path,
 };
 use zeroize::{Zeroize, Zeroizing};
 
@@ -31,9 +31,9 @@ use crate::components::*;
 use crate::forms::{
     ConnectPrompt, HostAuthMode, HostForm, HostKeySource, IdentityForm, IdentityKind,
 };
+use crate::i18n::{Language, tr};
 use crate::monitor::{HostMonitor, MonitorState, ProcSort};
 use crate::session::{SessionEvent, SessionState, TermSession, spawn_session};
-use crate::i18n::{Language, tr};
 use crate::settings::{AppearanceSettings, ThemePref, WindowState, settings_path};
 use crate::terminal_workspace::{
     BroadcastSet, DividerDrag, GeometryCache, MAX_PANES, PaneNode, Recordings, SnapshotCache,
@@ -42,7 +42,7 @@ use crate::terminal_workspace::{
 use crate::theme::*;
 use crate::{
     FocusNext, FocusPrev, FocusSearch, FocusSearchAlt, NewTab, Quit, TabDocker, TabFiles, TabLogs,
-    TabMonitor, TabNetwork, TabServices, TabTerminal, ToggleTheme,
+    TabMonitor, TabNetwork, TabOps, TabServices, TabTerminal, ToggleTheme,
 };
 
 use crate::shell_types::dev_connect_name;
@@ -85,6 +85,10 @@ pub(crate) struct Shell {
     pub terminal_font_size: u8,
     pub terminal_cursor: TerminalCursor,
     pub ui_scale: u8,
+    /// Fleet alert thresholds, percent (issue #13).
+    pub alert_cpu_percent: u8,
+    pub alert_memory_percent: u8,
+    pub alert_disk_percent: u8,
     pub allow_close: bool,
     pub preview_preset: Option<ThemePreset>,
     pub preview_terminal: Option<TerminalScheme>,
@@ -99,6 +103,10 @@ pub(crate) struct Shell {
     pub vault: Option<Box<UnlockedVault>>,
     pub vault_path: PathBuf,
     pub vault_exists: bool,
+    /// Cached at startup/lock/unlock: vault file carries a
+    /// biometric slot (#103), so the gate offers that button
+    /// without reading the file every frame.
+    pub biometric_slot_present: bool,
     pub gate_password: String,
     pub gate_confirm: String,
     pub gate_recovery_input: String,
@@ -199,6 +207,11 @@ pub(crate) struct Shell {
     /// Live monitoring per real host (Stage C). One collector per
     /// host, carried by one session's connection.
     pub monitors: HashMap<Uuid, HostMonitor>,
+    /// Overview-band chart entities (issue #86): interpolation
+    /// repaints only these, not the whole shell.
+    pub chart_entities: [gpui::Entity<crate::charts::FlowChart>; 5],
+    /// Cached sorted process rows (issue #86, see monitor.rs).
+    pub proc_rows_cache: RefCell<Option<crate::monitor::ProcRowsCache>>,
     /// Dual-pane SFTP state per real host (Stage D, issue #6).
     pub files: HashMap<Uuid, crate::files::HostFiles>,
     /// Docker/Podman state per real host (Stage E, issue #16).
@@ -209,6 +222,11 @@ pub(crate) struct Shell {
     pub docker_search_focus_containers: FocusHandle,
     pub docker_search_focus_resources: FocusHandle,
     pub docker_log_search_focus: FocusHandle,
+    /// Virtualized-list scroll handles (issue #89): Docker logs
+    /// and the two Files panes (index: local 0, remote 1).
+    pub docker_log_scroll: gpui::UniformListScrollHandle,
+    pub docker_log_cache: RefCell<Option<crate::docker::DockerLogCache>>,
+    pub files_scroll: [gpui::UniformListScrollHandle; 2],
     /// Stage F sub-view + pull/create/prune UI state.
     pub docker_subview: crate::docker::DockerSubview,
     /// Issue 3 calm hierarchy: on the real Docker tab the
@@ -251,6 +269,8 @@ pub(crate) struct Shell {
     pub ops: HashMap<Uuid, crate::ops::HostOps>,
     pub next_ops_op: u64,
     pub ops_ui: crate::ops::OpsUi,
+    /// Ops center state (issues #20-#31).
+    pub ops_center: crate::ops_center::OpsCenterUi,
     /// Snippets panel/dialog state (issue #8).
     pub snippets_ui: crate::snippets::SnippetsUi,
     pub tunnels_ui: crate::tunnels_page::TunnelsUi,
@@ -276,6 +296,9 @@ pub(crate) struct Shell {
     /// the Tokio runtime, results drain in the ticker.
     pub update_ui: crate::update_ui::UpdateUi,
     pub update_focus: Vec<FocusHandle>,
+    /// AI BYOK settings/generation state (issue #101).
+    pub ai_ui: crate::ai_ui::AiUi,
+    pub ai_focus: Vec<FocusHandle>,
     pub transfer_jobs: Vec<crate::files::TransferJob>,
     pub pending_conflict: Option<crate::files::PendingConflict>,
     pub files_dialog: Option<crate::files::FilesDialog>,
@@ -401,6 +424,8 @@ pub(crate) struct Shell {
     pub git_branch_focus: FocusHandle,
     pub logs_unit_focus: FocusHandle,
     pub logs_search_focus: FocusHandle,
+    pub ops_form_focus: FocusHandle,
+    pub ops_form2_focus: FocusHandle,
     pub network_search_focus: FocusHandle,
     pub services_search_focus: FocusHandle,
     pub snippets_search_focus: FocusHandle,
@@ -438,6 +463,7 @@ impl Shell {
             Ok("services") => Tab::Services,
             Ok("logs") => Tab::Logs,
             Ok("network") => Tab::Network,
+            Ok("ops") => Tab::Ops,
             // `VEYHOST_FOCUS=1` alone keeps its original meaning
             // (terminal focus); with `VEYHOST_TAB=monitor|files|
             // docker` it starts in that view's focus mode instead.
@@ -476,6 +502,7 @@ impl Shell {
                     }
                     let sync_changed = this.sync_drain_results();
                     let update_changed = this.update_drain();
+                    let ai_changed = this.ai_drain();
                     if this.vault.is_some()
                         && this
                             .sync_ui
@@ -484,14 +511,16 @@ impl Shell {
                     {
                         this.sync_schedule(true);
                     }
-                    if sync_changed || update_changed {
+                    if sync_changed || update_changed || ai_changed {
                         cx.notify();
                     }
                     // Auto-lock: idle means no keyboard or mouse-click
                     // activity for the configured span.
                     if let Some(vault) = &this.vault
-                        && let Some(minutes) = vault.data.settings.auto_lock_minutes
-                        && this.last_activity.elapsed() > Duration::from_secs(minutes as u64 * 60)
+                        && veyhost_core::resilience::auto_lock_due(
+                            this.last_activity.elapsed(),
+                            vault.data.settings.auto_lock_minutes,
+                        )
                     {
                         this.lock_vault();
                         this.status_message = Some("Vault locked after inactivity".into());
@@ -577,9 +606,8 @@ impl Shell {
                                     )
                             });
                             if !already {
-                                this.status_message = Some(format!(
-                                    "Reconnecting (attempt {attempt})…"
-                                ));
+                                this.status_message =
+                                    Some(format!("Reconnecting (attempt {attempt})…"));
                                 this.connect_host(host_id, window, cx);
                             }
                         }
@@ -608,6 +636,9 @@ impl Shell {
                         && this.last_age_notify.elapsed() >= Duration::from_secs(1);
                     if age_tick {
                         this.last_age_notify = Instant::now();
+                        // Collector cadence follows window/tab/
+                        // selection (issue #90), checked 1x/s.
+                        this.reconcile_monitor_cadence();
                     }
                     // Dev affordance: send queued text shortly after a
                     // dev auto-connect lands (screenshot verification).
@@ -645,13 +676,21 @@ impl Shell {
                             .term_sessions
                             .iter()
                             .any(|s| s.is_shell() && s.state == SessionState::Connecting);
-                    // Repaint for chart flow or a terminal resize;
-                    // an idle live terminal does not re-render at 30fps,
-                    // and nothing repaints while the window is inactive
-                    // (activation itself notifies, issue #38).
+                    // Chart flow repaints only the chart entities
+                    // (issue #86), never the whole shell. The 1 s
+                    // age tick also refreshes them so stale colour
+                    // and reduced-motion stepping stay honest.
+                    if this.window_active && this.tab == Tab::Monitor && (monitor_flow || age_tick)
+                    {
+                        this.refresh_chart_entities(cx, true);
+                    }
+                    // Repaint the shell for a terminal resize or
+                    // data-age text; an idle live terminal does
+                    // not re-render at 30fps, and nothing repaints
+                    // while the window is inactive (activation
+                    // itself notifies, issue #38).
                     if this.window_active
                         && (resized
-                            || monitor_flow
                             || age_tick
                             || docker_changed
                             || output_changed
@@ -698,6 +737,7 @@ impl Shell {
             .collect();
         let vault_path = vault_path();
         let vault_exists = vault_exists(&vault_path);
+        let biometric_slot_present = veyhost_store::vault_has_biometric(&vault_path);
         // Persisted appearance (issues #36/#37); the VEYHOST_* env
         // affordances override it for screenshots without persisting.
         let appearance_path = vault_path
@@ -805,6 +845,9 @@ impl Shell {
             terminal_font_size: appearance.terminal_font_size,
             terminal_cursor: appearance.terminal_cursor,
             ui_scale: appearance.ui_scale,
+            alert_cpu_percent: appearance.alert_cpu_percent,
+            alert_memory_percent: appearance.alert_memory_percent,
+            alert_disk_percent: appearance.alert_disk_percent,
             window_state_dirty_at: None,
             allow_close: false,
             preview_preset: None,
@@ -847,6 +890,7 @@ impl Shell {
             vault: None,
             vault_path,
             vault_exists,
+            biometric_slot_present,
             gate_password: String::new(),
             gate_confirm: String::new(),
             gate_recovery_input: String::new(),
@@ -933,6 +977,8 @@ impl Shell {
             git_branch_focus: cx.focus_handle().tab_index(91).tab_stop(true),
             logs_unit_focus: cx.focus_handle().tab_index(83).tab_stop(true),
             logs_search_focus: cx.focus_handle().tab_index(84).tab_stop(true),
+            ops_form_focus: cx.focus_handle().tab_index(87).tab_stop(true),
+            ops_form2_focus: cx.focus_handle().tab_index(88).tab_stop(true),
             network_search_focus: cx.focus_handle().tab_index(85).tab_stop(true),
             services_search_focus: cx.focus_handle().tab_index(86).tab_stop(true),
             snippets_search_focus: cx.focus_handle().tab_index(87).tab_stop(true),
@@ -958,11 +1004,14 @@ impl Shell {
             replay_bar_bounds: Rc::new(RefCell::new(None)),
             divider_drag: None,
             monitors: HashMap::new(),
+            chart_entities: std::array::from_fn(|_| cx.new(|_| crate::charts::FlowChart::new(38.))),
+            proc_rows_cache: RefCell::new(None),
             files: HashMap::new(),
             docker: HashMap::new(),
             ops: HashMap::new(),
             next_ops_op: 1,
             ops_ui: crate::ops::OpsUi::default(),
+            ops_center: crate::ops_center::OpsCenterUi::default(),
             snippets_ui: crate::snippets::SnippetsUi::default(),
             tunnels_ui: crate::tunnels_page::TunnelsUi::default(),
             tunnel_focus: (0..5)
@@ -983,12 +1032,22 @@ impl Shell {
             update_focus: (0..crate::update_ui::UPDATE_FIELDS)
                 .map(|i| cx.focus_handle().tab_index(100 + i as isize).tab_stop(true))
                 .collect(),
+            ai_ui: crate::ai_ui::AiUi::default(),
+            ai_focus: (0..crate::ai_ui::AI_FIELDS)
+                .map(|i| cx.focus_handle().tab_index(110 + i as isize).tab_stop(true))
+                .collect(),
             next_docker_op: 1,
             docker_query: String::new(),
             docker_log_query: String::new(),
             docker_search_focus_containers: cx.focus_handle().tab_index(80).tab_stop(true),
             docker_search_focus_resources: cx.focus_handle().tab_index(79).tab_stop(true),
             docker_log_search_focus: cx.focus_handle().tab_index(81).tab_stop(true),
+            docker_log_scroll: gpui::UniformListScrollHandle::new(),
+            docker_log_cache: RefCell::new(None),
+            files_scroll: [
+                gpui::UniformListScrollHandle::new(),
+                gpui::UniformListScrollHandle::new(),
+            ],
             docker_subview: match std::env::var("VEYHOST_DOCKER_VIEW").as_deref() {
                 Ok("images") => crate::docker::DockerSubview::Images,
                 Ok("volumes") => crate::docker::DockerSubview::Volumes,
@@ -1163,6 +1222,9 @@ impl Shell {
             terminal_font_size: self.terminal_font_size,
             terminal_cursor: self.terminal_cursor,
             ui_scale: self.ui_scale,
+            alert_cpu_percent: self.alert_cpu_percent,
+            alert_memory_percent: self.alert_memory_percent,
+            alert_disk_percent: self.alert_disk_percent,
         };
         if let Err(error) = settings.save(&self.appearance_path) {
             self.status_message = Some(format!("Could not save appearance settings: {error}"));
@@ -1305,7 +1367,7 @@ impl Shell {
         self.focus_mode = !self.focus_mode;
         self.last_escape_at = None;
         if self.focus_mode {
-                        // The Snippets panel renders above the focus view
+            // The Snippets panel renders above the focus view
             // too (its toggle is in the focus bar), so entering
             // focus mode leaves it as it is.
         }
@@ -1365,8 +1427,7 @@ impl Shell {
     /// integration; this is the shell state + panel shell.
     pub fn toggle_snippets(&mut self) {
         self.snippets_open = !self.snippets_open;
-        if self.snippets_open {
-                    }
+        if self.snippets_open {}
     }
 
     /// Whether the Inspector panel is switched on for the
@@ -1448,6 +1509,11 @@ impl Shell {
         {
             self.ensure_ops(host_id);
         }
+        if tab == Tab::Ops
+            && let Some(host_id) = self.ops_host_id()
+        {
+            self.ensure_ops_center(host_id);
+        }
     }
 
     pub fn live_session_count(&self) -> usize {
@@ -1481,6 +1547,7 @@ impl Shell {
             "services" => self.open_tab(Tab::Services),
             "logs" => self.open_tab(Tab::Logs),
             "network" => self.open_tab(Tab::Network),
+            "ops" => self.open_tab(Tab::Ops),
             "keys" => self.activate_nav(1),
             "tunnels" => self.activate_nav(2),
             "settings" => self.activate_nav(3),
@@ -1497,10 +1564,10 @@ impl Shell {
         self.nav = 3;
         self.main_view = MainView::Workspace;
         self.focus_mode = false;
-                cx.notify();
+        cx.notify();
     }
 
-    fn apply_confirm(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn apply_confirm(&mut self, cx: &mut Context<Self>) {
         // Safe ops (#110): a read-only host refuses destructive
         // remote actions outright, whatever dialog produced them.
         let read_only_block = match &self.confirm {
@@ -1510,7 +1577,9 @@ impl Shell {
             | Some(Confirm::DockerRemoveNetwork { host_id, .. })
             | Some(Confirm::DockerCompose { host_id, .. })
             | Some(Confirm::ServiceAction { host_id, .. })
-            | Some(Confirm::GitAction { host_id, .. }) => {
+            | Some(Confirm::OpsRun { host_id, .. })
+            | Some(Confirm::GitAction { host_id, .. })
+            | Some(Confirm::RemoteAction { host_id, .. }) => {
                 self.host_read_only(*host_id).then_some(*host_id)
             }
             _ => None,
@@ -1653,6 +1722,15 @@ impl Shell {
             }) => {
                 self.service_run_action(host_id, unit, action);
             }
+            Some(Confirm::OpsRun {
+                host_id,
+                label,
+                command,
+                refresh,
+                ..
+            }) => {
+                self.ops_run(host_id, &label, command, true, refresh);
+            }
             Some(Confirm::DeleteSnippet(id, name)) => {
                 self.delete_snippet(id, &name);
             }
@@ -1663,20 +1741,39 @@ impl Shell {
                 host_id,
                 pid,
                 kill,
+                tree_pids,
                 ..
             }) => {
-                let action = if kill {
-                    veyhost_monitor::fleet::ProcessAction::Kill
+                let command = if tree_pids.is_empty() {
+                    let action = if kill {
+                        veyhost_monitor::fleet::ProcessAction::Kill
+                    } else {
+                        veyhost_monitor::fleet::ProcessAction::Terminate
+                    };
+                    veyhost_monitor::fleet::process_action_command(pid, action)
                 } else {
-                    veyhost_monitor::fleet::ProcessAction::Terminate
+                    veyhost_monitor::fleet::process_tree_command(pid, &tree_pids, kill)
                 };
-                let command = veyhost_monitor::fleet::process_action_command(pid, action);
-                let label = if kill {
-                    format!("Kill process {pid}")
-                } else {
-                    format!("Terminate process {pid}")
+                let label = match (kill, tree_pids.is_empty()) {
+                    (true, true) => format!("Kill process {pid}"),
+                    (false, true) => format!("Terminate process {pid}"),
+                    (true, false) => format!("Kill process tree {pid}"),
+                    (false, false) => format!("Terminate process tree {pid}"),
                 };
                 self.run_remote_command(host_id, &label, command, true);
+            }
+            Some(Confirm::RemoteAction {
+                host_id,
+                label,
+                command,
+                in_terminal,
+                ..
+            }) => {
+                if in_terminal {
+                    self.run_in_terminal(host_id, &label, &command);
+                } else {
+                    self.run_remote_command(host_id, &label, command, true);
+                }
             }
             None => {}
         }
@@ -1694,7 +1791,7 @@ impl Shell {
 
     pub fn lock_vault(&mut self) {
         self.snippets_open = false;
-                self.close_all_sessions();
+        self.close_all_sessions();
         self.vault = None;
         self.host_form = None;
         self.connect_prompt = None;
@@ -1705,6 +1802,7 @@ impl Shell {
         self.ops.clear();
         self.ops_ui = crate::ops::OpsUi::default();
         self.snippets_ui = crate::snippets::SnippetsUi::default();
+        self.ai_ui.reset_on_lock();
         self.sync_ui.reset_on_lock();
         self.docker_query.clear();
         self.docker_cursor = 0;
@@ -1748,7 +1846,6 @@ impl Shell {
         self.sync_schedule(false);
     }
 
-
     /// Append to the local audit log (device-local, in the vault).
     pub(crate) fn audit(
         &mut self,
@@ -1785,6 +1882,19 @@ impl Shell {
             action,
         );
         true
+    }
+
+    /// Audit an operation outcome (issue #25 result column).
+    pub(crate) fn audit_result(&mut self, host_id: Uuid, detail: &str, result: String) {
+        if let Some(vault) = &mut self.vault {
+            vault.data.audit_log.record_result(
+                veyhost_core::resilience::AuditAction::DestructiveOp,
+                Some(host_id),
+                detail,
+                Some(result),
+            );
+            self.save_vault();
+        }
     }
 
     /// Record a destructive/mutating operation in the local audit
@@ -1878,11 +1988,7 @@ impl Shell {
             return;
         }
         self.workspace_restored = true;
-        let Some(workspace) = self
-            .vault
-            .as_ref()
-            .and_then(|v| v.data.workspace.clone())
-        else {
+        let Some(workspace) = self.vault.as_ref().and_then(|v| v.data.workspace.clone()) else {
             return;
         };
         let host_ids: Vec<Uuid> = self
@@ -1891,9 +1997,7 @@ impl Shell {
             .map(|v| v.data.hosts.iter().map(|h| h.id).collect())
             .unwrap_or_default();
         let Some(restored) =
-            veyhost_core::resilience::restorable_workspace(&workspace, |id| {
-                host_ids.contains(&id)
-            })
+            veyhost_core::resilience::restorable_workspace(&workspace, |id| host_ids.contains(&id))
         else {
             return;
         };
@@ -1948,9 +2052,8 @@ impl Shell {
             .map(|name| home.join(name))
             .find(|path| path.exists());
         let Some(path) = path else {
-            self.status_message = Some(
-                "No PuTTY export found: save one as ~/putty-sessions.reg first.".into(),
-            );
+            self.status_message =
+                Some("No PuTTY export found: save one as ~/putty-sessions.reg first.".into());
             return;
         };
         match std::fs::read_to_string(&path) {
@@ -1965,11 +2068,7 @@ impl Shell {
     }
 
     /// Shared import application for ssh_config and PuTTY (#98).
-    fn apply_import(
-        &mut self,
-        import: veyhost_core::ssh_config::SshConfigImport,
-        label: &str,
-    ) {
+    fn apply_import(&mut self, import: veyhost_core::ssh_config::SshConfigImport, label: &str) {
         let Some(vault) = &mut self.vault else {
             self.status_message = Some("Unlock your vault first".into());
             return;
@@ -2061,7 +2160,11 @@ impl Shell {
             if import.warnings.is_empty() {
                 String::new()
             } else {
-                format!(" · {} warning(s): {}", import.warnings.len(), import.warnings[0])
+                format!(
+                    " · {} warning(s): {}",
+                    import.warnings.len(),
+                    import.warnings[0]
+                )
             }
         ));
     }
@@ -2069,10 +2172,8 @@ impl Shell {
     /// Export hosts + tunnels to ~/veyhost-ssh-config.txt.
     pub(crate) fn export_ssh_config(&mut self) {
         let Some(vault) = &self.vault else { return };
-        let text = veyhost_core::ssh_config::export_ssh_config(
-            &vault.data.hosts,
-            &vault.data.tunnels,
-        );
+        let text =
+            veyhost_core::ssh_config::export_ssh_config(&vault.data.hosts, &vault.data.tunnels);
         let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))
         else {
             return;
@@ -2339,6 +2440,13 @@ impl Shell {
             form.jump_host_id = host.jump_host_ids.first().copied();
             form.proxy_url = host.proxy.as_ref().map(|p| p.to_url()).unwrap_or_default();
             form.agent_forwarding = host.agent_forwarding;
+            form.protocol = host.protocol;
+            if let Some(serial) = &host.serial {
+                form.serial_device = serial.device.clone();
+                form.serial_baud = serial.baud.to_string();
+            }
+            form.x11_forwarding = host.x11_forwarding;
+            form.x11_trusted = host.x11_trusted;
             self.host_form = Some(form);
         }
     }
@@ -2363,23 +2471,42 @@ impl Shell {
         let proxy_error = veyhost_core::Proxy::parse_url(&form.proxy_url)
             .err()
             .map(|e| format!("Proxy: {e}"));
+        let protocol = form.protocol;
+        let is_serial = protocol == veyhost_core::HostProtocol::Serial;
+        let protocol_error: Option<String> = if is_serial {
+            veyhost_core::SerialSettings {
+                device: form.serial_device.trim().to_string(),
+                baud: form.serial_baud.trim().parse().unwrap_or(0),
+            }
+            .validate()
+            .err()
+            .map(|e| e.to_string())
+        } else if form.x11_forwarding && protocol != veyhost_core::HostProtocol::Ssh {
+            Some("X11 forwarding needs an SSH session.".into())
+        } else {
+            None
+        };
         // Validate the host basics before creating any identity,
         // so a rejected form never leaves an orphan credential.
         let basic_error = if host_name.is_empty() {
             Some("Host name is required.")
-        } else if hostname.is_empty() || hostname.contains(char::is_whitespace) {
+        } else if !is_serial && (hostname.is_empty() || hostname.contains(char::is_whitespace)) {
             Some("Address (hostname or IP, no spaces) is required.")
-        } else if form.fields[2]
-            .trim()
-            .parse::<u16>()
-            .map(|port| port == 0)
-            .unwrap_or(true)
+        } else if !is_serial
+            && form.fields[2]
+                .trim()
+                .parse::<u16>()
+                .map(|port| port == 0)
+                .unwrap_or(true)
         {
             Some("Port must be a number from 1 to 65535.")
-        } else if matches!(auth_mode, HostAuthMode::Password | HostAuthMode::PrivateKey)
+        } else if protocol == veyhost_core::HostProtocol::Ssh
+            && matches!(auth_mode, HostAuthMode::Password | HostAuthMode::PrivateKey)
             && username.is_empty()
         {
             Some("User is required for password/key authentication.")
+        } else if protocol_error.is_some() {
+            protocol_error.as_deref()
         } else if proxy_error.is_some() {
             proxy_error.as_deref()
         } else {
@@ -2411,7 +2538,13 @@ impl Shell {
         let suggested_name = format!("{username}@{hostname}");
         let mut generated_public = None;
         let mut forked = false;
-        let identity_result: Result<Option<Uuid>, String> = match auth_mode {
+        let identity_result: Result<Option<Uuid>, String> =
+            if protocol != veyhost_core::HostProtocol::Ssh {
+                // Plain transports carry no vault credential; keep
+                // any existing identity link untouched.
+                Ok(form.original_identity_id)
+            } else {
+                match auth_mode {
             HostAuthMode::None => Ok(None),
             HostAuthMode::Identity => match form.identity_id {
                 Some(id) => Ok(Some(id)),
@@ -2529,6 +2662,7 @@ impl Shell {
                     },
                     Err(error) => Err(error),
                 }
+                }
             }
         };
         let identity_id = match identity_result {
@@ -2544,8 +2678,16 @@ impl Shell {
         let Some(form) = &self.host_form else { return };
         let draft = HostDraft {
             name: form.fields[0].clone(),
-            hostname: form.fields[1].clone(),
-            port: form.fields[2].clone(),
+            hostname: if is_serial && form.fields[1].trim().is_empty() {
+                "serial".into()
+            } else {
+                form.fields[1].clone()
+            },
+            port: if is_serial && form.fields[2].trim().parse::<u16>().unwrap_or(0) == 0 {
+                "22".into()
+            } else {
+                form.fields[2].clone()
+            },
             username: form.fields[3].clone(),
             group: form.fields[4].clone(),
             tags: form.fields[5].clone(),
@@ -2553,10 +2695,17 @@ impl Shell {
         };
         let (jump_host_id, proxy, agent_forwarding, read_only) = (
             form.jump_host_id,
-            veyhost_core::Proxy::parse_url(&form.proxy_url).ok().flatten(),
+            veyhost_core::Proxy::parse_url(&form.proxy_url)
+                .ok()
+                .flatten(),
             form.agent_forwarding,
             form.read_only,
         );
+        let serial = is_serial.then(|| veyhost_core::SerialSettings {
+            device: form.serial_device.trim().to_string(),
+            baud: form.serial_baud.trim().parse().unwrap_or(115200),
+        });
+        let (x11_forwarding, x11_trusted) = (form.x11_forwarding, form.x11_trusted);
         let Some(vault) = &mut self.vault else { return };
         let result = match editing {
             Some(id) => vault.data.update_host(id, &draft).map(|()| id),
@@ -2575,6 +2724,10 @@ impl Shell {
                     host.proxy = proxy;
                     host.agent_forwarding = agent_forwarding;
                     host.read_only = read_only;
+                    host.protocol = protocol;
+                    host.serial = serial;
+                    host.x11_forwarding = x11_forwarding;
+                    host.x11_trusted = x11_trusted;
                 }
                 self.save_vault();
                 self.nav = 0;
@@ -2906,6 +3059,9 @@ impl Shell {
         };
         self.active_session = Some(next);
         self.reconcile_layout();
+        if self.tab == Tab::Monitor {
+            self.refresh_chart_entities(cx, false);
+        }
         self.nav = 0;
         // In focus mode Ctrl+Tab changes the host underneath the
         // current view (Monitor/Files/Docker follow the session);
@@ -3008,6 +3164,81 @@ impl Shell {
             self.status_message = Some("Unlock your vault first".into());
             return None;
         };
+        // Non-SSH transports (issue #104) are plain terminal
+        // sessions: no jump chain, proxy or vault credential.
+        // Refuse a configured jump/proxy instead of bypassing it.
+        if let Some(target) = vault.data.host(host_id)
+            && target.protocol != veyhost_core::HostProtocol::Ssh
+        {
+            if !target.jump_host_ids.is_empty() || target.proxy.is_some() {
+                self.status_message = Some(format!(
+                    "{} hosts do not support jump hosts or proxies; remove them or switch to SSH.",
+                    target.protocol.label()
+                ));
+                return None;
+            }
+            if let Err(e) = target.validate() {
+                self.status_message = Some(e.to_string());
+                return None;
+            }
+            let host_name = target.name.clone();
+            let username = target
+                .username
+                .clone()
+                .or_else(|| {
+                    vault
+                        .data
+                        .identity(target.identity_id)
+                        .map(|i| i.username.clone())
+                })
+                .unwrap_or_default();
+            let (cols, rows) = self
+                .active_session()
+                .map(|s| (s.term.cols() as u32, s.term.rows() as u32))
+                .unwrap_or((100, 30));
+            let id = self.next_session_id;
+            self.next_session_id += 1;
+            let session = match target.protocol {
+                veyhost_core::HostProtocol::Telnet => {
+                    crate::session_protocols::spawn_telnet_session(
+                        id, host_id, host_name.clone(), target.hostname.clone(),
+                        target.port, cols, rows, self.session_event_tx.clone(),
+                    )
+                }
+                veyhost_core::HostProtocol::Serial => {
+                    let serial = target.serial.clone().expect("validated above");
+                    crate::session_protocols::spawn_serial_session(
+                        id, host_id, host_name.clone(), serial.device, serial.baud,
+                        cols, rows, self.session_event_tx.clone(),
+                    )
+                }
+                veyhost_core::HostProtocol::Mosh => {
+                    crate::session_protocols::spawn_mosh_session(
+                        id, host_id, host_name.clone(), username,
+                        target.hostname.clone(), target.port, cols, rows,
+                        self.session_event_tx.clone(),
+                    )
+                }
+                veyhost_core::HostProtocol::Ssh => unreachable!("checked above"),
+            };
+            self.term_sessions.push(session);
+            self.active_session = Some(id);
+            self.nav = 0;
+            let was_workspace = self.main_view == MainView::Workspace;
+            self.main_view = MainView::Workspace;
+            if !was_workspace {
+                self.tab = Tab::Terminal;
+            }
+            if let Some(i) = self.hosts().iter().position(|h| h.id == Some(host_id)) {
+                self.host = i;
+            }
+            self.status_message = Some(format!("Connecting to {host_name}…"));
+            self.reconcile_layout();
+            if self.tab == Tab::Terminal {
+                self.focus_terminal_pane(window, cx);
+            }
+            return Some(id);
+        }
         // Walk the jump chain (nearest first in the record), guarding
         // against cycles and missing records.
         let mut chain: Vec<Uuid> = Vec::new();
@@ -3512,13 +3743,18 @@ impl Shell {
                             .and_then(|v| v.data.host(host_id))
                             .map(|h| h.name.clone())
                             .unwrap_or_else(|| "host".into());
-                        let events = self.alert_engine.evaluate(
-                            &host_name,
-                            &snapshot,
-                            &veyhost_monitor::fleet::AlertThresholds::default(),
-                        );
+                        let thresholds = veyhost_monitor::fleet::AlertThresholds {
+                            cpu_percent: f64::from(self.alert_cpu_percent),
+                            memory_percent: f64::from(self.alert_memory_percent),
+                            disk_percent: f64::from(self.alert_disk_percent),
+                            hysteresis_percent: 5.0,
+                        };
+                        let events = self
+                            .alert_engine
+                            .evaluate(&host_name, &snapshot, &thresholds);
                         for event in events {
                             self.status_message = Some(event.message.clone());
+                            self.notify_alert(&event, cx);
                             self.record_incident(
                                 &host_name,
                                 if event.firing {
@@ -3548,7 +3784,10 @@ impl Shell {
                         let history = self.host_history.entry(host_id).or_default();
                         // One stored point per minute bucket: 2 s
                         // samples would grow the map/file for nothing.
-                        if history.last().is_some_and(|last| now_unix - last.unix_s < 60) {
+                        if history
+                            .last()
+                            .is_some_and(|last| now_unix - last.unix_s < 60)
+                        {
                             if let Some(last) = history.last_mut() {
                                 *last = point;
                             }
@@ -3863,7 +4102,7 @@ impl Shell {
                 op,
                 result,
             } => {
-                self.on_docker_snapshot(id, host_id, op, result);
+                self.on_docker_snapshot(id, host_id, op, result, cx);
             }
             SessionEvent::DockerSocketPath { host_id, path } => {
                 // Persist the re-discovered (or cleared) Docker
@@ -3994,7 +4233,15 @@ impl Shell {
                 op,
                 result,
             } => {
-                self.on_ops_services(id, host_id, op, result);
+                self.on_ops_services(id, host_id, op, result, cx);
+            }
+            SessionEvent::OpsCenter {
+                id,
+                host_id,
+                op,
+                result,
+            } => {
+                self.on_ops_center(id, host_id, op, result);
             }
             SessionEvent::ServiceActionDone {
                 id,
@@ -4005,6 +4252,14 @@ impl Shell {
                 message,
             } => {
                 self.on_service_action_done(id, host_id, op, unit, action, message);
+            }
+            SessionEvent::OpsRunDone {
+                id,
+                host_id,
+                op,
+                result,
+            } => {
+                self.on_ops_run_done(id, host_id, op, result);
             }
             SessionEvent::FleetProbeDone {
                 id,
@@ -4025,6 +4280,8 @@ impl Shell {
                 // Runbook steps ride the snippet exec path (#113).
                 if self.runbook_owns(op) {
                     self.on_runbook_done(op, result);
+                } else if self.batch_owns(op) {
+                    self.on_batch_done(op, result);
                 } else {
                     self.on_snippet_run_done(id, host_id, op, result);
                 }
@@ -4103,6 +4360,7 @@ impl Shell {
         if let Some(session) = self.term_sessions.iter_mut().find(|t| t.id == id) {
             let take = session.pending_output.len().min(256 * 1024);
             let chunk: Vec<u8> = session.pending_output.drain(..take).collect();
+            session.shell_integration.feed_output(&chunk);
             for mark in session.osc133.feed(&chunk) {
                 session.shell_integration.apply(mark);
             }
@@ -4308,6 +4566,8 @@ impl Shell {
             || self.snippets_search_focus.is_focused(window)
             || self.logs_unit_focus.is_focused(window)
             || self.logs_search_focus.is_focused(window)
+            || self.ops_form_focus.is_focused(window)
+            || self.ops_form2_focus.is_focused(window)
             || self.network_search_focus.is_focused(window)
             || self.services_search_focus.is_focused(window)
             || self.sidebar_toggle_focus_expanded.is_focused(window)
@@ -4790,6 +5050,21 @@ impl Shell {
             }
         }
 
+        // Ops-center dialog claims the keyboard (issues #20-#31).
+        if self.ops_center.dialog.is_some() {
+            let text = if let Some(text) = paste.clone() {
+                Some(text)
+            } else if !mods.control && !mods.platform {
+                event.keystroke.key_char.clone()
+            } else {
+                None
+            };
+            if self.ops_dialog_on_key(key, text.as_deref()) {
+                cx.notify();
+                return;
+            }
+        }
+
         // Focus-mode chords work from every focus view — inside
         // the captured terminal (where F11 and Ctrl+Shift+F
         // would otherwise go to the remote shell), on Monitor /
@@ -4820,11 +5095,7 @@ impl Shell {
             cx.notify();
             return;
         }
-        if !modal_open
-            && mods.control
-            && key == "/"
-            && !self.terminal_capture(window)
-        {
+        if !modal_open && mods.control && key == "/" && !self.terminal_capture(window) {
             self.open_shortcuts(cx);
             return;
         }
@@ -5002,6 +5273,39 @@ impl Shell {
             }
         }
 
+        // AI form fields (Settings → AI, issue #101): endpoint,
+        // model, masked key, prompt. Enter generates from the
+        // prompt field and saves from the config fields.
+        if self.nav == 3 && !modal_open {
+            let ai_field =
+                (0..crate::ai_ui::AI_FIELDS).find(|i| self.ai_focus[*i].is_focused(window));
+            if let Some(index) = ai_field {
+                match key {
+                    "escape" => {
+                        window.focus(&self.root_focus, cx);
+                    }
+                    "enter" => {
+                        if index == crate::ai_ui::AI_FIELD_PROMPT {
+                            self.ai_generate();
+                        } else {
+                            self.ai_save();
+                        }
+                    }
+                    _ => {
+                        let insert = paste.as_deref().or(if !mods.control && !mods.platform {
+                            event.keystroke.key_char.as_deref()
+                        } else {
+                            None
+                        });
+                        let (buf, cursor) = self.ai_ui.field_mut(index);
+                        text_edit(buf, cursor, key, insert);
+                    }
+                }
+                cx.notify();
+                return;
+            }
+        }
+
         // Update form field (Settings → Updates): manifest URL
         // only — the verification key is compile-time pinned and
         // has no UI field (audit #46 item 4). Enter checks,
@@ -5113,6 +5417,10 @@ impl Shell {
                 &mut self.ops_ui.logs_search,
                 &mut self.ops_ui.logs_search_cursor,
             ))
+        } else if self.ops_form_focus.is_focused(window) {
+            Some((&mut self.ops_ui.form, &mut self.ops_ui.form_cursor))
+        } else if self.ops_form2_focus.is_focused(window) {
+            Some((&mut self.ops_ui.form2, &mut self.ops_ui.form2_cursor))
         } else if self.network_search_focus.is_focused(window) {
             Some((
                 &mut self.ops_ui.network_search,
@@ -5225,8 +5533,7 @@ impl Shell {
                                 self.ensure_docker(host_id);
                             }
                             self.focus_view_keyboard(window, cx);
-                        } else if let Some(command) =
-                            veyhost_core::resilience::palette_command(&q)
+                        } else if let Some(command) = veyhost_core::resilience::palette_command(&q)
                         {
                             // No host matched: global command
                             // palette destination (#102).
@@ -5749,7 +6056,7 @@ impl Shell {
                 if self.focus_active() {
                     self.exit_focus_mode(window, cx);
                 }
-                                cx.notify();
+                cx.notify();
             }
             _ => {}
         }
@@ -5757,19 +6064,6 @@ impl Shell {
 }
 
 impl Shell {
-    /// The persistent scroll state for the region with element
-    /// id `id`, created on first render (issue #121). Pass the
-    /// result to `scroll_area`; the id must name one rendered
-    /// instance — regions rendered twice key by instance
-    /// (`files-list-local`/`-remote`, `snippet-output-{n}`).
-    pub(crate) fn scroll_state(&self, id: &str) -> ScrollState {
-        self.scroll_states
-            .borrow_mut()
-            .entry(id.to_string())
-            .or_insert_with(|| ScrollState::new(SharedString::from(id.to_string())))
-            .clone()
-    }
-
     // ---------- title / tab bar ----------
 
     /// The ONE session tab strip (Argus/RustyFiles title-bar
@@ -5784,7 +6078,11 @@ impl Shell {
         let hosts = self.hosts();
         let new_tab_open = self.main_view == MainView::NewTab;
         let mut sessions = div()
-            .id(if focus { "focus-session-tabs" } else { "title-session-tabs" })
+            .id(if focus {
+                "focus-session-tabs"
+            } else {
+                "title-session-tabs"
+            })
             .role(Role::TabList)
             .aria_label("Sessions")
             .flex()
@@ -5792,9 +6090,9 @@ impl Shell {
             .gap_1()
             .ml_2()
             .overflow_x_scroll()
-            .max_w(px((self.viewport_w
-                - if focus { 560. } else { 700. })
-            .max(220.)));
+            .max_w(px(
+                (self.viewport_w - if focus { 560. } else { 700. }).max(220.)
+            ));
         // Session tabs: real SSH sessions; before any session
         // exists, the selected host shows as a tab chip.
         if !self.term_sessions.is_empty() {
@@ -5813,132 +6111,111 @@ impl Shell {
                     .clone()
                     .unwrap_or_else(|| session.host_name.clone());
                 let tab_el = div()
-                        .id(("term-session", id as usize))
-                        .role(Role::Tab)
-                        .aria_selected(active)
-                        .aria_label(SharedString::from(format!(
-                            "Session {} ({})",
-                            session.host_name,
-                            session.state.label()
-                        )))
-                        .flex()
-                        .flex_shrink_0()
-                        .items_center()
-                        .gap_2()
-                        .px(px(10.))
-                        .py(px(5.))
-                        .rounded(px(radius::CONTROL))
-                        .cursor_pointer()
-                        .text_size(px(12.5))
-                        .text_color(rgb(if active { text() } else { text_muted() }))
-                        .when(active, |el| {
-                            el.bg(rgb(raised())).border_1().border_color(stroke())
-                        })
-                        .hover(|el| el.bg(rgb(surface())))
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.show_session(id);
-                            this.nav = 0;
-                            // From the focus bar the current view
-                            // stays up and follows the session's
-                            // host; from the title bar a session
-                            // click lands on its terminal.
-                            if !focus {
-                                this.tab = Tab::Terminal;
-                            }
-                            this.main_view = MainView::Workspace;
-                            if let Some(i) = this.hosts().iter().position(|h| h.id == Some(host_id))
-                            {
-                                this.host = i;
-                            }
-                            if this.tab == Tab::Files
-                                && let Some(host_id) = this.files_host_id()
-                            {
-                                this.ensure_files(host_id);
-                            }
-                            if this.tab == Tab::Docker
-                                && let Some(host_id) = this.docker_host_id()
-                            {
-                                this.ensure_docker(host_id);
-                            }
-                            this.focus_view_keyboard(window, cx);
-                            cx.notify();
-                        }))
-                        .child(dot(dot_color, 7.))
-                        .child(div().max_w(px(180.)).truncate().child(label))
-                        // Recording indicator on the tab itself.
-                        .when(self.is_recording(id), |el| el.child(dot(danger(), 7.)))
-                        // Broadcast mark toggle: only while broadcast
-                        // is on, so tabs stay calm otherwise. The
-                        // mark is text+icon, never color alone.
-                        .when(self.broadcast_on, |el| {
-                            let marked = self.broadcast_targets.contains(&id);
-                            el.child(
-                                div()
-                                    .id(("term-session-broadcast", id as usize))
-                                    .role(Role::Button)
-                                    .aria_toggled(if marked {
-                                        gpui::Toggled::True
-                                    } else {
-                                        gpui::Toggled::False
-                                    })
-                                    .aria_label(SharedString::from(format!(
-                                        "{} {} in broadcast input",
-                                        if marked { "Exclude" } else { "Include" },
-                                        session.host_name
-                                    )))
-                                    .tooltip(tooltip_view(SharedString::from(if marked {
-                                        "Receiving broadcast input — click to exclude"
-                                    } else {
-                                        "Not receiving broadcast — click to include"
-                                    })))
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(3.))
-                                    .px(px(5.))
-                                    .py(px(2.))
-                                    .rounded(px(5.))
-                                    .text_size(px(10.))
-                                    .when(marked, |el| {
-                                        el.bg(tint(danger(), 0.18)).text_color(rgb(danger()))
-                                    })
-                                    .when(!marked, |el| {
-                                        el.text_color(rgb(text_faint()))
-                                            .hover(|el| el.bg(pressed()))
-                                    })
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.toggle_broadcast_target(id, cx);
-                                    }))
-                                    .child(icon(
-                                        IconName::Radio,
-                                        11.,
-                                        if marked { danger() } else { text_faint() },
-                                    ))
-                                    .child(if marked { "on" } else { "off" }),
-                            )
-                        })
-                        .child(match self.session_close_focus.get(tab_index) {
-                            Some(handle) => focus_ring(
-                                div()
-                                    .id(("term-session-close", id as usize))
+                    .id(("term-session", id as usize))
+                    .role(Role::Tab)
+                    .aria_selected(active)
+                    .aria_label(SharedString::from(format!(
+                        "Session {} ({})",
+                        session.host_name,
+                        session.state.label()
+                    )))
+                    .flex()
+                    .flex_shrink_0()
+                    .items_center()
+                    .gap_2()
+                    .px(px(10.))
+                    .py(px(5.))
+                    .rounded(px(radius::CONTROL))
+                    .cursor_pointer()
+                    .text_size(px(12.5))
+                    .text_color(rgb(if active { text() } else { text_muted() }))
+                    .when(active, |el| {
+                        el.bg(rgb(raised())).border_1().border_color(stroke())
+                    })
+                    .hover(|el| el.bg(rgb(surface())))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.show_session(id);
+                        this.nav = 0;
+                        // From the focus bar the current view
+                        // stays up and follows the session's
+                        // host; from the title bar a session
+                        // click lands on its terminal.
+                        if !focus {
+                            this.tab = Tab::Terminal;
+                        }
+                        this.main_view = MainView::Workspace;
+                        if let Some(i) = this.hosts().iter().position(|h| h.id == Some(host_id)) {
+                            this.host = i;
+                        }
+                        if this.tab == Tab::Files
+                            && let Some(host_id) = this.files_host_id()
+                        {
+                            this.ensure_files(host_id);
+                        }
+                        if this.tab == Tab::Docker
+                            && let Some(host_id) = this.docker_host_id()
+                        {
+                            this.ensure_docker(host_id);
+                        }
+                        this.focus_view_keyboard(window, cx);
+                        cx.notify();
+                    }))
+                    .child(dot(dot_color, 7.))
+                    .child(div().max_w(px(180.)).truncate().child(label))
+                    // Recording indicator on the tab itself.
+                    .when(self.is_recording(id), |el| el.child(dot(danger(), 7.)))
+                    // Broadcast mark toggle: only while broadcast
+                    // is on, so tabs stay calm otherwise. The
+                    // mark is text+icon, never color alone.
+                    .when(self.broadcast_on, |el| {
+                        let marked = self.broadcast_targets.contains(&id);
+                        el.child(
+                            div()
+                                .id(("term-session-broadcast", id as usize))
                                 .role(Role::Button)
+                                .aria_toggled(if marked {
+                                    gpui::Toggled::True
+                                } else {
+                                    gpui::Toggled::False
+                                })
                                 .aria_label(SharedString::from(format!(
-                                    "Close session {}",
+                                    "{} {} in broadcast input",
+                                    if marked { "Exclude" } else { "Include" },
                                     session.host_name
                                 )))
+                                .tooltip(tooltip_view(SharedString::from(if marked {
+                                    "Receiving broadcast input — click to exclude"
+                                } else {
+                                    "Not receiving broadcast — click to include"
+                                })))
                                 .flex()
                                 .items_center()
-                                .justify_center()
-                                .size(px(18.))
+                                .gap(px(3.))
+                                .px(px(5.))
+                                .py(px(2.))
                                 .rounded(px(5.))
-                                .hover(|el| el.bg(pressed()))
+                                .text_size(px(10.))
+                                .when(marked, |el| {
+                                    el.bg(tint(danger(), 0.18)).text_color(rgb(danger()))
+                                })
+                                .when(!marked, |el| {
+                                    el.text_color(rgb(text_faint()))
+                                        .hover(|el| el.bg(pressed()))
+                                })
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.close_session(id);
-                                    cx.notify();
+                                    this.toggle_broadcast_target(id, cx);
                                 }))
-                                    .child(icon(IconName::X, 12., text_faint())),
-                                handle,
-                            ),
-                            None => div()
+                                .child(icon(
+                                    IconName::Radio,
+                                    11.,
+                                    if marked { danger() } else { text_faint() },
+                                ))
+                                .child(if marked { "on" } else { "off" }),
+                        )
+                    })
+                    .child(match self.session_close_focus.get(tab_index) {
+                        Some(handle) => focus_ring(
+                            div()
                                 .id(("term-session-close", id as usize))
                                 .role(Role::Button)
                                 .aria_label(SharedString::from(format!(
@@ -5956,7 +6233,27 @@ impl Shell {
                                     cx.notify();
                                 }))
                                 .child(icon(IconName::X, 12., text_faint())),
-                        });
+                            handle,
+                        ),
+                        None => div()
+                            .id(("term-session-close", id as usize))
+                            .role(Role::Button)
+                            .aria_label(SharedString::from(format!(
+                                "Close session {}",
+                                session.host_name
+                            )))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .size(px(18.))
+                            .rounded(px(5.))
+                            .hover(|el| el.bg(pressed()))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.close_session(id);
+                                cx.notify();
+                            }))
+                            .child(icon(IconName::X, 12., text_faint())),
+                    });
                 sessions = sessions.child(match self.session_tab_focus.get(tab_index) {
                     Some(handle) => focus_ring(tab_el, handle),
                     None => tab_el,
@@ -6176,7 +6473,11 @@ impl Shell {
             &self.palette_focus_focusbar,
             &self.palette_query,
             self.t("Search hosts…"),
-            if self.viewport_w < breakpoints::COMPACT { 160. } else { 240. },
+            if self.viewport_w < breakpoints::COMPACT {
+                160.
+            } else {
+                240.
+            },
             false,
             self.input_caret("palette", &self.palette_query, self.palette_cursor),
         ));
@@ -6368,7 +6669,11 @@ impl Shell {
                 &self.palette_focus_title,
                 &self.palette_query,
                 self.t("Search hosts, run a command…"),
-                if self.viewport_w < breakpoints::COMPACT { 220. } else { 360. },
+                if self.viewport_w < breakpoints::COMPACT {
+                    220.
+                } else {
+                    360.
+                },
                 self.viewport_w >= breakpoints::COMPACT,
                 self.input_caret("palette", &self.palette_query, self.palette_cursor),
             ))
@@ -6409,13 +6714,18 @@ impl Shell {
                 &self.theme_focus,
             ))
             .child(focus_ring(
-                icon_button("title-lock", IconName::Lock, self.t("Lock vault (Ctrl+L)"), 30.)
-                    .aria_keyshortcuts("Ctrl+L")
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.lock_vault();
-                        this.status_message = Some("Vault locked".into());
-                        cx.notify();
-                    })),
+                icon_button(
+                    "title-lock",
+                    IconName::Lock,
+                    self.t("Lock vault (Ctrl+L)"),
+                    30.,
+                )
+                .aria_keyshortcuts("Ctrl+L")
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.lock_vault();
+                    this.status_message = Some("Vault locked".into());
+                    cx.notify();
+                })),
                 &self.lock_focus,
             ))
             .when(Self::client_decorations(window), |el| {
@@ -7051,727 +7361,6 @@ impl Shell {
             .child(chip(issue, info()))
             .into_any_element()
     }
-
-    // ---------- overlays: confirm ----------
-
-    /// TOFU prompt / changed-key hard warning. A changed key blocks the
-    /// connection: disconnect is the safe default, replacing the pin is
-    /// an explicit danger action naming the consequence.
-    fn host_key_dialog(&self, cx: &mut Context<Self>) -> Option<Div> {
-        let pending = self.pending_host_keys.front()?;
-        let prompt = &pending.prompt;
-        let changed = prompt.is_changed();
-        let fingerprint_row = |label: &'static str, value: String, color: u32| {
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(2.))
-                .child(caption(label))
-                .child(
-                    div()
-                        .px_3()
-                        .py_2()
-                        .rounded(px(radius::CONTROL))
-                        .bg(rgb(inset()))
-                        .border_1()
-                        .border_color(stroke())
-                        .font_family(MONO_FONT)
-                        .text_size(px(12.))
-                        .text_color(rgb(color))
-                        .child(value),
-                )
-        };
-        let mut card = div()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .w(px(480.))
-            .p_5()
-            .rounded(px(radius::PANEL))
-            .bg(rgb(popover()))
-            .border_1()
-            .border_color(if changed {
-                tint(danger(), 0.55)
-            } else {
-                stroke_strong()
-            })
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(icon(
-                        if changed {
-                            IconName::TriangleAlert
-                        } else {
-                            IconName::ShieldCheck
-                        },
-                        20.,
-                        if changed { danger() } else { accent() },
-                    ))
-                    .child(
-                        div()
-                            .text_size(px(16.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(if changed {
-                                "Host key changed — connection blocked"
-                            } else {
-                                "Trust this host key?"
-                            }),
-                    ),
-            )
-            .child(
-                div()
-                    .text_size(px(scaled(type_scale::BODY)))
-                    .text_color(rgb(text_secondary()))
-                    .child(if changed {
-                        format!(
-                            "The key presented by {}:{} does not match the key pinned in your vault. This can mean the server was rebuilt — or that someone is intercepting the connection. The connection is blocked until you decide.",
-                            prompt.hostname, prompt.port
-                        )
-                    } else {
-                        format!(
-                            "First connection to {}:{}. Verify the fingerprint through a trusted channel (server console, provider panel), then trust it. It will be pinned in your encrypted vault.",
-                            prompt.hostname, prompt.port
-                        )
-                    }),
-            )
-            .child(
-                div()
-                    .flex()
-                    .gap_2()
-                    .child(chip(
-                        format!("{}:{}", prompt.hostname, prompt.port),
-                        info(),
-                    ))
-                    .child(chip(prompt.key_type.clone(), text_muted()))
-                    .when(self.pending_host_keys.waiting_sessions() > 1, |row| {
-                        row.child(chip(
-                            format!(
-                                "{} sessions waiting",
-                                self.pending_host_keys.waiting_sessions()
-                            ),
-                            text_muted(),
-                        ))
-                    }),
-            );
-        if changed {
-            card = card.child(fingerprint_row(
-                "Pinned in your vault",
-                prompt.previously_trusted.clone().unwrap_or_default(),
-                text_secondary(),
-            ));
-        }
-        card = card
-            .child(fingerprint_row(
-                if changed {
-                    "Presented now"
-                } else {
-                    "Fingerprint (SHA-256)"
-                },
-                prompt.fingerprint_sha256.clone(),
-                if changed { danger() } else { text() },
-            ))
-            .child(
-                div()
-                    .flex()
-                    .justify_end()
-                    .gap_2()
-                    .pt_2()
-                    .children(if changed {
-                        vec![
-                            action_button(
-                                "hostkey-disconnect",
-                                IconName::X,
-                                "Disconnect",
-                                ButtonVariant::Primary,
-                            )
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.decide_host_key(false);
-                                cx.notify();
-                            }))
-                            .into_any_element(),
-                            action_button(
-                                "hostkey-replace",
-                                IconName::TriangleAlert,
-                                "Replace pinned key",
-                                ButtonVariant::Danger,
-                            )
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.decide_host_key(true);
-                                cx.notify();
-                            }))
-                            .into_any_element(),
-                        ]
-                    } else {
-                        vec![
-                            action_button(
-                                "hostkey-cancel",
-                                IconName::X,
-                                "Cancel",
-                                ButtonVariant::Secondary,
-                            )
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.decide_host_key(false);
-                                cx.notify();
-                            }))
-                            .into_any_element(),
-                            action_button(
-                                "hostkey-trust",
-                                IconName::ShieldCheck,
-                                "Trust and connect",
-                                ButtonVariant::Primary,
-                            )
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.decide_host_key(true);
-                                cx.notify();
-                            }))
-                            .into_any_element(),
-                        ]
-                    }),
-            );
-        Some(
-            div()
-                .absolute()
-                .inset_0()
-                .flex()
-                .items_center()
-                .justify_center()
-                .bg(scrim())
-                .child(card),
-        )
-    }
-
-    fn confirm_dialog(&self, cx: &mut Context<Self>) -> Option<Div> {
-        let (title, body, action_label) = match &self.confirm {
-            Some(Confirm::QuitWithSessions(count)) => (
-                "Quit Veyhost".to_string(),
-                format!(
-                    "{count} session(s) are still connected. Quitting disconnects them; anything running in those shells keeps running on the server, but unsaved terminal state is lost."
-                ),
-                "Quit anyway",
-            ),
-            Some(Confirm::ForgetHostKey(hostname, port)) => (
-                "Forget host key".to_string(),
-                format!(
-                    "Forget the pinned host key for {hostname}:{port}? The next connection will ask you to trust the presented key again."
-                ),
-                "Forget host key",
-            ),
-            Some(Confirm::DeleteHost(_, name)) => (
-                "Delete host".to_string(),
-                format!(
-                    "Delete host {name} from your vault? This cannot be undone. The server itself is not touched."
-                ),
-                "Delete host",
-            ),
-            Some(Confirm::DeleteIdentity(_, name)) => (
-                "Delete identity".to_string(),
-                format!(
-                    "Delete identity {name}? Hosts using it will be detached and will need another identity before they can connect."
-                ),
-                "Delete identity",
-            ),
-            Some(Confirm::DeleteGroup(_, name)) => (
-                "Delete group".to_string(),
-                format!("Delete group {name}? Its hosts are kept and become ungrouped."),
-                "Delete group",
-            ),
-            Some(Confirm::DockerAction {
-                container_name,
-                action,
-                ..
-            }) => {
-                use veyhost_docker::ContainerAction as Action;
-                let (title, body, label) = match action {
-                    Action::Stop => (
-                        "Stop container",
-                        format!(
-                            "Stop {container_name}? It gets SIGTERM and 10 seconds to shut down, then SIGKILL. It will stop serving until started again."
-                        ),
-                        "Stop container",
-                    ),
-                    Action::Restart => (
-                        "Restart container",
-                        format!(
-                            "Restart {container_name}? Connections to it will drop while it stops (SIGTERM, 10s grace) and starts again."
-                        ),
-                        "Restart container",
-                    ),
-                    Action::Pause => (
-                        "Pause container",
-                        format!(
-                            "Pause {container_name}? Its processes are frozen (SIGSTOP) until unpaused; connections will hang."
-                        ),
-                        "Pause container",
-                    ),
-                    Action::Kill => (
-                        "Kill container",
-                        format!(
-                            "Kill {container_name} with SIGKILL? It stops immediately with no cleanup; in-flight work and unflushed data are lost."
-                        ),
-                        "Kill container",
-                    ),
-                    Action::Remove { force } => (
-                        "Remove container",
-                        if *force {
-                            format!(
-                                "Force-remove {container_name} while it is running? It is killed first, then the container and its writable layer are permanently deleted. Named volumes are kept."
-                            )
-                        } else {
-                            format!(
-                                "Remove {container_name} permanently? Its writable layer is deleted. Named volumes are kept."
-                            )
-                        },
-                        "Remove container",
-                    ),
-                    Action::Start | Action::Unpause => (
-                        "Container action",
-                        format!("{} {container_name}?", action.label()),
-                        "Continue",
-                    ),
-                };
-                (title.to_string(), body, label)
-            }
-            Some(Confirm::ProcessAction {
-                pid,
-                command,
-                kill,
-                ..
-            }) => (
-                if *kill {
-                    "Kill process".to_string()
-                } else {
-                    "Terminate process".to_string()
-                },
-                if *kill {
-                    format!(
-                        "Kill process {pid} ({command}) with SIGKILL? It stops immediately with no cleanup; in-flight work and unflushed data are lost."
-                    )
-                } else {
-                    format!(
-                        "Terminate process {pid} ({command}) with SIGTERM? It gets a chance to shut down cleanly, but anything it is serving stops."
-                    )
-                },
-                if *kill { "Kill process" } else { "Terminate" },
-            ),
-            Some(Confirm::DockerRemoveImage {
-                label,
-                in_use_by,
-                other_tags,
-                ..
-            }) => {
-                if !in_use_by.is_empty() {
-                    (
-                        "Image in use".to_string(),
-                        format!(
-                            "{label} is used by container(s): {}. Veyhost does not force-remove images in use — remove those containers first, then remove the image.",
-                            in_use_by.join(", ")
-                        ),
-                        "Close",
-                    )
-                } else if !other_tags.is_empty() {
-                    (
-                        "Remove image tag".to_string(),
-                        format!(
-                            "Remove tag {label}? The image data stays because these tags still reference it: {}. Nothing is deleted from disk yet.",
-                            other_tags.join(", ")
-                        ),
-                        "Remove tag",
-                    )
-                } else {
-                    (
-                        "Remove image".to_string(),
-                        format!(
-                            "Remove {label} permanently? Its layers are deleted from the daemon (shared layers used by other images are kept). Containers using it would block this — none do."
-                        ),
-                        "Remove image",
-                    )
-                }
-            }
-            Some(Confirm::DockerRemoveVolume {
-                name,
-                mountpoint,
-                in_use_by,
-                ..
-            }) => {
-                if !in_use_by.is_empty() {
-                    (
-                        "Volume in use".to_string(),
-                        format!(
-                            "Volume {name} is mounted by container(s): {}. Remove those containers first — Veyhost does not force-remove volumes in use.",
-                            in_use_by.join(", ")
-                        ),
-                        "Close",
-                    )
-                } else {
-                    (
-                        "Remove volume".to_string(),
-                        format!(
-                            "Remove volume {name} and all data in {mountpoint} permanently? This cannot be undone."
-                        ),
-                        "Remove volume",
-                    )
-                }
-            }
-            Some(Confirm::DockerRemoveNetwork {
-                name, in_use_by, ..
-            }) => {
-                if !in_use_by.is_empty() {
-                    (
-                        "Network in use".to_string(),
-                        format!(
-                            "Network {name} has container(s) attached: {}. Disconnect or remove them first.",
-                            in_use_by.join(", ")
-                        ),
-                        "Close",
-                    )
-                } else {
-                    (
-                        "Remove network".to_string(),
-                        format!(
-                            "Remove network {name}? Containers can no longer join it; nothing else is deleted."
-                        ),
-                        "Remove network",
-                    )
-                }
-            }
-            Some(Confirm::DockerCompose {
-                label,
-                containers,
-                action,
-                project_networks,
-                ..
-            }) => {
-                use veyhost_docker::ComposeAction;
-                let names = containers
-                    .iter()
-                    .map(|c| c.name.as_str())
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                match action {
-                    ComposeAction::Down => (
-                        "Compose down".to_string(),
-                        format!(
-                            "Down {label}? Containers {names} are stopped and removed{}. Volumes are kept. Veyhost discovers projects from container labels and cannot recreate containers from the compose file via the Engine API — bringing the project back after down needs docker compose up on the server (or Up here before down removes them).",
-                            if project_networks.is_empty() {
-                                String::new()
-                            } else {
-                                format!(
-                                    ", and project network(s) {} are removed",
-                                    project_networks
-                                        .iter()
-                                        .map(|(_, name)| name.as_str())
-                                        .collect::<Vec<_>>()
-                                        .join(", ")
-                                )
-                            }
-                        ),
-                        "Down",
-                    ),
-                    ComposeAction::Restart => (
-                        "Compose restart".to_string(),
-                        format!(
-                            "Restart {label}? Containers {names} restart (stopped ones are started); connections drop briefly."
-                        ),
-                        "Restart",
-                    ),
-                    _ => (
-                        "Compose action".to_string(),
-                        format!("{} {label} ({names})?", action.label()),
-                        "Continue",
-                    ),
-                }
-            }
-            Some(Confirm::ServiceAction { unit, action, .. }) => {
-                use veyhost_ops::services::ServiceAction as Action;
-                let (title, body, label) = match action {
-                    Action::Start => (
-                        "Start service",
-                        format!("Start {unit}? The service will start now on this host."),
-                        "Start service",
-                    ),
-                    Action::Stop => (
-                        "Stop service",
-                        format!(
-                            "Stop {unit}? The service will stop immediately and stop serving until it is started again. Anything depending on it may fail."
-                        ),
-                        "Stop service",
-                    ),
-                    Action::Restart => (
-                        "Restart service",
-                        format!(
-                            "Restart {unit}? The service stops and starts again; connections to it will drop briefly."
-                        ),
-                        "Restart service",
-                    ),
-                    Action::Enable => (
-                        "Enable service at boot",
-                        format!(
-                            "Enable {unit} at boot? It will start automatically when the host boots. Its current running state does not change."
-                        ),
-                        "Enable at boot",
-                    ),
-                    Action::Disable => (
-                        "Disable service at boot",
-                        format!(
-                            "Disable {unit} at boot? It will no longer start automatically when the host boots. If it is running now, it keeps running."
-                        ),
-                        "Disable at boot",
-                    ),
-                };
-                (title.to_string(), body, label)
-            }
-            Some(Confirm::GitAction { action, .. }) => {
-                use veyhost_ops::git::GitAction as Action;
-                let (title, body, label) = match action {
-                    Action::Pull { repo } => (
-                        "Pull (fast-forward only)",
-                        format!(
-                            "Pull in {repo}? This fetches from the upstream and fast-forwards the current branch and working tree. It never creates a merge commit: if history diverged or uncommitted changes would be overwritten, git refuses and nothing changes."
-                        ),
-                        "Pull",
-                    ),
-                    Action::Push { repo } => (
-                        "Push",
-                        format!(
-                            "Push the current branch of {repo} to its upstream? Commits become visible to everyone with access to that remote. A non-fast-forward push is rejected by git, never forced."
-                        ),
-                        "Push",
-                    ),
-                    Action::Checkout { repo, branch } => (
-                        "Check out branch",
-                        format!(
-                            "Switch {repo} to branch {branch}? Working-tree files change to that branch. Uncommitted changes are carried over where possible; git refuses where they would be overwritten."
-                        ),
-                        "Check out",
-                    ),
-                    Action::Discard { repo, path } => (
-                        "Discard changes",
-                        format!(
-                            "Discard unstaged changes to {path} in {repo}? The file returns to its staged/committed state. This cannot be undone."
-                        ),
-                        "Discard changes",
-                    ),
-                    _ => ("Git action", format!("{}?", action.label()), "Continue"),
-                };
-                (title.to_string(), body, label)
-            }
-            Some(Confirm::DeleteSnippet(_, name)) => (
-                "Delete snippet".to_string(),
-                format!(
-                    "Delete snippet \u{201c}{name}\u{201d} from your vault? This cannot be undone."
-                ),
-                "Delete snippet",
-            ),
-            None => return None,
-        };
-        // Safe-ops preflight (#110) on destructive confirmations.
-        let body = match &self.confirm {
-            Some(Confirm::DockerAction {
-                host_id,
-                container_name,
-                ..
-            }) => format!(
-                "{body}{}",
-                self.preflight_text(*host_id, "container action", &[container_name.clone()])
-            ),
-            Some(Confirm::DockerCompose {
-                host_id,
-                containers,
-                ..
-            }) => format!(
-                "{body}{}",
-                self.preflight_text(
-                    *host_id,
-                    "compose action",
-                    &containers.iter().map(|c| c.name.clone()).collect::<Vec<_>>(),
-                )
-            ),
-            Some(Confirm::ServiceAction { host_id, unit, .. }) => format!(
-                "{body}{}",
-                self.preflight_text(*host_id, "service action", &[unit.clone()])
-            ),
-            Some(Confirm::GitAction { host_id, .. }) => {
-                format!("{body}{}", self.preflight_text(*host_id, "git action", &[]))
-            }
-            Some(Confirm::DockerRemoveImage { host_id, .. })
-            | Some(Confirm::DockerRemoveVolume { host_id, .. })
-            | Some(Confirm::DockerRemoveNetwork { host_id, .. }) => {
-                format!("{body}{}", self.preflight_text(*host_id, "removal", &[]))
-            }
-            _ => body,
-        };
-        Some(
-            div()
-                .absolute()
-                .inset_0()
-                .flex()
-                .items_center()
-                .justify_center()
-                .bg(scrim())
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap_3()
-                        .w(px(420.))
-                        .p_5()
-                        .rounded(px(radius::PANEL))
-                        .bg(rgb(popover()))
-                        .border_1()
-                        .border_color(stroke_strong())
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_2()
-                                .child(icon(IconName::TriangleAlert, 18., danger()))
-                                .child(
-                                    div()
-                                        .text_size(px(15.))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .child(title),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(scaled(type_scale::BODY)))
-                                .text_color(rgb(text_secondary()))
-                                .child(body),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .justify_end()
-                                .gap_2()
-                                .pt_2()
-                                .child(
-                                    action_button(
-                                        "confirm-cancel",
-                                        IconName::X,
-                                        "Cancel",
-                                        ButtonVariant::Secondary,
-                                    )
-                                    .on_click(cx.listener(
-                                        |this, _, _, cx| {
-                                            this.confirm = None;
-                                            cx.notify();
-                                        },
-                                    )),
-                                )
-                                .child(
-                                    action_button(
-                                        "confirm-apply",
-                                        IconName::TriangleAlert,
-                                        action_label,
-                                        ButtonVariant::Danger,
-                                    )
-                                    .on_click(cx.listener(
-                                        |this, _, _, cx| {
-                                            this.apply_confirm(cx);
-                                            cx.notify();
-                                        },
-                                    )),
-                                ),
-                        ),
-                ),
-        )
-    }
-
-    /// Next-launch crash notice: names the log file so a crash on a
-    /// machine without a terminal (double-clicked Windows build)
-    /// still leaves evidence the user can send. Dismissing renames
-    /// the log aside; it is never deleted silently.
-    fn crash_banner(&self, cx: &mut Context<Self>) -> Option<gpui::Stateful<Div>> {
-        let path = self.crash_notice.as_ref()?;
-        Some(
-            div()
-                // Assertive live region (#72): a crash notice must
-                // reach screen-reader users, not only sighted ones.
-                .id("crash-banner")
-                .role(Role::Alert)
-                .aria_label("Veyhost crashed last time")
-                .absolute()
-                .top(px(54.))
-                .left(px(12.))
-                .flex()
-                .flex_col()
-                .gap_2()
-                .w(px(420.))
-                .p_4()
-                .rounded(px(radius::PANEL))
-                .bg(rgb(popover()))
-                .border_1()
-                .border_color(tint(danger(), 0.55))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .child(icon(IconName::TriangleAlert, 16., danger()))
-                        .child(
-                            div()
-                                .text_size(px(13.5))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .child("Veyhost crashed last time"),
-                        ),
-                )
-                .child(
-                    div()
-                        .text_size(px(scaled(type_scale::META)))
-                        .text_color(rgb(text_secondary()))
-                        .child(format!(
-                            "Details were written to {}. Please send that file with your report; it contains no vault secrets.",
-                            path.display()
-                        )),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .justify_end()
-                        .gap_2()
-                        .child(
-                            action_button(
-                                "crash-copy-path",
-                                IconName::Copy,
-                                "Copy path",
-                                ButtonVariant::Secondary,
-                            )
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                if let Some(path) = &this.crash_notice {
-                                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(
-                                        path.display().to_string(),
-                                    ));
-                                    this.status_message = Some("Crash log path copied".into());
-                                }
-                                cx.notify();
-                            })),
-                        )
-                        .child(
-                            action_button(
-                                "crash-dismiss",
-                                IconName::Check,
-                                "Dismiss",
-                                ButtonVariant::Primary,
-                            )
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                if let Some(dir) = this.vault_path.parent() {
-                                    match crate::crash::dismiss_crash_log(dir) {
-                                        Ok(_) => this.crash_notice = None,
-                                        Err(e) => {
-                                            this.status_message =
-                                                Some(format!("Could not dismiss crash log: {e}"))
-                                        }
-                                    }
-                                }
-                                cx.notify();
-                            })),
-                        ),
-                ),
-        )
-    }
-
 }
 
 impl Render for Shell {
@@ -7825,6 +7414,10 @@ impl Render for Shell {
             Some("logs-unit")
         } else if self.logs_search_focus.is_focused(window) {
             Some("logs-search")
+        } else if self.ops_form_focus.is_focused(window) {
+            Some("ops-form")
+        } else if self.ops_form2_focus.is_focused(window) {
+            Some("ops-form2")
         } else if self.network_search_focus.is_focused(window) {
             Some("network")
         } else if self.services_search_focus.is_focused(window) {
@@ -7835,6 +7428,14 @@ impl Render for Shell {
             Some("new-tab")
         } else if self.quick_focus.is_focused(window) {
             Some("quick")
+        } else if self.ai_focus[crate::ai_ui::AI_FIELD_ENDPOINT].is_focused(window) {
+            Some("ai-endpoint")
+        } else if self.ai_focus[crate::ai_ui::AI_FIELD_MODEL].is_focused(window) {
+            Some("ai-model")
+        } else if self.ai_focus[crate::ai_ui::AI_FIELD_KEY].is_focused(window) {
+            Some("ai-key")
+        } else if self.ai_focus[crate::ai_ui::AI_FIELD_PROMPT].is_focused(window) {
+            Some("ai-prompt")
         } else if self.update_focus[crate::update_ui::UPDATE_FIELD_URL].is_focused(window) {
             Some("update-url")
         } else if self.sync_focus[crate::sync_ui::SYNC_FIELD_SERVER].is_focused(window) {
@@ -8018,6 +7619,13 @@ impl Render for Shell {
                 this.open_tab(Tab::Network);
                 cx.notify();
             }))
+            .on_action(cx.listener(|this, _: &TabOps, _, cx| {
+                if this.term_focused {
+                    return;
+                }
+                this.open_tab(Tab::Ops);
+                cx.notify();
+            }))
             .on_action(cx.listener(|this, _: &ToggleTheme, window, cx| {
                 this.toggle_theme(window);
                 cx.notify();
@@ -8128,5 +7736,6 @@ impl Render for Shell {
             .children(self.docker_dialogs(cx))
             .children(self.snippet_form_dialog(cx))
             .children(self.snippet_run_dialog(cx))
+            .children(self.ops_dialog_view(cx))
     }
 }
