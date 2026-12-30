@@ -1,0 +1,9 @@
+# Pinned toolchain (issue #65): CI and local builds use exactly this
+# Rust version instead of floating `stable`. Bump deliberately, in
+# its own commit, after checking the workspace builds/tests on it.
+# The dtolnay/rust-toolchain action reads this file when no
+# toolchain input is given.
+[toolchain]
+channel = "1.101.0"
+components = ["rustfmt", "clippy"]
+profile = "minimal"

@@ -3,6 +3,7 @@ name = "veyhost-ops"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
 description = "Veyhost agentless operations backend over SSH exec: snippets, journal logs, network/firewall, systemd services (command builders, POSIX sh scripts, pure parsers)"
 
 [dependencies]

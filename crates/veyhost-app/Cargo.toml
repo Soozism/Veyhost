@@ -3,6 +3,7 @@ name = "veyhost-app"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
 description = "Veyhost desktop shell (GPUI): Fluent server-operations console in the Argus/RustyFiles design language"
 
 [dependencies]
@@ -31,3 +32,9 @@ gpui-kit-assets = { version = "1.2", features = ["bundled"] }
 
 [lints]
 workspace = true
+
+# Windows exe icon + VERSIONINFO (build.rs, issue #68). Already in
+# the lockfile transitively via GPUI; target-gated so Linux/macOS
+# builds never compile it.
+[target.'cfg(windows)'.build-dependencies]
+embed-resource = "3"

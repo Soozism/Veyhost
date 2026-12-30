@@ -11,6 +11,45 @@ plaintext secrets.
 The UI direction follows Argus and RustyFiles: GPUI, dense tables, live
 charts, dual panes, and a hard rule that the UI thread never blocks on I/O.
 
+## Download and install
+
+Releases are published on the
+[GitHub Releases page](https://github.com/Soozism/Veyhost/releases)
+from version tags. Pick one file for your platform:
+
+| Platform | Download |
+|---|---|
+| Windows x86_64 | `veyhost-<version>-windows-x86_64.msi` (recommended; per-user, no admin). `-setup.exe` is the same install via NSIS; `-portable.zip` needs no install and keeps its data beside the exe |
+| macOS Apple Silicon / Intel | `Veyhost-<version>-macos-aarch64.dmg` / `…-macos-x86_64.dmg` (drag to Applications), or `-portable.zip` |
+| Linux x86_64 / ARM64 | `Veyhost-<version>-x86_64.AppImage` / `…-aarch64.AppImage` (self-updating) or `veyhost_<version>_amd64.deb` / `…_arm64.deb`; `.tar.gz` and `-portable.zip` also available |
+| Android | `veyhost-<version>-android.apk` (sideload; no Play Store listing yet) |
+| iOS | No installable build yet — distribution needs Apple Developer signing/TestFlight, not set up; CI only proves it compiles |
+
+The bare `-portable` / `-portable.exe` files are self-update
+artifacts the app downloads itself for portable installs; you do
+not need them by hand. Verify any download against the release's
+`SHA256SUMS.txt` (`sha256sum -c SHA256SUMS.txt` on Linux/macOS,
+`Get-FileHash` on Windows).
+
+> **⚠️ Builds are not code-signed yet.** No Authenticode
+> certificate, no Apple Developer ID/notarization, and the Android
+> APK is debug-signed until release signing is configured. Expect
+> warnings, and check the checksum above because of them:
+>
+> - **Windows SmartScreen:** "Windows protected your PC" →
+>   **More info** → **Run anyway**.
+> - **macOS Gatekeeper:** right-click `Veyhost.app` → **Open** →
+>   **Open** (a plain double-click is blocked), or allow it in
+>   System Settings → Privacy & Security.
+> - **Android:** allow "install unknown apps" for your
+>   browser/file manager. A future properly signed build may not
+>   upgrade over the debug-signed one in place.
+>
+> Auto-update is still integrity-checked: the app verifies an
+> Ed25519-signed manifest against a pinned release key and the
+> SHA-256 of every artifact before applying an update
+> (`docs/packaging.md`).
+
 ## Status
 
 Foundation in progress. What exists today:
@@ -128,7 +167,4 @@ GitHub Security Advisories, not as a public issue — see
 
 ## License
 
-Licensing is undecided and no license has been chosen yet. Until
-the owner adds one, no license is granted and all rights are
-reserved: this repository being publicly visible does not grant
-permission to use, copy, modify or distribute the code.
+Apache-2.0 — see [`LICENSE`](LICENSE).

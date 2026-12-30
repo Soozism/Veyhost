@@ -15,6 +15,11 @@
 !ifndef VERSION
   !define VERSION "0.1.0"
 !endif
+; Numeric-only form for VIProductVersion (issue #66): a prerelease
+; VERSION like 0.2.0-beta.1 must pass -DNUMERIC_VERSION=0.2.0.
+!ifndef NUMERIC_VERSION
+  !define NUMERIC_VERSION "${VERSION}"
+!endif
 !ifndef SOURCE_EXE
   !define SOURCE_EXE "..\..\target\release\veyhost-app.exe"
 !endif
@@ -33,14 +38,57 @@ SetCompressor /SOLID lzma
   Icon "${ICON}"
   UninstallIcon "${ICON}"
 !endif
-VIProductVersion "${VERSION}.0"
+VIProductVersion "${NUMERIC_VERSION}.0"
 VIAddVersionKey "ProductName" "Veyhost"
 VIAddVersionKey "FileVersion" "${VERSION}"
 VIAddVersionKey "ProductVersion" "${VERSION}"
 VIAddVersionKey "CompanyName" "Veyhost"
+VIAddVersionKey "LegalCopyright" "Copyright Veyhost contributors, Apache-2.0"
 VIAddVersionKey "FileDescription" "SSH client with agentless server operations"
 
 !include "MUI2.nsh"
+!include "LogicLib.nsh"
+
+; Close a running Veyhost gracefully (issue #68): taskkill without
+; /F sends WM_CLOSE so the app can flush state; never force-kill
+; a vault app. If it is still running after a grace period, ask
+; the user (interactive) or abort (silent) instead of killing it.
+Function CloseVeyhostGracefully
+  ${Do}
+    ExecWait 'taskkill /IM veyhost.exe' $0
+    Sleep 1500
+    ExecWait 'cmd /C tasklist /FI "IMAGENAME eq veyhost.exe" | find /I "veyhost.exe" >NUL' $0
+    ${If} $0 != 0
+      ${ExitDo}
+    ${EndIf}
+    ${If} ${Silent}
+      DetailPrint "Veyhost is still running; aborting instead of force-killing it. Close Veyhost and retry."
+      Abort "Veyhost is still running"
+    ${EndIf}
+    MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "Veyhost is still running. Close it, then click Retry to continue." IDRETRY +2
+    Abort "Veyhost is still running"
+  ${Loop}
+FunctionEnd
+
+; Uninstaller copy (NSIS functions are not shared between the
+; installer and uninstaller).
+Function un.CloseVeyhostGracefully
+  ${Do}
+    ExecWait 'taskkill /IM veyhost.exe' $0
+    Sleep 1500
+    ExecWait 'cmd /C tasklist /FI "IMAGENAME eq veyhost.exe" | find /I "veyhost.exe" >NUL' $0
+    ${If} $0 != 0
+      ${ExitDo}
+    ${EndIf}
+    ${If} ${Silent}
+      DetailPrint "Veyhost is still running; aborting instead of force-killing it. Close Veyhost and retry."
+      Abort "Veyhost is still running"
+    ${EndIf}
+    MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "Veyhost is still running. Close it, then click Retry to continue." IDRETRY +2
+    Abort "Veyhost is still running"
+  ${Loop}
+FunctionEnd
+
 !define MUI_ABORTWARNING
 !insertmacro MUI_PAGE_WELCOME
 !insertmacro MUI_PAGE_DIRECTORY
@@ -56,7 +104,7 @@ Section "Veyhost" SecMain
   ; Close a running instance so the exe can be replaced on upgrade.
   ; (The update client quits before launching the installer; this
   ; covers manual upgrades.)
-  ExecWait 'taskkill /IM veyhost.exe /F'
+  Call CloseVeyhostGracefully
   File "/oname=veyhost.exe" "${SOURCE_EXE}"
   WriteUninstaller "$INSTDIR\uninstall.exe"
   CreateDirectory "$SMPROGRAMS\Veyhost"
@@ -73,7 +121,7 @@ Section "Veyhost" SecMain
 SectionEnd
 
 Section "Uninstall"
-  ExecWait 'taskkill /IM veyhost.exe /F'
+  Call un.CloseVeyhostGracefully
   Delete "$INSTDIR\veyhost.exe"
   Delete "$INSTDIR\veyhost.exe.old"
   Delete "$INSTDIR\uninstall.exe"

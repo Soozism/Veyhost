@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- AppStream metadata (issue #68): shipped in the .deb and the
+     AppImage so software centers and appimagetool stop warning
+     about missing upstream metadata. -->
+<component type="desktop-application">
+  <id>app.veyhost.Veyhost</id>
+  <name>Veyhost</name>
+  <summary>SSH client with agentless server operations</summary>
+  <description>
+    <p>
+      Native Rust desktop app combining a Termius-class SSH client
+      with dedicated-UI server operations: agentless OS monitoring,
+      Docker/Podman management, dual-pane SFTP, systemd/logs/network
+      ops, snippets, and zero-knowledge end-to-end-encrypted sync
+      with team vaults.
+    </p>
+  </description>
+  <launchable type="desktop-id">veyhost.desktop</launchable>
+  <url type="homepage">https://github.com/Soozism/Veyhost</url>
+  <url type="bugtracker">https://github.com/Soozism/Veyhost/issues</url>
+  <metadata_license>Apache-2.0</metadata_license>
+  <project_license>Apache-2.0</project_license>
+  <developer id="app.veyhost">
+    <name>Veyhost maintainers</name>
+  </developer>
+  <categories>
+    <category>Network</category>
+    <category>System</category>
+  </categories>
+  <keywords>
+    <keyword>ssh</keyword>
+    <keyword>sftp</keyword>
+    <keyword>terminal</keyword>
+    <keyword>docker</keyword>
+    <keyword>monitoring</keyword>
+  </keywords>
+  <content_rating type="oars-1.1" />
+</component>

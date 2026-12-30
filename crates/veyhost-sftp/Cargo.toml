@@ -3,6 +3,7 @@ name = "veyhost-sftp"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
 description = "Veyhost SFTP file manager core: remote browsing and transfers over the SSH connection (russh-sftp), local filesystem listing, transfer queue primitives"
 
 [dependencies]

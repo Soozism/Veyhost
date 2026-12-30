@@ -3,6 +3,7 @@ name = "veyhost-ssh"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
 description = "Veyhost SSH connection layer on russh: connect, host-key verification, auth, exec channels"
 
 [features]

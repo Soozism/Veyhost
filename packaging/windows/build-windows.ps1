@@ -20,6 +20,12 @@ $Version = if ($env:VERSION) { $env:VERSION } else {
     (Select-String -Path (Join-Path $Root "Cargo.toml") -Pattern '^version = "(.*)"').Matches[0].Groups[1].Value
 }
 $Arch = if ($env:ARCH) { $env:ARCH } else { "x86_64" }
+# Numeric-only form for MSI/NSIS version resources (issue #66):
+# 0.2.0-beta.1 -> 0.2.0. Full semver stays in file names and the
+# uninstall DisplayVersion. Note a prerelease MSI therefore has
+# the same ProductVersion as its release; MajorUpgrade still
+# replaces it because the ProductCode changes per build.
+$NumericVersion = ($Version -split '[-+]')[0]
 $WixArch = if ($Arch -eq "aarch64") { "arm64" } else { "x64" }
 New-Item -ItemType Directory -Force $Out | Out-Null
 $Out = (Resolve-Path $Out).Path
@@ -118,7 +124,7 @@ if (Test-Path $IconIco) {
     Push-Location $Root
     try {
         & $Wix build packaging\windows\veyhost.wxs -arch $WixArch `
-            -d "Version=$Version" -d "SourceDir=$SourceDir" -o $Msi
+            -d "Version=$NumericVersion" -d "SourceDir=$SourceDir" -o $Msi
         $wixExit = $LASTEXITCODE
     } finally {
         Pop-Location
@@ -132,7 +138,7 @@ if (Test-Path $IconIco) {
 
 # ---- NSIS setup -------------------------------------------------------
 $Setup = Join-Path $Out "veyhost-$Version-windows-$Arch-setup.exe"
-$NsisArgs = @("-DVERSION=$Version", "-DSOURCE_EXE=$((Resolve-Path $Bin).Path)", "-DOUTFILE=$Setup")
+$NsisArgs = @("-DVERSION=$Version", "-DNUMERIC_VERSION=$NumericVersion", "-DSOURCE_EXE=$((Resolve-Path $Bin).Path)", "-DOUTFILE=$Setup")
 if (Test-Path $IconIco) { $NsisArgs += "-DICON=$IconIco" }
 & $Makensis @NsisArgs (Join-Path $Root "packaging\windows\veyhost.nsi")
 if ($LASTEXITCODE -ne 0) { throw "makensis failed (exit $LASTEXITCODE)" }

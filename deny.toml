@@ -1,0 +1,56 @@
+# cargo-deny policy (issue #65), run in CI as
+# `cargo deny check advisories licenses sources`.
+# Bans are not checked: duplicate versions are a size concern, not
+# a supply-chain one, and the GPUI tree has several.
+
+[advisories]
+# Vulnerabilities fail the check. Unmaintained/unsound notices
+# are reported for transitive deps too (scope values in current
+# cargo-deny), so a RUSTSEC informational entry is visible in
+# the CI log without silently blocking a release.
+unmaintained = "transitive"
+unsound = "transitive"
+# Known, tracked exceptions (revisit on every Dependabot cargo
+# bump; remove as soon as upstream allows the fix):
+ignore = [
+  # zbus 6.9 via gpui_platform_linux -> oo7 -> ashpd 0.14.3,
+  # which pins zbus <6.10, so the fixed 6.10 cannot be selected
+  # yet. Reachable only through the local D-Bus session bus
+  # (portal/secret-service), not from SSH/server data. The
+  # zbus 5 line was updated to 5.19.2 / zvariant 5.15.2.
+  { id = "RUSTSEC-2026-0740", reason = "zbus 6.10 blocked by ashpd 0.14.3 pin via GPUI; local D-Bus only" },
+  # Unmaintained transitive deps of GPUI (font parsing, D-Bus);
+  # no maintained replacement selectable from this workspace.
+  { id = "RUSTSEC-2026-0192", reason = "ttf-parser unmaintained, transitive via GPUI" },
+  { id = "RUSTSEC-2026-0370", reason = "zvariant unmaintained, transitive via GPUI/zbus" },
+  { id = "RUSTSEC-2026-0371", reason = "zbus_names unmaintained, transitive via GPUI/zbus" },
+  { id = "RUSTSEC-2026-0372", reason = "zvariant_derive unmaintained, transitive via GPUI/zbus" },
+]
+
+[licenses]
+# Permissive licenses only. Anything else (copyleft, unlicensed,
+# unrecognized) fails and needs a deliberate exception here.
+allow = [
+  "MIT",
+  "Apache-2.0",
+  "Apache-2.0 WITH LLVM-exception",
+  "BSD-2-Clause",
+  "BSD-3-Clause",
+  "ISC",
+  "Zlib",
+  "Unicode-3.0",
+  "Unicode-DFS-2016",
+  "CC0-1.0",
+  "BSL-1.0",
+  "MPL-2.0",
+  "OpenSSL",
+  "CDLA-Permissive-2.0",
+]
+confidence-threshold = 0.8
+
+[sources]
+# crates.io only: no git or alternate-registry dependencies.
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

@@ -234,6 +234,28 @@ fn window_size() -> (f32, f32) {
 }
 
 fn main() {
+    // `--version` / `--help` before any GUI or vault work: the
+    // release pipeline smoke-tests every packaged binary with it
+    // (issue #68), and it must work headless. On Windows the GUI
+    // subsystem has no console, so only the exit code is visible.
+    if let Some(arg) = std::env::args().nth(1) {
+        match arg.as_str() {
+            "--version" | "-V" => {
+                println!("veyhost {}", env!("CARGO_PKG_VERSION"));
+                return;
+            }
+            "--help" | "-h" => {
+                println!(
+                    "veyhost {} — SSH client with agentless server operations\n\
+                     Usage: veyhost [--version|--help]\n\
+                     Without arguments, opens the desktop app.",
+                    env!("CARGO_PKG_VERSION")
+                );
+                return;
+            }
+            _ => {}
+        }
+    }
     // Crash log next to the vault file, installed before anything
     // can panic: a double-clicked GUI app has no terminal, so the
     // log file (and the next-launch banner) is the only evidence.

@@ -3,6 +3,7 @@ name = "veyhost-sync"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
 description = "Veyhost sync protocol and client: encrypted record envelopes, revisions, tombstones, deltas, account/device API"
 
 [dependencies]

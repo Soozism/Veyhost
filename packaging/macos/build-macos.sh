@@ -43,7 +43,13 @@ APP="$OUT/Veyhost.app"
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 install -m 0755 "$BIN" "$APP/Contents/MacOS/veyhost"
-sed "s/@VERSION@/$VERSION/g" "$ROOT/packaging/macos/Info.plist.in" > "$APP/Contents/Info.plist"
+# CFBundleShortVersionString/CFBundleVersion must be numeric
+# (issue #66): 0.2.0-beta.1 -> 0.2.0 in the bundle, full semver
+# stays in the DMG/portable file names.
+NUMERIC_VERSION="${VERSION%%-*}"
+NUMERIC_VERSION="${NUMERIC_VERSION%%+*}"
+sed "s/@NUMERIC_VERSION@/$NUMERIC_VERSION/g; s/@VERSION@/$VERSION/g" \
+  "$ROOT/packaging/macos/Info.plist.in" > "$APP/Contents/Info.plist"
 [ -f "$ROOT/packaging/icons/veyhost.icns" ] && install -m 0644 "$ROOT/packaging/icons/veyhost.icns" "$APP/Contents/Resources/veyhost.icns" || true
 printf 'APPL????' > "$APP/Contents/PkgInfo"
 

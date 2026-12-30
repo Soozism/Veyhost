@@ -3,6 +3,7 @@ name = "veyhost-vault"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
 description = "Veyhost vault cryptography: Argon2id KDF, XChaCha20-Poly1305 record encryption, key wrapping, recovery keys"
 
 [dependencies]

@@ -1,6 +1,7 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<!-- Veyhost.app bundle metadata. @VERSION@ is substituted by
+<!-- Veyhost.app bundle metadata. @NUMERIC_VERSION@ (numeric
+     form, no prerelease suffix) is substituted by
      packaging/macos/build-macos.sh. -->
 <plist version="1.0">
 <dict>
@@ -11,9 +12,9 @@
 	<key>CFBundleIdentifier</key>
 	<string>app.veyhost.Veyhost</string>
 	<key>CFBundleVersion</key>
-	<string>@VERSION@</string>
+	<string>@NUMERIC_VERSION@</string>
 	<key>CFBundleShortVersionString</key>
-	<string>@VERSION@</string>
+	<string>@NUMERIC_VERSION@</string>
 	<key>CFBundleExecutable</key>
 	<string>veyhost</string>
 	<key>CFBundleIconFile</key>
