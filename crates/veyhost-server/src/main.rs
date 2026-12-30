@@ -2,7 +2,15 @@
 //!
 //! Configuration via environment:
 //! - `VEYHOST_BIND` — listen address, default `127.0.0.1:8787`
-//! - `VEYHOST_DB` — SQLite path, default `veyhost-server.db`
+//! - `VEYHOST_DATABASE_URL` — database selection (issue #84):
+//!   `postgres://user:password@host:5432/dbname` (add
+//!   `?sslmode=require` for TLS to a hosted PostgreSQL, or
+//!   `?sslmode=disable` on a private network such as the compose
+//!   stack), `sqlite:///path/to/server.db`, or a libpq-style
+//!   `host=… dbname=… user=…` string. `DATABASE_URL` is accepted
+//!   as a fallback spelling. Unset means SQLite at `VEYHOST_DB`.
+//! - `VEYHOST_DB` — SQLite path when no database URL is set,
+//!   default `veyhost-server.db`.
 //! - `VEYHOST_TLS_CERT` + `VEYHOST_TLS_KEY` — PEM certificate chain
 //!   and private key; when both are set the server terminates TLS
 //!   itself (rustls). Setting only one is a startup error, never a
@@ -20,17 +28,17 @@
 //!
 //! The server is zero-knowledge (see `lib.rs`): it stores ciphertext
 //! envelopes and the Argon2id-wrapped vault key only, and logs no
-//! credentials, tokens or record contents.
+//! credentials, tokens or record contents. The database URL is
+//! never logged (it embeds the PostgreSQL password).
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
-use veyhost_server::{open_db_with, router};
+use veyhost_server::{DatabaseConfig, open_database, router};
 
 #[tokio::main]
 async fn main() {
     let bind = std::env::var("VEYHOST_BIND").unwrap_or_else(|_| "127.0.0.1:8787".to_string());
-    let db_path = std::env::var("VEYHOST_DB").unwrap_or_else(|_| "veyhost-server.db".to_string());
     let allow_registration = !matches!(
         std::env::var("VEYHOST_ALLOW_REGISTRATION").as_deref(),
         Ok("0") | Ok("false") | Ok("no")
@@ -45,12 +53,24 @@ async fn main() {
         eprintln!("veyhost-server: VEYHOST_TLS_CERT and VEYHOST_TLS_KEY must be set together");
         std::process::exit(2);
     }
-    let state = open_db_with(&db_path, allow_registration)
-        .expect("open database")
-        .with_passkey_rp(
+    let config = match DatabaseConfig::from_env() {
+        Ok(config) => config,
+        Err(e) => {
+            eprintln!("veyhost-server: {e}");
+            std::process::exit(2);
+        }
+    };
+    let database = config.describe();
+    let state = match open_database(&config, allow_registration) {
+        Ok(state) => state.with_passkey_rp(
             std::env::var("VEYHOST_RP_ID").ok(),
             std::env::var("VEYHOST_RP_ORIGIN").ok(),
-        );
+        ),
+        Err(e) => {
+            eprintln!("veyhost-server: cannot open database ({database}): {e}");
+            std::process::exit(1);
+        }
+    };
     let app = router(state);
     let addr: SocketAddr = bind
         .parse()
@@ -64,8 +84,15 @@ async fn main() {
             )
             .await
             .unwrap_or_else(|e| panic!("load TLS cert {cert} / key {key}: {e}"));
-            println!("veyhost-server listening on https://{bind}, db {db_path}");
+            println!("veyhost-server listening on https://{bind}, database {database}");
+            let handle = axum_server::Handle::new();
+            let shutdown_handle = handle.clone();
+            tokio::spawn(async move {
+                shutdown_signal().await;
+                shutdown_handle.graceful_shutdown(Some(std::time::Duration::from_secs(10)));
+            });
             axum_server::bind_rustls(addr, config)
+                .handle(handle)
                 .serve(app.into_make_service_with_connect_info::<SocketAddr>())
                 .await
                 .expect("serve tls");
@@ -74,13 +101,41 @@ async fn main() {
             let listener = tokio::net::TcpListener::bind(addr)
                 .await
                 .unwrap_or_else(|e| panic!("bind {bind}: {e}"));
-            println!("veyhost-server listening on http://{bind}, db {db_path}");
+            println!("veyhost-server listening on http://{bind}, database {database}");
             axum::serve(
                 listener,
                 app.into_make_service_with_connect_info::<SocketAddr>(),
             )
+            .with_graceful_shutdown(shutdown_signal())
             .await
             .expect("serve");
         }
     }
+}
+
+/// Ctrl-C / SIGTERM (docker stop, systemd): stop accepting, let
+/// in-flight requests finish, then exit. Without this a container
+/// stop kills the process mid-request; a database transaction in
+/// flight would roll back, but the client would see a dropped
+/// connection instead of an answer.
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        tokio::signal::ctrl_c()
+            .await
+            .expect("install Ctrl-C handler");
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+            .expect("install SIGTERM handler")
+            .recv()
+            .await;
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+    tokio::select! {
+        () = ctrl_c => {}
+        () = terminate => {}
+    }
+    println!("veyhost-server shutting down");
 }

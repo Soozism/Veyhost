@@ -53,6 +53,8 @@
 //! of their hands, and a login ticket only ever authenticates as
 //! the passkey's own account.
 
+use crate::db::OptionalExtension;
+use crate::params;
 use axum::{
     Json,
     extract::{Path, State},
@@ -61,7 +63,6 @@ use axum::{
 };
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64URL;
 use base64::{Engine, engine::general_purpose::STANDARD as BASE64};
-use rusqlite::{OptionalExtension, params};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 use veyhost_sync::{
@@ -159,7 +160,7 @@ fn check_confirm_code(
     if ok {
         return Ok(());
     }
-    let db = lock(&state.db);
+    let mut db = lock(&state.db);
     let _ = db.execute(
         "UPDATE passkey_tickets SET code_attempts = code_attempts + 1 WHERE id = ?1",
         params![ticket_id.to_string()],
@@ -184,7 +185,7 @@ fn check_confirm_code(
 }
 
 fn load_ticket(state: &AppState, ticket_id: Uuid) -> Result<Option<Ticket>, ServerError> {
-    let db = lock(&state.db);
+    let mut db = lock(&state.db);
     type TicketRow = (
         String,
         Option<String>,
@@ -242,7 +243,7 @@ fn create_ticket(
         u32::from_be_bytes(random_bytes()[..4].try_into().unwrap()) % 1_000_000
     );
     let now = chrono::Utc::now();
-    let db = lock(&state.db);
+    let mut db = lock(&state.db);
     // Opportunistic cleanup so expired tickets never accumulate.
     let _ = db.execute(
         "DELETE FROM passkey_tickets WHERE expires_at <= ?1",
@@ -335,7 +336,7 @@ pub async fn ticket_options(
             .account_id
             .ok_or_else(|| error(StatusCode::INTERNAL_SERVER_ERROR, "internal error"))?;
         let (email, existing) = {
-            let db = lock(&state.db);
+            let mut db = lock(&state.db);
             let email: Option<String> = db
                 .query_row(
                     "SELECT email FROM accounts WHERE id = ?1",
@@ -344,13 +345,12 @@ pub async fn ticket_options(
                 )
                 .optional()
                 .map_err(|e| internal(ServerError::Db(e)))?;
-            let mut stmt = db
-                .prepare("SELECT id FROM passkey_credentials WHERE account_id = ?1")
-                .map_err(|e| internal(ServerError::Db(e)))?;
-            let existing: Vec<String> = stmt
-                .query_map(params![account_id.to_string()], |r| r.get(0))
-                .map_err(|e| internal(ServerError::Db(e)))?
-                .collect::<Result<_, _>>()
+            let existing: Vec<String> = db
+                .query_all(
+                    "SELECT id FROM passkey_credentials WHERE account_id = ?1",
+                    params![account_id.to_string()],
+                    |r| r.get(0),
+                )
                 .map_err(|e| internal(ServerError::Db(e)))?;
             (email.unwrap_or_default(), existing)
         };
@@ -443,7 +443,7 @@ pub async fn ticket_verify(
     let result = verify_ceremony(&state, &ticket, &rp_id, &origins, &req.credential);
     match result {
         Ok(account_id) => {
-            let db = lock(&state.db);
+            let mut db = lock(&state.db);
             db.execute(
                 "UPDATE passkey_tickets SET status = 'complete', account_id = ?1 WHERE id = ?2",
                 params![account_id.to_string(), ticket_id.to_string()],
@@ -454,7 +454,7 @@ pub async fn ticket_verify(
         Err(message) => {
             // Single-use: a failed ceremony burns the ticket so the
             // challenge cannot be probed repeatedly.
-            let db = lock(&state.db);
+            let mut db = lock(&state.db);
             let _ = db.execute(
                 "DELETE FROM passkey_tickets WHERE id = ?1",
                 params![ticket_id.to_string()],
@@ -469,7 +469,7 @@ pub async fn ticket_poll(
     Path(ticket_id): Path<Uuid>,
     Json(req): Json<PasskeyPollRequest>,
 ) -> ApiResult<PasskeyStatusResponse> {
-    let db = lock(&state.db);
+    let mut db = lock(&state.db);
     let row: Option<(String, Option<String>, String, String)> = db
         .query_row(
             "SELECT kind, account_id, status, expires_at FROM passkey_tickets \
@@ -529,7 +529,7 @@ pub async fn ticket_poll(
         )
         .optional()
         .map_err(|e| internal(ServerError::Db(e)))?;
-    let token = new_session(&db, account_id).map_err(internal)?;
+    let token = new_session(&mut db, account_id).map_err(internal)?;
     Ok(Json(PasskeyStatusResponse {
         status: "complete".into(),
         auth: Some(AuthResponse { account_id, token }),
@@ -542,27 +542,24 @@ pub async fn list_passkeys(
     headers: HeaderMap,
 ) -> ApiResult<PasskeyListResponse> {
     let session = authenticate(&state, &headers)?;
-    let db = lock(&state.db);
-    let mut stmt = db
-        .prepare(
+    let mut db = lock(&state.db);
+    let rows = db
+        .query_all(
             "SELECT id, label, created_at, last_used_at FROM passkey_credentials \
              WHERE account_id = ?1 ORDER BY created_at",
+            params![session.account_id.to_string()],
+            |r| {
+                Ok((
+                    r.get::<String>(0)?,
+                    r.get::<String>(1)?,
+                    r.get::<String>(2)?,
+                    r.get::<Option<String>>(3)?,
+                ))
+            },
         )
         .map_err(|e| internal(ServerError::Db(e)))?;
-    let rows = stmt
-        .query_map(params![session.account_id.to_string()], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-                r.get::<_, Option<String>>(3)?,
-            ))
-        })
-        .map_err(|e| internal(ServerError::Db(e)))?;
     let mut passkeys = Vec::new();
-    for row in rows {
-        let (id, label, created_at, last_used_at) =
-            row.map_err(|e| internal(ServerError::Db(e)))?;
+    for (id, label, created_at, last_used_at) in rows {
         let parse = |s: &str| {
             chrono::DateTime::parse_from_rfc3339(s)
                 .map(|t| t.with_timezone(&chrono::Utc))
@@ -584,7 +581,7 @@ pub async fn delete_passkey(
     Path(credential_id): Path<String>,
 ) -> ApiResult<serde_json::Value> {
     let session = authenticate(&state, &headers)?;
-    let db = lock(&state.db);
+    let mut db = lock(&state.db);
     let deleted = db
         .execute(
             "DELETE FROM passkey_credentials WHERE id = ?1 AND account_id = ?2",
@@ -675,7 +672,7 @@ fn verify_ceremony(
                 ));
             }
         }
-        let db = lock(&state.db);
+        let mut db = lock(&state.db);
         let existing: i64 = db
             .query_row(
                 "SELECT COUNT(*) FROM passkey_credentials WHERE account_id = ?1",
@@ -701,11 +698,7 @@ fn verify_ceremony(
         );
         match inserted {
             Ok(_) => Ok(account_id),
-            Err(rusqlite::Error::SqliteFailure(f, _))
-                if f.code == rusqlite::ErrorCode::ConstraintViolation =>
-            {
-                Err("this passkey is already enrolled".into())
-            }
+            Err(e) if e.is_constraint_violation() => Err("this passkey is already enrolled".into()),
             Err(e) => Err(format!("database error: {e}")),
         }
     } else {
@@ -724,7 +717,7 @@ fn verify_ceremony(
                 .ok_or("missing signature")?,
         )?;
         let parsed = parse_auth_data(&auth_data, rp_id)?;
-        let db = lock(&state.db);
+        let mut db = lock(&state.db);
         let row: Option<(String, String, i64)> = db
             .query_row(
                 "SELECT account_id, public_key_cose, sign_count FROM passkey_credentials \

@@ -1,0 +1,100 @@
+# Veyhost sync server + PostgreSQL (issue #85).
+#
+# Quick start:
+#   cp .env.example .env   # then set POSTGRES_PASSWORD in .env
+#   docker compose up -d --build
+#   curl http://127.0.0.1:8787/health
+#
+# The server port binds to 127.0.0.1 by default: put a reverse
+# proxy (Caddy/nginx) with HTTPS in front for anything beyond
+# localhost, or set VEYHOST_BIND_ADDR=0.0.0.0 if you really mean
+# to expose plain HTTP. PostgreSQL is never published; it is only
+# reachable from the server on the internal backend network.
+
+name: veyhost
+
+services:
+  server:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: veyhost-server:latest
+    restart: unless-stopped
+    environment:
+      VEYHOST_BIND: 0.0.0.0:8787
+      # sslmode=disable is safe here: this traffic never leaves
+      # the internal compose network. The password must be
+      # URL-safe (see .env.example).
+      VEYHOST_DATABASE_URL: postgres://veyhost:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env (see .env.example)}@postgres:5432/veyhost?sslmode=disable
+      # Open so the first account can register; set to 0 in .env
+      # once your accounts exist (private install).
+      VEYHOST_ALLOW_REGISTRATION: ${VEYHOST_ALLOW_REGISTRATION:-1}
+      # Passkeys (optional): set both to your public origin, e.g.
+      # sync.example.com / https://sync.example.com.
+      VEYHOST_RP_ID: ${VEYHOST_RP_ID:-}
+      VEYHOST_RP_ORIGIN: ${VEYHOST_RP_ORIGIN:-}
+    ports:
+      - "${VEYHOST_BIND_ADDR:-127.0.0.1}:${VEYHOST_PORT:-8787}:8787"
+    volumes:
+      # Only used if you switch VEYHOST_DATABASE_URL to SQLite;
+      # with PostgreSQL the server writes nothing to disk.
+      - server-data:/var/lib/veyhost
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      # Same probe as the image HEALTHCHECK; /health also checks
+      # the database connection, so this fails if PostgreSQL is
+      # unreachable, not just if the process died.
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/8787 && printf 'GET /health HTTP/1.0\\r\\nHost: localhost\\r\\n\\r\\n' >&3 && head -n 1 <&3 | grep -q ' 200 '"]
+      interval: 10s
+      timeout: 3s
+      start_period: 10s
+      retries: 5
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    networks:
+      - frontend
+      - backend
+
+  postgres:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: veyhost
+      POSTGRES_DB: veyhost
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env (see .env.example)}
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U veyhost -d veyhost"]
+      interval: 5s
+      timeout: 3s
+      start_period: 10s
+      retries: 10
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    networks:
+      - backend
+
+volumes:
+  postgres-data:
+  server-data:
+
+networks:
+  frontend:
+  backend:
+    internal: true

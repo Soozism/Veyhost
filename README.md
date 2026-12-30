@@ -60,7 +60,7 @@ Foundation in progress. What exists today:
 | `veyhost-vault` | Argon2id KDF, XChaCha20-Poly1305 record encryption, vault-key wrapping, recovery keys, X25519 sharing keypairs + per-member team-key wrapping (HKDF-SHA256) | Implemented + tested |
 | `veyhost-monitor` | Agentless collector (POSIX sh + awk script streamed over SSH exec stdin, JSON lines every 2s, nothing persisted on the server) plus parsers/derivation for CPU per-core, memory/swap, load, network/disk rates, filesystems, temperatures, processes, and chart history | Implemented + tested; collector verified live against OpenSSH |
 | `veyhost-sync` | Sync protocol + HTTP client: encrypted record envelopes, revisions, tombstones, delta push/pull, field merge, account/device/vault API, team vault roles/invites/key-rotation API | Implemented + tested |
-| `veyhost-server` | Axum sync server: accounts (Argon2id), device-bound hashed expiring session tokens, login/register rate limits, devices + revoke, wrapped-key vault slots, team vault membership/roles with server-side Viewer push rejection and atomic removal rotation, encrypted record push/pull on SQLite, native TLS or reverse proxy, passkey (WebAuthn) sign-in: browser ceremony page + single-use ticket/poll flow, pure-Rust ES256/EdDSA verification (no OpenSSL) | Implemented + integration-tested; live-verified (two devices, two team accounts, plaintext scan, TLS, passkey enroll/login with a synthetic authenticator) |
+| `veyhost-server` | Axum sync server: accounts (Argon2id), device-bound hashed expiring session tokens, login/register rate limits, devices + revoke, wrapped-key vault slots, team vault membership/roles with server-side Viewer push rejection and atomic removal rotation, encrypted record push/pull on SQLite or PostgreSQL (`VEYHOST_DATABASE_URL`), native TLS or reverse proxy, passkey (WebAuthn) sign-in: browser ceremony page + single-use ticket/poll flow, pure-Rust ES256/EdDSA verification (no OpenSSL) | Implemented + integration-tested; live-verified (two devices, two team accounts, plaintext scan, TLS, passkey enroll/login with a synthetic authenticator) |
 | `veyhost-ssh` | russh connection layer: classified connect errors, async TOFU host-key decisions, password/keyboard-interactive/key (incl. passphrase) auth, OpenSSH user-certificate auth (local expiry/principal checks), FIDO2 security-key signing via ssh-agent (sk-ssh-ed25519/sk-ecdsa, hardware-pending) and ssh-agent auth, PTY + exec channels, jump hosts | Implemented; integration-tested against an in-process russh server, certificate auth verified live against OpenSSH sshd with a test CA, security-key path verified with a fake agent signing the PROTOCOL.u2f payload plus a real ssh-agent |
 | `veyhost-store` | Local encrypted vault file (Argon2id-wrapped vault key, XChaCha20-Poly1305 payload, recovery-key slot, atomic writes), host/group/tag/identity CRUD and search, Ed25519 generation, private-key/certificate/security-key import validation (cert key-match + validity, sk- key check) with certificate/security-key facts for the UI | Implemented + tested |
 | `veyhost-sftp` | SFTP over the existing SSH connection (`russh-sftp`, stream-generic): remote list/stat/mkdir/rename/delete/chmod, recursive transfer engine with progress, pause/cancel, conflict decisions (overwrite/skip/rename/resume) and per-file errors, local filesystem listing/ops, streamed server-to-server transfers (issue #124 peer pane) | Implemented + tested; integration-tested against in-process russh SFTP servers (incl. two-server peer copy/skip/resume) and verified live against OpenSSH (checksum round-trips, resume, permission-denied) |
@@ -148,10 +148,26 @@ cargo run -p veyhost-app      # desktop shell (needs GUI system libraries)
 ```
 
 Server configuration: `VEYHOST_BIND` (default `127.0.0.1:8787`),
-`VEYHOST_DB` (default `veyhost-server.db`), `VEYHOST_TLS_CERT` +
-`VEYHOST_TLS_KEY` for native TLS, `VEYHOST_ALLOW_REGISTRATION=0` to
-close registration. Full protocol/security/self-hosting reference:
+`VEYHOST_DATABASE_URL` (`postgres://…` for PostgreSQL, unset for
+SQLite), `VEYHOST_DB` (SQLite path, default `veyhost-server.db`),
+`VEYHOST_TLS_CERT` + `VEYHOST_TLS_KEY` for native TLS,
+`VEYHOST_ALLOW_REGISTRATION=0` to close registration. Full
+protocol/security/self-hosting reference:
 [`docs/sync.md`](docs/sync.md).
+
+Self-host the sync server with PostgreSQL in one command
+(issue #85):
+
+```sh
+cp .env.example .env   # set POSTGRES_PASSWORD in .env
+docker compose up -d --build
+curl http://127.0.0.1:8787/health
+```
+
+The compose stack binds the server to localhost only (put an
+HTTPS reverse proxy in front), keeps PostgreSQL on an internal
+network with a named volume, and health-checks both services.
+Details, backup and upgrade notes: [`docs/sync.md`](docs/sync.md).
 
 On Windows, build the app with the MSVC toolchain:
 

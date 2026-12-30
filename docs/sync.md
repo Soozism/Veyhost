@@ -256,9 +256,47 @@ place; new team hosts are added by sharing).
 
 ## Self-hosting
 
-One binary + one SQLite file; hosted and self-hosted run the same
-protocol. The client server URL is in Settings → Sync, defaulting
-to `https://sync.veyhost.app`.
+One binary + one SQLite file by default, or PostgreSQL when
+`VEYHOST_DATABASE_URL` points at one (issue #84); hosted and
+self-hosted run the same protocol and the same schema either way.
+The client server URL is in Settings → Sync, defaulting to
+`https://sync.veyhost.app`. For a one-command PostgreSQL stack see
+`docker-compose.yml` at the repository root (issue #85):
+
+```sh
+cp .env.example .env   # set POSTGRES_PASSWORD (openssl rand -hex 32)
+chmod 600 .env
+docker compose up -d --build
+curl http://127.0.0.1:8787/health   # {"status":"ok","database":"postgres",...}
+```
+
+The stack: `server` (built from the root `Dockerfile`, non-root,
+read-only rootfs, all capabilities dropped) and `postgres`
+(`postgres:17-alpine`, named volume `postgres-data`, never
+published to the host — it sits on an internal network only the
+server can reach). Both services have healthchecks (`/health`,
+which verifies the database connection, and `pg_isready`), and
+the server waits for PostgreSQL to be healthy before starting.
+The server port binds `127.0.0.1:${VEYHOST_PORT:-8787}` by
+default: terminate HTTPS in a reverse proxy in front of it, or
+set `VEYHOST_BIND_ADDR=0.0.0.0` to expose plain HTTP
+deliberately. Registration is open in the stack so the first
+account can be created; set `VEYHOST_ALLOW_REGISTRATION=0` in
+`.env` and re-run `docker compose up -d` once your accounts
+exist. The image alone also runs standalone with SQLite in a
+volume (`docker run -v veyhost-data:/var/lib/veyhost -p
+127.0.0.1:8787:8787 veyhost-server`); its built-in healthcheck
+speaks plain HTTP, so override it if you terminate TLS in the
+server itself (`VEYHOST_TLS_CERT`/`VEYHOST_TLS_KEY`).
+
+Operations: back up with
+`docker compose exec postgres pg_dump -U veyhost veyhost > backup.sql`
+(and test restoring it); upgrade by pulling/building the new
+image and `docker compose up -d` — schema migrations run at
+server startup, and the PostgreSQL major version is pinned in
+the compose file, so a major upgrade is a deliberate
+dump/restore, never a surprise. `docker compose down` keeps the
+volumes; `down -v` deletes the database.
 
 ```sh
 cargo run -p veyhost-server            # 127.0.0.1:8787, ./veyhost-server.db
@@ -268,14 +306,51 @@ VEYHOST_TLS_CERT=/etc/veyhost/cert.pem \
 VEYHOST_TLS_KEY=/etc/veyhost/key.pem \
 VEYHOST_ALLOW_REGISTRATION=0 \
   veyhost-server
+
+# PostgreSQL instead of SQLite:
+VEYHOST_BIND=0.0.0.0:8787 \
+VEYHOST_DATABASE_URL='postgres://veyhost:secret@db.internal:5432/veyhost?sslmode=require' \
+  veyhost-server
 ```
 
 | Variable | Default | Meaning |
 |---|---|---|
 | `VEYHOST_BIND` | `127.0.0.1:8787` | Listen address |
-| `VEYHOST_DB` | `veyhost-server.db` | SQLite path |
+| `VEYHOST_DATABASE_URL` | unset | Database selection: `postgres://…` / `postgresql://…` (or libpq `host=… dbname=… user=…`) for PostgreSQL, `sqlite:///path` for SQLite. `DATABASE_URL` is a fallback spelling. The URL is never logged. |
+| `VEYHOST_DB` | `veyhost-server.db` | SQLite path, used when no database URL is set |
 | `VEYHOST_TLS_CERT` + `VEYHOST_TLS_KEY` | unset | PEM chain + key; both or neither (one alone is a startup error, never a silent downgrade). Terminates TLS natively (rustls). |
 | `VEYHOST_ALLOW_REGISTRATION` | open | `0`/`false`/`no` closes registration for private installs |
+| `VEYHOST_RP_ID` + `VEYHOST_RP_ORIGIN` | derived from Host | WebAuthn relying party for passkey login |
+
+PostgreSQL notes:
+
+- The schema is created/migrated in place at startup, same as
+  SQLite. The database and role must already exist; the server
+  needs DDL rights on its schema (it creates tables/indexes and
+  adds columns on upgrade).
+- Startup retries the connection for ~30s (database still
+  starting, DNS not ready), but fails immediately on auth or
+  missing-database errors. If the connection later dies while
+  idle (restart/failover), the next request reconnects; a request
+  in flight during the drop fails once and is never replayed.
+- `sslmode=require` uses TLS with Mozilla roots (rustls, no
+  OpenSSL) and never falls back to plaintext; the default
+  `prefer` falls back only when the server refuses TLS;
+  `sslmode=disable` is for private networks (the compose stack).
+  A private CA (`sslrootcert`) is not supported yet — put the
+  database on a private network instead of weakening verification.
+- One connection per server process, serialized exactly like
+  SQLite. Multiple server processes may share one PostgreSQL:
+  push and key rotation lock the vault row (`SELECT … FOR
+  UPDATE`) inside their transaction, so revision allocation and
+  epoch checks stay correct across processes. Rate limits,
+  Argon2 concurrency and quota checks are per-process, so with N
+  processes those ceilings are effectively N× — size them
+  accordingly. Never run multiple processes against one SQLite
+  file.
+- `GET /health` returns 200 only when the database answers
+  (`{"status":"ok","database":"postgres"|"sqlite",…}`), 503
+  otherwise — use it for container/systemd healthchecks.
 
 Without native TLS, put a reverse proxy (Caddy/nginx) in front for
 anything beyond localhost/LAN: records stay end-to-end encrypted
@@ -299,32 +374,36 @@ panicking request cannot wedge the server, `Cache-Control:
 no-store` + `X-Content-Type-Options: nosniff`, sync endpoints
 require a device-bound session and records must name that device.
 
-Back up the SQLite file (plus `-wal`) like any database; it contains
-only ciphertext, but losing it loses the synced copies (devices keep
-their local vaults and re-push on next sync after re-registering).
+Back up the database like any database (SQLite file plus `-wal`,
+or `pg_dump`); it contains only ciphertext, but losing it loses
+the synced copies (devices keep their local vaults and re-push on
+next sync after re-registering).
 
-## SQLite now, Postgres later
+## SQLite or PostgreSQL
 
-SQLite (bundled) keeps self-hosting to one binary + one file and is
-plenty for personal/small-team sync: writes are short transactions
-over one connection. The schema is plain relational SQL
-(`accounts`, `devices`, `sessions`, `vaults`, `records` with a
-`(vault_id, revision)` index) with no SQLite-specific types beyond
-TEXT/INTEGER, so the Postgres path is mechanical when hosted scale
-needs it:
+SQLite (bundled) keeps self-hosting to one binary + one file and
+is plenty for personal/small-team sync. PostgreSQL is for hosted
+scale and managed-database operations (backups, failover,
+monitoring). Both run the identical schema and handler code
+(`crates/veyhost-server/src/db.rs` is the only dialect-aware
+layer): TEXT ids/timestamps, BIGINT counters/flags, `ON CONFLICT`
+upserts. Rows are therefore byte-identical between backends.
 
-1. Same tables in Postgres (`TEXT`→`TEXT`/`UUID`, `INTEGER`→`BIGINT`,
-   timestamps → `TIMESTAMPTZ`); `ON CONFLICT ... DO UPDATE` upserts
-   and the revision counter work unchanged, with the vault row locked
-   `SELECT ... FOR UPDATE` inside the push transaction instead of the
-   process-wide mutex.
-2. Swap `rusqlite` for `sqlx`/`tokio-postgres` behind the existing
-   handler functions; the wire protocol and clients do not change.
-3. Migrate data with a one-shot copy (accounts/devices/sessions/
-   vaults/records are all opaque rows; no decryption needed).
+Migrating SQLite → PostgreSQL is a one-shot row copy, no
+decryption needed (everything is opaque ciphertext):
 
-Until then, do not run multiple server processes against one SQLite
-file.
+1. Start the server once against the empty PostgreSQL database
+   so it creates the schema, then stop it.
+2. Copy tables in foreign-key order — `accounts`, `devices`,
+   `sessions`, `vaults`, `vault_members`, `records`,
+   `passkey_credentials`, `passkey_tickets` — e.g. per table
+   `sqlite3 -csv server.db "SELECT * FROM accounts" > accounts.csv`
+   then `psql "$VEYHOST_DATABASE_URL" -c "\copy accounts FROM
+   'accounts.csv' CSV"`. Column order is the same on both sides;
+   verify row counts per table before switching over.
+3. Point `VEYHOST_DATABASE_URL` at PostgreSQL and start the
+   server. Keep the SQLite file as the rollback until clients
+   have synced against the new backend.
 
 ## Verification
 

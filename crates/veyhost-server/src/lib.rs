@@ -26,12 +26,14 @@
 //!   is one atomic transaction: re-encrypted records under a fresh
 //!   key, new wrapped keys for the remaining members, epoch bump,//!   membership deleted — or nothing changes.
 //!
-//! Storage is SQLite (bundled) so a self-hosted install is one binary
-//! plus one file. The schema is deliberately plain relational SQL; the
-//! Postgres migration path is documented in `docs/sync.md`. The hosted
-//! deployment and self-hosted installs run this same binary; TLS is
-//! terminated either natively (`VEYHOST_TLS_CERT`/`VEYHOST_TLS_KEY`,
-//! see `main.rs`) or by a reverse proxy in front.
+//! Storage is SQLite (bundled, one binary plus one file) by
+//! default, or PostgreSQL when `VEYHOST_DATABASE_URL` points at
+//! one (issue #84; see `db.rs` and `docs/sync.md`). The schema is
+//! plain relational SQL and rows are identical on both backends.
+//! The hosted deployment and self-hosted installs run this same
+//! binary; TLS is terminated either natively
+//! (`VEYHOST_TLS_CERT`/`VEYHOST_TLS_KEY`, see `main.rs`) or by a
+//! reverse proxy in front.
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -50,8 +52,11 @@ use axum::{
     routing::{delete, get, post, put},
 };
 use base64::{Engine, engine::general_purpose::STANDARD as BASE64};
+use db::{Db, OptionalExtension};
 use rand::RngCore;
-use rusqlite::{Connection, OptionalExtension, params};
+
+mod db;
+pub use db::{Backend, DatabaseConfig, DbError};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 use veyhost_sync::{
@@ -93,7 +98,7 @@ const MAX_CONCURRENT_ARGON2: usize = 4;
 
 /// Lock, recovering from poisoning. A panic in one request must
 /// not wedge every later request behind `expect("mutex poisoned")`
-/// (issue #55): the guarded data (SQLite connection, rate-limit
+/// (issue #55): the guarded data (database handle, rate-limit
 /// maps) is still usable — an interrupted transaction rolls back
 /// on drop during unwinding.
 pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -104,7 +109,7 @@ pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 #[derive(Clone)]
 pub struct AppState {
-    db: Arc<Mutex<Connection>>,
+    db: Arc<Mutex<Db>>,
     login_failures: Arc<Mutex<HashMap<String, Vec<Instant>>>>,
     register_attempts: Arc<Mutex<HashMap<String, Vec<Instant>>>>,
     argon2_permits: Arc<tokio::sync::Semaphore>,
@@ -132,21 +137,57 @@ mod passkey;
 #[derive(Debug, thiserror::Error)]
 pub enum ServerError {
     #[error("database error: {0}")]
-    Db(#[from] rusqlite::Error),
+    Db(#[from] DbError),
     #[error("password hashing failed")]
     Hashing,
 }
 
+/// Open the SQLite database at `path` (`:memory:` works, for
+/// tests). Kept as the simple entry point; PostgreSQL goes
+/// through [`open_database`].
 pub fn open_db(path: &str) -> Result<AppState, ServerError> {
     open_db_with(path, true)
 }
 
 pub fn open_db_with(path: &str, allow_registration: bool) -> Result<AppState, ServerError> {
-    let conn = Connection::open(path)?;
-    conn.execute_batch(
+    open_database(
+        &DatabaseConfig::Sqlite(path.to_string()),
+        allow_registration,
+    )
+}
+
+/// Open either backend, creating/migrating the schema in place.
+/// PostgreSQL connections retry for ~30s at startup (see `db.rs`)
+/// so the server can start alongside its database.
+pub fn open_database(
+    config: &DatabaseConfig,
+    allow_registration: bool,
+) -> Result<AppState, ServerError> {
+    let mut db = Db::open(config)?;
+    init_schema(&mut db, config.backend())?;
+    let dummy_hash = hash_password(&BASE64.encode(random_bytes()))?;
+    Ok(AppState {
+        db: Arc::new(Mutex::new(db)),
+        login_failures: Arc::new(Mutex::new(HashMap::new())),
+        register_attempts: Arc::new(Mutex::new(HashMap::new())),
+        argon2_permits: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_ARGON2)),
+        allow_registration,
+        dummy_hash: Arc::new(dummy_hash),
+        rp_id: None,
+        rp_origin: None,
+    })
+}
+
+fn init_schema(db: &mut Db, backend: Backend) -> Result<(), ServerError> {
+    // One schema for both engines; only the integer width differs
+    // (SQLite INTEGER is 64-bit, PostgreSQL INTEGER is 32-bit, and
+    // revisions/byte counts must not wrap).
+    let int = match backend {
+        Backend::Sqlite => "INTEGER",
+        Backend::Postgres => "BIGINT",
+    };
+    let ddl = format!(
         "
-        PRAGMA journal_mode = WAL;
-        PRAGMA foreign_keys = ON;
         CREATE TABLE IF NOT EXISTS accounts (
             id TEXT PRIMARY KEY,
             email TEXT NOT NULL UNIQUE,
@@ -158,7 +199,7 @@ pub fn open_db_with(path: &str, allow_registration: bool) -> Result<AppState, Se
             account_id TEXT NOT NULL REFERENCES accounts(id),
             name TEXT NOT NULL,
             created_at TEXT NOT NULL,
-            revoked INTEGER NOT NULL DEFAULT 0,
+            revoked {int} NOT NULL DEFAULT 0,
             last_seen_at TEXT
         );
         CREATE TABLE IF NOT EXISTS sessions (
@@ -172,7 +213,7 @@ pub fn open_db_with(path: &str, allow_registration: bool) -> Result<AppState, Se
         CREATE TABLE IF NOT EXISTS vaults (
             id TEXT PRIMARY KEY,
             account_id TEXT NOT NULL REFERENCES accounts(id),
-            revision INTEGER NOT NULL DEFAULT 0,
+            revision {int} NOT NULL DEFAULT 0,
             wrapped_key TEXT,
             recovery_wrapped TEXT
         );
@@ -180,14 +221,14 @@ pub fn open_db_with(path: &str, allow_registration: bool) -> Result<AppState, Se
             vault_id TEXT NOT NULL REFERENCES vaults(id),
             id TEXT NOT NULL,
             kind TEXT NOT NULL,
-            revision INTEGER NOT NULL,
-            deleted INTEGER NOT NULL DEFAULT 0,
+            revision {int} NOT NULL,
+            deleted {int} NOT NULL DEFAULT 0,
             nonce_b64 TEXT NOT NULL,
             ciphertext_b64 TEXT NOT NULL,
             updated_at TEXT NOT NULL,
             updated_by_device TEXT NOT NULL,
-            format_version INTEGER NOT NULL DEFAULT 1,
-            base_revision INTEGER NOT NULL DEFAULT 0,
+            format_version {int} NOT NULL DEFAULT 1,
+            base_revision {int} NOT NULL DEFAULT 0,
             PRIMARY KEY (vault_id, id)
         );
         CREATE INDEX IF NOT EXISTS idx_records_revision
@@ -206,7 +247,7 @@ pub fn open_db_with(path: &str, allow_registration: bool) -> Result<AppState, Se
             id TEXT PRIMARY KEY,
             account_id TEXT NOT NULL REFERENCES accounts(id),
             public_key_cose TEXT NOT NULL,
-            sign_count INTEGER NOT NULL DEFAULT 0,
+            sign_count {int} NOT NULL DEFAULT 0,
             label TEXT NOT NULL DEFAULT '',
             created_at TEXT NOT NULL,
             last_used_at TEXT
@@ -222,25 +263,39 @@ pub fn open_db_with(path: &str, allow_registration: bool) -> Result<AppState, Se
             created_at TEXT NOT NULL,
             expires_at TEXT NOT NULL
         );
-        ",
-    )?;
-    add_column_if_missing(&conn, "devices", "last_seen_at", "TEXT")?;
-    add_column_if_missing(&conn, "sessions", "expires_at", "TEXT")?;
-    add_column_if_missing(&conn, "sessions", "last_used_at", "TEXT")?;
-    add_column_if_missing(&conn, "vaults", "wrapped_key", "TEXT")?;
-    add_column_if_missing(&conn, "vaults", "recovery_wrapped", "TEXT")?;
-    add_column_if_missing(&conn, "accounts", "sharing_public_key", "TEXT")?;
+        "
+    );
+    db.execute_batch(&ddl)?;
+    add_column_if_missing(db, backend, "devices", "last_seen_at", "TEXT")?;
+    add_column_if_missing(db, backend, "sessions", "expires_at", "TEXT")?;
+    add_column_if_missing(db, backend, "sessions", "last_used_at", "TEXT")?;
+    add_column_if_missing(db, backend, "vaults", "wrapped_key", "TEXT")?;
+    add_column_if_missing(db, backend, "vaults", "recovery_wrapped", "TEXT")?;
+    add_column_if_missing(db, backend, "accounts", "sharing_public_key", "TEXT")?;
     // Passkey confirmation code (issue #54): hash only, plus the
     // wrong-code attempt count that burns the ticket.
-    add_column_if_missing(&conn, "passkey_tickets", "confirm_code_hash", "TEXT")?;
+    add_column_if_missing(db, backend, "passkey_tickets", "confirm_code_hash", "TEXT")?;
     add_column_if_missing(
-        &conn,
+        db,
+        backend,
         "passkey_tickets",
         "code_attempts",
-        "INTEGER NOT NULL DEFAULT 0",
+        &format!("{int} NOT NULL DEFAULT 0"),
     )?;
-    add_column_if_missing(&conn, "vaults", "kind", "TEXT NOT NULL DEFAULT 'personal'")?;
-    add_column_if_missing(&conn, "vaults", "key_epoch", "INTEGER NOT NULL DEFAULT 1")?;
+    add_column_if_missing(
+        db,
+        backend,
+        "vaults",
+        "kind",
+        "TEXT NOT NULL DEFAULT 'personal'",
+    )?;
+    add_column_if_missing(
+        db,
+        backend,
+        "vaults",
+        "key_epoch",
+        &format!("{int} NOT NULL DEFAULT 1"),
+    )?;
     // Record format v2 (issue #45): rows written before this are
     // legacy v1 (default 1, base unknown) and clients migrate them
     // by re-pushing v2; the server stores and returns both fields
@@ -248,43 +303,68 @@ pub fn open_db_with(path: &str, allow_registration: bool) -> Result<AppState, Se
     // trip (a server that alters them only breaks AEAD, which the
     // client refuses).
     add_column_if_missing(
-        &conn,
+        db,
+        backend,
         "records",
         "format_version",
-        "INTEGER NOT NULL DEFAULT 1",
+        &format!("{int} NOT NULL DEFAULT 1"),
     )?;
     add_column_if_missing(
-        &conn,
+        db,
+        backend,
         "records",
         "base_revision",
-        "INTEGER NOT NULL DEFAULT 0",
+        &format!("{int} NOT NULL DEFAULT 0"),
     )?;
-    let dummy_hash = hash_password(&BASE64.encode(random_bytes()))?;
-    Ok(AppState {
-        db: Arc::new(Mutex::new(conn)),
-        login_failures: Arc::new(Mutex::new(HashMap::new())),
-        register_attempts: Arc::new(Mutex::new(HashMap::new())),
-        argon2_permits: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_ARGON2)),
-        allow_registration,
-        dummy_hash: Arc::new(dummy_hash),
-        rp_id: None,
-        rp_origin: None,
-    })
+    // Lookup indexes for the per-account/per-vault queries every
+    // request makes; harmless on SQLite, essential once
+    // PostgreSQL serves more than one account's worth of rows.
+    db.execute_batch(
+        "
+        CREATE INDEX IF NOT EXISTS idx_devices_account ON devices (account_id);
+        CREATE INDEX IF NOT EXISTS idx_sessions_account ON sessions (account_id);
+        CREATE INDEX IF NOT EXISTS idx_sessions_device ON sessions (device_id);
+        CREATE INDEX IF NOT EXISTS idx_vaults_account ON vaults (account_id, kind);
+        CREATE INDEX IF NOT EXISTS idx_vault_members_account
+            ON vault_members (account_id);
+        CREATE INDEX IF NOT EXISTS idx_passkey_credentials_account
+            ON passkey_credentials (account_id);
+        CREATE INDEX IF NOT EXISTS idx_passkey_tickets_expires
+            ON passkey_tickets (expires_at);
+        ",
+    )?;
+    Ok(())
 }
 
 fn add_column_if_missing(
-    conn: &Connection,
+    db: &mut Db,
+    backend: Backend,
     table: &str,
     column: &str,
     decl: &str,
 ) -> Result<(), ServerError> {
-    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
-    let columns: Vec<String> = stmt
-        .query_map([], |r| r.get::<_, String>(1))?
-        .collect::<Result<_, _>>()?;
-    drop(stmt);
+    // Identifiers are internal constants, never user input; the
+    // assert keeps that true if a future caller gets creative.
+    assert!(
+        table.chars().all(|c| c.is_ascii_lowercase() || c == '_')
+            && column.chars().all(|c| c.is_ascii_lowercase() || c == '_'),
+        "schema identifiers must be plain lowercase"
+    );
+    let columns: Vec<String> = match backend {
+        Backend::Sqlite => {
+            db.query_all(&format!("PRAGMA table_info({table})"), params![], |r| {
+                r.get::<String>(1)
+            })?
+        }
+        Backend::Postgres => db.query_all(
+            "SELECT column_name FROM information_schema.columns
+             WHERE table_name = ?1 AND table_schema = current_schema()",
+            params![table],
+            |r| r.get::<String>(0),
+        )?,
+    };
     if !columns.iter().any(|c| c == column) {
-        conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {decl}"))?;
+        db.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {decl}"))?;
     }
     Ok(())
 }
@@ -365,12 +445,34 @@ async fn security_headers(req: axum::extract::Request, next: Next) -> axum::resp
     response
 }
 
-async fn health() -> Json<serde_json::Value> {
-    Json(serde_json::json!({
-        "status": "ok",
-        "service": "veyhost-server",
-        "version": env!("CARGO_PKG_VERSION"),
-    }))
+/// Liveness + database reachability, for container/systemd
+/// healthchecks (issue #85): a server whose database is gone is
+/// not healthy, however happily the process itself is running.
+async fn health(State(state): State<AppState>) -> (StatusCode, Json<serde_json::Value>) {
+    let mut db = lock(&state.db);
+    match db.ping() {
+        Ok(()) => (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "status": "ok",
+                "service": "veyhost-server",
+                "version": env!("CARGO_PKG_VERSION"),
+                "database": db.backend().name(),
+            })),
+        ),
+        Err(e) => {
+            eprintln!("veyhost-server health check failed: {e}");
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(serde_json::json!({
+                    "status": "error",
+                    "service": "veyhost-server",
+                    "version": env!("CARGO_PKG_VERSION"),
+                    "database": db.backend().name(),
+                })),
+            )
+        }
+    }
 }
 
 fn random_bytes() -> [u8; 32] {
@@ -405,7 +507,7 @@ fn token_hash(token: &str) -> String {
     hex::encode(Sha256::digest(token.as_bytes()))
 }
 
-fn new_session(db: &Connection, account_id: Uuid) -> Result<String, ServerError> {
+fn new_session(db: &mut Db, account_id: Uuid) -> Result<String, ServerError> {
     let token = BASE64.encode(random_bytes());
     let now = chrono::Utc::now();
     // Prune expired/corrupt sessions and cap live ones per account
@@ -570,7 +672,7 @@ async fn register(
     .map_err(|_| internal(ServerError::Hashing))?
     .map_err(internal)?;
     let account_id = Uuid::new_v4();
-    let db = lock(&state.db);
+    let mut db = lock(&state.db);
     let inserted = db.execute(
         "INSERT INTO accounts (id, email, password_hash, created_at) VALUES (?1, ?2, ?3, ?4)",
         params![
@@ -582,14 +684,12 @@ async fn register(
     );
     match inserted {
         Ok(_) => {}
-        Err(rusqlite::Error::SqliteFailure(f, _))
-            if f.code == rusqlite::ErrorCode::ConstraintViolation =>
-        {
+        Err(e) if e.is_constraint_violation() => {
             return Err(error(StatusCode::CONFLICT, "email already registered"));
         }
         Err(e) => return Err(internal(ServerError::Db(e))),
     }
-    let token = new_session(&db, account_id).map_err(internal)?;
+    let token = new_session(&mut db, account_id).map_err(internal)?;
     Ok(Json(AuthResponse { account_id, token }))
 }
 
@@ -621,7 +721,7 @@ async fn login(
     // holding the global lock across verification serialized the
     // whole server behind every login attempt (issue #55).
     let row: Option<(String, String)> = {
-        let db = lock(&state.db);
+        let mut db = lock(&state.db);
         db.query_row(
             "SELECT id, password_hash FROM accounts WHERE email = ?1",
             params![email],
@@ -661,15 +761,15 @@ async fn login(
         .and_then(|id| Uuid::parse_str(&id).ok())
         .ok_or_else(|| error(StatusCode::UNAUTHORIZED, "invalid credentials"))?;
     lock(&state.login_failures).remove(&key);
-    let db = lock(&state.db);
-    let token = new_session(&db, account_id).map_err(internal)?;
+    let mut db = lock(&state.db);
+    let token = new_session(&mut db, account_id).map_err(internal)?;
     Ok(Json(AuthResponse { account_id, token }))
 }
 
 async fn logout(State(state): State<AppState>, headers: HeaderMap) -> ApiResult<serde_json::Value> {
     let _ = authenticate(&state, &headers)?;
     let token = bearer_token(&headers).expect("authenticated");
-    let db = lock(&state.db);
+    let mut db = lock(&state.db);
     db.execute(
         "DELETE FROM sessions WHERE token_hash = ?1",
         params![token_hash(token)],
@@ -698,7 +798,7 @@ fn authenticate(
     let token = bearer_token(headers)
         .ok_or_else(|| error(StatusCode::UNAUTHORIZED, "missing bearer token"))?;
     let hash = token_hash(token);
-    let db = lock(&state.db);
+    let mut db = lock(&state.db);
     let row: Option<(String, Option<String>, Option<String>)> = db
         .query_row(
             "SELECT account_id, device_id, expires_at FROM sessions WHERE token_hash = ?1",
@@ -779,7 +879,7 @@ async fn register_device(
             "device name must be 1-80 characters",
         ));
     }
-    let db = lock(&state.db);
+    let mut db = lock(&state.db);
     let now = chrono::Utc::now().to_rfc3339();
     let device_id = match req.device_id {
         Some(existing) => {
@@ -854,25 +954,22 @@ async fn list_devices(
     headers: HeaderMap,
 ) -> ApiResult<DeviceListResponse> {
     let session = authenticate(&state, &headers)?;
-    let db = lock(&state.db);
-    let mut stmt = db
-        .prepare(
+    let mut db = lock(&state.db);
+    let rows = db
+        .query_all(
             "SELECT id, name, created_at, last_seen_at, revoked FROM devices
              WHERE account_id = ?1 ORDER BY created_at ASC",
+            params![session.account_id.to_string()],
+            |r| {
+                Ok((
+                    r.get::<String>(0)?,
+                    r.get::<String>(1)?,
+                    r.get::<String>(2)?,
+                    r.get::<Option<String>>(3)?,
+                    r.get::<i64>(4)?,
+                ))
+            },
         )
-        .map_err(|e| internal(ServerError::Db(e)))?;
-    let rows = stmt
-        .query_map(params![session.account_id.to_string()], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-                r.get::<_, Option<String>>(3)?,
-                r.get::<_, i64>(4)?,
-            ))
-        })
-        .map_err(|e| internal(ServerError::Db(e)))?
-        .collect::<Result<Vec<_>, _>>()
         .map_err(|e| internal(ServerError::Db(e)))?;
     let parse_ts = |s: &str| {
         chrono::DateTime::parse_from_rfc3339(s)
@@ -899,7 +996,7 @@ async fn revoke_device(
     Path(device_id): Path<Uuid>,
 ) -> ApiResult<serde_json::Value> {
     let session = authenticate(&state, &headers)?;
-    let db = lock(&state.db);
+    let mut db = lock(&state.db);
     let updated = db
         .execute(
             "UPDATE devices SET revoked = 1 WHERE id = ?1 AND account_id = ?2",
@@ -917,7 +1014,7 @@ async fn revoke_device(
     Ok(Json(serde_json::json!({ "ok": true })))
 }
 
-fn vault_info(db: &Connection, vault_id: Uuid) -> Result<Option<VaultInfo>, ServerError> {
+fn vault_info(db: &mut Db, vault_id: Uuid) -> Result<Option<VaultInfo>, ServerError> {
     let row: Option<(i64, Option<String>, Option<String>)> = db
         .query_row(
             "SELECT revision, wrapped_key, recovery_wrapped FROM vaults WHERE id = ?1",
@@ -941,7 +1038,7 @@ async fn create_vault(
     Json(req): Json<CreateVaultRequest>,
 ) -> ApiResult<VaultInfo> {
     let session = authenticate(&state, &headers)?;
-    let db = lock(&state.db);
+    let mut db = lock(&state.db);
     // Ownership pre-check: never touch another account's vault row,
     // and never let the personal wrapped-key slots land on a team
     // vault (team keys are wrapped per member, not by password).
@@ -1017,7 +1114,7 @@ async fn create_vault(
         ],
     )
     .map_err(|e| internal(ServerError::Db(e)))?;
-    let info = vault_info(&db, req.vault_id)
+    let info = vault_info(&mut db, req.vault_id)
         .map_err(internal)?
         .expect("just inserted");
     Ok(Json(info))
@@ -1028,23 +1125,19 @@ async fn list_vaults(
     headers: HeaderMap,
 ) -> ApiResult<VaultListResponse> {
     let session = authenticate(&state, &headers)?;
-    let db = lock(&state.db);
-    let mut stmt = db
-        .prepare(
+    let mut db = lock(&state.db);
+    let ids: Vec<String> = db
+        .query_all(
             "SELECT id FROM vaults WHERE account_id = ?1 AND kind = 'personal'
              ORDER BY id ASC",
+            params![session.account_id.to_string()],
+            |r| r.get(0),
         )
         .map_err(|e| internal(ServerError::Db(e)))?;
-    let ids: Vec<String> = stmt
-        .query_map(params![session.account_id.to_string()], |r| r.get(0))
-        .map_err(|e| internal(ServerError::Db(e)))?
-        .collect::<Result<_, _>>()
-        .map_err(|e| internal(ServerError::Db(e)))?;
-    drop(stmt);
     let mut vaults = Vec::new();
     for id in ids {
         let id = Uuid::parse_str(&id).expect("stored uuid");
-        if let Some(info) = vault_info(&db, id).map_err(internal)? {
+        if let Some(info) = vault_info(&mut db, id).map_err(internal)? {
             vaults.push(info);
         }
     }
@@ -1062,7 +1155,7 @@ struct VaultAccess {
 }
 
 fn vault_access(
-    db: &Connection,
+    db: &mut Db,
     account_id: Uuid,
     vault_id: Uuid,
 ) -> Result<VaultAccess, (StatusCode, Json<serde_json::Value>)> {
@@ -1145,25 +1238,24 @@ fn valid_member_wrapped_key(wrapped: &veyhost_vault::MemberWrappedKey) -> bool {
             .is_ok_and(|bytes| bytes.len() == 48)
 }
 
-fn members_of(db: &Connection, vault_id: Uuid) -> Result<Vec<MemberInfo>, ServerError> {
-    let mut stmt = db.prepare(
+fn members_of(db: &mut Db, vault_id: Uuid) -> Result<Vec<MemberInfo>, ServerError> {
+    let rows = db.query_all(
         "SELECT m.account_id, a.email, m.role, m.status, a.sharing_public_key
          FROM vault_members m JOIN accounts a ON a.id = m.account_id
          WHERE m.vault_id = ?1
          ORDER BY CASE m.role WHEN 'owner' THEN 0 WHEN 'admin' THEN 1
                   WHEN 'editor' THEN 2 ELSE 3 END, a.email ASC",
-    )?;
-    let rows = stmt
-        .query_map(params![vault_id.to_string()], |r| {
+        params![vault_id.to_string()],
+        |r| {
             Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-                r.get::<_, String>(3)?,
-                r.get::<_, Option<String>>(4)?,
+                r.get::<String>(0)?,
+                r.get::<String>(1)?,
+                r.get::<String>(2)?,
+                r.get::<String>(3)?,
+                r.get::<Option<String>>(4)?,
             ))
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
+        },
+    )?;
     Ok(rows
         .into_iter()
         .map(
@@ -1199,7 +1291,7 @@ type TeamVaultRow = (
 );
 
 fn team_vault_info(
-    db: &Connection,
+    db: &mut Db,
     account_id: Uuid,
     vault_id: Uuid,
 ) -> Result<Option<TeamVaultInfo>, ServerError> {
@@ -1273,7 +1365,7 @@ fn team_vault_info(
 }
 
 fn member_row(
-    db: &Connection,
+    db: &mut Db,
     vault_id: Uuid,
     account_id: Uuid,
 ) -> Result<Option<(Role, MemberStatus)>, ServerError> {
@@ -1299,7 +1391,7 @@ fn member_row(
 
 /// The actor must be an active member; returns their role.
 fn require_active_member(
-    db: &Connection,
+    db: &mut Db,
     account_id: Uuid,
     vault_id: Uuid,
 ) -> Result<Role, (StatusCode, Json<serde_json::Value>)> {
@@ -1321,7 +1413,7 @@ async fn publish_sharing_key(
             "sharing public key must be 32 bytes, base64",
         ));
     }
-    let db = lock(&state.db);
+    let mut db = lock(&state.db);
     let (email, existing): (String, Option<String>) = db
         .query_row(
             "SELECT email, sharing_public_key FROM accounts WHERE id = ?1",
@@ -1381,7 +1473,7 @@ async fn sharing_key_for_email(
 ) -> ApiResult<SharingKeyResponse> {
     let _session = authenticate(&state, &headers)?;
     let email = query.email.trim().to_lowercase();
-    let db = lock(&state.db);
+    let mut db = lock(&state.db);
     let row: Option<(String, Option<String>)> = db
         .query_row(
             "SELECT id, sharing_public_key FROM accounts WHERE email = ?1",
@@ -1415,7 +1507,8 @@ async fn create_team_vault(
         return Err(error(StatusCode::BAD_REQUEST, "malformed wrapped key"));
     }
     let mut db = lock(&state.db);
-    let exists: Option<String> = db
+    let mut tx = db.transaction().map_err(|e| internal(ServerError::Db(e)))?;
+    let exists: Option<String> = tx
         .query_row(
             "SELECT kind FROM vaults WHERE id = ?1",
             params![req.vault_id.to_string()],
@@ -1426,7 +1519,7 @@ async fn create_team_vault(
     if exists.is_some() {
         return Err(error(StatusCode::CONFLICT, "vault id already exists"));
     }
-    let owned: i64 = db
+    let owned: i64 = tx
         .query_row(
             "SELECT COUNT(*) FROM vault_members
              WHERE account_id = ?1 AND role = 'owner'",
@@ -1442,12 +1535,19 @@ async fn create_team_vault(
     }
     let wrapped =
         serde_json::to_string(&req.wrapped_key).map_err(|_| internal(ServerError::Hashing))?;
-    let tx = db.transaction().map_err(|e| internal(ServerError::Db(e)))?;
-    tx.execute(
+    // A second server process can win the race between the
+    // existence check and this insert on PostgreSQL; that is the
+    // same 409, not a 500.
+    match tx.execute(
         "INSERT INTO vaults (id, account_id, kind, key_epoch) VALUES (?1, ?2, 'team', 1)",
         params![req.vault_id.to_string(), session.account_id.to_string()],
-    )
-    .map_err(|e| internal(ServerError::Db(e)))?;
+    ) {
+        Ok(_) => {}
+        Err(e) if e.is_constraint_violation() => {
+            return Err(error(StatusCode::CONFLICT, "vault id already exists"));
+        }
+        Err(e) => return Err(internal(ServerError::Db(e))),
+    }
     tx.execute(
         "INSERT INTO vault_members
              (vault_id, account_id, role, status, wrapped_key, invited_by, created_at)
@@ -1460,7 +1560,7 @@ async fn create_team_vault(
         ],
     )
     .map_err(|e| internal(ServerError::Db(e)))?;
-    let info = team_vault_info(&tx, session.account_id, req.vault_id)
+    let info = team_vault_info(&mut tx, session.account_id, req.vault_id)
         .map_err(internal)?
         .expect("just created");
     tx.commit().map_err(|e| internal(ServerError::Db(e)))?;
@@ -1472,25 +1572,21 @@ async fn list_team_vaults(
     headers: HeaderMap,
 ) -> ApiResult<TeamVaultListResponse> {
     let session = authenticate(&state, &headers)?;
-    let db = lock(&state.db);
-    let mut stmt = db
-        .prepare(
+    let mut db = lock(&state.db);
+    let ids: Vec<String> = db
+        .query_all(
             "SELECT m.vault_id FROM vault_members m
              JOIN vaults v ON v.id = m.vault_id
              WHERE m.account_id = ?1 AND v.kind = 'team'
              ORDER BY m.created_at ASC, m.vault_id ASC",
+            params![session.account_id.to_string()],
+            |r| r.get(0),
         )
         .map_err(|e| internal(ServerError::Db(e)))?;
-    let ids: Vec<String> = stmt
-        .query_map(params![session.account_id.to_string()], |r| r.get(0))
-        .map_err(|e| internal(ServerError::Db(e)))?
-        .collect::<Result<_, _>>()
-        .map_err(|e| internal(ServerError::Db(e)))?;
-    drop(stmt);
     let mut vaults = Vec::new();
     for id in ids {
         let id = Uuid::parse_str(&id).expect("stored uuid");
-        if let Some(info) = team_vault_info(&db, session.account_id, id).map_err(internal)? {
+        if let Some(info) = team_vault_info(&mut db, session.account_id, id).map_err(internal)? {
             vaults.push(info);
         }
     }
@@ -1503,8 +1599,8 @@ async fn get_team_vault(
     Path(vault_id): Path<Uuid>,
 ) -> ApiResult<TeamVaultInfo> {
     let session = authenticate(&state, &headers)?;
-    let db = lock(&state.db);
-    match team_vault_info(&db, session.account_id, vault_id).map_err(internal)? {
+    let mut db = lock(&state.db);
+    match team_vault_info(&mut db, session.account_id, vault_id).map_err(internal)? {
         Some(info) => Ok(Json(info)),
         None => Err(error(StatusCode::FORBIDDEN, "vault not accessible")),
     }
@@ -1524,8 +1620,8 @@ async fn invite_member(
     if !valid_email(&email) {
         return Err(error(StatusCode::BAD_REQUEST, "invite email is not valid"));
     }
-    let db = lock(&state.db);
-    let actor_role = require_active_member(&db, session.account_id, vault_id)?;
+    let mut db = lock(&state.db);
+    let actor_role = require_active_member(&mut db, session.account_id, vault_id)?;
     if !actor_role.can_assign(None, req.role) {
         return Err(error(
             StatusCode::FORBIDDEN,
@@ -1553,7 +1649,7 @@ async fn invite_member(
         ));
     }
     let invitee_id = Uuid::parse_str(&invitee_id).expect("stored uuid");
-    if member_row(&db, vault_id, invitee_id)
+    if member_row(&mut db, vault_id, invitee_id)
         .map_err(internal)?
         .is_some()
     {
@@ -1588,7 +1684,7 @@ async fn invite_member(
         ],
     )
     .map_err(|e| internal(ServerError::Db(e)))?;
-    let info = team_vault_info(&db, session.account_id, vault_id)
+    let info = team_vault_info(&mut db, session.account_id, vault_id)
         .map_err(internal)?
         .expect("actor is a member");
     Ok(Json(info))
@@ -1600,7 +1696,7 @@ async fn accept_invite(
     Path(vault_id): Path<Uuid>,
 ) -> ApiResult<TeamVaultInfo> {
     let session = authenticate(&state, &headers)?;
-    let db = lock(&state.db);
+    let mut db = lock(&state.db);
     let updated = db
         .execute(
             "UPDATE vault_members SET status = 'active'
@@ -1614,7 +1710,7 @@ async fn accept_invite(
             "no pending invite for this account",
         ));
     }
-    let info = team_vault_info(&db, session.account_id, vault_id)
+    let info = team_vault_info(&mut db, session.account_id, vault_id)
         .map_err(internal)?
         .expect("just accepted");
     Ok(Json(info))
@@ -1626,7 +1722,7 @@ async fn decline_invite(
     Path(vault_id): Path<Uuid>,
 ) -> ApiResult<serde_json::Value> {
     let session = authenticate(&state, &headers)?;
-    let db = lock(&state.db);
+    let mut db = lock(&state.db);
     // Declining deletes the invite row and its wrapped key. The
     // key was never released, so no rotation is needed.
     let deleted = db
@@ -1661,9 +1757,9 @@ async fn change_member_role(
         (authenticate(&state, &headers)?.account_id, None)
     };
     let mut db = lock(&state.db);
-    let actor_role = require_active_member(&db, actor_id, vault_id)?;
+    let actor_role = require_active_member(&mut db, actor_id, vault_id)?;
     let Some((target_role, target_status)) =
-        member_row(&db, vault_id, account_id).map_err(internal)?
+        member_row(&mut db, vault_id, account_id).map_err(internal)?
     else {
         return Err(error(StatusCode::NOT_FOUND, "member not found"));
     };
@@ -1695,7 +1791,7 @@ async fn change_member_role(
         (Some(rotation), true) => {
             let device_id = device_id.expect("rotation implies device session");
             validate_rotation_payload(rotation, vault_id, device_id)?;
-            let all_members: Vec<Uuid> = members_of(&db, vault_id)
+            let all_members: Vec<Uuid> = members_of(&mut db, vault_id)
                 .map_err(internal)?
                 .into_iter()
                 .map(|m| m.account_id)
@@ -1722,7 +1818,7 @@ async fn change_member_role(
             None
         }
     };
-    let info = team_vault_info(&db, actor_id, vault_id)
+    let info = team_vault_info(&mut db, actor_id, vault_id)
         .map_err(internal)?
         .ok_or_else(|| error(StatusCode::FORBIDDEN, "vault not accessible"))?;
     Ok(Json(ChangeRoleResponse {
@@ -1753,15 +1849,15 @@ async fn rewrap_member_key(
             "you cannot re-wrap the team key for yourself; ask another owner or admin",
         ));
     }
-    let db = lock(&state.db);
-    let actor_role = require_active_member(&db, session.account_id, vault_id)?;
+    let mut db = lock(&state.db);
+    let actor_role = require_active_member(&mut db, session.account_id, vault_id)?;
     if !actor_role.can_manage_members() {
         return Err(error(
             StatusCode::FORBIDDEN,
             "only an owner or admin can re-wrap a member's team key",
         ));
     }
-    if member_row(&db, vault_id, account_id)
+    if member_row(&mut db, vault_id, account_id)
         .map_err(internal)?
         .is_none()
     {
@@ -1774,7 +1870,7 @@ async fn rewrap_member_key(
         params![wrapped, vault_id.to_string(), account_id.to_string()],
     )
     .map_err(|e| internal(ServerError::Db(e)))?;
-    let info = team_vault_info(&db, session.account_id, vault_id)
+    let info = team_vault_info(&mut db, session.account_id, vault_id)
         .map_err(internal)?
         .ok_or_else(|| error(StatusCode::FORBIDDEN, "vault not accessible"))?;
     Ok(Json(info))
@@ -1786,10 +1882,10 @@ async fn cancel_invite(
     Path((vault_id, account_id)): Path<(Uuid, Uuid)>,
 ) -> ApiResult<TeamVaultInfo> {
     let session = authenticate(&state, &headers)?;
-    let db = lock(&state.db);
-    let actor_role = require_active_member(&db, session.account_id, vault_id)?;
+    let mut db = lock(&state.db);
+    let actor_role = require_active_member(&mut db, session.account_id, vault_id)?;
     let Some((target_role, target_status)) =
-        member_row(&db, vault_id, account_id).map_err(internal)?
+        member_row(&mut db, vault_id, account_id).map_err(internal)?
     else {
         return Err(error(StatusCode::NOT_FOUND, "member not found"));
     };
@@ -1810,7 +1906,7 @@ async fn cancel_invite(
         params![vault_id.to_string(), account_id.to_string()],
     )
     .map_err(|e| internal(ServerError::Db(e)))?;
-    let info = team_vault_info(&db, session.account_id, vault_id)
+    let info = team_vault_info(&mut db, session.account_id, vault_id)
         .map_err(internal)?
         .expect("actor is a member");
     Ok(Json(info))
@@ -1830,9 +1926,9 @@ async fn remove_member(
     let (actor_id, device_id) = authenticate_device(&state, &headers)?;
     validate_rotation_payload(&req, vault_id, device_id)?;
     let mut db = lock(&state.db);
-    let actor_role = require_active_member(&db, actor_id, vault_id)?;
+    let actor_role = require_active_member(&mut db, actor_id, vault_id)?;
     let Some((target_role, target_status)) =
-        member_row(&db, vault_id, account_id).map_err(internal)?
+        member_row(&mut db, vault_id, account_id).map_err(internal)?
     else {
         return Err(error(StatusCode::NOT_FOUND, "member not found"));
     };
@@ -1848,7 +1944,7 @@ async fn remove_member(
             "your role cannot remove that member",
         ));
     }
-    let remaining: Vec<Uuid> = members_of(&db, vault_id)
+    let remaining: Vec<Uuid> = members_of(&mut db, vault_id)
         .map_err(internal)?
         .into_iter()
         .map(|m| m.account_id)
@@ -1899,14 +1995,23 @@ fn validate_rotation_payload(
 /// demotion) in the same transaction. Every check runs before the
 /// transaction writes anything.
 fn apply_rotation(
-    db: &mut Connection,
+    db: &mut Db,
     vault_id: Uuid,
     req: &RemoveMemberRequest,
     wrap_targets: &[Uuid],
     remove_account: Option<Uuid>,
     role_change: Option<(Uuid, Role)>,
 ) -> Result<RemoveMemberResponse, (StatusCode, Json<serde_json::Value>)> {
-    let (key_epoch, mut vault_revision): (i64, i64) = db
+    // Transaction first, then the vault row lock: on PostgreSQL
+    // this serializes rotation against pushes/rotations from
+    // other server processes, so the epoch and record-set checks
+    // below read state nobody else can change underneath us.
+    // (SQLite: BEGIN IMMEDIATE already holds the writer lock.)
+    // Early returns drop the guard and roll back.
+    let mut tx = db.transaction().map_err(|e| internal(ServerError::Db(e)))?;
+    tx.lock_vault_row(&vault_id.to_string())
+        .map_err(|e| internal(ServerError::Db(e)))?;
+    let (key_epoch, mut vault_revision): (i64, i64) = tx
         .query_row(
             "SELECT key_epoch, revision FROM vaults WHERE id = ?1",
             params![vault_id.to_string()],
@@ -1935,25 +2040,21 @@ fn apply_rotation(
     // authenticated tombstones alike, so every record ends up
     // under the new key (issue #45) — each based on its current
     // revision (a concurrent edit aborts the rotation).
-    let live: Vec<(String, String, i64, i64)> = {
-        let mut stmt = db
-            .prepare(
-                "SELECT id, kind, revision, deleted FROM records
-                 WHERE vault_id = ?1",
-            )
-            .map_err(|e| internal(ServerError::Db(e)))?;
-        stmt.query_map(params![vault_id.to_string()], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, i64>(2)?,
-                r.get::<_, i64>(3)?,
-            ))
-        })
-        .map_err(|e| internal(ServerError::Db(e)))?
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|e| internal(ServerError::Db(e)))?
-    };
+    let live: Vec<(String, String, i64, i64)> = tx
+        .query_all(
+            "SELECT id, kind, revision, deleted FROM records
+             WHERE vault_id = ?1",
+            params![vault_id.to_string()],
+            |r| {
+                Ok((
+                    r.get::<String>(0)?,
+                    r.get::<String>(1)?,
+                    r.get::<i64>(2)?,
+                    r.get::<i64>(3)?,
+                ))
+            },
+        )
+        .map_err(|e| internal(ServerError::Db(e)))?;
     if live.len() != req.records.len() {
         return Err(error(
             StatusCode::CONFLICT,
@@ -1978,7 +2079,6 @@ fn apply_rotation(
             ));
         }
     }
-    let tx = db.transaction().map_err(|e| internal(ServerError::Db(e)))?;
     let mut revisions = Vec::new();
     for record in &req.records {
         vault_revision += 1;
@@ -2050,7 +2150,7 @@ fn apply_rotation(
 }
 
 fn load_record(
-    db: &Connection,
+    db: &mut Db,
     vault_id: Uuid,
     id: Uuid,
 ) -> Result<Option<RecordEnvelope>, ServerError> {
@@ -2062,15 +2162,15 @@ fn load_record(
             params![vault_id.to_string(), id.to_string()],
             |r| {
                 Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, i64>(1)?,
-                    r.get::<_, i64>(2)?,
-                    r.get::<_, String>(3)?,
-                    r.get::<_, String>(4)?,
-                    r.get::<_, String>(5)?,
-                    r.get::<_, String>(6)?,
-                    r.get::<_, i64>(7)?,
-                    r.get::<_, i64>(8)?,
+                    r.get::<String>(0)?,
+                    r.get::<i64>(1)?,
+                    r.get::<i64>(2)?,
+                    r.get::<String>(3)?,
+                    r.get::<String>(4)?,
+                    r.get::<String>(5)?,
+                    r.get::<String>(6)?,
+                    r.get::<i64>(7)?,
+                    r.get::<i64>(8)?,
                 ))
             },
         )
@@ -2158,7 +2258,14 @@ async fn push(
         }
     }
     let mut db = lock(&state.db);
-    let access = vault_access(&db, account_id, req.vault_id)?;
+    // Transaction + vault row lock before the access/epoch
+    // checks: on PostgreSQL another server process cannot rotate
+    // the key or allocate revisions between our checks and our
+    // writes. Early returns roll back via the guard.
+    let mut tx = db.transaction().map_err(|e| internal(ServerError::Db(e)))?;
+    tx.lock_vault_row(&req.vault_id.to_string())
+        .map_err(|e| internal(ServerError::Db(e)))?;
+    let access = vault_access(&mut tx, account_id, req.vault_id)?;
     if !access.role.can_edit() {
         // Server-side role enforcement: a Viewer (read-only member)
         // cannot push, even with a raw client that skips the UI and
@@ -2174,7 +2281,6 @@ async fn push(
             "vault key rotated; pull the latest records before pushing",
         ));
     }
-    let tx = db.transaction().map_err(|e| internal(ServerError::Db(e)))?;
     // Per-vault storage quota (issue #55): count/bytes ceilings so
     // one account cannot fill the server disk record by record.
     // Incoming bytes are counted in full (updates included), which
@@ -2224,7 +2330,7 @@ async fn push(
         .map_err(|e| internal(ServerError::Db(e)))?;
     let mut outcomes = Vec::new();
     for record in &req.records {
-        let stored = load_record(&tx, req.vault_id, record.id).map_err(internal)?;
+        let stored = load_record(&mut tx, req.vault_id, record.id).map_err(internal)?;
         if is_conflict(stored.as_ref(), record) {
             let server = stored.unwrap_or_else(|| RecordEnvelope {
                 id: record.id,
@@ -2301,8 +2407,8 @@ async fn pull(
     Json(req): Json<PullRequest>,
 ) -> ApiResult<PullResponse> {
     let (account_id, _device_id) = authenticate_device(&state, &headers)?;
-    let db = lock(&state.db);
-    let access = vault_access(&db, account_id, req.vault_id)?;
+    let mut db = lock(&state.db);
+    let access = vault_access(&mut db, account_id, req.vault_id)?;
     let vault_revision: i64 = db
         .query_row(
             "SELECT revision FROM vaults WHERE id = ?1",
@@ -2310,14 +2416,10 @@ async fn pull(
             |r| r.get(0),
         )
         .map_err(|e| internal(ServerError::Db(e)))?;
-    let mut stmt = db
-        .prepare(
+    let ids: Vec<String> = db
+        .query_all(
             "SELECT id FROM records WHERE vault_id = ?1 AND revision > ?2
              ORDER BY revision ASC LIMIT ?3",
-        )
-        .map_err(|e| internal(ServerError::Db(e)))?;
-    let ids: Vec<String> = stmt
-        .query_map(
             params![
                 req.vault_id.to_string(),
                 req.since_revision as i64,
@@ -2325,10 +2427,7 @@ async fn pull(
             ],
             |r| r.get(0),
         )
-        .map_err(|e| internal(ServerError::Db(e)))?
-        .collect::<Result<_, _>>()
         .map_err(|e| internal(ServerError::Db(e)))?;
-    drop(stmt);
     let mut has_more = ids.len() > MAX_RECORDS_PER_PULL;
     let mut records = Vec::new();
     let mut response_bytes = 0usize;
@@ -2336,7 +2435,7 @@ async fn pull(
         let Ok(id) = Uuid::parse_str(&id) else {
             continue;
         };
-        if let Some(record) = load_record(&db, req.vault_id, id).map_err(internal)? {
+        if let Some(record) = load_record(&mut db, req.vault_id, id).map_err(internal)? {
             response_bytes += record.ciphertext_b64.len();
             records.push(record);
             if response_bytes >= MAX_PULL_RESPONSE_B64_BYTES {
@@ -2414,6 +2513,7 @@ mod tests {
         let app = router(open_db(":memory:").unwrap());
         let (status, health) = call(&app, "GET", "/health", None, serde_json::json!({})).await;
         assert_eq!(status, StatusCode::OK);
+        assert_eq!(health["database"], "sqlite");
         assert_eq!(health["status"], "ok");
 
         let creds = serde_json::json!({"email": "a@example.com", "password": "long-password-1"});
@@ -2714,8 +2814,8 @@ mod tests {
 
         // Corrupt expiry: session is dead, not immortal (#55).
         {
-            let db = lock(&state.db);
-            db.execute("UPDATE sessions SET expires_at = 'garbage'", [])
+            let mut db = lock(&state.db);
+            db.execute("UPDATE sessions SET expires_at = 'garbage'", params![])
                 .unwrap();
         }
         let (status, _) = call(
@@ -2739,7 +2839,7 @@ mod tests {
         .await;
         let token = auth["token"].as_str().unwrap().to_string();
         {
-            let db = lock(&state.db);
+            let mut db = lock(&state.db);
             for _ in 0..MAX_DEVICES_PER_ACCOUNT {
                 db.execute(
                     "INSERT INTO devices (id, account_id, name, created_at) VALUES (?1, ?2, 'd', 'now')",
@@ -3174,5 +3274,119 @@ mod tests {
         // Old-epoch pushes from remaining members are refused too.
         let (status, _) = push(&owner, &owner_device, 1, 3).await;
         assert_eq!(status, StatusCode::CONFLICT);
+    }
+
+    /// PostgreSQL backend (issue #84), gated on
+    /// `VEYHOST_TEST_DATABASE_URL` so the default suite stays
+    /// hermetic; CI provides a postgres service. Uses a unique
+    /// account/vault per run, so it is safe against a shared
+    /// test database and on re-runs.
+    #[tokio::test]
+    async fn postgres_backend_flow() {
+        let Ok(url) = std::env::var("VEYHOST_TEST_DATABASE_URL") else {
+            eprintln!("skipping postgres_backend_flow: VEYHOST_TEST_DATABASE_URL unset");
+            return;
+        };
+        let config = DatabaseConfig::parse(&url).unwrap();
+        assert_eq!(config.backend(), Backend::Postgres);
+        let app = router(open_database(&config, true).unwrap());
+        let (status, health) = call(&app, "GET", "/health", None, serde_json::json!({})).await;
+        assert_eq!(status, StatusCode::OK, "{health}");
+        assert_eq!(health["database"], "postgres");
+
+        let email = format!("pg-{}@example.com", Uuid::new_v4());
+        let creds = serde_json::json!({"email": email, "password": "long-password-1"});
+        let (status, auth) = call(&app, "POST", "/v1/accounts/register", None, creds.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{auth}");
+        let token = auth["token"].as_str().unwrap().to_string();
+        // Unique-violation mapping must work on PostgreSQL too.
+        let (status, _) = call(&app, "POST", "/v1/accounts/register", None, creds).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+
+        let (status, device) = call(
+            &app,
+            "POST",
+            "/v1/devices",
+            Some(&token),
+            serde_json::json!({"name": "laptop"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{device}");
+        let device_id = device["device_id"].as_str().unwrap().to_string();
+        let vault_id = Uuid::new_v4();
+        let (status, _) = call(
+            &app,
+            "POST",
+            "/v1/vaults",
+            Some(&token),
+            serde_json::json!({"vault_id": vault_id}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+
+        let push = |app: &Router, token: &str, device_id: &str, record_id: Uuid, base: u64| {
+            let app = app.clone();
+            let token = token.to_string();
+            let device_id = device_id.to_string();
+            async move {
+                call(
+                    &app,
+                    "POST",
+                    "/v1/sync/push",
+                    Some(&token),
+                    serde_json::json!({
+                        "vault_id": vault_id,
+                        "records": [record(vault_id, record_id, &device_id, base)]
+                    }),
+                )
+                .await
+            }
+        };
+        let record_id = Uuid::new_v4();
+        let (status, pushed) = push(&app, &token, &device_id, record_id, 0).await;
+        assert_eq!(status, StatusCode::OK, "{pushed}");
+        assert_eq!(pushed["outcomes"][0]["status"], "accepted");
+        assert_eq!(pushed["vault_revision"], 1);
+        // Stale base conflicts, exactly as on SQLite.
+        let (status, conflicted) = push(&app, &token, &device_id, record_id, 0).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(conflicted["outcomes"][0]["status"], "conflict");
+
+        // A second server state on the same database (restart /
+        // second process): schema init is idempotent, the session
+        // is shared, and writes from both sides interleave.
+        let app2 = router(open_database(&config, true).unwrap());
+        let (status, pushed) = push(&app2, &token, &device_id, Uuid::new_v4(), 0).await;
+        assert_eq!(status, StatusCode::OK, "{pushed}");
+        assert_eq!(pushed["vault_revision"], 2);
+        let (status, pulled) = call(
+            &app,
+            "POST",
+            "/v1/sync/pull",
+            Some(&token),
+            serde_json::json!({"vault_id": vault_id, "since_revision": 0}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(pulled["records"].as_array().unwrap().len(), 2);
+        assert_eq!(pulled["vault_revision"], 2);
+
+        // Concurrent pushes of different records from both
+        // states: the vault row lock must hand out distinct
+        // revisions and lose neither write.
+        let (a, b) = tokio::join!(
+            push(&app, &token, &device_id, Uuid::new_v4(), 0),
+            push(&app2, &token, &device_id, Uuid::new_v4(), 0),
+        );
+        assert_eq!(a.0, StatusCode::OK, "{}", a.1);
+        assert_eq!(b.0, StatusCode::OK, "{}", b.1);
+        assert_eq!(a.1["outcomes"][0]["status"], "accepted");
+        assert_eq!(b.1["outcomes"][0]["status"], "accepted");
+        let mut revisions = vec![
+            a.1["outcomes"][0]["revision"].as_u64().unwrap(),
+            b.1["outcomes"][0]["revision"].as_u64().unwrap(),
+        ];
+        revisions.sort_unstable();
+        assert_eq!(revisions, vec![3, 4]);
     }
 }

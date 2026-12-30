@@ -21,6 +21,12 @@ argon2 = "0.6"
 rand.workspace = true
 base64.workspace = true
 rusqlite = { version = "0.44", features = ["bundled"] }
+# PostgreSQL backend (issue #84): synchronous client driven from
+# the dedicated database thread in src/db.rs (it blocks on its own
+# runtime, so it must never run inside an Axum handler). TLS via
+# rustls + Mozilla roots, consistent with the no-OpenSSL rule.
+postgres = "0.19"
+tokio-postgres-rustls = { version = "0.14", features = ["webpki-roots", "aws-lc-rs"] }
 tower = { version = "0.5", features = ["util"] }
 sha2 = "0.11"
 # Passkey (WebAuthn) verification (issue #3), pure Rust: ES256 and
