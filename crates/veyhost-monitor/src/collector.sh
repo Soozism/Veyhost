@@ -17,6 +17,10 @@ failures=0
 # SMART verdicts cached and re-emitted every sample; smartctl
 # runs at most every 30 samples (~60s), only when present (#11).
 smart_lines=""
+# Logged-in users and pending updates change slowly; who(1) and
+# the update-notifier read run every 5th sample, not every one.
+users_lines=""
+pending_line=""
 loop_count=0
 while :; do
   loop_count=$((loop_count + 1))
@@ -30,6 +34,14 @@ while :; do
       smart_lines="${smart_lines}S ${dev##*/} ${verdict:-null}
 "
     done
+  fi
+  if [ $((loop_count % 5)) -eq 1 ]; then
+    users_lines=$(who 2>/dev/null | awk '{ print "U", $1 }')
+    pending_line=""
+    if [ -r /var/lib/update-notifier/updates-available ]; then
+      pending_line=$(awk 'NR==1 && $1 ~ /^[0-9]+$/ { print "A", $1 }' \
+        /var/lib/update-notifier/updates-available 2>/dev/null)
+    fi
   fi
   # Parent-death check: if sshd/the session went away we were
   # reparented; do not linger as an orphan on someone's server.
@@ -53,19 +65,21 @@ while :; do
     for d in /proc/[0-9]*; do
       [ -d "$d" ] && printf 'P %s\n' "${d#/proc/}"
     done
-    # Logged-in users (issue #11); who reads utmp, installs nothing.
-    who 2>/dev/null | awk '{ print "U", $1 }'
+    # Logged-in users (issue #11), cached above; who reads
+    # utmp, installs nothing.
+    [ -n "$users_lines" ] && printf '%s\n' "$users_lines"
     [ -e /var/run/reboot-required ] && printf 'R 1\n'
-    # Pending updates from the update-notifier stamp (cheap
-    # file read; no apt run per sample). Absent = unknown.
-    if [ -r /var/lib/update-notifier/updates-available ]; then
-      awk 'NR==1 && $1 ~ /^[0-9]+$/ { print "A", $1 }' \
-        /var/lib/update-notifier/updates-available 2>/dev/null
-    fi
+    # Pending updates from the update-notifier stamp, cached
+    # above. Absent = unknown.
+    [ -n "$pending_line" ] && printf '%s\n' "$pending_line"
     printf '%s' "$smart_lines"
     printf '@@END@@\n'
   } | awk -f /dev/fd/3 3<<'VEYHOST_AWK'
 function esc(s,   out, i, c) {
+  # Fast path: most strings (command lines, names) need no
+  # escaping; the per-character loop below is the collector's
+  # hot spot on hosts with many/long process command lines.
+  if (s !~ /["\\]/ && s !~ /[\001-\037\177]/) return s
   out = ""
   for (i = 1; i <= length(s); i++) {
     c = substr(s, i, 1)
@@ -109,6 +123,9 @@ END {
   # /proc/stat: aggregate + per-core counters.
   ncpu = 0
   while ((getline line < "/proc/stat") > 0) {
+    # The intr line carries thousands of counters on many-core
+    # hosts; never split a line we are going to skip.
+    if (line !~ /^cpu/) continue
     split(line, f, " ")
     if (f[1] == "cpu" || (f[1] ~ /^cpu[0-9]+$/)) {
       ncpu++
@@ -125,6 +142,7 @@ END {
   while ((getline line < "/proc/meminfo") > 0) {
     split(line, f, ":")
     key = f[1]
+    if (key !~ /^(MemTotal|MemFree|MemAvailable|Buffers|Cached|SwapTotal|SwapFree)$/) continue
     split(f[2], g, " ")
     mem[key] = g[1]
   }
@@ -185,23 +203,24 @@ END {
   # Host facts.
   hostname = first_line("/proc/sys/kernel/hostname")
   kernel = first_line("/proc/sys/kernel/osrelease")
-  os_name = ""; os_id = ""; os_id_like = ""; os_version = ""
+  os_name = ""; os_id = ""; os_id_like = ""; os_version = ""; os_found = 0
   while ((getline line < "/etc/os-release") > 0) {
     # Strip a stray CR so a CRLF os-release cannot poison values.
     sub(/\r$/, "", line)
     if (line ~ /^PRETTY_NAME=/) {
       os_name = substr(line, 13)
-      gsub(/^"|"$/, "", os_name)
+      gsub(/^"|"$/, "", os_name); os_found++
     } else if (line ~ /^ID_LIKE=/) {
       os_id_like = substr(line, 9)
-      gsub(/^"|"$/, "", os_id_like)
+      gsub(/^"|"$/, "", os_id_like); os_found++
     } else if (line ~ /^ID=/) {
       os_id = substr(line, 4)
-      gsub(/^"|"$/, "", os_id)
+      gsub(/^"|"$/, "", os_id); os_found++
     } else if (line ~ /^VERSION_ID=/) {
       os_version = substr(line, 12)
-      gsub(/^"|"$/, "", os_version)
+      gsub(/^"|"$/, "", os_version); os_found++
     }
+    if (os_found >= 4) break
   }
   close("/etc/os-release")
   cpu_model = ""
@@ -232,11 +251,14 @@ END {
     comm = substr(line, lp + 1, rp - lp - 1)
     split(substr(line, rp + 2), f, " ")
     state_c = f[1]; ppid = f[2]; utime = f[12]; stime = f[13]; threads = f[18]
-    uid = ""; rss = 0
+    uid = ""; rss = 0; rss_found = 0
     status_path = "/proc/" pid "/status"
     while ((getline sline < status_path) > 0) {
       if (sline ~ /^Uid:/) { split(sline, g, " "); uid = g[2] }
-      else if (sline ~ /^VmRSS:/) { split(sline, g, " "); rss = g[2] }
+      else if (sline ~ /^VmRSS:/) { split(sline, g, " "); rss = g[2]; rss_found = 1 }
+      # Uid and VmRSS are all we read; the remaining ~30 lines
+      # of status are not worth scanning per process per sample.
+      if (uid != "" && rss_found) break
     }
     close(status_path)
     cmd = ""
@@ -255,6 +277,7 @@ END {
     while ((getline io_line < io_path) > 0) {
       if (io_line ~ /^read_bytes:/) { split(io_line, io_f, " "); io_read = io_f[2] }
       else if (io_line ~ /^write_bytes:/) { split(io_line, io_f, " "); io_write = io_f[2] }
+      if (io_read != "null" && io_write != "null") break
     }
     close(io_path)
     nproc++

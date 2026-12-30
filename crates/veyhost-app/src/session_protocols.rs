@@ -95,7 +95,7 @@ pub fn spawn_telnet_session(
         let mut filter = veyhost_terminal::telnet::TelnetFilter::new();
         filter.set_window_size(cols, rows);
         let _ = event_tx.unbounded_send(SessionEvent::Connected { id });
-        let mut buf = [0u8; 8192];
+        let mut buf = vec![0u8; 64 * 1024];
         let reason = loop {
             tokio::select! {
                 read = reader.read(&mut buf) => match read {
@@ -119,8 +119,16 @@ pub fn spawn_telnet_session(
                 },
                 cmd = cmd_rx.next() => match cmd {
                     Some(SessionCmd::Input(bytes)) => {
-                        let escaped = veyhost_terminal::telnet::telnet_escape(&bytes);
-                        if writer.write_all(&escaped).await.is_err() {
+                        // No IAC byte (the overwhelmingly common
+                        // case): write the input as-is instead of
+                        // allocating an escaped copy per keystroke.
+                        let write_failed = if bytes.contains(&0xff) {
+                            let escaped = veyhost_terminal::telnet::telnet_escape(&bytes);
+                            writer.write_all(&escaped).await.is_err()
+                        } else {
+                            writer.write_all(&bytes).await.is_err()
+                        };
+                        if write_failed {
                             break Some("Telnet connection lost.".to_string());
                         }
                     }
@@ -287,7 +295,7 @@ pub fn spawn_mosh_session(
             Box::new(std::io::empty()) as Box<dyn Read + Send>,
         );
         std::thread::spawn(move || {
-            let mut buf = [0u8; 8192];
+            let mut buf = vec![0u8; 64 * 1024];
             loop {
                 match reader.read(&mut buf) {
                     Ok(0) | Err(_) => break,

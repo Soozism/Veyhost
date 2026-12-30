@@ -147,7 +147,7 @@ impl Shell {
         // render cap hid everything past the last 300). The
         // filtered lines are cached in the shell; the list
         // closure owns an Rc to them.
-        let visible: Rc<Vec<PrefixedLogLine>> = {
+        let visible: Rc<Vec<Rc<PrefixedLogLine>>> = {
             let mut cache = self.docker_log_cache.borrow_mut();
             let hit = cache
                 .as_ref()
@@ -215,7 +215,7 @@ impl Shell {
                                 .font_family("monospace")
                                 .text_size(px(11.5))
                                 .when(!entry.prefix.is_empty(), |el| {
-                                    el.child(chip(entry.prefix.clone(), info()))
+                                    el.child(chip(entry.prefix.to_string(), info()))
                                 })
                                 .when(line.stream == LogStreamKind::Stderr, |el| {
                                     el.child(chip("stderr", danger()))

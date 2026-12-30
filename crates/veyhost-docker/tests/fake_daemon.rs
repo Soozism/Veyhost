@@ -1080,12 +1080,12 @@ async fn fake_daemon_compose_project_lifecycle() {
     assert!(
         lines
             .iter()
-            .any(|l| l.prefix == "web" && l.line.text.contains("shop-web-1"))
+            .any(|l| &*l.prefix == "web" && l.line.text.contains("shop-web-1"))
     );
     assert!(
         lines
             .iter()
-            .any(|l| l.prefix == "db" && l.line.text.contains("shop-db-1"))
+            .any(|l| &*l.prefix == "db" && l.line.text.contains("shop-db-1"))
     );
 
     // Up: starts the stopped db (dependency), web already running.

@@ -63,9 +63,18 @@ pub struct AlertEvent {
 /// Stateful per-host alert evaluation: fires exactly once when a
 /// threshold is crossed and once when it clears (issue #13
 /// acceptance), instead of notifying every sample.
+///
+/// Active state is one bitmask per host, looked up by borrowed
+/// name: the steady state (nothing crossing) allocates nothing.
+/// The previous `(String, AlertKind)` key allocated the host
+/// name three times per sample just to look it up.
 #[derive(Debug, Default)]
 pub struct AlertEngine {
-    active: BTreeMap<(String, AlertKind), ()>,
+    active: BTreeMap<String, u8>,
+}
+
+fn alert_bit(kind: AlertKind) -> u8 {
+    1 << (kind as u8)
 }
 
 impl AlertEngine {
@@ -75,33 +84,49 @@ impl AlertEngine {
         snapshot: &Snapshot,
         thresholds: &AlertThresholds,
     ) -> Vec<AlertEvent> {
+        self.evaluate_values(
+            host,
+            snapshot.cpu_percent,
+            Some(snapshot.mem.used_percent()),
+            snapshot.headline_filesystem().map(|fs| fs.used_percent()),
+            thresholds,
+        )
+    }
+
+    /// [`AlertEngine::evaluate`] from the three percentages
+    /// alone, so callers that already hold the snapshot inside
+    /// other state do not have to clone it to release a borrow.
+    pub fn evaluate_values(
+        &mut self,
+        host: &str,
+        cpu_percent: Option<f64>,
+        memory_percent: Option<f64>,
+        disk_percent: Option<f64>,
+        thresholds: &AlertThresholds,
+    ) -> Vec<AlertEvent> {
         let mut events = Vec::new();
         let checks = [
-            (
-                AlertKind::Cpu,
-                snapshot.cpu_percent,
-                thresholds.cpu_percent,
-                "CPU",
-            ),
+            (AlertKind::Cpu, cpu_percent, thresholds.cpu_percent, "CPU"),
             (
                 AlertKind::Memory,
-                Some(snapshot.mem.used_percent()),
+                memory_percent,
                 thresholds.memory_percent,
                 "Memory",
             ),
             (
                 AlertKind::Disk,
-                snapshot.headline_filesystem().map(|fs| fs.used_percent()),
+                disk_percent,
                 thresholds.disk_percent,
                 "Disk",
             ),
         ];
+        let original = self.active.get(host).copied().unwrap_or(0);
+        let mut mask = original;
         for (kind, value, limit, label) in checks {
             let Some(value) = value else { continue };
-            let key = (host.to_string(), kind);
-            let is_active = self.active.contains_key(&key);
-            if !is_active && value >= limit {
-                self.active.insert(key, ());
+            let bit = alert_bit(kind);
+            if mask & bit == 0 && value >= limit {
+                mask |= bit;
                 events.push(AlertEvent {
                     host: host.into(),
                     kind,
@@ -109,8 +134,8 @@ impl AlertEngine {
                     value_percent: Some(value),
                     message: format!("{host}: {label} at {value:.0}% (limit {limit:.0}%)"),
                 });
-            } else if is_active && value < limit - thresholds.hysteresis_percent {
-                self.active.remove(&key);
+            } else if mask & bit != 0 && value < limit - thresholds.hysteresis_percent {
+                mask &= !bit;
                 events.push(AlertEvent {
                     host: host.into(),
                     kind,
@@ -118,6 +143,13 @@ impl AlertEngine {
                     value_percent: Some(value),
                     message: format!("{host}: {label} back to {value:.0}%"),
                 });
+            }
+        }
+        if mask != original {
+            if mask == 0 {
+                self.active.remove(host);
+            } else {
+                self.active.insert(host.to_string(), mask);
             }
         }
         events
@@ -132,10 +164,11 @@ impl AlertEngine {
         condition: bool,
         message: &str,
     ) -> Option<AlertEvent> {
-        let key = (host.to_string(), kind);
-        match (condition, self.active.contains_key(&key)) {
+        let bit = alert_bit(kind);
+        let mask = self.active.get(host).copied().unwrap_or(0);
+        match (condition, mask & bit != 0) {
             (true, false) => {
-                self.active.insert(key, ());
+                self.active.insert(host.to_string(), mask | bit);
                 Some(AlertEvent {
                     host: host.into(),
                     kind,
@@ -145,7 +178,11 @@ impl AlertEngine {
                 })
             }
             (false, true) => {
-                self.active.remove(&key);
+                if mask & !bit == 0 {
+                    self.active.remove(host);
+                } else {
+                    self.active.insert(host.to_string(), mask & !bit);
+                }
                 Some(AlertEvent {
                     host: host.into(),
                     kind,
@@ -159,7 +196,10 @@ impl AlertEngine {
     }
 
     pub fn active_count(&self) -> usize {
-        self.active.len()
+        self.active
+            .values()
+            .map(|mask| mask.count_ones() as usize)
+            .sum()
     }
 }
 
@@ -197,26 +237,100 @@ pub fn downsample(
     retention_s: i64,
     now_unix_s: i64,
 ) -> Vec<StoredPoint> {
+    let bucket_s = bucket_s.max(1);
+    // Stored history is time-ordered, so buckets arrive in
+    // order and one accumulator suffices. The BTreeMap-of-Vecs
+    // version allocated a Vec per bucket plus one per bucket's
+    // cpu values (21,840 allocations for 10k points, measured)
+    // and ran on every save/prune.
+    if points.is_sorted_by(|a, b| a.unix_s <= b.unix_s) {
+        #[derive(Default)]
+        struct Acc {
+            bucket: i64,
+            n: f64,
+            cpu_sum: f64,
+            cpu_n: f64,
+            memory: f64,
+            disk: f64,
+            load: f64,
+        }
+        impl Acc {
+            fn finish(self) -> StoredPoint {
+                StoredPoint {
+                    unix_s: self.bucket,
+                    cpu_percent: (self.cpu_n > 0.0).then(|| self.cpu_sum / self.cpu_n),
+                    memory_percent: self.memory / self.n,
+                    disk_percent: self.disk / self.n,
+                    load_per_core: self.load / self.n,
+                }
+            }
+        }
+        let mut out = Vec::with_capacity(
+            points
+                .len()
+                .min((retention_s.max(0) / bucket_s + 1) as usize),
+        );
+        let mut acc: Option<Acc> = None;
+        for point in points {
+            if now_unix_s - point.unix_s > retention_s {
+                continue;
+            }
+            let bucket = point.unix_s.div_euclid(bucket_s) * bucket_s;
+            match &mut acc {
+                Some(current) if current.bucket == bucket => {
+                    current.n += 1.0;
+                    if let Some(cpu) = point.cpu_percent {
+                        current.cpu_sum += cpu;
+                        current.cpu_n += 1.0;
+                    }
+                    current.memory += point.memory_percent;
+                    current.disk += point.disk_percent;
+                    current.load += point.load_per_core;
+                }
+                _ => {
+                    if let Some(done) = acc.take() {
+                        out.push(done.finish());
+                    }
+                    acc = Some(Acc {
+                        bucket,
+                        n: 1.0,
+                        cpu_sum: point.cpu_percent.unwrap_or(0.0),
+                        cpu_n: if point.cpu_percent.is_some() {
+                            1.0
+                        } else {
+                            0.0
+                        },
+                        memory: point.memory_percent,
+                        disk: point.disk_percent,
+                        load: point.load_per_core,
+                    });
+                }
+            }
+        }
+        if let Some(done) = acc.take() {
+            out.push(done.finish());
+        }
+        return out;
+    }
     let mut buckets: BTreeMap<i64, Vec<&StoredPoint>> = BTreeMap::new();
     for point in points {
         if now_unix_s - point.unix_s > retention_s {
             continue;
         }
-        let bucket = point.unix_s.div_euclid(bucket_s.max(1)) * bucket_s.max(1);
+        let bucket = point.unix_s.div_euclid(bucket_s) * bucket_s;
         buckets.entry(bucket).or_default().push(point);
     }
     buckets
         .into_iter()
         .map(|(unix_s, group)| {
             let n = group.len() as f64;
-            let cpu: Vec<f64> = group.iter().filter_map(|p| p.cpu_percent).collect();
+            let (cpu_sum, cpu_n) = group
+                .iter()
+                .filter_map(|p| p.cpu_percent)
+                .fold((0.0, 0.0), |(sum, count), cpu| (sum + cpu, count + 1.0));
             StoredPoint {
                 unix_s,
-                cpu_percent: if cpu.is_empty() {
-                    None
-                } else {
-                    Some(cpu.iter().sum::<f64>() / cpu.len() as f64)
-                },
+                cpu_percent: (cpu_n > 0.0).then(|| cpu_sum / cpu_n),
                 memory_percent: group.iter().map(|p| p.memory_percent).sum::<f64>() / n,
                 disk_percent: group.iter().map(|p| p.disk_percent).sum::<f64>() / n,
                 load_per_core: group.iter().map(|p| p.load_per_core).sum::<f64>() / n,
@@ -231,26 +345,45 @@ pub fn downsample(
 /// from stored history. `None` when usage is flat/falling or there
 /// is too little data — never a fabricated date.
 pub fn disk_full_eta_unix(points: &[StoredPoint]) -> Option<i64> {
+    let (slope, last) = disk_regression(points)?;
+    eta_from_slope(slope, last)
+}
+
+/// Least-squares slope (percent/second) of disk use plus the
+/// newest point, in one pass. Called from render paths
+/// (fleet exceptions, capacity card), so it must not make four
+/// passes over up to 10k stored points per host per frame.
+/// x is centered on the first point to keep the sums small.
+fn disk_regression(points: &[StoredPoint]) -> Option<(f64, &StoredPoint)> {
     if points.len() < 3 {
         return None;
     }
-    let n = points.len() as f64;
-    let mean_x = points.iter().map(|p| p.unix_s as f64).sum::<f64>() / n;
-    let mean_y = points.iter().map(|p| p.disk_percent).sum::<f64>() / n;
-    let (mut num, mut den) = (0.0, 0.0);
+    let origin = points[0].unix_s as f64;
+    let (mut n, mut sx, mut sy, mut sxx, mut sxy) = (0.0, 0.0, 0.0, 0.0, 0.0);
+    let mut last = &points[0];
     for p in points {
-        let dx = p.unix_s as f64 - mean_x;
-        num += dx * (p.disk_percent - mean_y);
-        den += dx * dx;
+        let x = p.unix_s as f64 - origin;
+        n += 1.0;
+        sx += x;
+        sy += p.disk_percent;
+        sxx += x * x;
+        sxy += x * p.disk_percent;
+        if p.unix_s > last.unix_s {
+            last = p;
+        }
     }
+    let den = n * sxx - sx * sx;
     if den == 0.0 {
         return None;
     }
-    let slope = num / den; // percent per second
+    let slope = (n * sxy - sx * sy) / den;
+    Some((slope, last))
+}
+
+fn eta_from_slope(slope: f64, last: &StoredPoint) -> Option<i64> {
     if slope <= 1e-9 {
         return None;
     }
-    let last = points.iter().max_by_key(|p| p.unix_s)?;
     if last.disk_percent >= 100.0 {
         return Some(last.unix_s);
     }
@@ -414,8 +547,11 @@ pub fn why_slow(current: &Snapshot, baseline: &[StoredPoint]) -> SlowdownReport 
         if values.is_empty() {
             return None;
         }
-        values.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-        Some(values[values.len() / 2])
+        // Same element a full sort would put at len/2, in O(n):
+        // this runs on the Monitor render path.
+        let mid = values.len() / 2;
+        let (_, median, _) = values.select_nth_unstable_by(mid, |a, b| a.total_cmp(b));
+        Some(*median)
     };
     let base_cpu = median(baseline.iter().filter_map(|p| p.cpu_percent).collect());
     let base_mem = median(baseline.iter().map(|p| p.memory_percent).collect());
@@ -532,14 +668,20 @@ pub enum DriftKind {
 }
 
 pub fn config_drift(before: &[ConfigFingerprint], after: &[ConfigFingerprint]) -> Vec<DriftEntry> {
-    let before_map: BTreeMap<&str, &str> = before
-        .iter()
-        .map(|f| (f.path.as_str(), f.sha256_hex.as_str()))
-        .collect();
-    let after_map: BTreeMap<&str, &str> = after
-        .iter()
-        .map(|f| (f.path.as_str(), f.sha256_hex.as_str()))
-        .collect();
+    let mut before_map: std::collections::HashMap<&str, &str> =
+        std::collections::HashMap::with_capacity(before.len());
+    before_map.extend(
+        before
+            .iter()
+            .map(|f| (f.path.as_str(), f.sha256_hex.as_str())),
+    );
+    let mut after_map: std::collections::HashMap<&str, &str> =
+        std::collections::HashMap::with_capacity(after.len());
+    after_map.extend(
+        after
+            .iter()
+            .map(|f| (f.path.as_str(), f.sha256_hex.as_str())),
+    );
     let mut out = Vec::new();
     for (path, hash) in &after_map {
         match before_map.get(path) {
@@ -709,7 +851,7 @@ pub fn search_fleet_logs<'a>(
     let mut out = Vec::new();
     for (host, lines) in logs {
         for line in lines {
-            if line.to_lowercase().contains(&query) {
+            if contains_case_insensitive(line, &query) {
                 out.push(LogHit {
                     host: host.into(),
                     line: line.clone(),
@@ -721,6 +863,41 @@ pub fn search_fleet_logs<'a>(
         }
     }
     out
+}
+
+/// Case-insensitive substring test against an already-lowercased
+/// query. ASCII queries (the norm for log search) scan bytes
+/// directly — ASCII bytes never occur inside a multibyte UTF-8
+/// sequence, so this is exact for any haystack — instead of
+/// allocating a lowercased copy of every line (50k allocations
+/// for 50k lines, measured).
+pub fn contains_case_insensitive(haystack: &str, query_lower: &str) -> bool {
+    if !query_lower.is_ascii() {
+        return haystack.to_lowercase().contains(query_lower);
+    }
+    let (hay, needle) = (haystack.as_bytes(), query_lower.as_bytes());
+    if needle.len() > hay.len() {
+        return false;
+    }
+    let first = needle[0];
+    let mut i = 0;
+    while i + needle.len() <= hay.len() {
+        // Advance to the next candidate first byte.
+        match hay[i..=hay.len() - needle.len()]
+            .iter()
+            .position(|b| b.eq_ignore_ascii_case(&first))
+        {
+            Some(offset) => {
+                i += offset;
+                if hay[i..i + needle.len()].eq_ignore_ascii_case(needle) {
+                    return true;
+                }
+                i += 1;
+            }
+            None => return false,
+        }
+    }
+    false
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -836,13 +1013,13 @@ pub fn capacity_report(points: &[StoredPoint], now_unix_s: i64) -> Option<Capaci
     if points.len() < 3 {
         return None;
     }
-    let last = points.iter().max_by_key(|p| p.unix_s)?;
     let first = points.iter().min_by_key(|p| p.unix_s)?;
+    let last = points.iter().max_by_key(|p| p.unix_s)?;
     let span_days = (last.unix_s - first.unix_s) as f64 / 86_400.0;
     if span_days <= 0.0 {
         return None;
     }
-    let eta = disk_full_eta_unix(points);
+    let eta = disk_regression(points).and_then(|(slope, last)| eta_from_slope(slope, last));
     Some(CapacityReport {
         current_percent: last.disk_percent,
         growth_percent_per_day: (last.disk_percent - first.disk_percent) / span_days,
@@ -892,18 +1069,20 @@ pub fn build_port_map(bindings: Vec<PortBinding>) -> Vec<PortMapRow> {
             + b.firewall_open.is_some() as u8
             + b.bind.is_some() as u8
     };
-    let mut by_port: BTreeMap<u16, PortBinding> = BTreeMap::new();
+    let mut by_port: std::collections::HashMap<u16, (u8, PortBinding)> =
+        std::collections::HashMap::with_capacity(bindings.len());
     for binding in bindings {
+        let binding_score = score(&binding);
         match by_port.get(&binding.port) {
-            Some(existing) if score(existing) >= score(&binding) => {}
+            Some((existing_score, _)) if *existing_score >= binding_score => {}
             _ => {
-                by_port.insert(binding.port, binding);
+                by_port.insert(binding.port, (binding_score, binding));
             }
         }
     }
-    by_port
+    let mut rows: Vec<PortMapRow> = by_port
         .into_values()
-        .map(|binding| {
+        .map(|(_, binding)| {
             let exposure = port_exposure(binding.bind.as_deref());
             let suggested =
                 if exposure == PortExposure::Loopback || binding.firewall_open == Some(false) {
@@ -917,7 +1096,9 @@ pub fn build_port_map(bindings: Vec<PortBinding>) -> Vec<PortMapRow> {
                 suggested_tunnel_port: suggested,
             }
         })
-        .collect()
+        .collect();
+    rows.sort_by_key(|row| row.binding.port);
+    rows
 }
 
 // ---------- reactive runbooks (#113) ----------
@@ -1060,10 +1241,10 @@ fn yes_no(value: &str) -> Option<bool> {
 pub fn parse_fleet_probe(output: &str, unix_s: i64) -> FleetProbe {
     let mut probe = FleetProbe::default();
     for line in output.lines() {
-        let fields: Vec<&str> = line.split_whitespace().collect();
-        match fields.as_slice() {
-            ["config", hash, path]
-                if hash.len() == 64 && hash.chars().all(|c| c.is_ascii_hexdigit()) =>
+        let mut fields = line.split_whitespace();
+        match (fields.next(), fields.next(), fields.next(), fields.next()) {
+            (Some("config"), Some(hash), Some(path), None)
+                if hash.len() == 64 && hash.bytes().all(|c| c.is_ascii_hexdigit()) =>
             {
                 probe.fingerprints.push(ConfigFingerprint {
                     path: path.to_string(),
@@ -1071,10 +1252,10 @@ pub fn parse_fleet_probe(output: &str, unix_s: i64) -> FleetProbe {
                     unix_s,
                 });
             }
-            ["posture", "password_auth", value] => {
+            (Some("posture"), Some("password_auth"), Some(value), None) => {
                 probe.facts.password_auth_enabled = yes_no(value);
             }
-            ["posture", "root_login", value] => {
+            (Some("posture"), Some("root_login"), Some(value), None) => {
                 probe.facts.root_login_enabled = match value.to_ascii_lowercase().as_str() {
                     "yes" => Some(true),
                     "no" | "prohibit-password" | "forced-commands-only" | "without-password" => {
@@ -1083,7 +1264,7 @@ pub fn parse_fleet_probe(output: &str, unix_s: i64) -> FleetProbe {
                     _ => None,
                 };
             }
-            ["posture", "failed_logins_24h", value] => {
+            (Some("posture"), Some("failed_logins_24h"), Some(value), None) => {
                 probe.facts.failed_logins_24h = value.parse().ok();
             }
             _ => {}
@@ -1182,8 +1363,8 @@ pub struct ProcessNode {
 pub fn process_tree(processes: &[ProcessInfo]) -> Vec<ProcessNode> {
     fn build(
         pid: u32,
-        by_parent: &BTreeMap<u32, Vec<&ProcessInfo>>,
-        by_pid: &BTreeMap<u32, &ProcessInfo>,
+        by_parent: &std::collections::HashMap<u32, Vec<&ProcessInfo>>,
+        by_pid: &std::collections::HashMap<u32, &ProcessInfo>,
         visited: &mut std::collections::HashSet<u32>,
     ) -> Option<ProcessNode> {
         if !visited.insert(pid) {
@@ -1206,12 +1387,18 @@ pub fn process_tree(processes: &[ProcessInfo]) -> Vec<ProcessNode> {
             children,
         })
     }
-    let by_pid: BTreeMap<u32, &ProcessInfo> = processes.iter().map(|p| (p.pid, p)).collect();
-    let mut by_parent: BTreeMap<u32, Vec<&ProcessInfo>> = BTreeMap::new();
+    // Hash maps, not BTreeMaps: display order comes from input
+    // order (roots and children are pushed in process order),
+    // never from map iteration.
+    let mut by_pid: std::collections::HashMap<u32, &ProcessInfo> =
+        std::collections::HashMap::with_capacity(processes.len());
+    by_pid.extend(processes.iter().map(|p| (p.pid, p)));
+    let mut by_parent: std::collections::HashMap<u32, Vec<&ProcessInfo>> =
+        std::collections::HashMap::with_capacity(processes.len());
     for proc_ in processes {
         by_parent.entry(proc_.ppid).or_default().push(proc_);
     }
-    let mut visited = std::collections::HashSet::new();
+    let mut visited = std::collections::HashSet::with_capacity(processes.len());
     processes
         .iter()
         .filter(|p| p.ppid == 0 || !by_pid.contains_key(&p.ppid))
@@ -1236,6 +1423,44 @@ pub fn flatten_process_tree(roots: &[ProcessNode]) -> Vec<(u32, usize)> {
     out
 }
 
+/// Display order for the process tree view as `(index, depth)`
+/// pairs into `processes`: parents before children, roots and
+/// children in input order, orphans as roots, cycle-safe.
+/// Unlike [`process_tree`] + [`flatten_process_tree`] this clones
+/// no command strings and builds no nested nodes — the table
+/// renders rows straight from the snapshot by index.
+pub fn process_tree_order(processes: &[ProcessInfo]) -> Vec<(usize, usize)> {
+    let mut by_pid: std::collections::HashMap<u32, usize> =
+        std::collections::HashMap::with_capacity(processes.len());
+    by_pid.extend(processes.iter().enumerate().map(|(i, p)| (p.pid, i)));
+    let mut children: std::collections::HashMap<u32, Vec<usize>> =
+        std::collections::HashMap::with_capacity(processes.len());
+    for (index, proc_) in processes.iter().enumerate() {
+        children.entry(proc_.ppid).or_default().push(index);
+    }
+    let mut out = Vec::with_capacity(processes.len());
+    let mut visited = std::collections::HashSet::with_capacity(processes.len());
+    // Iterative pre-order DFS: tree depth is server-controlled
+    // and must not be able to overflow the stack.
+    let mut stack: Vec<(usize, usize)> = Vec::new();
+    for (index, proc_) in processes.iter().enumerate() {
+        if proc_.ppid != 0 && by_pid.contains_key(&proc_.ppid) {
+            continue;
+        }
+        stack.push((index, 0));
+        while let Some((index, depth)) = stack.pop() {
+            if !visited.insert(processes[index].pid) {
+                continue;
+            }
+            out.push((index, depth));
+            if let Some(kids) = children.get(&processes[index].pid) {
+                stack.extend(kids.iter().rev().map(|&kid| (kid, depth + 1)));
+            }
+        }
+    }
+    out
+}
+
 /// Shell command for a process action. PID is numeric-only by type;
 /// priority is clamped to the nice range.
 pub fn process_action_command(pid: u32, action: ProcessAction) -> String {
@@ -1250,28 +1475,33 @@ pub fn process_action_command(pid: u32, action: ProcessAction) -> String {
 /// children are signalled before parents that might respawn
 /// them (issue #12 terminate-tree). Cycle-safe.
 pub fn descendant_pids(processes: &[crate::ProcessInfo], root: u32) -> Vec<u32> {
-    let mut children: std::collections::HashMap<u32, Vec<u32>> = std::collections::HashMap::new();
+    let mut children: std::collections::HashMap<u32, Vec<u32>> =
+        std::collections::HashMap::with_capacity(processes.len());
     for proc in processes {
         children.entry(proc.ppid).or_default().push(proc.pid);
     }
     let mut out = Vec::new();
-    let mut seen = std::collections::HashSet::from([root]);
-    fn walk(
-        pid: u32,
-        children: &std::collections::HashMap<u32, Vec<u32>>,
-        seen: &mut std::collections::HashSet<u32>,
-        out: &mut Vec<u32>,
-    ) {
+    let mut seen = std::collections::HashSet::with_capacity(processes.len());
+    seen.insert(root);
+    // Iterative post-order (deepest first); recursion depth
+    // would be server-controlled.
+    let mut stack: Vec<(u32, bool)> = vec![(root, false)];
+    while let Some((pid, expanded)) = stack.pop() {
+        if expanded {
+            if pid != root {
+                out.push(pid);
+            }
+            continue;
+        }
+        stack.push((pid, true));
         if let Some(kids) = children.get(&pid) {
-            for kid in kids {
+            for kid in kids.iter().rev() {
                 if seen.insert(*kid) {
-                    walk(*kid, children, seen, out);
-                    out.push(*kid);
+                    stack.push((*kid, false));
                 }
             }
         }
     }
-    walk(root, &children, &mut seen, &mut out);
     out
 }
 
@@ -1297,12 +1527,13 @@ pub enum ProcessAction {
 pub fn parse_listening_ports(ss_output: &str) -> Vec<PortBinding> {
     let mut out = Vec::new();
     for line in ss_output.lines().skip(1) {
-        let fields: Vec<&str> = line.split_whitespace().collect();
-        if fields.len() < 5 {
+        let mut fields = line.split_whitespace();
+        // Local Address:Port is the 4th column; a 5th must exist.
+        let Some(local) = fields.nth(3) else { continue };
+        if fields.next().is_none() {
             continue;
         }
-        let local = fields[3];
-        let Some((_, port)) = local.rsplit_once(':') else {
+        let Some((bind, port)) = local.rsplit_once(':') else {
             continue;
         };
         let Ok(port) = port.parse::<u16>() else {
@@ -1313,10 +1544,9 @@ pub fn parse_listening_ports(ss_output: &str) -> Vec<PortBinding> {
             .nth(1)
             .and_then(|rest| rest.split('"').next())
             .map(str::to_string);
-        let bind = local.rsplit_once(':').map(|(addr, _)| addr.to_string());
         out.push(PortBinding {
             port,
-            bind,
+            bind: Some(bind.to_string()),
             process,
             container: None,
             service: None,
@@ -1363,6 +1593,95 @@ mod tests {
             )
         );
         assert_eq!(super::process_tree_command(9, &[], true), "kill -KILL 9");
+    }
+
+    #[test]
+    fn tree_order_matches_flattened_tree() {
+        let mk = |pid: u32, ppid: u32| crate::ProcessInfo {
+            pid,
+            ppid,
+            uid: 0,
+            user: "root".into(),
+            state: "S".into(),
+            threads: 1,
+            rss_bytes: 0,
+            command: format!("p{pid}"),
+            cpu_percent: None,
+            mem_percent: 0.0,
+            io_read_bytes: None,
+            io_write_bytes: None,
+            io_read_rate: None,
+            io_write_rate: None,
+        };
+        // Roots, orphans, a cycle (7<->8) and a self-parent (9).
+        let procs = vec![
+            mk(1, 0),
+            mk(2, 1),
+            mk(3, 2),
+            mk(4, 1),
+            mk(5, 99),
+            mk(6, 5),
+            mk(7, 8),
+            mk(8, 7),
+            mk(9, 9),
+        ];
+        let order = process_tree_order(&procs);
+        let flat = flatten_process_tree(&process_tree(&procs));
+        let order_pids: Vec<(u32, usize)> = order.iter().map(|&(i, d)| (procs[i].pid, d)).collect();
+        assert_eq!(order_pids, flat);
+        assert_eq!(
+            order_pids,
+            vec![(1, 0), (2, 1), (3, 2), (4, 1), (5, 0), (6, 1)]
+        );
+    }
+
+    #[test]
+    fn downsample_sorted_and_unsorted_agree() {
+        let points: Vec<StoredPoint> = (0..30)
+            .map(|i| StoredPoint {
+                unix_s: i * 20,
+                cpu_percent: if i % 3 == 0 { None } else { Some(i as f64) },
+                memory_percent: 50.0 + i as f64,
+                disk_percent: 60.0,
+                load_per_core: 0.5,
+            })
+            .collect();
+        let sorted = downsample(&points, 60, 86_400, 600);
+        let mut shuffled = points.clone();
+        shuffled.reverse();
+        shuffled.swap(3, 20);
+        assert_eq!(sorted, downsample(&shuffled, 60, 86_400, 600));
+        assert_eq!(sorted.len(), 10);
+    }
+
+    #[test]
+    fn alert_evaluate_values_and_active_count() {
+        let mut engine = AlertEngine::default();
+        let thresholds = AlertThresholds::default();
+        let events = engine.evaluate_values("web", Some(95.0), Some(95.0), None, &thresholds);
+        assert_eq!(events.len(), 2);
+        assert_eq!(engine.active_count(), 2);
+        // Steady state: no repeats.
+        assert!(
+            engine
+                .evaluate_values("web", Some(96.0), Some(96.0), None, &thresholds)
+                .is_empty()
+        );
+        assert!(
+            engine
+                .evaluate_flag("web", AlertKind::HostUnreachable, true, "down")
+                .is_some()
+        );
+        assert_eq!(engine.active_count(), 3);
+        let events = engine.evaluate_values("web", Some(10.0), Some(10.0), None, &thresholds);
+        assert_eq!(events.len(), 2);
+        assert_eq!(engine.active_count(), 1);
+        assert!(
+            engine
+                .evaluate_flag("web", AlertKind::HostUnreachable, false, "down")
+                .is_some()
+        );
+        assert_eq!(engine.active_count(), 0);
     }
 
     use super::*;

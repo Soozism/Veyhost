@@ -277,10 +277,33 @@ impl UnlockedVault {
 /// without unlocking it (the gate decides whether to offer the
 /// biometric button). A missing/corrupt file reports false; the
 /// password path surfaces the real error.
+///
+/// Startup calls this before the first frame, so it must not
+/// materialize the vault: the old implementation read and
+/// parsed the whole file, allocating the encrypted payload
+/// string (the entire vault, base64) just to test one field.
+/// This streams the JSON and skips every field except the
+/// format/version check and the slot itself.
 pub fn vault_has_biometric(path: &Path) -> bool {
-    read_vault_file(path)
-        .map(|file| file.biometric_wrapped.is_some())
-        .unwrap_or(false)
+    #[derive(Deserialize)]
+    struct VaultHeader {
+        format: String,
+        version: u32,
+        #[serde(default)]
+        biometric_wrapped: Option<EncryptedRecord>,
+    }
+    let Ok(file) = fs::File::open(path) else {
+        return false;
+    };
+    let reader = std::io::BufReader::new(file);
+    match serde_json::from_reader::<_, VaultHeader>(reader) {
+        Ok(header) => {
+            header.format == FORMAT
+                && header.version == FORMAT_VERSION
+                && header.biometric_wrapped.is_some()
+        }
+        Err(_) => false,
+    }
 }
 
 /// Unlock with the device secret released by the OS credential

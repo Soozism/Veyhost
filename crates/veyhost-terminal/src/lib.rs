@@ -17,6 +17,7 @@ pub mod cast;
 mod input;
 pub mod local;
 pub mod osc133;
+mod scan;
 pub mod serial;
 pub mod telnet;
 
@@ -221,6 +222,12 @@ pub struct Terminal {
     /// paying it per PTY chunk during a flood.
     search_dirty: bool,
     search_last_refresh: Option<Instant>,
+    /// Bumped whenever anything a snapshot shows may have
+    /// changed (output, resize, scroll, selection, search).
+    /// Renderers compare it against the generation they last
+    /// painted and skip the snapshot entirely when it matches —
+    /// an unrelated repaint must not re-walk the grid.
+    generation: u64,
 }
 
 /// Minimum interval between search recomputes driven by output.
@@ -251,6 +258,7 @@ impl Terminal {
             search_current: None,
             search_dirty: false,
             search_last_refresh: None,
+            generation: 0,
         }
     }
 
@@ -264,7 +272,20 @@ impl Terminal {
 
     /// Feed PTY output bytes; returns side-effect events (write
     /// `PtyWrite` bytes back to the PTY, update the tab title, …).
+    /// Snapshot generation: changes whenever the painted grid
+    /// may have changed. See the field docs.
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    fn bump_generation(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+    }
+
     pub fn feed(&mut self, bytes: &[u8]) -> Vec<TermEvent> {
+        if !bytes.is_empty() {
+            self.bump_generation();
+        }
         self.parser.advance(&mut self.term, bytes);
         self.mark_search_dirty();
         std::mem::take(&mut *self.events.borrow_mut())
@@ -308,6 +329,7 @@ impl Terminal {
         }
         self.cols = cols;
         self.rows = rows;
+        self.bump_generation();
         self.term.resize(Size { cols, rows });
         self.mark_search_dirty();
     }
@@ -344,16 +366,23 @@ impl Terminal {
 
     /// Positive = scroll back into history.
     pub fn scroll_lines(&mut self, delta: i32) {
-        self.term.scroll_display(Scroll::Delta(delta));
+        self.scroll_display(Scroll::Delta(delta));
     }
 
     pub fn scroll_page(&mut self, up: bool) {
-        self.term
-            .scroll_display(if up { Scroll::PageUp } else { Scroll::PageDown });
+        self.scroll_display(if up { Scroll::PageUp } else { Scroll::PageDown });
     }
 
     pub fn scroll_to_bottom(&mut self) {
-        self.term.scroll_display(Scroll::Bottom);
+        self.scroll_display(Scroll::Bottom);
+    }
+
+    fn scroll_display(&mut self, scroll: Scroll) {
+        let before = self.display_offset();
+        self.term.scroll_display(scroll);
+        if self.display_offset() != before {
+            self.bump_generation();
+        }
     }
 
     // ---------- scrollback search (issue #5) ----------
@@ -366,6 +395,7 @@ impl Terminal {
     /// `(current, total)` with `current` 1-based, `None` when the
     /// query is empty or nothing matches.
     pub fn set_search(&mut self, query: &str) -> Option<(usize, usize)> {
+        self.bump_generation();
         self.search_query = query.to_string();
         self.search_dirty = false;
         self.search_last_refresh = Some(Instant::now());
@@ -387,6 +417,9 @@ impl Terminal {
     }
 
     pub fn clear_search(&mut self) {
+        if !self.search_query.is_empty() {
+            self.bump_generation();
+        }
         self.search_query.clear();
         self.search_matches.clear();
         self.search_current = None;
@@ -421,6 +454,7 @@ impl Terminal {
         }
         let current = self.search_current.unwrap_or(0) as isize;
         let next = (current + delta).rem_euclid(total as isize) as usize;
+        self.bump_generation();
         self.search_current = Some(next);
         self.scroll_to_match(next);
         self.search_state()
@@ -429,6 +463,7 @@ impl Terminal {
     /// Recompute after output/resize, keeping the current match
     /// anchored by its line when it still exists.
     fn refresh_search(&mut self) {
+        self.bump_generation();
         self.search_dirty = false;
         self.search_last_refresh = Some(Instant::now());
         let anchor = self
@@ -460,7 +495,7 @@ impl Terminal {
         let desired = (-(line - self.rows as i32 / 2)).clamp(0, history);
         let delta = desired - self.display_offset() as i32;
         if delta != 0 {
-            self.term.scroll_display(Scroll::Delta(delta));
+            self.scroll_display(Scroll::Delta(delta));
         }
     }
 
@@ -469,36 +504,47 @@ impl Terminal {
     /// terminal's wrapping still counts once, with one segment per
     /// visual line for highlighting.
     fn compute_matches(&self) -> Vec<Vec<SearchMatch>> {
-        let query = self.search_query.to_lowercase();
+        let query = if self.search_query.is_ascii() {
+            self.search_query.to_ascii_lowercase()
+        } else {
+            self.search_query.to_lowercase()
+        };
         if query.is_empty() {
             return Vec::new();
         }
+        let query_chars = query.chars().count();
+        let query_has_space = query.contains(' ');
         let grid = self.term.grid();
         let history = grid.history_size() as i32;
         let screen = grid.screen_lines() as i32;
         let mut matches: Vec<Vec<SearchMatch>> = Vec::new();
-        // Logical line under construction: (line, col) per char of
-        // the lowercased text, so a byte hit maps back to cells.
-        let mut text = String::new();
-        let mut cells: Vec<(i32, usize)> = Vec::new();
+        // Logical line under construction: the lowercased text
+        // plus, per char, its cell packed as (line, col) in one
+        // u64, so a byte hit maps back to cells.
+        let mut text = String::with_capacity(self.cols);
+        let mut cells: Vec<u64> = Vec::with_capacity(self.cols);
         let flush = |text: &mut String,
-                     cells: &mut Vec<(i32, usize)>,
+                     cells: &mut Vec<u64>,
                      matches: &mut Vec<Vec<SearchMatch>>| {
             if !text.is_empty() {
                 let mut start = 0;
+                // Char index of `start`, advanced incrementally:
+                // recounting chars from the line start per match
+                // made dense matches quadratic in line length.
+                let mut start_chars = 0;
                 while matches.len() < MAX_SEARCH_MATCHES {
                     let Some(found) = text[start..].find(&query) else {
                         break;
                     };
                     let byte = start + found;
-                    let char_index = text[..byte].chars().count();
-                    let char_len = query.chars().count();
+                    let char_index = start_chars + text[start..byte].chars().count();
                     // Segment the match per visual line.
-                    let mut segments: Vec<SearchMatch> = Vec::new();
-                    for &(line, col) in cells
-                        .get(char_index..char_index.saturating_add(char_len))
+                    let mut segments: Vec<SearchMatch> = Vec::with_capacity(1);
+                    for &packed in cells
+                        .get(char_index..char_index.saturating_add(query_chars))
                         .unwrap_or(&[])
                     {
+                        let (line, col) = ((packed >> 32) as u32 as i32, packed as u32 as usize);
                         match segments.last_mut() {
                             Some(segment)
                                 if segment.line == line && segment.col + segment.len == col =>
@@ -510,44 +556,74 @@ impl Terminal {
                     }
                     matches.push(segments);
                     start = byte + query.len().max(1);
+                    start_chars = char_index + query_chars;
                 }
             }
             text.clear();
             cells.clear();
         };
         for line in -history..screen {
+            if matches.len() >= MAX_SEARCH_MATCHES {
+                break;
+            }
             let row = &grid[Line(line)];
-            let mut wrapped = false;
-            for col in 0..self.cols {
+            // A wrapped row is full by definition. Otherwise the
+            // trailing blank cells cannot be part of a match
+            // (unless the query itself contains a space), so the
+            // walk stops at the last non-blank cell instead of
+            // lowercasing the whole 120+ column width per line.
+            // WRAPLINE sits on the last cell, or the second-last
+            // when a wide char's spacer fills the last column
+            // (resize reflow sets it there).
+            let wrapped = row[Column(self.cols - 1)].flags.contains(Flags::WRAPLINE)
+                || (self.cols >= 2 && row[Column(self.cols - 2)].flags.contains(Flags::WRAPLINE));
+            let row_end = if wrapped || query_has_space {
+                self.cols
+            } else {
+                (0..self.cols)
+                    .rev()
+                    .find(|&col| {
+                        let cell = &row[Column(col)];
+                        cell.c != ' ' || cell.zerowidth().is_some_and(|z| !z.is_empty())
+                    })
+                    .map_or(0, |col| col + 1)
+            };
+            for col in 0..row_end {
                 let cell = &row[Column(col)];
                 if cell.flags.contains(Flags::WIDE_CHAR_SPACER)
                     || cell.flags.contains(Flags::LEADING_WIDE_CHAR_SPACER)
                 {
                     continue;
                 }
+                let packed = ((line as u32 as u64) << 32) | col as u64;
                 // Lowercasing can expand a char (İ → i̇); every
-                // produced char maps to the same cell.
-                for ch in cell.c.to_lowercase() {
-                    text.push(ch);
-                    cells.push((line, col));
+                // produced char maps to the same cell. ASCII —
+                // nearly all terminal text — takes the fast path.
+                if cell.c.is_ascii() {
+                    text.push(cell.c.to_ascii_lowercase());
+                    cells.push(packed);
+                } else {
+                    for ch in cell.c.to_lowercase() {
+                        text.push(ch);
+                        cells.push(packed);
+                    }
                 }
                 if let Some(zerowidth) = cell.zerowidth() {
                     for &ch in zerowidth {
-                        for lowered in ch.to_lowercase() {
-                            text.push(lowered);
-                            cells.push((line, col));
+                        if ch.is_ascii() {
+                            text.push(ch.to_ascii_lowercase());
+                            cells.push(packed);
+                        } else {
+                            for lowered in ch.to_lowercase() {
+                                text.push(lowered);
+                                cells.push(packed);
+                            }
                         }
                     }
-                }
-                if cell.flags.contains(Flags::WRAPLINE) {
-                    wrapped = true;
                 }
             }
             if !wrapped {
                 flush(&mut text, &mut cells, &mut matches);
-                if matches.len() >= MAX_SEARCH_MATCHES {
-                    break;
-                }
             }
         }
         flush(&mut text, &mut cells, &mut matches);
@@ -562,11 +638,13 @@ impl Terminal {
     }
 
     pub fn selection_start(&mut self, col: usize, row: usize) {
+        self.bump_generation();
         let point = self.point_at(col, row);
         self.term.selection = Some(Selection::new(SelectionType::Simple, point, Side::Left));
     }
 
     pub fn selection_update(&mut self, col: usize, row: usize) {
+        self.bump_generation();
         let point = self.point_at(col, row);
         if let Some(selection) = &mut self.term.selection {
             selection.update(point, Side::Right);
@@ -574,6 +652,9 @@ impl Terminal {
     }
 
     pub fn selection_clear(&mut self) {
+        if self.term.selection.is_some() {
+            self.bump_generation();
+        }
         self.term.selection = None;
     }
 
@@ -592,23 +673,26 @@ impl Terminal {
     /// Fill `out`, reusing its row/cell allocations when the
     /// geometry is unchanged (issue #38: per-frame snapshots at
     /// focus geometry otherwise allocate ~400 KiB each).
+    ///
+    /// Cells are compared against the buffer's previous contents
+    /// as they are written, so `dirty_rows` costs no second pass
+    /// and a reused buffer allocates nothing: the previous
+    /// implementation took the old rows out for diffing and
+    /// allocated a fresh grid (47 allocations, ~329 KiB at
+    /// 182x45) on every single frame.
     pub fn snapshot_into(&self, out: &mut Snapshot) {
         let content = self.term.renderable_content();
         let display_offset = content.display_offset;
-        // #88: keep the previous frame's rows to diff against.
-        // Only taken when geometry matches; otherwise every row
-        // is dirty by definition.
-        let previous: Vec<Vec<CellSnapshot>> =
-            if out.rows.len() == self.rows && out.rows.iter().all(|r| r.len() == self.cols) {
-                std::mem::take(&mut out.rows)
-            } else {
-                Vec::new()
-            };
+        // #88 dirty tracking is only meaningful against a buffer
+        // of the same geometry; anything else is all-dirty.
+        let same_geometry =
+            out.rows.len() == self.rows && out.rows.iter().all(|r| r.len() == self.cols);
         out.rows.resize_with(self.rows, Vec::new);
         for row in &mut out.rows {
-            row.clear();
-            row.resize_with(self.cols, CellSnapshot::default);
+            row.resize(self.cols, CellSnapshot::default());
         }
+        out.dirty_rows.clear();
+        out.dirty_rows.resize(self.rows, !same_geometry);
         // Visible search segments only, found by binary search:
         // matches are in line order, so a snapshot never scans
         // (or hash-joins) all 10k stored matches to paint ~45
@@ -618,62 +702,135 @@ impl Terminal {
         let first_visible = self
             .search_matches
             .partition_point(|segments| segments.last().is_some_and(|s| s.line < search_top));
-        let rows = &mut out.rows;
+        let Snapshot {
+            rows, dirty_rows, ..
+        } = out;
+        // Cursor over the visible search segments, advanced in
+        // step with the row-major cell walk so each cell knows
+        // its highlight flags during the compare-while-writing
+        // pass (a second marking pass would make every
+        // highlighted row look dirty every frame).
+        // (row, col_start, col_end, is_current_match)
+        let mut segment: Option<(usize, usize, usize, bool)> = None;
+        let mut match_index = first_visible;
+        let mut segment_index = 0usize;
+        let mut segments_done = self.search_matches.is_empty();
+        // display_iter yields every visible cell in row-major
+        // order, so writing in place covers the whole grid.
         for indexed in content.display_iter {
             let row = indexed.point.line.0 + display_offset as i32;
             let col = indexed.point.column.0;
             if row < 0 || row as usize >= self.rows || col >= self.cols {
                 continue;
             }
+            let row = row as usize;
             let cell = indexed.cell;
             let flags = cell.flags;
             let (fg, fg_dim) = map_color(cell.fg);
             let (bg, _) = map_color(cell.bg);
-            let zerowidth = cell
-                .zerowidth()
-                .filter(|z| !z.is_empty())
-                .map(|z| z.iter().collect::<String>().into_boxed_str());
-            rows[row as usize][col] = CellSnapshot {
+            let bold = flags.contains(Flags::BOLD);
+            let italic = flags.contains(Flags::ITALIC);
+            let underline = flags.intersects(Flags::ALL_UNDERLINES);
+            let strikeout = flags.contains(Flags::STRIKEOUT);
+            let inverse = flags.contains(Flags::INVERSE);
+            let dim = fg_dim || flags.contains(Flags::DIM);
+            let hidden = flags.contains(Flags::HIDDEN);
+            let wide = flags.contains(Flags::WIDE_CHAR);
+            let spacer = flags.contains(Flags::WIDE_CHAR_SPACER)
+                || flags.contains(Flags::LEADING_WIDE_CHAR_SPACER);
+            let selected = content
+                .selection
+                .is_some_and(|range| range.contains(indexed.point));
+            while !segments_done
+                && segment.is_none_or(|(seg_row, _, seg_end, _)| {
+                    row > seg_row || (row == seg_row && col >= seg_end)
+                })
+            {
+                segment = None;
+                let Some(segments) = self.search_matches.get(match_index) else {
+                    segments_done = true;
+                    break;
+                };
+                if segments.first().is_none_or(|s| s.line >= search_bottom) {
+                    segments_done = true;
+                    break;
+                }
+                let Some(seg) = segments.get(segment_index) else {
+                    match_index += 1;
+                    segment_index = 0;
+                    continue;
+                };
+                segment_index += 1;
+                if seg.line < search_top || seg.line >= search_bottom {
+                    continue;
+                }
+                segment = Some((
+                    (seg.line - search_top) as usize,
+                    seg.col,
+                    seg.col + seg.len,
+                    Some(match_index) == self.search_current,
+                ));
+            }
+            let (search_match, search_current) = match segment {
+                Some((seg_row, seg_start, seg_end, is_current))
+                    if seg_row == row && col >= seg_start && col < seg_end =>
+                {
+                    (true, is_current)
+                }
+                _ => (false, false),
+            };
+            let zerowidth = cell.zerowidth().filter(|z| !z.is_empty());
+            let slot = &mut rows[row][col];
+            let zerowidth_same = match (zerowidth, slot.zerowidth.as_deref()) {
+                (None, None) => true,
+                (Some(z), Some(old)) => old.chars().eq(z.iter().copied()),
+                _ => false,
+            };
+            let unchanged = zerowidth_same
+                && slot.ch == cell.c
+                && slot.fg == fg
+                && slot.bg == bg
+                && slot.bold == bold
+                && slot.italic == italic
+                && slot.underline == underline
+                && slot.strikeout == strikeout
+                && slot.inverse == inverse
+                && slot.dim == dim
+                && slot.hidden == hidden
+                && slot.wide == wide
+                && slot.spacer == spacer
+                && slot.selected == selected
+                && slot.search_match == search_match
+                && slot.search_current == search_current;
+            if unchanged {
+                continue;
+            }
+            dirty_rows[row] = true;
+            // Keep the existing combining-char allocation when
+            // only some other attribute changed.
+            let zerowidth = if zerowidth_same {
+                slot.zerowidth.take()
+            } else {
+                zerowidth.map(|z| z.iter().collect::<String>().into_boxed_str())
+            };
+            *slot = CellSnapshot {
                 ch: cell.c,
                 zerowidth,
                 fg,
                 bg,
-                bold: flags.contains(Flags::BOLD),
-                italic: flags.contains(Flags::ITALIC),
-                underline: flags.intersects(Flags::ALL_UNDERLINES),
-                strikeout: flags.contains(Flags::STRIKEOUT),
-                inverse: flags.contains(Flags::INVERSE),
-                dim: fg_dim || flags.contains(Flags::DIM),
-                hidden: flags.contains(Flags::HIDDEN),
-                wide: flags.contains(Flags::WIDE_CHAR),
-                spacer: flags.contains(Flags::WIDE_CHAR_SPACER)
-                    || flags.contains(Flags::LEADING_WIDE_CHAR_SPACER),
-                selected: content
-                    .selection
-                    .is_some_and(|range| range.contains(indexed.point)),
-                search_match: false,
-                search_current: false,
+                bold,
+                italic,
+                underline,
+                strikeout,
+                inverse,
+                dim,
+                hidden,
+                wide,
+                spacer,
+                selected,
+                search_match,
+                search_current,
             };
-        }
-        for (index, segments) in self
-            .search_matches
-            .iter()
-            .enumerate()
-            .skip(first_visible)
-            .take_while(|(_, segments)| segments.first().is_some_and(|s| s.line < search_bottom))
-        {
-            for segment in segments {
-                if segment.line < search_top || segment.line >= search_bottom {
-                    continue;
-                }
-                let row = (segment.line - search_top) as usize;
-                for col in segment.col..segment.col + segment.len {
-                    if let Some(cell) = rows.get_mut(row).and_then(|r| r.get_mut(col)) {
-                        cell.search_match = true;
-                        cell.search_current = Some(index) == self.search_current;
-                    }
-                }
-            }
         }
         let cursor = match content.cursor.shape {
             CursorShape::Hidden => None,
@@ -697,15 +854,6 @@ impl Terminal {
         out.cursor = cursor;
         out.display_offset = display_offset;
         out.total_lines = self.term.grid().total_lines();
-        out.dirty_rows = if previous.len() == out.rows.len() {
-            out.rows
-                .iter()
-                .zip(&previous)
-                .map(|(new, old)| new != old)
-                .collect()
-        } else {
-            vec![true; out.rows.len()]
-        };
     }
 }
 
@@ -774,6 +922,55 @@ mod tests {
         term.feed(b"\x1b[2;1HX");
         term.snapshot_into(&mut snap);
         assert_eq!(snap.dirty_rows, vec![false, true, false, false]);
+    }
+
+    #[test]
+    fn generation_tracks_snapshot_changes() {
+        let mut term = Terminal::new(20, 4);
+        let start = term.generation();
+        term.feed(b"");
+        assert_eq!(term.generation(), start, "empty feed is not a change");
+        term.feed(b"hello");
+        assert_ne!(term.generation(), start);
+        let after_feed = term.generation();
+        term.resize(20, 4);
+        assert_eq!(term.generation(), after_feed, "same-size resize");
+        term.scroll_to_bottom();
+        assert_eq!(term.generation(), after_feed, "already at bottom");
+        term.selection_start(0, 0);
+        assert_ne!(term.generation(), after_feed);
+        let after_selection = term.generation();
+        term.clear_search();
+        assert_eq!(term.generation(), after_selection, "no search to clear");
+        term.set_search("hello");
+        assert_ne!(term.generation(), after_selection);
+    }
+
+    #[test]
+    fn dirty_rows_stable_with_search_highlights() {
+        let mut term = Terminal::new(20, 3);
+        term.feed(b"needle here\r\nplain");
+        term.set_search("needle");
+        let mut snap = Snapshot::default();
+        term.snapshot_into(&mut snap);
+        assert!(snap.rows[0][0].search_match);
+        // Second identical frame: highlights must not make the
+        // row perpetually dirty.
+        term.snapshot_into(&mut snap);
+        assert_eq!(snap.dirty_rows, vec![false; 3]);
+        term.clear_search();
+        term.snapshot_into(&mut snap);
+        assert_eq!(snap.dirty_rows, vec![true, false, false]);
+        assert!(!snap.rows[0][0].search_match);
+    }
+
+    #[test]
+    fn search_with_space_matches_trailing_blanks() {
+        let mut term = Terminal::new(20, 3);
+        term.feed(b"needle \r\nother");
+        // Query containing a space must still see trailing cells.
+        assert_eq!(term.set_search("needle "), Some((1, 1)));
+        assert_eq!(term.set_search("e o"), None);
     }
 
     #[test]

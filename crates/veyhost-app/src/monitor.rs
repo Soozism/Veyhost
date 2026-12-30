@@ -112,8 +112,12 @@ pub(crate) struct ProcRowsCache {
     sort: ProcSort,
     descending: bool,
     tree: bool,
-    pub rows: std::rc::Rc<Vec<ProcessInfo>>,
-    pub depths: std::rc::Rc<std::collections::HashMap<u32, usize>>,
+    /// Indices into `snapshot.processes`, not cloned rows: a
+    /// cache rebuild used to clone every ProcessInfo (command/
+    /// user/state strings) on each new sample.
+    pub rows: std::rc::Rc<Vec<usize>>,
+    /// Tree depth parallel to `rows` (empty outside tree view).
+    pub depths: std::rc::Rc<Vec<usize>>,
 }
 
 impl ProcRowsCache {
@@ -160,7 +164,7 @@ pub(crate) struct HostMonitor {
     /// Applied collector cadence (issue #90).
     pub interval_secs: u64,
     /// Slower cadence waiting out the debounce, if any.
-    pending_interval: Option<(u64, Instant)>,
+    pub(crate) pending_interval: Option<(u64, Instant)>,
     prev_sample: Option<Sample>,
     prev_sample_at: Option<Instant>,
 }
@@ -248,32 +252,43 @@ impl ProcSort {
 /// Filter + sort a snapshot's processes for display. Pure so the
 /// ordering rules are obvious: unknown CPU (first sample) sorts last,
 /// ties break by PID for stability across samples.
-pub(crate) fn sorted_processes<'a>(
-    processes: &'a [ProcessInfo],
+pub(crate) fn sorted_processes(
+    processes: &[ProcessInfo],
     query: &str,
     sort: ProcSort,
     descending: bool,
-) -> Vec<&'a ProcessInfo> {
+) -> Vec<usize> {
+    // Indices, not references/clones, so the row cache can hold
+    // the result across frames. The filter lowercases only the
+    // query once and scans each command/user in place; it used
+    // to allocate two lowercased strings plus a pid string per
+    // process per rebuild.
     let query = query.to_lowercase();
-    let mut rows: Vec<&ProcessInfo> = processes
+    let mut rows: Vec<usize> = processes
         .iter()
-        .filter(|p| {
+        .enumerate()
+        .filter(|(_, p)| {
             query.is_empty()
-                || p.command.to_lowercase().contains(&query)
-                || p.user.to_lowercase().contains(&query)
-                || p.pid.to_string().contains(&query)
+                || veyhost_monitor::fleet::contains_case_insensitive(&p.command, &query)
+                || veyhost_monitor::fleet::contains_case_insensitive(&p.user, &query)
+                || pid_contains(p.pid, &query)
         })
+        .map(|(index, _)| index)
         .collect();
     if sort == ProcSort::Name {
         // Cached lowercase keys instead of allocating per
         // comparison on every chart-flow frame (issue #38).
-        rows.sort_by_cached_key(|p| (p.command.to_lowercase(), p.pid));
+        rows.sort_by_cached_key(|&index| {
+            let p = &processes[index];
+            (p.command.to_lowercase(), p.pid)
+        });
         if descending {
             rows.reverse();
         }
         return rows;
     }
-    rows.sort_by(|a, b| {
+    rows.sort_by(|&ai, &bi| {
+        let (a, b) = (&processes[ai], &processes[bi]);
         let ordering = match sort {
             ProcSort::Cpu => b
                 .cpu_percent
@@ -297,6 +312,28 @@ pub(crate) fn sorted_processes<'a>(
         ordering.then_with(|| a.pid.cmp(&b.pid))
     });
     rows
+}
+
+/// `pid.to_string().contains(query)` without the allocation.
+fn pid_contains(pid: u32, query: &str) -> bool {
+    if query.is_empty() || !query.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    let mut digits = [0u8; 10];
+    let mut n = pid;
+    let mut len = 0;
+    loop {
+        digits[len] = b'0' + (n % 10) as u8;
+        len += 1;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    digits[..len].reverse();
+    let hay = &digits[..len];
+    let needle = query.as_bytes();
+    needle.len() <= hay.len() && hay.windows(needle.len()).any(|window| window == needle)
 }
 
 /// Render a possibly multi-line message as one wrapping block per
@@ -596,28 +633,26 @@ impl Shell {
             self.proc_sort_desc,
         )
         .into_iter()
-        .map(|p| p.pid)
+        .map(|index| snapshot.processes[index].pid)
         .collect()
     }
 
-    fn live_series(&self, monitor: &HostMonitor, metric: Metric) -> Vec<Option<f32>> {
+    fn live_series_into(&self, monitor: &HostMonitor, metric: Metric, out: &mut Vec<Option<f32>>) {
         let now = self.epoch.elapsed().as_secs_f64();
-        let raw = monitor
+        monitor
             .history
-            .series(metric, now, HISTORY_WINDOW_S, 72, self.reduced_motion);
-        match metric {
-            Metric::Network => {
-                // Scale to the window peak, floored at 1 Mb/s so idle
-                // noise does not fill the chart.
-                let peak = monitor
-                    .history
-                    .network_peak_bps(now, HISTORY_WINDOW_S)
-                    .max(125_000.0);
-                raw.into_iter()
-                    .map(|v| v.map(|bps| (bps as f64 / peak) as f32))
-                    .collect()
+            .series_into(metric, now, HISTORY_WINDOW_S, 72, self.reduced_motion, out);
+        if metric == Metric::Network {
+            // Scale to the window peak, floored at 1 Mb/s so idle
+            // noise does not fill the chart. In place: the old
+            // map/collect allocated a second series per frame.
+            let peak = monitor
+                .history
+                .network_peak_bps(now, HISTORY_WINDOW_S)
+                .max(125_000.0);
+            for value in out.iter_mut() {
+                *value = value.map(|bps| (bps as f64 / peak) as f32);
             }
-            _ => raw,
         }
     }
 
@@ -633,21 +668,28 @@ impl Shell {
             .monitor_for(host_id)
             .is_some_and(|m| m.is_stale(Instant::now()));
         let colors = [cpu(), memory(), disk(), network(), gpu()];
+        // One scratch buffer for all five charts, reused across
+        // refreshes (10 Hz): previously five fresh series Vecs
+        // were allocated per chart frame.
+        let mut scratch = std::mem::take(&mut self.chart_scratch);
         for (index, metric) in CHART_METRICS.into_iter().enumerate() {
-            let series = match self.monitor_for(host_id) {
-                Some(monitor) if monitor.snapshot.is_some() => self.live_series(monitor, metric),
-                _ => Vec::new(),
-            };
+            match self.monitor_for(host_id) {
+                Some(monitor) if monitor.snapshot.is_some() => {
+                    self.live_series_into(monitor, metric, &mut scratch)
+                }
+                _ => scratch.clear(),
+            }
             let color = if stale { text_faint() } else { colors[index] };
             let entity = self.chart_entities[index].clone();
             entity.update(cx, |chart, cx| {
                 if notify {
-                    chart.set(series, color, cx);
+                    chart.set(&scratch, color, cx);
                 } else {
-                    chart.apply(series, color);
+                    chart.apply(&scratch, color);
                 }
             });
         }
+        self.chart_scratch = scratch;
     }
 
     // ---------- monitor view (real hosts) ----------
@@ -1351,18 +1393,14 @@ impl Shell {
                 // Tree view (#100): parent-before-children order
                 // with depth, only without a search query (a
                 // filtered tree would hide parents and mislead).
-                let (rows, depths): (Vec<ProcessInfo>, std::collections::HashMap<u32, usize>) =
+                let (rows, depths): (Vec<usize>, Vec<usize>) =
                     if self.proc_tree_view && self.process_query.trim().is_empty() {
-                        let forest = veyhost_monitor::fleet::process_tree(&snapshot.processes);
-                        let flat = veyhost_monitor::fleet::flatten_process_tree(&forest);
-                        let by_pid: std::collections::HashMap<u32, &ProcessInfo> =
-                            snapshot.processes.iter().map(|p| (p.pid, p)).collect();
-                        (
-                            flat.iter()
-                                .filter_map(|(pid, _)| by_pid.get(pid).copied().cloned())
-                                .collect(),
-                            flat.into_iter().collect(),
-                        )
+                        // Index/depth pairs straight from the
+                        // snapshot: no nested tree nodes, no
+                        // by-pid map, no cloned rows.
+                        veyhost_monitor::fleet::process_tree_order(&snapshot.processes)
+                            .into_iter()
+                            .unzip()
                     } else {
                         (
                             sorted_processes(
@@ -1370,11 +1408,8 @@ impl Shell {
                                 &self.process_query,
                                 self.proc_sort,
                                 self.proc_sort_desc,
-                            )
-                            .into_iter()
-                            .cloned()
-                            .collect(),
-                            std::collections::HashMap::new(),
+                            ),
+                            Vec::new(),
                         )
                     };
                 *cache = Some(ProcRowsCache {
@@ -1576,7 +1611,13 @@ impl Shell {
             );
         }
 
-        for process in rows.iter().skip(window.start).take(window.len()) {
+        for (row_pos, &index) in rows
+            .iter()
+            .enumerate()
+            .skip(window.start)
+            .take(window.len())
+        {
+            let process = &snapshot.processes[index];
             let pid = process.pid;
             let active = self.selected_pid == Some(pid);
             let state_color = match process.state.as_str() {
@@ -1623,7 +1664,7 @@ impl Shell {
                     div()
                         .flex_1()
                         .min_w(px(0.))
-                        .pl(px(depths.get(&pid).copied().unwrap_or(0) as f32 * 14.))
+                        .pl(px(depths.get(row_pos).copied().unwrap_or(0) as f32 * 14.))
                         .truncate()
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(rgb(if stale { text_muted() } else { text() }))
@@ -1722,10 +1763,29 @@ impl Shell {
                             let cmd_term = command.clone();
                             let cmd_kill = command.clone();
                             let cmd_tree = command.clone();
-                            let tree_pids = veyhost_monitor::fleet::descendant_pids(
-                                &snapshot.processes,
-                                pid,
-                            );
+                            // Cached by (host, sample, pid): this
+                            // rebuilt the adjacency map on every
+                            // render while a pid was selected.
+                            let tree_pids = {
+                                let mut cache = self.proc_tree_cache.borrow_mut();
+                                let hit = cache.as_ref().is_some_and(|(h, samples, p, _)| {
+                                    *h == host_id && *samples == monitor.samples && *p == pid
+                                });
+                                if !hit {
+                                    *cache = Some((
+                                        host_id,
+                                        monitor.samples,
+                                        pid,
+                                        std::rc::Rc::new(
+                                            veyhost_monitor::fleet::descendant_pids(
+                                                &snapshot.processes,
+                                                pid,
+                                            ),
+                                        ),
+                                    ));
+                                }
+                                cache.as_ref().expect("cache filled above").3.clone()
+                            };
                             let tree_count = tree_pids.len();
                             div()
                                 .flex()
@@ -1775,7 +1835,7 @@ impl Shell {
                                                 pid,
                                                 command: cmd_tree.clone(),
                                                 kill: false,
-                                                tree_pids: tree_pids.clone(),
+                                                tree_pids: (*tree_pids).clone(),
                                             },
                                         );
                                         cx.notify();

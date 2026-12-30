@@ -41,8 +41,8 @@ pub(crate) struct FleetUi {
 }
 
 impl FleetUi {
-    pub fn load() -> Self {
-        let store_path = veyhost_store::data_dir().join("fleet-history.json");
+    pub fn load_in(data_dir: &std::path::Path) -> Self {
+        let store_path = data_dir.join("fleet-history.json");
         Self {
             store: FleetStore::load(&store_path),
             store_path,
@@ -270,7 +270,18 @@ impl Shell {
     }
 
     pub(crate) fn fleet_exceptions_now(&self) -> Vec<FleetException> {
-        let health: Vec<HostHealth> = self.fleet_health().into_iter().map(|(_, h)| h).collect();
+        self.fleet_exceptions_for(&self.fleet_health())
+    }
+
+    /// Exceptions for an already-computed health list: the hosts
+    /// page renders health and exceptions in the same frame and
+    /// used to recompute health (service/container scans, disk
+    /// ETA over history) just to derive the exceptions.
+    pub(crate) fn fleet_exceptions_for(
+        &self,
+        health: &[(Uuid, HostHealth)],
+    ) -> Vec<FleetException> {
+        let health: Vec<HostHealth> = health.iter().map(|(_, h)| h.clone()).collect();
         fleet_exceptions(
             &health,
             &AlertThresholds {

@@ -245,10 +245,18 @@ pub(crate) async fn docker_resources(
 ) -> Result<Box<DockerResources>, String> {
     let client = ensure_docker(connection, slot).await?;
     let result = async {
-        let containers = client.list_containers().await?;
-        let mut images = client.list_images().await?;
-        let mut volumes = client.list_volumes().await?;
-        let mut networks = client.list_networks().await?;
+        // Concurrent: four independent list calls were four
+        // sequential SSH round-trips on every resources refresh.
+        let (containers, images, volumes, networks) = tokio::join!(
+            client.list_containers(),
+            client.list_images(),
+            client.list_volumes(),
+            client.list_networks()
+        );
+        let containers = containers?;
+        let mut images = images?;
+        let mut volumes = volumes?;
+        let mut networks = networks?;
         mark_image_usage(&mut images, &containers);
         mark_volume_usage(&mut volumes, &containers);
         mark_network_usage(&mut networks, &containers);

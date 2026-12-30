@@ -154,32 +154,58 @@ pub enum SortKey {
 /// case-insensitive with a case-sensitive tiebreak so ordering is
 /// stable and predictable.
 pub fn sort_entries(entries: &mut [FileEntry], key: SortKey, descending: bool) {
-    entries.sort_by(|a, b| {
-        let dir_order = b.is_dir().cmp(&a.is_dir());
-        if dir_order != std::cmp::Ordering::Equal {
-            return dir_order;
+    // Cached keys: the old comparator allocated two lowercase
+    // Strings per comparison (~2 x n log n allocations for a
+    // large directory, on every listing/sort toggle). Keys are
+    // computed once per entry; `Reverse` carries the descending
+    // direction so directories stay first either way, exactly
+    // as the comparator ordered them.
+    use std::cmp::Reverse;
+    match (key, descending) {
+        (SortKey::Name, false) => {
+            entries.sort_by_cached_key(|e| (!e.is_dir(), e.name.to_lowercase(), e.name.clone()))
         }
-        let order = match key {
-            SortKey::Name => a
-                .name
-                .to_lowercase()
-                .cmp(&b.name.to_lowercase())
-                .then_with(|| a.name.cmp(&b.name)),
-            SortKey::Size => a
-                .size
-                .cmp(&b.size)
-                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())),
-            SortKey::Modified => a
-                .modified_unix
-                .unwrap_or(i64::MIN)
-                .cmp(&b.modified_unix.unwrap_or(i64::MIN))
-                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())),
-            SortKey::Permissions => (a.mode.unwrap_or(0) & 0o7777)
-                .cmp(&(b.mode.unwrap_or(0) & 0o7777))
-                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())),
-        };
-        if descending { order.reverse() } else { order }
-    });
+        (SortKey::Name, true) => entries.sort_by_cached_key(|e| {
+            (
+                !e.is_dir(),
+                Reverse(e.name.to_lowercase()),
+                Reverse(e.name.clone()),
+            )
+        }),
+        (SortKey::Size, false) => {
+            entries.sort_by_cached_key(|e| (!e.is_dir(), e.size, e.name.to_lowercase()))
+        }
+        (SortKey::Size, true) => entries
+            .sort_by_cached_key(|e| (!e.is_dir(), Reverse(e.size), Reverse(e.name.to_lowercase()))),
+        (SortKey::Modified, false) => entries.sort_by_cached_key(|e| {
+            (
+                !e.is_dir(),
+                e.modified_unix.unwrap_or(i64::MIN),
+                e.name.to_lowercase(),
+            )
+        }),
+        (SortKey::Modified, true) => entries.sort_by_cached_key(|e| {
+            (
+                !e.is_dir(),
+                Reverse(e.modified_unix.unwrap_or(i64::MIN)),
+                Reverse(e.name.to_lowercase()),
+            )
+        }),
+        (SortKey::Permissions, false) => entries.sort_by_cached_key(|e| {
+            (
+                !e.is_dir(),
+                e.mode.unwrap_or(0) & 0o7777,
+                e.name.to_lowercase(),
+            )
+        }),
+        (SortKey::Permissions, true) => entries.sort_by_cached_key(|e| {
+            (
+                !e.is_dir(),
+                Reverse(e.mode.unwrap_or(0) & 0o7777),
+                Reverse(e.name.to_lowercase()),
+            )
+        }),
+    }
 }
 
 // ---------- remote (POSIX) path helpers ----------

@@ -41,8 +41,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 mod resources;
+mod stream;
 
 pub use resources::*;
+pub(crate) use stream::{ChunkedDecoder, LineBuffer};
+pub use stream::{EventReader, LogDemuxer, LogReader};
 
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -518,11 +521,16 @@ impl ContainerSummary {
     /// string: "Up 3 days" → "3 days", "Exited (0) 2 hours ago" →
     /// "exited 2 hours ago". Falls back to the raw status.
     pub fn uptime_label(&self) -> String {
-        let status = self
-            .status
-            .replace(" (healthy)", "")
-            .replace(" (unhealthy)", "")
-            .replace(" (health: starting)", "");
+        let status: std::borrow::Cow<'_, str> = if self.status.contains('(') {
+            std::borrow::Cow::Owned(
+                self.status
+                    .replace(" (healthy)", "")
+                    .replace(" (unhealthy)", "")
+                    .replace(" (health: starting)", ""),
+            )
+        } else {
+            std::borrow::Cow::Borrowed(&self.status)
+        };
         if let Some(rest) = status.strip_prefix("Up ") {
             return rest.trim().to_string();
         }
@@ -534,7 +542,7 @@ impl ContainerSummary {
             let rest = rest.split_once(") ").map(|(_, tail)| tail).unwrap_or(rest);
             return format!("exited {rest}");
         }
-        status
+        status.into_owned()
     }
 
     pub fn ports_label(&self) -> String {
@@ -592,7 +600,6 @@ impl EnvVar {
 /// based and deliberately broad: a false mask costs one click, a
 /// false reveal costs a credential.
 pub fn env_key_is_secret(key: &str) -> bool {
-    let upper = key.to_ascii_uppercase();
     [
         "PASSWORD",
         "PASSWD",
@@ -610,7 +617,11 @@ pub fn env_key_is_secret(key: &str) -> bool {
         "CONNECTION_STRING",
     ]
     .iter()
-    .any(|needle| upper.contains(needle))
+    .any(|needle| {
+        key.as_bytes()
+            .windows(needle.len())
+            .any(|window| window.eq_ignore_ascii_case(needle.as_bytes()))
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -834,38 +845,41 @@ impl AsyncWrite for BufferedStream {
 
 pub(crate) struct HttpResponse {
     pub(crate) status: u16,
-    pub(crate) headers: Vec<(String, String)>,
+    /// Only the two headers any reader consults are kept; the
+    /// rest are parsed in place and dropped (one request = one
+    /// SSH channel, every 5 s poll, so per-request allocations
+    /// are the steady-state cost).
+    chunked: bool,
+    content_length: Option<usize>,
     /// Bytes read past the header block.
     pub(crate) rest: Vec<u8>,
     pub(crate) stream: BoxStream,
 }
 
 impl HttpResponse {
-    pub(crate) fn header(&self, name: &str) -> Option<&str> {
-        self.headers
-            .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case(name))
-            .map(|(_, v)| v.as_str())
-    }
-
     pub(crate) fn is_chunked(&self) -> bool {
-        self.header("transfer-encoding")
-            .is_some_and(|v| v.to_ascii_lowercase().contains("chunked"))
+        self.chunked
     }
 
     fn content_length(&self) -> Option<usize> {
-        self.header("content-length")?.trim().parse().ok()
+        self.content_length
     }
 }
 
 /// Read until the header terminator, keeping any body bytes that
-/// arrived in the same packet.
-async fn read_headers(stream: &mut BoxStream) -> Result<(u16, Vec<(String, String)>, Vec<u8>)> {
-    let mut buf: Vec<u8> = Vec::new();
+/// arrived in the same packet. Returns
+/// `(status, chunked, content_length, rest)`.
+async fn read_headers(stream: &mut BoxStream) -> Result<(u16, bool, Option<usize>, Vec<u8>)> {
+    let mut buf: Vec<u8> = Vec::with_capacity(1024);
     let mut chunk = [0u8; 4096];
+    // Resume the terminator scan where the last read left off
+    // (minus a possible split terminator) instead of rescanning
+    // the whole header block per packet.
+    let mut scan_from = 0usize;
     loop {
-        if let Some(end) = find_subslice(&buf, b"\r\n\r\n") {
-            let head = String::from_utf8_lossy(&buf[..end]).into_owned();
+        if let Some(rel) = find_subslice(&buf[scan_from..], b"\r\n\r\n") {
+            let end = scan_from + rel;
+            let head = String::from_utf8_lossy(&buf[..end]);
             let rest = buf[end + 4..].to_vec();
             let mut lines = head.lines();
             let status_line = lines.next().unwrap_or_default();
@@ -876,17 +890,28 @@ async fn read_headers(stream: &mut BoxStream) -> Result<(u16, Vec<(String, Strin
                 .ok_or_else(|| {
                     DockerError::Protocol(format!("bad status line: {status_line:?}"))
                 })?;
-            let headers = lines
-                .filter_map(|line| {
-                    let (name, value) = line.split_once(':')?;
-                    Some((name.trim().to_string(), value.trim().to_string()))
-                })
-                .collect();
-            return Ok((status, headers, rest));
+            let mut chunked = false;
+            let mut content_length = None;
+            for line in lines {
+                let Some((name, value)) = line.split_once(':') else {
+                    continue;
+                };
+                let (name, value) = (name.trim(), value.trim());
+                if name.eq_ignore_ascii_case("transfer-encoding") {
+                    chunked = value
+                        .as_bytes()
+                        .windows(7)
+                        .any(|w| w.eq_ignore_ascii_case(b"chunked"));
+                } else if name.eq_ignore_ascii_case("content-length") {
+                    content_length = value.parse().ok();
+                }
+            }
+            return Ok((status, chunked, content_length, rest));
         }
         if buf.len() > MAX_HEADER_BYTES {
             return Err(DockerError::Protocol("response headers too large".into()));
         }
+        scan_from = buf.len().saturating_sub(3);
         let n = stream
             .read(&mut chunk)
             .await
@@ -904,88 +929,6 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack
         .windows(needle.len())
         .position(|window| window == needle)
-}
-
-/// Incremental chunked-transfer decoder (pure, unit-tested).
-#[derive(Default)]
-pub(crate) struct ChunkedDecoder {
-    buffer: Vec<u8>,
-    /// Bytes left in the current chunk; `None` = expecting a size line.
-    remaining: Option<usize>,
-    pub(crate) done: bool,
-}
-
-impl ChunkedDecoder {
-    /// Feed bytes; returns decoded body bytes. `done` once the
-    /// terminal 0-chunk (and its trailers) arrived.
-    pub(crate) fn feed(&mut self, data: &[u8]) -> Result<Vec<u8>> {
-        self.buffer.extend_from_slice(data);
-        let mut out = Vec::new();
-        loop {
-            if self.done {
-                break;
-            }
-            match self.remaining {
-                None => {
-                    let Some(end) = find_subslice(&self.buffer, b"\r\n") else {
-                        // No size line yet: cap the buffer so a
-                        // daemon streaming endless non-CRLF bytes
-                        // cannot grow it without bound (#60).
-                        if self.buffer.len() > 8192 {
-                            return Err(DockerError::Protocol("chunk size line too large".into()));
-                        }
-                        break;
-                    };
-                    let line = String::from_utf8_lossy(&self.buffer[..end]).into_owned();
-                    let size_text = line.split(';').next().unwrap_or("").trim();
-                    let size = usize::from_str_radix(size_text, 16).map_err(|_| {
-                        DockerError::Protocol(format!("bad chunk size: {size_text:?}"))
-                    })?;
-                    self.buffer.drain(..end + 2);
-                    if size == 0 {
-                        self.done = true;
-                        // Trailers end at a blank line; consume what
-                        // is already here, ignore the rest (the
-                        // channel closes after this response anyway).
-                        self.buffer.clear();
-                    } else {
-                        self.remaining = Some(size);
-                    }
-                }
-                Some(remaining) => {
-                    if self.buffer.is_empty() {
-                        break;
-                    }
-                    let take = remaining.min(self.buffer.len());
-                    out.extend_from_slice(&self.buffer[..take]);
-                    self.buffer.drain(..take);
-                    let left = remaining - take;
-                    if left == 0 {
-                        // Expect the chunk's trailing CRLF; it may
-                        // not have arrived yet.
-                        if self.buffer.len() < 2 {
-                            self.remaining = Some(0);
-                            if self.buffer.is_empty() {
-                                break;
-                            }
-                            // One byte of the CRLF: wait for more
-                            // unless it is not '\r' (protocol error
-                            // surfaces on the next feed).
-                            break;
-                        }
-                        if &self.buffer[..2] != b"\r\n" {
-                            return Err(DockerError::Protocol("chunk not followed by CRLF".into()));
-                        }
-                        self.buffer.drain(..2);
-                        self.remaining = None;
-                    } else {
-                        self.remaining = Some(left);
-                    }
-                }
-            }
-        }
-        Ok(out)
-    }
 }
 
 // ---------- client ----------
@@ -1105,17 +1048,17 @@ impl DockerClient {
             ));
         }
         head.push_str("\r\n");
+        // Head + body in one write: one SSH channel packet, not
+        // two, per request.
+        let mut request = head.into_bytes();
+        if let Some(bytes) = &body_bytes {
+            request.extend_from_slice(bytes);
+        }
         let write = async {
             stream
-                .write_all(head.as_bytes())
+                .write_all(&request)
                 .await
                 .map_err(|e| DockerError::Transport(e.to_string()))?;
-            if let Some(bytes) = &body_bytes {
-                stream
-                    .write_all(bytes)
-                    .await
-                    .map_err(|e| DockerError::Transport(e.to_string()))?;
-            }
             stream
                 .flush()
                 .await
@@ -1124,14 +1067,16 @@ impl DockerClient {
         tokio::time::timeout(timeout, write)
             .await
             .map_err(|_| DockerError::Transport(format!("timed out sending {method} {path}")))??;
-        let (status, headers, rest) = tokio::time::timeout(timeout, read_headers(&mut stream))
-            .await
-            .map_err(|_| {
-                DockerError::Transport(format!("daemon did not answer {method} {path} in time"))
-            })??;
+        let (status, chunked, content_length, rest) =
+            tokio::time::timeout(timeout, read_headers(&mut stream))
+                .await
+                .map_err(|_| {
+                    DockerError::Transport(format!("daemon did not answer {method} {path} in time"))
+                })??;
         Ok(HttpResponse {
             status,
-            headers,
+            chunked,
+            content_length,
             rest,
             stream,
         })
@@ -1348,11 +1293,21 @@ pub(crate) async fn read_body(response: HttpResponse, timeout: Duration) -> Resu
         rest, mut stream, ..
     } = response;
     let read = async {
-        let mut body = Vec::new();
+        // Reserve once from the declared length (capped: a lying
+        // daemon must not make us allocate the cap up front)
+        // instead of growing by doubling through the whole body.
+        let mut body = Vec::with_capacity(
+            content_length
+                .unwrap_or(8192)
+                .min(MAX_BODY_BYTES)
+                .max(rest.len()),
+        );
+        // 32 KiB reads: SSH channel packets are that order, so an
+        // 8 KiB buffer split every packet into several polls.
+        let mut buf = vec![0u8; 32 * 1024];
         if chunked {
             let mut decoder = ChunkedDecoder::default();
             body.extend(decoder.feed(&rest)?);
-            let mut buf = [0u8; 8192];
             while !decoder.done {
                 let n = stream
                     .read(&mut buf)
@@ -1369,7 +1324,6 @@ pub(crate) async fn read_body(response: HttpResponse, timeout: Duration) -> Resu
             return Ok(body);
         }
         body.extend_from_slice(&rest);
-        let mut buf = [0u8; 8192];
         loop {
             if let Some(length) = content_length
                 && body.len() >= length
@@ -1404,7 +1358,12 @@ pub(crate) fn url_segment(value: &str) -> String {
             b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
                 out.push(byte as char)
             }
-            _ => out.push_str(&format!("%{byte:02X}")),
+            _ => {
+                const HEX: &[u8; 16] = b"0123456789ABCDEF";
+                out.push('%');
+                out.push(HEX[(byte >> 4) as usize] as char);
+                out.push(HEX[(byte & 0xf) as usize] as char);
+            }
         }
     }
     out
@@ -1412,288 +1371,6 @@ pub(crate) fn url_segment(value: &str) -> String {
 
 pub(crate) fn url_query_value(value: &str) -> String {
     url_segment(value)
-}
-
-// ---------- streaming readers ----------
-
-/// Incremental demuxer for the container log stream. Non-TTY
-/// containers multiplex stdout/stderr as 8-byte-header frames
-/// (stream byte, 3 reserved, big-endian length); TTY containers
-/// send raw bytes. The first frame decides: a plausible header
-/// means multiplexed, anything else is raw. Pure and unit-tested;
-/// frames and lines may split across packets arbitrarily.
-#[derive(Default)]
-pub struct LogDemuxer {
-    buffer: Vec<u8>,
-    mode: Option<bool>, // Some(true) = multiplexed
-    partial: Vec<(LogStreamKind, Vec<u8>)>,
-}
-
-impl LogDemuxer {
-    /// Feed bytes; returns complete lines (without the newline).
-    pub fn feed(&mut self, data: &[u8]) -> Vec<LogLine> {
-        self.buffer.extend_from_slice(data);
-        if self.mode.is_none() {
-            if self.buffer.len() < 8 {
-                return Vec::new();
-            }
-            let header = &self.buffer[..8];
-            let length = u32::from_be_bytes([header[4], header[5], header[6], header[7]]);
-            self.mode = Some(
-                matches!(header[0], 1 | 2)
-                    && header[1] == 0
-                    && header[2] == 0
-                    && header[3] == 0
-                    && length < 16 * 1024 * 1024,
-            );
-        }
-        let mut lines = Vec::new();
-        if self.mode == Some(true) {
-            loop {
-                if self.buffer.len() < 8 {
-                    break;
-                }
-                let kind = if self.buffer[0] == 2 {
-                    LogStreamKind::Stderr
-                } else {
-                    LogStreamKind::Stdout
-                };
-                let length = u32::from_be_bytes([
-                    self.buffer[4],
-                    self.buffer[5],
-                    self.buffer[6],
-                    self.buffer[7],
-                ]) as usize;
-                if length > 16 * 1024 * 1024 {
-                    // Implausible frame (#60): waiting for it
-                    // would buffer without bound. Surface what we
-                    // have as raw text and stop demuxing frames.
-                    self.mode = Some(false);
-                    let data = std::mem::take(&mut self.buffer);
-                    self.push_payload(LogStreamKind::Raw, &data, &mut lines);
-                    break;
-                }
-                if self.buffer.len() < 8 + length {
-                    break;
-                }
-                let payload: Vec<u8> = self.buffer.drain(..8 + length).skip(8).collect();
-                self.push_payload(kind, &payload, &mut lines);
-            }
-        } else {
-            let data = std::mem::take(&mut self.buffer);
-            self.push_payload(LogStreamKind::Raw, &data, &mut lines);
-        }
-        lines
-    }
-
-    fn push_payload(&mut self, kind: LogStreamKind, payload: &[u8], lines: &mut Vec<LogLine>) {
-        let mut rest = payload;
-        loop {
-            match rest.iter().position(|b| *b == b'\n') {
-                Some(pos) => {
-                    let mut line = self.take_partial(kind);
-                    line.extend_from_slice(&rest[..pos]);
-                    if line.last() == Some(&b'\r') {
-                        line.pop();
-                    }
-                    lines.push(LogLine {
-                        stream: kind,
-                        text: String::from_utf8_lossy(&line).into_owned(),
-                    });
-                    rest = &rest[pos + 1..];
-                }
-                None => {
-                    if !rest.is_empty() {
-                        let mut line = self.take_partial(kind);
-                        line.extend_from_slice(rest);
-                        // Cap a never-terminated line (#60): emit
-                        // it in bounded pieces instead of buffering
-                        // a hostile stream forever.
-                        if line.len() > 1024 * 1024 {
-                            lines.push(LogLine {
-                                stream: kind,
-                                text: String::from_utf8_lossy(&line).into_owned(),
-                            });
-                        } else {
-                            self.partial.push((kind, line));
-                        }
-                    }
-                    break;
-                }
-            }
-        }
-    }
-
-    fn take_partial(&mut self, kind: LogStreamKind) -> Vec<u8> {
-        if let Some(pos) = self.partial.iter().position(|(k, _)| *k == kind) {
-            self.partial.remove(pos).1
-        } else {
-            Vec::new()
-        }
-    }
-
-    /// Flush a trailing partial line at end of stream.
-    pub fn finish(&mut self) -> Vec<LogLine> {
-        let mut lines = Vec::new();
-        // A short raw stream (< 8 bytes total) never decided its
-        // mode; it is raw text.
-        if self.mode.is_none() && !self.buffer.is_empty() {
-            let data = std::mem::take(&mut self.buffer);
-            self.push_payload(LogStreamKind::Raw, &data, &mut lines);
-        }
-        for (kind, bytes) in std::mem::take(&mut self.partial) {
-            if !bytes.is_empty() {
-                lines.push(LogLine {
-                    stream: kind,
-                    text: String::from_utf8_lossy(&bytes).into_owned(),
-                });
-            }
-        }
-        lines
-    }
-}
-
-/// Log stream reader over one daemon connection.
-pub struct LogReader {
-    stream: BufferedStream,
-    chunked: Option<ChunkedDecoder>,
-    demuxer: LogDemuxer,
-    queued: std::collections::VecDeque<LogLine>,
-    eof: bool,
-}
-
-impl LogReader {
-    fn new(response: HttpResponse) -> Self {
-        let chunked = response.is_chunked().then(ChunkedDecoder::default);
-        Self {
-            stream: BufferedStream::new(response.stream, response.rest),
-            chunked,
-            demuxer: LogDemuxer::default(),
-            queued: std::collections::VecDeque::new(),
-            eof: false,
-        }
-    }
-
-    /// Next log line, or `None` at end of stream (container
-    /// stopped, follow ended, channel closed).
-    pub async fn next_line(&mut self) -> Option<LogLine> {
-        loop {
-            if let Some(line) = self.queued.pop_front() {
-                return Some(line);
-            }
-            if self.eof {
-                return None;
-            }
-            let mut buf = [0u8; 8192];
-            match self.stream.read(&mut buf).await {
-                Ok(0) | Err(_) => {
-                    self.eof = true;
-                    self.queued.extend(self.demuxer.finish());
-                }
-                Ok(n) => {
-                    let data = match &mut self.chunked {
-                        Some(decoder) => match decoder.feed(&buf[..n]) {
-                            Ok(decoded) => decoded,
-                            Err(_) => {
-                                self.eof = true;
-                                Vec::new()
-                            }
-                        },
-                        None => buf[..n].to_vec(),
-                    };
-                    if self.chunked.as_ref().is_some_and(|d| d.done) {
-                        self.eof = true;
-                    }
-                    self.queued.extend(self.demuxer.feed(&data));
-                    if self.eof {
-                        self.queued.extend(self.demuxer.finish());
-                    }
-                }
-            }
-        }
-    }
-}
-
-/// Daemon events reader (newline-delimited JSON, maybe chunked).
-pub struct EventReader {
-    stream: BufferedStream,
-    chunked: Option<ChunkedDecoder>,
-    buffer: Vec<u8>,
-    eof: bool,
-}
-
-impl EventReader {
-    fn new(response: HttpResponse) -> Self {
-        let chunked = response.is_chunked().then(ChunkedDecoder::default);
-        Self {
-            stream: BufferedStream::new(response.stream, response.rest),
-            chunked,
-            buffer: Vec::new(),
-            eof: false,
-        }
-    }
-
-    pub async fn next_event(&mut self) -> Option<DaemonEvent> {
-        loop {
-            if let Some(pos) = self.buffer.iter().position(|b| *b == b'\n') {
-                let line: Vec<u8> = self.buffer.drain(..=pos).collect();
-                if let Some(event) = parse_event(&line) {
-                    return Some(event);
-                }
-                continue;
-            }
-            if self.eof {
-                return None;
-            }
-            let mut buf = [0u8; 8192];
-            match self.stream.read(&mut buf).await {
-                Ok(0) | Err(_) => self.eof = true,
-                Ok(n) => match &mut self.chunked {
-                    Some(decoder) => match decoder.feed(&buf[..n]) {
-                        Ok(decoded) => {
-                            self.buffer.extend(decoded);
-                            if decoder.done {
-                                self.eof = true;
-                            }
-                        }
-                        Err(_) => self.eof = true,
-                    },
-                    None => self.buffer.extend_from_slice(&buf[..n]),
-                },
-            }
-            if self.buffer.len() > MAX_BODY_BYTES {
-                self.eof = true;
-            }
-        }
-    }
-}
-
-fn parse_event(line: &[u8]) -> Option<DaemonEvent> {
-    let value: Value = serde_json::from_slice(line).ok()?;
-    let actor = value.get("Actor");
-    Some(DaemonEvent {
-        kind: value
-            .get("Type")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_string(),
-        action: value
-            .get("Action")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_string(),
-        actor_name: actor
-            .and_then(|a| a.get("Attributes"))
-            .and_then(|a| a.get("name"))
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_string(),
-        actor_id: actor
-            .and_then(|a| a.get("ID"))
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_string(),
-    })
 }
 
 // ---------- parsers (pure, fixture-tested) ----------
@@ -2244,6 +1921,34 @@ mod tests {
         }
         assert_eq!(out, b"Wikipedia");
         assert!(decoder.done);
+    }
+
+    #[test]
+    fn chunked_decoder_many_small_chunks_byte_by_byte() {
+        // Cursor decoder: many chunks in one packet, and the
+        // same stream fed a byte at a time (split size lines,
+        // split trailing CRLFs), must agree.
+        let mut wire = Vec::new();
+        for i in 0..200 {
+            let chunk = format!("chunk-{i}\n");
+            wire.extend_from_slice(format!("{:x}\r\n", chunk.len()).as_bytes());
+            wire.extend_from_slice(chunk.as_bytes());
+            wire.extend_from_slice(b"\r\n");
+        }
+        wire.extend_from_slice(b"0\r\n\r\n");
+        let mut whole = ChunkedDecoder::default();
+        let expected = whole.feed(&wire).unwrap();
+        assert!(whole.done);
+        let mut drip = ChunkedDecoder::default();
+        let mut out = Vec::new();
+        for byte in &wire {
+            out.extend(drip.feed(&[*byte]).unwrap());
+        }
+        assert_eq!(out, expected);
+        assert!(drip.done);
+        // Bad trailing CRLF still errors.
+        let mut bad = ChunkedDecoder::default();
+        assert!(bad.feed(b"2\r\nhiXX").is_err());
     }
 
     #[test]

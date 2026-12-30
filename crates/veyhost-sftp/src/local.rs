@@ -94,15 +94,28 @@ fn local_gid(_meta: &std::fs::Metadata) -> Option<u32> {
 }
 
 /// List a local directory (one level).
+/// Mode + mtime from already-fetched metadata (transfer
+/// planning: one stat per file, not two).
+pub(crate) fn metadata_mode_mtime(meta: &std::fs::Metadata) -> (Option<u32>, Option<i64>) {
+    (
+        local_mode(meta),
+        meta.modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_secs() as i64),
+    )
+}
+
 pub fn list_local(path: &str) -> Result<Vec<FileEntry>> {
     let read_dir = std::fs::read_dir(path).map_err(|e| SftpError::local(path, &e))?;
     let mut entries = Vec::new();
     for item in read_dir {
         let item = item.map_err(|e| SftpError::local(path, &e))?;
         let item_path = item.path();
-        // symlink_metadata: the link itself, target resolved in
-        // entry_from_metadata.
-        let meta = std::fs::symlink_metadata(&item_path)
+        // DirEntry::metadata is symlink_metadata without
+        // re-walking the path.
+        let meta = item
+            .metadata()
             .map_err(|e| SftpError::local(&item_path.display().to_string(), &e))?;
         entries.push(entry_from_metadata(
             item.file_name().to_string_lossy().into_owned(),
@@ -140,11 +153,31 @@ pub fn delete_local(path: &str) -> Result<usize> {
         std::fs::remove_file(path).map_err(|e| SftpError::local(path, &e))?;
         return Ok(1);
     }
+    delete_dir_contents(Path::new(path))
+}
+
+/// Recursive delete from directory entries directly: the old
+/// walk built a full listing (stat + symlink resolution per
+/// entry) and then re-stat'ed every child to delete it.
+fn delete_dir_contents(dir: &Path) -> Result<usize> {
     let mut removed = 0;
-    for child in list_local(path)? {
-        removed += delete_local(&child.path)?;
+    let read_dir =
+        std::fs::read_dir(dir).map_err(|e| SftpError::local(&dir.display().to_string(), &e))?;
+    for item in read_dir {
+        let item = item.map_err(|e| SftpError::local(&dir.display().to_string(), &e))?;
+        let item_path = item.path();
+        let file_type = item
+            .file_type()
+            .map_err(|e| SftpError::local(&item_path.display().to_string(), &e))?;
+        if file_type.is_dir() {
+            removed += delete_dir_contents(&item_path)?;
+        } else {
+            std::fs::remove_file(&item_path)
+                .map_err(|e| SftpError::local(&item_path.display().to_string(), &e))?;
+            removed += 1;
+        }
     }
-    std::fs::remove_dir(path).map_err(|e| SftpError::local(path, &e))?;
+    std::fs::remove_dir(dir).map_err(|e| SftpError::local(&dir.display().to_string(), &e))?;
     Ok(removed + 1)
 }
 

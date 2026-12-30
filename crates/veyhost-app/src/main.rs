@@ -104,6 +104,7 @@ mod settings_page;
 mod shell;
 mod shell_dialogs;
 mod shell_hosts;
+mod shell_idle;
 mod shell_render;
 mod shell_types;
 mod shortcuts;
@@ -282,102 +283,110 @@ fn main() {
             _ => {}
         }
     }
+    // The data dir is resolved exactly once and handed to the
+    // shell: resolving it probes the environment and the exe
+    // directory (portable mode), and startup used to repeat that
+    // for the crash hook, appearance, vault, fleet and update
+    // settings separately.
+    let data_dir = veyhost_store::data_dir();
     // Crash log next to the vault file, installed before anything
     // can panic: a double-clicked GUI app has no terminal, so the
     // log file (and the next-launch banner) is the only evidence.
-    if let Some(data_dir) = veyhost_store::vault_path().parent() {
-        crash::install_panic_hook(data_dir.to_path_buf());
-    }
+    crash::install_panic_hook(data_dir.clone());
     // This build runs, so the previous version's rollback copy
     // from the last update can go (Stage 5).
     if let Ok(exe) = veyhost_update::update_target_exe() {
         veyhost_update::cleanup_backup(&exe);
     }
-    application().with_assets(AppAssets).run(|cx: &mut App| {
-        // Keyboard is a first-class citizen: Tab order is explicit on every
-        // interactive element, Ctrl+1..8 switch workspace tabs (Argus uses
-        // Ctrl+1..9 for pages), Ctrl+K focuses search. Keyboard-initiated
-        // actions never animate. Tab/Shift-Tab are bound unconditionally;
-        // while the terminal captures the keyboard their handlers
-        // propagate instead of traversing, so the shell gets completion
-        // (issue #118, see `tab_key_action`).
-        cx.bind_keys([
-            KeyBinding::new("tab", FocusNext, None),
-            KeyBinding::new("shift-tab", FocusPrev, None),
-            KeyBinding::new("ctrl-k", FocusSearch, None),
-            // Search chord that also works from inside the terminal,
-            // where Ctrl+K belongs to the remote shell.
-            KeyBinding::new("ctrl-shift-k", FocusSearchAlt, None),
-            // New-tab page (search + recent connections). Ctrl+T
-            // is transpose-chars inside the terminal, so the
-            // handler ignores it there; Ctrl+Shift+K opens the
-            // page from inside the terminal instead.
-            KeyBinding::new("ctrl-t", NewTab, None),
-            KeyBinding::new("ctrl-1", TabTerminal, None),
-            KeyBinding::new("ctrl-2", TabFiles, None),
-            KeyBinding::new("ctrl-3", TabMonitor, None),
-            KeyBinding::new("ctrl-4", TabDocker, None),
-            KeyBinding::new("ctrl-5", TabServices, None),
-            KeyBinding::new("ctrl-6", TabLogs, None),
-            KeyBinding::new("ctrl-7", TabNetwork, None),
-            KeyBinding::new("ctrl-8", TabOps, None),
-            KeyBinding::new("ctrl-shift-l", ToggleTheme, None),
-            KeyBinding::new("ctrl-q", Quit, None),
-        ]);
+    application()
+        .with_assets(AppAssets)
+        .run(move |cx: &mut App| {
+            // Keyboard is a first-class citizen: Tab order is explicit on every
+            // interactive element, Ctrl+1..8 switch workspace tabs (Argus uses
+            // Ctrl+1..9 for pages), Ctrl+K focuses search. Keyboard-initiated
+            // actions never animate. Tab/Shift-Tab are bound unconditionally;
+            // while the terminal captures the keyboard their handlers
+            // propagate instead of traversing, so the shell gets completion
+            // (issue #118, see `tab_key_action`).
+            cx.bind_keys([
+                KeyBinding::new("tab", FocusNext, None),
+                KeyBinding::new("shift-tab", FocusPrev, None),
+                KeyBinding::new("ctrl-k", FocusSearch, None),
+                // Search chord that also works from inside the terminal,
+                // where Ctrl+K belongs to the remote shell.
+                KeyBinding::new("ctrl-shift-k", FocusSearchAlt, None),
+                // New-tab page (search + recent connections). Ctrl+T
+                // is transpose-chars inside the terminal, so the
+                // handler ignores it there; Ctrl+Shift+K opens the
+                // page from inside the terminal instead.
+                KeyBinding::new("ctrl-t", NewTab, None),
+                KeyBinding::new("ctrl-1", TabTerminal, None),
+                KeyBinding::new("ctrl-2", TabFiles, None),
+                KeyBinding::new("ctrl-3", TabMonitor, None),
+                KeyBinding::new("ctrl-4", TabDocker, None),
+                KeyBinding::new("ctrl-5", TabServices, None),
+                KeyBinding::new("ctrl-6", TabLogs, None),
+                KeyBinding::new("ctrl-7", TabNetwork, None),
+                KeyBinding::new("ctrl-8", TabOps, None),
+                KeyBinding::new("ctrl-shift-l", ToggleTheme, None),
+                KeyBinding::new("ctrl-q", Quit, None),
+            ]);
 
-        // Persisted appearance, loaded once: glass must be set at
-        // window creation for the backdrop to exist from the
-        // first frame (issue #37), and the window geometry is
-        // restored from the last run (issue #74).
-        // `VEYHOST_SIZE` (screenshot affordance) wins over the
-        // saved geometry and centers as before.
-        let appearance = veyhost_store::vault_path()
-            .parent()
-            .map(|dir| settings::AppearanceSettings::load(&settings::settings_path(dir)))
-            .unwrap_or_default();
-        let glass = match std::env::var("VEYHOST_GLASS").as_deref() {
-            Ok("1") => true,
-            Ok("0") => false,
-            _ => appearance.glass,
-        };
-        let window_bounds = if std::env::var("VEYHOST_SIZE").is_ok() {
-            let (w, h) = window_size();
-            WindowBounds::Windowed(Bounds::centered(None, size(px(w), px(h)), cx))
-        } else if let Some(saved) = appearance.window {
-            let bounds = Bounds::new(
-                point(px(saved.x), px(saved.y)),
-                size(px(saved.width), px(saved.height)),
-            );
-            if saved.maximized {
-                WindowBounds::Maximized(bounds)
+            // Persisted appearance, loaded once: glass must be set at
+            // window creation for the backdrop to exist from the
+            // first frame (issue #37), and the window geometry is
+            // restored from the last run (issue #74).
+            // `VEYHOST_SIZE` (screenshot affordance) wins over the
+            // saved geometry and centers as before.
+            // Loaded once here and handed to the shell, which used to
+            // read and parse the same file a second time.
+            let appearance =
+                settings::AppearanceSettings::load(&settings::settings_path(&data_dir));
+            let glass = match std::env::var("VEYHOST_GLASS").as_deref() {
+                Ok("1") => true,
+                Ok("0") => false,
+                _ => appearance.glass,
+            };
+            let window_bounds = if std::env::var("VEYHOST_SIZE").is_ok() {
+                let (w, h) = window_size();
+                WindowBounds::Windowed(Bounds::centered(None, size(px(w), px(h)), cx))
+            } else if let Some(saved) = appearance.window {
+                let bounds = Bounds::new(
+                    point(px(saved.x), px(saved.y)),
+                    size(px(saved.width), px(saved.height)),
+                );
+                if saved.maximized {
+                    WindowBounds::Maximized(bounds)
+                } else {
+                    WindowBounds::Windowed(bounds)
+                }
             } else {
-                WindowBounds::Windowed(bounds)
-            }
-        } else {
-            let (w, h) = window_size();
-            WindowBounds::Windowed(Bounds::centered(None, size(px(w), px(h)), cx))
-        };
-        cx.open_window(
-            WindowOptions {
-                titlebar: Some(TitlebarOptions {
-                    title: Some("Veyhost".into()),
+                let (w, h) = window_size();
+                WindowBounds::Windowed(Bounds::centered(None, size(px(w), px(h)), cx))
+            };
+            cx.open_window(
+                WindowOptions {
+                    titlebar: Some(TitlebarOptions {
+                        title: Some("Veyhost".into()),
+                        ..Default::default()
+                    }),
+                    // Linux: ask the compositor/WM for server-side
+                    // decorations (header + close/min/max). Where the
+                    // platform forces client decorations (GNOME
+                    // Wayland), the shell draws its own controls.
+                    window_decorations: Some(WindowDecorations::Server),
+                    window_background: theme::glass_background_appearance(glass),
+                    window_bounds: Some(window_bounds),
+                    // Regions have minimums; below ~960px the inspector
+                    // collapses instead of crushing the workspace.
+                    window_min_size: Some(size(px(880.), px(560.))),
                     ..Default::default()
-                }),
-                // Linux: ask the compositor/WM for server-side
-                // decorations (header + close/min/max). Where the
-                // platform forces client decorations (GNOME
-                // Wayland), the shell draws its own controls.
-                window_decorations: Some(WindowDecorations::Server),
-                window_background: theme::glass_background_appearance(glass),
-                window_bounds: Some(window_bounds),
-                // Regions have minimums; below ~960px the inspector
-                // collapses instead of crushing the workspace.
-                window_min_size: Some(size(px(880.), px(560.))),
-                ..Default::default()
-            },
-            |window, cx| cx.new(|cx| shell::Shell::new(window, cx)),
-        )
-        .detach_and_log_err(cx);
-        cx.activate(true);
-    });
+                },
+                move |window, cx| {
+                    cx.new(move |cx| shell::Shell::new(window, cx, data_dir.clone(), appearance))
+                },
+            )
+            .detach_and_log_err(cx);
+            cx.activate(true);
+        });
 }

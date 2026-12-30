@@ -19,7 +19,7 @@ use uuid::Uuid;
 use crate::components::*;
 use crate::distro::{distro_label, distro_tile};
 use crate::session::SessionState;
-use crate::shell::{MainView, Shell, Tab};
+use crate::shell::{MainView, Shell, Tab, contains_ignore_case, host_matches_query};
 use crate::theme::*;
 
 /// One selectable row on the new-tab page.
@@ -127,21 +127,25 @@ impl Shell {
         let query = self.new_tab_query.trim().to_lowercase();
         let hosts = self.hosts();
         let now = chrono::Utc::now();
+        // Once per render, not once per row.
+        let vault_label = self.vault_label();
         let mut rows = Vec::new();
 
         if !query.is_empty() {
             for session in &self.term_sessions {
-                let title = session.title.clone().unwrap_or_default();
-                if session.host_name.to_lowercase().contains(&query)
-                    || title.to_lowercase().contains(&query)
-                    || session.address_label.to_lowercase().contains(&query)
+                if contains_ignore_case(&session.host_name, &query)
+                    || session
+                        .title
+                        .as_deref()
+                        .is_some_and(|title| contains_ignore_case(title, &query))
+                    || contains_ignore_case(&session.address_label, &query)
                 {
                     rows.push(NewTabRow {
                         item: NewTabItem::Session(session.id),
                         section: "Open tabs",
                         name: session.host_name.clone(),
                         detail: session.address_label.clone(),
-                        origin: self.vault_label(),
+                        origin: vault_label.clone(),
                         meta: Some(format!("Open tab · {}", session.state.label())),
                         connected: session.state == SessionState::Connected,
                     });
@@ -161,7 +165,7 @@ impl Shell {
             } else {
                 format!("ssh {}@{}:{}", host.username, host.address, host.port)
             },
-            origin: format!("{} · {}", self.vault_label(), host.group),
+            origin: format!("{vault_label} · {}", host.group),
             meta: host.last_connected_at.map(|at| relative_time(at, now)),
             connected: host.online,
         };
@@ -184,13 +188,7 @@ impl Shell {
                 }
             }
         } else {
-            for host in hosts.iter().filter(|h| {
-                h.name.to_lowercase().contains(&query)
-                    || h.address.to_lowercase().contains(&query)
-                    || h.username.to_lowercase().contains(&query)
-                    || h.group.to_lowercase().contains(&query)
-                    || h.tags.iter().any(|t| t.to_lowercase().contains(&query))
-            }) {
+            for host in hosts.iter().filter(|h| host_matches_query(h, &query)) {
                 rows.push(host_row(host, "Hosts"));
             }
         }
@@ -569,29 +567,26 @@ impl Shell {
 // button does. Edit/delete live on the card, delete confirms.
 
 impl Shell {
-    /// Hosts matching the quick field as a filter. An explicit
-    /// ssh target (`user@host`, `ssh …`) is not a filter — the
-    /// full list stays and the hint line names the target.
-    pub(crate) fn hosts_page_filtered(&self) -> Vec<(usize, crate::shell::HostInfo)> {
+    /// Indices (into `hosts()`) of hosts matching the quick
+    /// field as a filter. An explicit ssh target (`user@host`,
+    /// `ssh …`) is not a filter — the full list stays and the
+    /// hint line names the target. Indices only: this runs per
+    /// render and used to clone every matching `HostInfo`
+    /// (all strings and tags) plus lowercase every field.
+    pub(crate) fn hosts_page_filtered(&self) -> Vec<usize> {
         let hosts = self.hosts();
         let query = self.quick_query.trim().to_lowercase();
         if query.is_empty()
             || veyhost_store::parse_quick_connect(&self.quick_query)
                 .is_ok_and(|target| target.explicit)
         {
-            return hosts.iter().cloned().enumerate().collect();
+            return (0..hosts.len()).collect();
         }
         hosts
             .iter()
-            .cloned()
             .enumerate()
-            .filter(|(_, h)| {
-                h.name.to_lowercase().contains(&query)
-                    || h.address.to_lowercase().contains(&query)
-                    || h.username.to_lowercase().contains(&query)
-                    || h.group.to_lowercase().contains(&query)
-                    || h.tags.iter().any(|t| t.to_lowercase().contains(&query))
-            })
+            .filter(|(_, h)| host_matches_query(h, &query))
+            .map(|(index, _)| index)
             .collect()
     }
 
@@ -646,8 +641,7 @@ impl Shell {
             Ok(target) => target,
             Err(error) => {
                 // Not a target at all: maybe it filters to a host.
-                if let Some((index, _)) = self.hosts_page_filtered().first() {
-                    let index = *index;
+                if let Some(index) = self.hosts_page_filtered().first().copied() {
                     self.quick_query.clear();
                     self.quick_cursor = 0;
                     self.quick_error = None;
@@ -660,9 +654,8 @@ impl Shell {
             }
         };
         if !target.explicit
-            && let Some((index, _)) = self.hosts_page_filtered().first()
+            && let Some(index) = self.hosts_page_filtered().first().copied()
         {
-            let index = *index;
             self.quick_query.clear();
             self.quick_cursor = 0;
             self.quick_error = None;
@@ -1102,8 +1095,9 @@ impl Shell {
     }
 
     pub(crate) fn hosts_page(&self, cx: &mut Context<Self>) -> Div {
+        let hosts = self.hosts();
         let filtered = self.hosts_page_filtered();
-        let total = self.hosts().len();
+        let total = hosts.len();
         let list = self.hosts_view == veyhost_store::HostsView::List;
         // Live hint for an explicit target; inline error after a
         // failed submit. Neither is ever a fake success.
@@ -1342,8 +1336,8 @@ impl Shell {
                     .when(list, |el| el.flex_col()),
                 &self.hosts_grid_focus,
             );
-            for (index, host) in &filtered {
-                grid = grid.child(self.host_card(cx, *index, host, list));
+            for index in &filtered {
+                grid = grid.child(self.host_card(cx, *index, &hosts[*index], list));
             }
             // focus_ring returns Stateful<Div>; wrap to Div.
             div().flex().flex_col().child(grid)
@@ -1351,7 +1345,7 @@ impl Shell {
         // Fleet dashboard (#105/#108): live-host summary plus
         // only the abnormal hosts, enriched in fleet_ui.
         let health = self.fleet_health();
-        let exceptions = self.fleet_exceptions_now();
+        let exceptions = self.fleet_exceptions_for(&health);
         if !health.is_empty() {
             let live = health.iter().filter(|(_, h)| h.reachable).count();
             let mut strip = div()

@@ -30,6 +30,22 @@ use crate::session::DockerResourceAction;
 use crate::shell::{Confirm, Shell};
 use crate::theme::*;
 
+/// Render cap like the containers table (a Div per row):
+/// resource tables render a window; switcher counts stay true.
+const MAX_RESOURCE_ROWS: usize = 200;
+
+fn capped_footer(total: usize, noun: &str) -> Option<Div> {
+    (total > MAX_RESOURCE_ROWS).then(|| {
+        div()
+            .px_3()
+            .py_2()
+            .text_color(rgb(text_muted()))
+            .child(format!(
+                "Showing first {MAX_RESOURCE_ROWS} of {total} {noun} — filter to narrow."
+            ))
+    })
+}
+
 fn fmt_created_unix(created: i64) -> String {
     if created <= 0 {
         return "—".into();
@@ -543,8 +559,12 @@ impl Shell {
                 format!("No images match “{}”.", self.docker_query)
             }));
         }
-        for (index, image) in images {
+        let total = images.len();
+        for (index, image) in images.into_iter().take(MAX_RESOURCE_ROWS) {
             rows = rows.child(self.docker_image_row(cx, host_id, index, image, docker, wide));
+        }
+        if let Some(footer) = capped_footer(total, "images") {
+            rows = rows.child(footer);
         }
         table = table.child(scroll_area(
             &self.scroll_state("docker-image-rows"),
@@ -739,7 +759,8 @@ impl Shell {
                 format!("No volumes match “{}”.", self.docker_query)
             }));
         }
-        for (index, volume) in volumes {
+        let total = volumes.len();
+        for (index, volume) in volumes.into_iter().take(MAX_RESOURCE_ROWS) {
             let selected = docker.selected_volume.as_deref() == Some(&volume.name);
             let name = volume.name.clone();
             let remove_name = volume.name.clone();
@@ -837,6 +858,9 @@ impl Shell {
                 ),
             );
         }
+        if let Some(footer) = capped_footer(total, "volumes") {
+            rows = rows.child(footer);
+        }
         table = table.child(scroll_area(
             &self.scroll_state("docker-volume-rows"),
             div().flex_1().min_h(px(0.)),
@@ -895,7 +919,8 @@ impl Shell {
                 format!("No networks match “{}”.", self.docker_query)
             }));
         }
-        for (index, network) in networks {
+        let total = networks.len();
+        for (index, network) in networks.into_iter().take(MAX_RESOURCE_ROWS) {
             let selected = docker.selected_network.as_deref() == Some(&network.id);
             let network_id = network.id.clone();
             let remove_id = network.id.clone();
@@ -994,6 +1019,9 @@ impl Shell {
             }
             rows = rows.child(row.child(actions));
         }
+        if let Some(footer) = capped_footer(total, "networks") {
+            rows = rows.child(footer);
+        }
         table = table.child(scroll_area(
             &self.scroll_state("docker-network-rows"),
             div().flex_1().min_h(px(0.)),
@@ -1004,20 +1032,68 @@ impl Shell {
 
     // ---------- compose ----------
 
+    /// Containers for a Compose project/service, resolved at
+    /// click time (render used to clone them into every button
+    /// on every frame).
+    fn compose_containers(
+        &self,
+        host_id: Uuid,
+        project: &str,
+        service: Option<&str>,
+    ) -> Vec<veyhost_docker::ContainerSummary> {
+        let Some(docker) = self.docker.get(&host_id) else {
+            return Vec::new();
+        };
+        let Some(project) = docker.projects().iter().find(|p| p.name == project) else {
+            return Vec::new();
+        };
+        match service {
+            Some(service) => project
+                .service(service)
+                .map(|service| service.containers.clone())
+                .unwrap_or_default(),
+            None => project.containers().into_iter().cloned().collect(),
+        }
+    }
+
+    /// Project networks for Compose down, resolved at click
+    /// time (labelled, or `<project>_default`/`-default`).
+    fn compose_project_networks(&self, host_id: Uuid, project: &str) -> Vec<(String, String)> {
+        let default_underscore = format!("{project}_default");
+        let default_dash = format!("{project}-default");
+        self.docker
+            .get(&host_id)
+            .and_then(|docker| docker.resources.as_ref())
+            .map(|resources| {
+                resources
+                    .networks
+                    .iter()
+                    .filter(|network| {
+                        network
+                            .labels
+                            .get("com.docker.compose.project")
+                            .is_some_and(|owner| owner == project)
+                            || network.name == default_underscore
+                            || network.name == default_dash
+                    })
+                    .map(|network| (network.id.clone(), network.name.clone()))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     fn compose_action_buttons(
         &self,
         cx: &mut Context<Self>,
         host_id: Uuid,
         index: usize,
         label: String,
-        containers: Vec<veyhost_docker::ContainerSummary>,
-        project_networks: Vec<(String, String)>,
+        project: String,
+        service: Option<String>,
     ) -> Div {
         let mut actions = div().flex_shrink_0().flex().items_center().gap_1();
-        // Up: start existing containers (direct, non-destructive).
         {
-            let containers = containers.clone();
-            let label = label.clone();
+            let (label, project, service) = (label.clone(), project.clone(), service.clone());
             actions = actions.child(
                 row_action(
                     ("compose-up", index),
@@ -1026,12 +1102,13 @@ impl Shell {
                     false,
                 )
                 .on_click(cx.listener(move |this, _, _, cx| {
+                    let containers = this.compose_containers(host_id, &project, service.as_deref());
                     this.docker_run_resource_action(
                         host_id,
                         format!("Up {label}…"),
                         DockerResourceAction::Compose {
                             label: label.clone(),
-                            containers: containers.clone(),
+                            containers,
                             action: ComposeAction::Up,
                             project_networks: Vec::new(),
                         },
@@ -1040,10 +1117,8 @@ impl Shell {
                 })),
             );
         }
-        // Restart: confirm (connections drop).
         {
-            let containers = containers.clone();
-            let label = label.clone();
+            let (label, project, service) = (label.clone(), project.clone(), service.clone());
             actions = actions.child(
                 row_action(
                     ("compose-restart", index),
@@ -1052,10 +1127,11 @@ impl Shell {
                     false,
                 )
                 .on_click(cx.listener(move |this, _, _, cx| {
+                    let containers = this.compose_containers(host_id, &project, service.as_deref());
                     this.confirm = Some(Confirm::DockerCompose {
                         host_id,
                         label: label.clone(),
-                        containers: containers.clone(),
+                        containers,
                         action: ComposeAction::Restart,
                         project_networks: Vec::new(),
                     });
@@ -1063,10 +1139,8 @@ impl Shell {
                 })),
             );
         }
-        // Pull: distinct service images with progress.
         {
-            let containers = containers.clone();
-            let label = label.clone();
+            let (label, project, service) = (label.clone(), project.clone(), service.clone());
             actions = actions.child(
                 row_action(
                     ("compose-pull", index),
@@ -1075,33 +1149,37 @@ impl Shell {
                     false,
                 )
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    this.docker_compose_pull(host_id, label.clone(), containers.clone());
+                    let containers = this.compose_containers(host_id, &project, service.as_deref());
+                    this.docker_compose_pull(host_id, label.clone(), containers);
                     cx.notify();
                 })),
             );
         }
-        // Down: confirm with the boundary named.
-        {
-            let label = label.clone();
-            actions = actions.child(
-                row_action(
-                    ("compose-down", index),
-                    IconName::Square,
-                    &format!("Down {label} (stop and remove containers)"),
-                    true,
-                )
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.confirm = Some(Confirm::DockerCompose {
-                        host_id,
-                        label: label.clone(),
-                        containers: containers.clone(),
-                        action: ComposeAction::Down,
-                        project_networks: project_networks.clone(),
-                    });
-                    cx.notify();
-                })),
-            );
-        }
+        actions = actions.child(
+            row_action(
+                ("compose-down", index),
+                IconName::Square,
+                &format!("Down {label} (stop and remove containers)"),
+                true,
+            )
+            .on_click(cx.listener(move |this, _, _, cx| {
+                let containers = this.compose_containers(host_id, &project, service.as_deref());
+                // Project networks: project-level down only.
+                let project_networks = if service.is_none() {
+                    this.compose_project_networks(host_id, &project)
+                } else {
+                    Vec::new()
+                };
+                this.confirm = Some(Confirm::DockerCompose {
+                    host_id,
+                    label: label.clone(),
+                    containers,
+                    action: ComposeAction::Down,
+                    project_networks,
+                });
+                cx.notify();
+            })),
+        );
         actions
     }
 
@@ -1163,33 +1241,12 @@ impl Shell {
                 format!("No Compose projects match “{}”.", self.docker_query)
             }));
         }
+        let total = visible.len();
         let mut action_index = 0usize;
-        for (_, project) in visible {
+        for (_, project) in visible.into_iter().take(MAX_RESOURCE_ROWS) {
             let project_selected = docker.selected_project.as_deref() == Some(&project.name)
                 && docker.selected_service.is_none();
             let project_name = project.name.clone();
-            let project_containers: Vec<_> = project.containers().into_iter().cloned().collect();
-            // Project networks: labelled for this project, or the
-            // conventional <project>_default / <project>-default.
-            let project_networks: Vec<(String, String)> = docker
-                .resources
-                .as_ref()
-                .map(|resources| {
-                    resources
-                        .networks
-                        .iter()
-                        .filter(|network| {
-                            network
-                                .labels
-                                .get("com.docker.compose.project")
-                                .is_some_and(|owner| owner == &project.name)
-                                || network.name == format!("{}_default", project.name)
-                                || network.name == format!("{}-default", project.name)
-                        })
-                        .map(|network| (network.id.clone(), network.name.clone()))
-                        .collect()
-                })
-                .unwrap_or_default();
             let header_index = action_index;
             action_index += 1;
             rows = rows.child(
@@ -1236,8 +1293,8 @@ impl Shell {
                                     )
                                     .child(chip(
                                         project.state_label(),
-                                        if project.running() == project.total()
-                                            && project.total() > 0
+                                        if project.running() > 0
+                                            && project.running() == project.total()
                                         {
                                             success()
                                         } else if project.running() > 0 {
@@ -1286,8 +1343,8 @@ impl Shell {
                         host_id,
                         header_index,
                         project.name.clone(),
-                        project_containers,
-                        project_networks,
+                        project.name.clone(),
+                        None,
                     )),
             );
             for service in &project.services {
@@ -1301,6 +1358,9 @@ impl Shell {
                 ));
                 action_index += 1;
             }
+        }
+        if let Some(footer) = capped_footer(total, "projects") {
+            rows = rows.child(footer);
         }
         table = table.child(scroll_area(
             &self.scroll_state("docker-compose-rows"),
@@ -1319,8 +1379,10 @@ impl Shell {
         service: &ComposeService,
         docker: &HostDocker,
     ) -> Stateful<Div> {
-        let selected =
-            docker.selected_service.as_ref() == Some(&(project.name.clone(), service.name.clone()));
+        let selected = docker
+            .selected_service
+            .as_ref()
+            .is_some_and(|(p, s)| p == &project.name && s == &service.name);
         let project_name = project.name.clone();
         let service_name = service.name.clone();
         let mut container_chips = div().flex().items_center().gap_1().flex_wrap();
@@ -1421,8 +1483,8 @@ impl Shell {
                 host_id,
                 index,
                 format!("{} / {}", project.name, service.name),
-                service.containers.clone(),
-                Vec::new(),
+                project.name.clone(),
+                Some(service.name.clone()),
             ))
     }
 

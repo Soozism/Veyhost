@@ -17,9 +17,9 @@ use gpui::{Context, FocusHandle, KeyDownEvent, Task, Window, WindowAppearance, p
 
 use uuid::Uuid;
 use veyhost_store::{
-    HostDraft, IdentityAuthDraft, IdentityDraft, UnlockedVault, create_vault, generate_ed25519,
-    generate_rsa, import_certificate_file, import_private_key_file, unlock_vault,
-    unlock_vault_with_recovery, vault_exists, vault_path,
+    HostDraft, IdentityAuthDraft, IdentityDraft, UnlockedVault, VAULT_FILE_NAME, create_vault,
+    generate_ed25519, generate_rsa, import_certificate_file, import_private_key_file, unlock_vault,
+    unlock_vault_with_recovery, vault_exists,
 };
 use zeroize::{Zeroize, Zeroizing};
 
@@ -41,8 +41,8 @@ use crate::theme::*;
 use crate::shell_types::dev_connect_name;
 pub(crate) use crate::shell_types::{
     Confirm, FOCUS_TABS, HostInfo, HostKeyQueue, MainView, NAV, TABS, Tab, TabKeyAction,
-    cycle_index, distro_from_facts, escape_exits_focus, expand_home, host_matches_query,
-    is_focus_tab, tab_key_action,
+    contains_ignore_case, cycle_index, distro_from_facts, escape_exits_focus, expand_home,
+    host_matches_query, is_focus_tab, tab_key_action,
 };
 #[cfg(debug_assertions)]
 use crate::shell_types::{dev_send_env, dev_trust_host_key_env, dev_unlock_password_env};
@@ -193,6 +193,10 @@ pub(crate) struct Shell {
     pub recordings: Recordings,
     pub last_cast: Option<(String, veyhost_terminal::cast::Cast)>,
     pub replay: Option<veyhost_terminal::cast::CastPlayer>,
+    /// Reused replay snapshot buffer + painted geometry (the
+    /// replay canvas used to allocate both every frame).
+    pub replay_snapshot: Rc<RefCell<crate::terminal_view::PaneSnapshot>>,
+    pub replay_geometry: Rc<RefCell<Option<crate::terminal_view::TermGeometry>>>,
     pub replay_name: String,
     pub replay_last_tick: Option<Instant>,
     pub replay_bar_bounds: Rc<RefCell<Option<(f32, f32)>>>,
@@ -205,6 +209,13 @@ pub(crate) struct Shell {
     pub chart_entities: [gpui::Entity<crate::charts::FlowChart>; 5],
     /// Cached sorted process rows (issue #86, see monitor.rs).
     pub proc_rows_cache: RefCell<Option<crate::monitor::ProcRowsCache>>,
+    /// Reused chart-series scratch (one buffer for all five
+    /// overview charts, refilled at chart-frame cadence).
+    pub chart_scratch: Vec<Option<f32>>,
+    /// Descendant pids for the selected process, cached by
+    /// (host, sample count, pid) so renders do not rebuild the
+    /// process adjacency map every frame.
+    pub proc_tree_cache: RefCell<Option<(Uuid, u64, u32, std::rc::Rc<Vec<u32>>)>>,
     /// Cached `hosts()` list keyed by a fingerprint of every
     /// input `HostInfo` is derived from. Render asked for the
     /// list several times per frame and each call cloned every
@@ -347,9 +358,9 @@ pub(crate) struct Shell {
     /// and every later render of that region reuses it, keeping
     /// scroll position across frames and tab switches.
     pub scroll_states: RefCell<HashMap<String, ScrollState>>,
-    /// Reused per-pane snapshot buffers (issue #38): the canvas
-    /// closure holds an Rc clone for one frame; next render
-    /// refills the same allocation when it is uniquely owned.
+    /// Reused per-pane snapshot buffers (issue #38), shared
+    /// with the canvas closure and refilled in place only when
+    /// the terminal generation changes.
     pub term_snapshots: SnapshotCache,
     /// Session whose pane is mouse-selecting, if any.
     pub term_selecting: Option<u64>,
@@ -467,7 +478,12 @@ impl Drop for Shell {
 }
 
 impl Shell {
-    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        data_dir: PathBuf,
+        mut appearance: AppearanceSettings,
+    ) -> Self {
         let tab = match std::env::var("VEYHOST_TAB").as_deref() {
             Ok("terminal") => Tab::Terminal,
             Ok("monitor") => Tab::Monitor,
@@ -487,10 +503,11 @@ impl Shell {
 
         // Adaptive ticker (issue #38): frame rate only while
         // something actually animates (monitor chart flow, a
-        // pending terminal resize); otherwise it sleeps — 100 ms
-        // with a live terminal, 250 ms on Docker/Files, 1 s for
-        // data-age text, up to 5 s fully idle, and 1 s with no
-        // repaints while the window is inactive. Chart flow
+        // pending terminal resize); otherwise it sleeps until
+        // the next real deadline, up to 5 s fully idle — a live
+        // but quiet terminal costs no wakeups, since output
+        // arrives on the session-event channel. See
+        // shell_idle::ticker_delay_ms for the policy. Chart flow
         // repaints on interpolation frames between 480 ms data
         // samples; reduced motion steps sample-to-sample.
         let ticker = cx.spawn_in(window, async move |this, cx| {
@@ -524,7 +541,9 @@ impl Shell {
                     {
                         this.sync_schedule(true);
                     }
-                    if sync_changed || update_changed || ai_changed {
+                    // No repaint while inactive: activation
+                    // repaints once with the drained state.
+                    if this.window_active && (sync_changed || update_changed || ai_changed) {
                         cx.notify();
                     }
                     // Auto-lock: idle means no keyboard or mouse-click
@@ -541,8 +560,11 @@ impl Shell {
                     // Files tab: make sure the shown host's panes are
                     // loading (covers host switches and reconnects
                     // while the tab is open; ensure_files no-ops
-                    // when everything is already loaded).
-                    if this.tab == Tab::Files
+                    // when everything is already loaded). Not while
+                    // inactive: tab/host switches already ensure,
+                    // and this backstop runs on return.
+                    if this.window_active
+                        && this.tab == Tab::Files
                         && let Some(host_id) = this.files_host_id()
                     {
                         let needs = match this.files.get(&host_id) {
@@ -579,7 +601,8 @@ impl Shell {
                     // Files/Git sub-tab: keep discovery/snapshot
                     // loading (connect, host switch, SFTP home
                     // arriving); ensure_git no-ops when loaded.
-                    if this.tab == Tab::Files
+                    if this.window_active
+                        && this.tab == Tab::Files
                         && let Some(host_id) = this.files_host_id()
                         && this
                             .files
@@ -634,8 +657,14 @@ impl Shell {
                             }
                         }
                     }
-                    // Live tunnel traffic while any tunnel runs.
-                    if !this.tunnels_ui.running.is_empty()
+                    // Live tunnel traffic, only while the tunnels
+                    // page (the one surface that shows counters)
+                    // is on screen in an active window. Counters
+                    // are cumulative, so resuming on return loses
+                    // nothing.
+                    if this.window_active
+                        && this.nav == 2
+                        && !this.tunnels_ui.running.is_empty()
                         && this.last_tunnel_poll.elapsed() >= Duration::from_secs(1)
                     {
                         this.last_tunnel_poll = Instant::now();
@@ -811,16 +840,16 @@ impl Shell {
         let term_pane_focus: Vec<FocusHandle> = (0..MAX_PANES)
             .map(|i| cx.focus_handle().tab_index(55 + i as isize).tab_stop(true))
             .collect();
-        let vault_path = vault_path();
+        let vault_path = data_dir.join(VAULT_FILE_NAME);
         let vault_exists = vault_exists(&vault_path);
-        let biometric_slot_present = veyhost_store::vault_has_biometric(&vault_path);
-        // Persisted appearance (issues #36/#37); the VEYHOST_* env
-        // affordances override it for screenshots without persisting.
-        let appearance_path = vault_path
-            .parent()
-            .map(settings_path)
-            .unwrap_or_else(|| PathBuf::from("appearance.settings"));
-        let mut appearance = AppearanceSettings::load(&appearance_path);
+        // Only a vault that exists can carry a biometric slot;
+        // skip the header scan on first run.
+        let biometric_slot_present =
+            vault_exists && veyhost_store::vault_has_biometric(&vault_path);
+        // Persisted appearance (issues #36/#37), loaded once in
+        // main and handed in; the VEYHOST_* env affordances
+        // override it for screenshots without persisting.
+        let appearance_path = settings_path(&data_dir);
         match std::env::var("VEYHOST_THEME").as_deref() {
             Ok("light") => appearance.theme_pref = ThemePref::Light,
             Ok("system") => appearance.theme_pref = ThemePref::System,
@@ -889,22 +918,28 @@ impl Shell {
         // caret after the prefilled text.
         let quick_query = std::env::var("VEYHOST_QUICK").unwrap_or_default();
         let quick_cursor = quick_query.len();
-        let crash_notice = vault_path
-            .parent()
-            .and_then(crate::crash::pending_crash_log);
+        let crash_notice = crate::crash::pending_crash_log(&data_dir);
         // Fleet history/incidents/baselines from the local store
         // (#105): history seeds the in-memory map so forecast and
-        // why-slow work across restarts.
-        let fleet = crate::fleet_ui::FleetUi::load();
-        let host_history: std::collections::HashMap<
+        // why-slow work across restarts. The points are moved,
+        // not cloned — `save_fleet` writes them back into the
+        // store before saving, and entries whose key is not a
+        // host id stay in the store untouched.
+        let mut fleet = crate::fleet_ui::FleetUi::load_in(&data_dir);
+        let mut host_history: std::collections::HashMap<
             Uuid,
             Vec<veyhost_monitor::fleet::StoredPoint>,
-        > = fleet
+        > = std::collections::HashMap::new();
+        fleet
             .store
             .history
-            .iter()
-            .filter_map(|(id, points)| Uuid::parse_str(id).ok().map(|id| (id, points.clone())))
-            .collect();
+            .retain(|id, points| match Uuid::parse_str(id) {
+                Ok(id) => {
+                    host_history.insert(id, std::mem::take(points));
+                    false
+                }
+                Err(_) => true,
+            });
         let mut shell = Self {
             tab,
             nav,
@@ -1078,6 +1113,8 @@ impl Shell {
             recordings: HashMap::new(),
             last_cast: None,
             replay: None,
+            replay_snapshot: Rc::new(RefCell::new(crate::terminal_view::PaneSnapshot::default())),
+            replay_geometry: Rc::new(RefCell::new(None)),
             replay_name: String::new(),
             replay_last_tick: None,
             replay_bar_bounds: Rc::new(RefCell::new(None)),
@@ -1085,6 +1122,8 @@ impl Shell {
             monitors: HashMap::new(),
             chart_entities: std::array::from_fn(|_| cx.new(|_| crate::charts::FlowChart::new(38.))),
             proc_rows_cache: RefCell::new(None),
+            chart_scratch: Vec::new(),
+            proc_tree_cache: RefCell::new(None),
             hosts_cache: RefCell::new(None),
             files: HashMap::new(),
             docker: HashMap::new(),
@@ -1108,7 +1147,7 @@ impl Shell {
             sync_focus: (0..crate::sync_ui::SYNC_FIELDS)
                 .map(|i| cx.focus_handle().tab_index(90 + i as isize).tab_stop(true))
                 .collect(),
-            update_ui: crate::update_ui::UpdateUi::new(veyhost_store::data_dir()),
+            update_ui: crate::update_ui::UpdateUi::new(data_dir.clone()),
             update_focus: (0..crate::update_ui::UPDATE_FIELDS)
                 .map(|i| cx.focus_handle().tab_index(100 + i as isize).tab_stop(true))
                 .collect(),
@@ -3775,8 +3814,24 @@ impl Shell {
                     monitor.on_sample(*sample, Instant::now(), epoch);
                     // Fleet alerts + persistent history (idea 1):
                     // fire-once threshold alerts, downsampled local
-                    // history for forecast/why-slow.
-                    if let Some(snapshot) = monitor.snapshot.clone() {
+                    // history for forecast/why-slow. Scalars only:
+                    // this used to clone the entire snapshot
+                    // (thousands of process strings on a busy
+                    // host) per sample just to release the borrow.
+                    let values = monitor.snapshot.as_ref().map(|snapshot| {
+                        (
+                            snapshot.cpu_percent,
+                            snapshot.mem.used_percent(),
+                            snapshot.headline_filesystem().map(|fs| fs.used_percent()),
+                            if snapshot.core_count == 0 {
+                                snapshot.load.one
+                            } else {
+                                snapshot.load.one / snapshot.core_count as f64
+                            },
+                        )
+                    });
+                    if let Some((cpu_percent, memory_percent, disk_percent, load_per_core)) = values
+                    {
                         let host_name = self
                             .vault
                             .as_ref()
@@ -3789,9 +3844,13 @@ impl Shell {
                             disk_percent: f64::from(self.alert_disk_percent),
                             hysteresis_percent: 5.0,
                         };
-                        let events = self
-                            .alert_engine
-                            .evaluate(&host_name, &snapshot, &thresholds);
+                        let events = self.alert_engine.evaluate_values(
+                            &host_name,
+                            cpu_percent,
+                            Some(memory_percent),
+                            disk_percent,
+                            &thresholds,
+                        );
                         for event in events {
                             self.status_message = Some(event.message.clone());
                             self.notify_alert(&event, cx);
@@ -3809,21 +3868,15 @@ impl Shell {
                         let now_unix = chrono::Utc::now().timestamp();
                         let point = veyhost_monitor::fleet::StoredPoint {
                             unix_s: now_unix,
-                            cpu_percent: snapshot.cpu_percent,
-                            memory_percent: snapshot.mem.used_percent(),
-                            disk_percent: snapshot
-                                .headline_filesystem()
-                                .map(|fs| fs.used_percent())
-                                .unwrap_or(0.0),
-                            load_per_core: if snapshot.core_count == 0 {
-                                snapshot.load.one
-                            } else {
-                                snapshot.load.one / snapshot.core_count as f64
-                            },
+                            cpu_percent,
+                            memory_percent,
+                            disk_percent: disk_percent.unwrap_or(0.0),
+                            load_per_core,
                         };
                         let history = self.host_history.entry(host_id).or_default();
                         // One stored point per minute bucket: 2 s
                         // samples would grow the map/file for nothing.
+                        let mut pushed = false;
                         if history
                             .last()
                             .is_some_and(|last| now_unix - last.unix_s < 60)
@@ -3833,8 +3886,13 @@ impl Shell {
                             }
                         } else {
                             history.push(point);
+                            pushed = true;
                         }
-                        if history.len() > 2_000 {
+                        // Only on a new bucket: gating on length
+                        // alone re-downsampled the whole history
+                        // every sample once the 7-day store passed
+                        // 2,000 points (it holds up to 10,080).
+                        if pushed && history.len() > 2_000 {
                             *history = veyhost_monitor::fleet::downsample(
                                 history,
                                 60,
@@ -3884,19 +3942,41 @@ impl Shell {
             }
             SessionEvent::Output { id, bytes } => {
                 self.record_output(id, &bytes);
-                // Feed cap (audit section 2.3): queue the bytes and
-                // feed at most 256 KiB now; the ticker drains the
-                // rest frame by frame so input stays responsive
-                // under an output flood.
+                // Feed cap (audit section 2.3): feed at most
+                // 256 KiB now; the ticker drains the rest frame
+                // by frame so input stays responsive under an
+                // output flood. When nothing is queued (the
+                // normal case) the chunk feeds straight through
+                // with no queue copy at all.
+                const MAX_PENDING: usize = 8 * 1024 * 1024;
+                let mut queued = false;
                 if let Some(session) = self.term_sessions.iter_mut().find(|t| t.id == id) {
-                    session.pending_output.extend(bytes.iter().copied());
-                    const MAX_PENDING: usize = 8 * 1024 * 1024;
-                    if session.pending_output.len() > MAX_PENDING {
-                        let excess = session.pending_output.len() - MAX_PENDING;
-                        session.pending_output.drain(..excess);
+                    if session.pending_output.is_empty() {
+                        let split = bytes.len().min(256 * 1024);
+                        let replies = feed_output_chunk(session, &bytes[..split]);
+                        if split < bytes.len() {
+                            session.pending_output.reserve(bytes.len() - split);
+                            session
+                                .pending_output
+                                .extend(bytes[split..].iter().copied());
+                            queued = true;
+                        }
+                        for reply in replies {
+                            session.send_input(reply);
+                        }
+                    } else {
+                        session.pending_output.reserve(bytes.len());
+                        session.pending_output.extend(bytes.iter().copied());
+                        if session.pending_output.len() > MAX_PENDING {
+                            let excess = session.pending_output.len() - MAX_PENDING;
+                            session.pending_output.drain(..excess);
+                        }
+                        queued = true;
                     }
                 }
-                self.drain_pending_output(id);
+                if queued {
+                    self.drain_pending_output(id);
+                }
             }
             SessionEvent::ExitStatus { id, code } => {
                 if let Some(session) = self.term_sessions.iter_mut().find(|t| t.id == id) {
@@ -4406,113 +4486,146 @@ impl Shell {
     /// session) and return how many were fed, so callers can
     /// enforce a per-batch/per-tick byte budget across sessions.
     /// `pending_output` is a `VecDeque`: front-draining a `Vec`
-    /// memmoved up to 8 MiB per chunk under a flood.
+    /// memmoved up to 8 MiB per chunk under a flood. The chunk
+    /// feeds straight from the deque's contiguous slice — no
+    /// intermediate Vec copy per drain.
     pub(crate) fn drain_pending_output_budget(&mut self, id: u64, budget: usize) -> usize {
         let mut replies: Vec<Vec<u8>> = Vec::new();
         let mut fed = 0;
         if let Some(session) = self.term_sessions.iter_mut().find(|t| t.id == id) {
             let take = session.pending_output.len().min(256 * 1024).min(budget);
             fed = take;
-            let chunk: Vec<u8> = session.pending_output.drain(..take).collect();
-            session.shell_integration.feed_output(&chunk);
-            for mark in session.osc133.feed(&chunk) {
-                session.shell_integration.apply(mark);
-            }
-            for event in session.term.feed(&chunk) {
-                match event {
-                    veyhost_terminal::TermEvent::PtyWrite(bytes) => replies.push(bytes),
-                    veyhost_terminal::TermEvent::Title(title) => {
-                        session.title = Some(title);
-                    }
-                    veyhost_terminal::TermEvent::ResetTitle => session.title = None,
-                    veyhost_terminal::TermEvent::ClipboardStore(_) => {
-                        // OSC 52 from a remote program must not
-                        // silently overwrite the local clipboard.
-                    }
-                    veyhost_terminal::TermEvent::Bell => {}
+            if take > 0 {
+                // Disjoint field borrows: the chunk slice borrows
+                // pending_output while the emulator fields mutate.
+                let crate::session::TermSession {
+                    pending_output,
+                    shell_integration,
+                    osc133,
+                    term,
+                    title,
+                    ..
+                } = session;
+                let chunk = &pending_output.make_contiguous()[..take];
+                shell_integration.feed_output(chunk);
+                for mark in osc133.feed(chunk) {
+                    shell_integration.apply(mark);
                 }
+                for event in term.feed(chunk) {
+                    match event {
+                        veyhost_terminal::TermEvent::PtyWrite(bytes) => replies.push(bytes),
+                        veyhost_terminal::TermEvent::Title(new_title) => {
+                            *title = Some(new_title);
+                        }
+                        veyhost_terminal::TermEvent::ResetTitle => *title = None,
+                        veyhost_terminal::TermEvent::ClipboardStore(_) => {
+                            // OSC 52 from a remote program must not
+                            // silently overwrite the local clipboard.
+                        }
+                        veyhost_terminal::TermEvent::Bell => {}
+                    }
+                }
+                pending_output.drain(..take);
             }
-            for bytes in replies {
-                session.send_input(bytes);
+            for reply in replies {
+                session.send_input(reply);
             }
         }
         fed
     }
 
     /// How long the ticker may sleep before its next check
-    /// (issue #38). Frame rate only for real animation; a fully
-    /// idle shell wakes every 5 s just to check auto-lock.
+    /// (issue #38): gather the deadlines that actually exist
+    /// and let shell_idle pick the soonest. A live but quiet
+    /// session is not a deadline — output arrives on the
+    /// session-event channel.
     fn ticker_delay_ms(&self) -> u64 {
-        if !self.window_active {
-            return 1_000;
-        }
+        let now = Instant::now();
+        let due_in_ms = |at: Instant| {
+            u64::try_from(at.saturating_duration_since(now).as_millis()).unwrap_or(u64::MAX)
+        };
         // Geometry is only meaningful while the terminal is
         // painted; on another focus view it is stale and must
         // not resize the PTY (returning repaints + resyncs).
-        let geometry_pending = self.terminal_visible()
-            && self.layout_leaves().into_iter().any(|id| {
-                match (
+        let mut geometry_pending = false;
+        if self.terminal_visible()
+            && let Some(layout) = &self.term_layout
+        {
+            crate::shell_idle::for_each_leaf(layout, &mut |id| {
+                if let (Some(geometry), Some(session)) = (
                     self.pane_geometry(id),
                     self.term_sessions.iter().find(|s| s.id == id),
-                ) {
-                    (Some(geometry), Some(session)) => {
-                        session.term.cols() != geometry.cols || session.term.rows() != geometry.rows
-                    }
-                    _ => false,
+                ) && (session.term.cols() != geometry.cols
+                    || session.term.rows() != geometry.rows)
+                {
+                    geometry_pending = true;
                 }
             });
-        if self
-            .replay
-            .as_ref()
-            .is_some_and(|player| player.is_playing())
-        {
-            return 50;
         }
-        let monitor_flow = !self.reduced_motion
-            && self.tab == Tab::Monitor
-            && self
-                .monitor_for(self.selected_host_id())
-                .is_some_and(|m| m.state == MonitorState::Live);
-        if self
-            .term_sessions
-            .iter()
-            .any(|t| !t.pending_output.is_empty())
-        {
-            return 16;
-        }
-        if geometry_pending || monitor_flow {
-            return motion::CHART_FRAME_MS;
-        }
-        if self.sync_ui.busy {
-            return 250;
-        }
-        if !self.reduced_motion
-            && self.tab == Tab::Terminal
-            && self
+        let selected = self.selected_host_id();
+        // Age text counts seconds on the Monitor tab; elsewhere
+        // the 1 Hz tick only matters while a collector cadence
+        // change is settling (stale labels flip on the 5 s cap).
+        let monitor_age_tick = !self.monitors.is_empty()
+            && (self.tab == Tab::Monitor
+                || self.monitors.iter().any(|(host_id, monitor)| {
+                    matches!(monitor.state, MonitorState::Live | MonitorState::Starting)
+                        && (monitor.pending_interval.is_some()
+                            || crate::monitor::desired_cadence(
+                                self.window_active,
+                                self.tab == Tab::Monitor && selected == Some(*host_id),
+                            ) != monitor.interval_secs)
+                }));
+        crate::shell_idle::ticker_delay_ms(&crate::shell_idle::TickerWork {
+            window_active: self.window_active,
+            pending_output: self
                 .term_sessions
                 .iter()
-                .any(|t| t.is_shell() && t.state == SessionState::Connecting)
-        {
+                .any(|t| !t.pending_output.is_empty()),
+            reconnect_due_in_ms: self
+                .reconnect_queue
+                .iter()
+                .map(|(_, _, at)| due_in_ms(*at))
+                .min(),
+            window_save_due_in_ms: self
+                .window_state_dirty_at
+                .map(|at| due_in_ms(at + Duration::from_millis(600))),
+            replay_playing: self
+                .replay
+                .as_ref()
+                .is_some_and(|player| player.is_playing()),
+            geometry_pending,
+            monitor_flow: !self.reduced_motion
+                && self.tab == Tab::Monitor
+                && self
+                    .monitor_for(selected)
+                    .is_some_and(|m| m.state == MonitorState::Live),
             // Connecting-screen progress line (issue #119):
-            // 10 fps is plenty for a progress segment and halves
-            // full-shell repaints while connecting.
-            return 100;
-        }
-        if self.term_sessions.iter().any(|t| t.is_live()) {
-            return 100;
-        }
-        if matches!(self.tab, Tab::Docker | Tab::Files) && self.vault.is_some() {
-            return 250;
-        }
-        #[cfg(debug_assertions)]
-        if !self.monitors.is_empty() || self.dev_send_at.is_some() {
-            return 1_000;
-        }
-        #[cfg(not(debug_assertions))]
-        if !self.monitors.is_empty() {
-            return 1_000;
-        }
-        5_000
+            // 10 fps is plenty for a progress segment.
+            connecting_animating: !self.reduced_motion
+                && self.tab == Tab::Terminal
+                && self
+                    .term_sessions
+                    .iter()
+                    .any(|t| t.is_shell() && t.state == SessionState::Connecting),
+            drain_busy: self.sync_ui.busy
+                || self.ai_ui.busy
+                || self.update_ui.busy()
+                || self.ops_center.ai_busy,
+            search_refresh_pending: self.term_search_open
+                && self.term_sessions.iter().any(|t| t.is_live()),
+            docker_files_tab: matches!(self.tab, Tab::Docker | Tab::Files) && self.vault.is_some(),
+            monitor_age_tick,
+            recording: !self.recordings.is_empty(),
+            tunnel_poll_visible: self.nav == 2 && !self.tunnels_ui.running.is_empty(),
+            update_autocheck_due_in_ms: (!self.update_ui.auto_checked
+                && self.update_ui.settings.auto_check)
+                .then(|| due_in_ms(self.update_ui.started + Duration::from_secs(3))),
+            #[cfg(debug_assertions)]
+            dev_send_due_in_ms: self.dev_send_at.map(due_in_ms),
+            #[cfg(not(debug_assertions))]
+            dev_send_due_in_ms: None,
+        })
     }
 
     /// The terminal surface is actually painted right now
@@ -4534,8 +4647,15 @@ impl Shell {
         if !self.terminal_visible() || self.replay.is_some() {
             return false;
         }
+        // Leaf ids on the stack: this runs every ticker wakeup
+        // while the terminal is painted and used to allocate a
+        // Vec (one per split level) each time.
+        let (leaves, leaf_count) = match &self.term_layout {
+            Some(layout) => crate::shell_idle::collect_leaves::<MAX_PANES>(layout),
+            None => ([0u64; MAX_PANES], 0),
+        };
         let mut changed = false;
-        for id in self.layout_leaves() {
+        for id in leaves[..leaf_count].iter().copied() {
             let Some(geometry) = self.pane_geometry(id) else {
                 continue;
             };
@@ -5296,7 +5416,7 @@ impl Shell {
             }
             if self.hosts_grid_focus.is_focused(window) {
                 let filtered = self.hosts_page_filtered();
-                let position = filtered.iter().position(|(i, _)| *i == self.host);
+                let position = filtered.iter().position(|i| *i == self.host);
                 let cols = if self.hosts_view == veyhost_store::HostsView::List {
                     1
                 } else {
@@ -5316,7 +5436,7 @@ impl Shell {
                             }
                             .clamp(0, filtered.len() as isize - 1)
                                 as usize;
-                            self.host = filtered[next].0;
+                            self.host = filtered[next];
                         }
                     }
                     "enter" => {
@@ -5562,7 +5682,7 @@ impl Shell {
                         if let Some(i) = self
                             .hosts()
                             .iter()
-                            .position(|h| h.name.to_lowercase().contains(&q))
+                            .position(|h| contains_ignore_case(&h.name, &q))
                         {
                             self.host = i;
                             self.palette_query.clear();
@@ -6130,4 +6250,31 @@ impl Shell {
             _ => {}
         }
     }
+}
+
+/// Feed one output chunk to a session's emulator, shell
+/// integration and OSC 133 scanner; returns PTY replies to send
+/// back. Shared by the direct-feed fast path and the queued
+/// drain (which inlines the same steps over disjoint fields).
+fn feed_output_chunk(session: &mut crate::session::TermSession, chunk: &[u8]) -> Vec<Vec<u8>> {
+    let mut replies = Vec::new();
+    session.shell_integration.feed_output(chunk);
+    for mark in session.osc133.feed(chunk) {
+        session.shell_integration.apply(mark);
+    }
+    for event in session.term.feed(chunk) {
+        match event {
+            veyhost_terminal::TermEvent::PtyWrite(bytes) => replies.push(bytes),
+            veyhost_terminal::TermEvent::Title(title) => {
+                session.title = Some(title);
+            }
+            veyhost_terminal::TermEvent::ResetTitle => session.title = None,
+            veyhost_terminal::TermEvent::ClipboardStore(_) => {
+                // OSC 52 from a remote program must not
+                // silently overwrite the local clipboard.
+            }
+            veyhost_terminal::TermEvent::Bell => {}
+        }
+    }
+    replies
 }
