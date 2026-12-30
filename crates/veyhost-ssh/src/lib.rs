@@ -1175,38 +1175,59 @@ async fn tcp_connect(
         return Ok(stream);
     }
     log_line(log, format!("Resolving {}...", params.hostname));
-    let addrs: Vec<std::net::SocketAddr> =
-        tokio::net::lookup_host((params.hostname.as_str(), params.port))
-            .await
-            .map_err(|e| SshError::Dns {
-                hostname: params.hostname.clone(),
-                detail: e.to_string(),
-            })?
-            .collect();
+    // DNS gets the same budget as TCP: an unbounded lookup_host
+    // on Windows (dead resolver, search suffixes, AAAA without an
+    // IPv6 route) was a silent 5-10 s "Connecting" stall.
+    let addrs: Vec<std::net::SocketAddr> = tokio::time::timeout(
+        params.connect_timeout,
+        tokio::net::lookup_host((params.hostname.as_str(), params.port)),
+    )
+    .await
+    .map_err(|_| SshError::Timeout {
+        hostname: params.hostname.clone(),
+        port: params.port,
+    })?
+    .map_err(|e| SshError::Dns {
+        hostname: params.hostname.clone(),
+        detail: e.to_string(),
+    })?
+    .collect();
     if addrs.is_empty() {
         return Err(SshError::Dns {
             hostname: params.hostname.clone(),
             detail: "no addresses returned".into(),
         });
     }
+    // Happy Eyeballs: try addresses in parallel, staggered by
+    // 250 ms, first success wins. Sequential attempts meant a
+    // broken first address (commonly AAAA without a route) cost
+    // its full failure time before the working one was tried,
+    // and a timeout on the first address aborted the rest.
+    let mut attempts = tokio::task::JoinSet::new();
+    for (index, addr) in addrs.into_iter().enumerate() {
+        let timeout = params.connect_timeout;
+        attempts.spawn(async move {
+            if index > 0 {
+                tokio::time::sleep(Duration::from_millis(250 * index as u64)).await;
+            }
+            let result = tokio::time::timeout(timeout, tokio::net::TcpStream::connect(addr))
+                .await
+                .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "connect timed out"))
+                .and_then(|r| r);
+            (addr, result)
+        });
+    }
     let mut last_err: Option<std::io::Error> = None;
-    for addr in addrs {
-        log_line(log, format!("Connecting to {addr}..."));
-        match tokio::time::timeout(params.connect_timeout, tokio::net::TcpStream::connect(addr))
-            .await
-        {
-            Ok(Ok(stream)) => {
+    while let Some(joined) = attempts.join_next().await {
+        match joined {
+            Ok((addr, Ok(stream))) => {
+                attempts.abort_all();
                 let _ = stream.set_nodelay(true);
                 log_line(log, format!("TCP connection established to {addr}"));
                 return Ok(stream);
             }
-            Ok(Err(e)) => last_err = Some(e),
-            Err(_) => {
-                return Err(SshError::Timeout {
-                    hostname: params.hostname.clone(),
-                    port: params.port,
-                });
-            }
+            Ok((_, Err(e))) => last_err = Some(e),
+            Err(_) => {}
         }
     }
     match last_err {
@@ -1468,7 +1489,14 @@ async fn key_auth(
     let cert = certificate
         .map(|text| checked_certificate(text, &key, username))
         .transpose()?;
-    let hash_alg = handle.best_supported_rsa_hash().await?.flatten();
+    // best_supported_rsa_hash waits up to 1 s for server ext-info;
+    // only RSA keys need it. Ed25519/ECDSA paid that second on
+    // servers that never send server-sig-algs.
+    let hash_alg = if matches!(key.algorithm(), Algorithm::Rsa { .. }) {
+        handle.best_supported_rsa_hash().await?.flatten()
+    } else {
+        None
+    };
     if is_security_key(key.algorithm()) || agent.is_some() {
         if !is_security_key(key.algorithm()) {
             return Err(SshError::InvalidKey(
@@ -1580,7 +1608,20 @@ async fn agent_auth(
             key_fingerprint.unwrap_or_default()
         )));
     }
-    let hash_alg = handle.best_supported_rsa_hash().await?.flatten();
+    // Only RSA identities need the ext-info wait (see key_auth).
+    let needs_rsa_hash = selected.iter().any(|&index| match &identities[index] {
+        AgentIdentity::PublicKey { key, .. } => {
+            matches!(key.algorithm(), Algorithm::Rsa { .. })
+        }
+        AgentIdentity::Certificate { certificate, .. } => {
+            matches!(certificate.algorithm(), Algorithm::Rsa { .. })
+        }
+    });
+    let hash_alg = if needs_rsa_hash {
+        handle.best_supported_rsa_hash().await?.flatten()
+    } else {
+        None
+    };
     let mut identities: Vec<Option<AgentIdentity>> = identities.into_iter().map(Some).collect();
     for index in selected {
         let identity = identities[index].take().expect("selected once");
