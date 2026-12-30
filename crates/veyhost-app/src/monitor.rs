@@ -394,7 +394,7 @@ impl Shell {
     /// Desired collector cadence for `host_id` right now
     /// (issue #90): watched = selected host on the Monitor tab.
     pub(crate) fn cadence_for(&self, host_id: Uuid) -> u64 {
-        let watched = self.tab == Tab::Monitor && self.host().and_then(|h| h.id) == Some(host_id);
+        let watched = self.tab == Tab::Monitor && self.selected_host_id() == Some(host_id);
         desired_cadence(self.window_active, watched)
     }
 
@@ -583,7 +583,7 @@ impl Shell {
 
     /// Sorted process PIDs for the selected host (keyboard selection).
     pub(crate) fn visible_process_pids(&self) -> Vec<u32> {
-        let Some(monitor) = self.monitor_for(self.host().and_then(|h| h.id)) else {
+        let Some(monitor) = self.monitor_for(self.selected_host_id()) else {
             return Vec::new();
         };
         let Some(snapshot) = &monitor.snapshot else {
@@ -628,7 +628,7 @@ impl Shell {
     /// shell frame (new sample, host switch) never shows a stale
     /// series for one frame. No monitor: charts clear.
     pub(crate) fn refresh_chart_entities(&mut self, cx: &mut Context<Self>, notify: bool) {
-        let host_id = self.host().and_then(|h| h.id);
+        let host_id = self.selected_host_id();
         let stale = self
             .monitor_for(host_id)
             .is_some_and(|m| m.is_stale(Instant::now()));
@@ -1827,7 +1827,7 @@ impl Shell {
             return None;
         }
         let pid = self.selected_pid?;
-        let monitor = self.monitor_for(self.host().and_then(|h| h.id))?;
+        let monitor = self.monitor_for(self.selected_host_id())?;
         monitor
             .snapshot
             .as_ref()?

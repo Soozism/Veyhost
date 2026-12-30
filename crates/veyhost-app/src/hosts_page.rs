@@ -90,7 +90,7 @@ impl Shell {
         self.new_tab_query.clear();
         self.new_tab_cursor = 0;
         self.new_tab_selected = 0;
-                let handle = self.new_tab_focus.clone();
+        let handle = self.new_tab_focus.clone();
         window.focus(&handle, cx);
         cx.notify();
     }
@@ -172,7 +172,7 @@ impl Shell {
                 if recents.is_empty() {
                     // Honest fallback: no connection history yet,
                     // so show every host and say so in the label.
-                    for host in &hosts {
+                    for host in hosts.iter() {
                         rows.push(host_row(host, "All hosts — no connections yet"));
                     }
                 } else {
@@ -579,10 +579,11 @@ impl Shell {
             || veyhost_store::parse_quick_connect(&self.quick_query)
                 .is_ok_and(|target| target.explicit)
         {
-            return hosts.into_iter().enumerate().collect();
+            return hosts.iter().cloned().enumerate().collect();
         }
         hosts
-            .into_iter()
+            .iter()
+            .cloned()
             .enumerate()
             .filter(|(_, h)| {
                 h.name.to_lowercase().contains(&query)
@@ -612,7 +613,7 @@ impl Shell {
         window: &mut gpui::Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(host) = self.hosts().into_iter().nth(index) else {
+        let Some(host) = self.hosts().get(index).cloned() else {
             return;
         };
         self.host = index;
@@ -1167,16 +1168,12 @@ impl Shell {
                         .child(div().flex_1())
                         .child(self.hosts_view_toggle(cx))
                         .child(
-                            tool_button(
-                                "hosts-serial-issue",
-                                IconName::EthernetPort,
-                                "Serial",
-                            )
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.status_message =
-                                    Some("Serial console is not available yet".into());
-                                cx.notify();
-                            })),
+                            tool_button("hosts-serial-issue", IconName::EthernetPort, "Serial")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.status_message =
+                                        Some("Serial console is not available yet".into());
+                                    cx.notify();
+                                })),
                         )
                         .child(
                             action_button(
@@ -1365,7 +1362,11 @@ impl Shell {
                 .pb_3()
                 .child(chip(
                     format!("Fleet · {live}/{} live", health.len()),
-                    if live == health.len() { success() } else { warning() },
+                    if live == health.len() {
+                        success()
+                    } else {
+                        warning()
+                    },
                 ))
                 .child(chip(
                     format!("{} active alerts", self.alert_engine.active_count()),
@@ -1381,7 +1382,11 @@ impl Shell {
             for exception in exceptions.iter().take(12) {
                 strip = strip.child(chip(
                     format!("{}: {}", exception.host, exception.message),
-                    if exception.severity >= 3 { danger() } else { warning() },
+                    if exception.severity >= 3 {
+                        danger()
+                    } else {
+                        warning()
+                    },
                 ));
             }
             page = page.child(strip);

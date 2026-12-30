@@ -175,12 +175,16 @@ fn action_button_state(
 
 /// The one busy/loading chip (issue #78): every loading state
 /// reads the same way instead of hand-rolled `◐ …` chips.
-pub(crate) fn busy_chip(label: impl Into<SharedString>) -> Stateful<Div> {
+/// `id` follows the same uniqueness rule as [`action_button`]:
+/// name the instance (`"docker-resources-loading"`,
+/// `("docker-row-busy", i)`, …), never derive it from the label —
+/// several chips can share one label in a frame ("Working…").
+pub(crate) fn busy_chip(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Stateful<Div> {
     let label = label.into();
     // Role::Status is a live region: screen readers announce the
     // busy state appearing/changing without moving focus (#72).
     chip(format!("◐ {label}"), info())
-        .id(SharedString::from(format!("busy-chip-{label}")))
+        .id(id)
         .role(Role::Status)
         .aria_label(label)
 }

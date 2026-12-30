@@ -126,7 +126,9 @@ impl Shell {
                                     format!("Pulled {}", pull.label)
                                 }),
                         )
-                        .when(pull.busy, |el| el.child(busy_chip("Working…")))
+                        .when(pull.busy, |el| {
+                            el.child(busy_chip("docker-pull-busy", "Working…"))
+                        })
                         .child(div().flex_1())
                         .when_some(pull.percent, |el, percent| {
                             el.child(

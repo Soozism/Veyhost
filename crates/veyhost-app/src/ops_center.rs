@@ -562,7 +562,7 @@ impl Shell {
                 if get(1).is_empty() {
                     return Err("Enter a command.".into());
                 }
-                let host_ids: Vec<Uuid> = self.hosts().into_iter().filter_map(|h| h.id).collect();
+                let host_ids: Vec<Uuid> = self.hosts().iter().filter_map(|h| h.id).collect();
                 self.start_batch(
                     if get(0).is_empty() {
                         "Batch run".into()
@@ -876,7 +876,7 @@ impl Shell {
                 )
             })
             .when(state.is_some_and(|s| s.loading), |el| {
-                el.child(busy_chip("Loading…"))
+                el.child(busy_chip("ops-center-loading", "Loading…"))
             })
             .when_some(state.and_then(|s| s.error.clone()), |el, error| {
                 el.child(
@@ -1067,9 +1067,9 @@ impl Shell {
     pub(crate) fn start_batch(&mut self, title: String, command: String, host_ids: Vec<Uuid>) {
         let hosts: Vec<(String, String)> = self
             .hosts()
-            .into_iter()
+            .iter()
             .filter(|h| h.id.is_some_and(|id| host_ids.contains(&id)))
-            .map(|h| (h.id.expect("vault host").to_string(), h.name))
+            .map(|h| (h.id.expect("vault host").to_string(), h.name.clone()))
             .collect();
         if hosts.is_empty() {
             self.status_message = Some("Batch run: no hosts selected.".into());
@@ -1347,7 +1347,7 @@ impl Shell {
     /// Client-side health check (#27): TCP to the SSH port plus
     /// a plain-HTTP probe on port 80, flap-damped by the tracker.
     pub(crate) fn run_health_check(&mut self, host_id: Uuid) {
-        let Some(host) = self.hosts().into_iter().find(|h| h.id == Some(host_id)) else {
+        let Some(host) = self.hosts().iter().find(|h| h.id == Some(host_id)).cloned() else {
             return;
         };
         let (address, port) = (host.address.clone(), host.port);

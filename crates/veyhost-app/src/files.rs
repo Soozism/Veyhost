@@ -539,7 +539,7 @@ impl Shell {
 
     /// The host the Files tab is showing, if it is a real host.
     pub(crate) fn files_host_id(&self) -> Option<Uuid> {
-        self.host().and_then(|h| h.id)
+        self.selected_host_id()
     }
 
     pub(crate) fn live_shell_session(&self, host_id: Uuid) -> Option<u64> {
@@ -2043,9 +2043,9 @@ impl Shell {
         endpoint
             .and_then(|id| {
                 self.hosts()
-                    .into_iter()
+                    .iter()
                     .find(|h| h.id == Some(id))
-                    .map(|h| h.name)
+                    .map(|h| h.name.clone())
             })
             .unwrap_or_else(|| "the server".into())
     }
@@ -2141,9 +2141,9 @@ impl Shell {
         let peer_connected = files.is_some_and(|f| f.peer_owner_session.is_some());
         let peer_name = peer.host_id().and_then(|peer_id| {
             self.hosts()
-                .into_iter()
+                .iter()
                 .find(|h| h.id == Some(peer_id))
-                .map(|h| h.name)
+                .map(|h| h.name.clone())
         });
         let mut page = div().flex().flex_col().flex_1().min_h(px(0.)).gap_3();
 
@@ -2351,7 +2351,7 @@ impl Shell {
             PeerRef::Local,
             cx,
         );
-        for other in self.hosts().into_iter().filter(|h| h.id != Some(host_id)) {
+        for other in self.hosts().iter().filter(|h| h.id != Some(host_id)) {
             let Some(other_id) = other.id else { continue };
             let live = self.live_shell_session(other_id).is_some();
             panel = add_row(
@@ -2474,7 +2474,7 @@ impl Shell {
         });
         let peer_host = files
             .and_then(|f| f.peer.host_id())
-            .and_then(|peer_id| self.hosts().into_iter().find(|h| h.id == Some(peer_id)));
+            .and_then(|peer_id| self.hosts().iter().find(|h| h.id == Some(peer_id)).cloned());
         let (title, subtitle, title_icon) = match (side, kind) {
             (_, PaneKind::LocalFs) => (
                 "This computer".to_string(),

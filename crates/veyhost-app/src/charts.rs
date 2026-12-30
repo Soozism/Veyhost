@@ -167,11 +167,16 @@ mod tests {
 
     #[test]
     fn apply_reports_only_real_changes() {
+        // Series colours come from theme tokens, even in tests:
+        // raw hex lives only in theme.rs (check-tokens.sh).
+        let cpu = theme::cpu();
+        let memory = theme::memory();
+        assert_ne!(cpu, memory);
         let mut chart = FlowChart::new(38.);
-        assert!(chart.apply(vec![Some(0.5), None], 0x112233));
-        assert!(!chart.apply(vec![Some(0.5), None], 0x112233));
-        assert!(chart.apply(vec![Some(0.5), None], 0x445566));
-        assert!(chart.apply(vec![Some(0.6), None], 0x445566));
-        assert!(chart.apply(Vec::new(), 0x445566));
+        assert!(chart.apply(vec![Some(0.5), None], cpu));
+        assert!(!chart.apply(vec![Some(0.5), None], cpu));
+        assert!(chart.apply(vec![Some(0.5), None], memory));
+        assert!(chart.apply(vec![Some(0.6), None], memory));
+        assert!(chart.apply(Vec::new(), memory));
     }
 }

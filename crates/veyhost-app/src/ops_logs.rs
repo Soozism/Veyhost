@@ -116,7 +116,7 @@ impl Shell {
             );
         }
         if loading {
-            toolbar = toolbar.child(busy_chip("Loading…"));
+            toolbar = toolbar.child(busy_chip("ops-logs-loading", "Loading…"));
         } else if following && paused {
             let buffered = page.map(|p| p.paused_buffer.len()).unwrap_or(0);
             toolbar = toolbar.child(chip(format!("⏸ Paused · {buffered} buffered"), warning()));

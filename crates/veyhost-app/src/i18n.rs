@@ -120,6 +120,9 @@ mod tests {
         assert_eq!(tr(Language::Persian, "Settings"), "تنظیمات");
         assert_eq!(tr(Language::English, "Hosts"), "Hosts");
         // Untranslated keys stay visible instead of blank.
-        assert_eq!(tr(Language::Persian, "Some future label"), "Some future label");
+        assert_eq!(
+            tr(Language::Persian, "Some future label"),
+            "Some future label"
+        );
     }
 }

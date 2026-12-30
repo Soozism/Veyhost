@@ -517,7 +517,7 @@ impl Shell {
                 ),
         );
         if self.ops_center.ai_busy {
-            col = col.child(busy_chip("Asking your AI endpoint…"));
+            col = col.child(busy_chip("ops-center-ai-busy", "Asking your AI endpoint…"));
         }
         if let Some(error) = &self.ops_center.ai_error {
             col = col.child(

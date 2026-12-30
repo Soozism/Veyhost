@@ -326,7 +326,7 @@ impl HostDocker {
 
 impl Shell {
     pub(crate) fn docker_host_id(&self) -> Option<Uuid> {
-        self.host().and_then(|h| h.id)
+        self.selected_host_id()
     }
 
     fn docker_owner(&self, host_id: Uuid) -> Option<u64> {
@@ -1778,7 +1778,9 @@ impl Shell {
                     }),
                 ),
             )
-            .when(docker.loading, |el| el.child(busy_chip("Updating…")))
+            .when(docker.loading, |el| {
+                el.child(busy_chip("docker-containers-updating", "Updating…"))
+            })
             .when(!connected, |el| {
                 el.child(chip("○ Disconnected — last snapshot", warning()))
             })
@@ -1959,10 +1961,10 @@ impl Shell {
             );
         }
         if docker.resources_loading {
-            row = row.child(busy_chip("Loading resources…"));
+            row = row.child(busy_chip("docker-resources-loading", "Loading resources…"));
         }
         if let Some(busy) = &docker.resource_busy {
-            row = row.child(busy_chip(busy.clone()));
+            row = row.child(busy_chip("docker-resource-busy", busy.clone()));
         }
         // Slim daemon line (issue 3): what the four summary
         // cards said, in one muted line — engine + version,
@@ -2092,7 +2094,9 @@ impl Shell {
                                     .text_color(rgb(text_faint()))
                                     .child(container.short_id().to_string()),
                             )
-                            .when(busy, |el| el.child(busy_chip("Working…"))),
+                            .when(busy, |el| {
+                                el.child(busy_chip(("docker-row-busy", index), "Working…"))
+                            }),
                     )
                     .child(
                         div()
