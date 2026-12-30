@@ -14,9 +14,10 @@
 //! No GUI: fully testable headless.
 
 pub mod cast;
-pub mod osc133;
 mod input;
 pub mod local;
+pub mod osc133;
+pub mod telnet;
 
 pub use input::{KeyInput, MouseButton, encode_key, encode_mouse, encode_paste};
 
@@ -120,6 +121,14 @@ pub struct Snapshot {
     pub display_offset: usize,
     /// Total lines including scrollback, for the scrollbar thumb.
     pub total_lines: usize,
+    /// Per-row change flags vs the previous contents of this
+    /// buffer (#88 dirty-row tracking): `dirty_rows[i]` is true
+    /// when row `i` differs from what this `Snapshot` held before
+    /// the last `snapshot_into`. A fresh buffer reports every row
+    /// dirty. Renderers that repaint incrementally can skip clean
+    /// rows; the GPUI canvas still paints all rows because it is
+    /// cleared per frame.
+    pub dirty_rows: Vec<bool>,
 }
 
 /// Side effects the emulator asks the host to perform.
@@ -535,6 +544,15 @@ impl Terminal {
     pub fn snapshot_into(&self, out: &mut Snapshot) {
         let content = self.term.renderable_content();
         let display_offset = content.display_offset;
+        // #88: keep the previous frame's rows to diff against.
+        // Only taken when geometry matches; otherwise every row
+        // is dirty by definition.
+        let previous: Vec<Vec<CellSnapshot>> =
+            if out.rows.len() == self.rows && out.rows.iter().all(|r| r.len() == self.cols) {
+                std::mem::take(&mut out.rows)
+            } else {
+                Vec::new()
+            };
         out.rows.resize_with(self.rows, Vec::new);
         for row in &mut out.rows {
             row.clear();
@@ -624,6 +642,15 @@ impl Terminal {
         out.cursor = cursor;
         out.display_offset = display_offset;
         out.total_lines = self.term.grid().total_lines();
+        out.dirty_rows = if previous.len() == out.rows.len() {
+            out.rows
+                .iter()
+                .zip(&previous)
+                .map(|(new, old)| new != old)
+                .collect()
+        } else {
+            vec![true; out.rows.len()]
+        };
     }
 }
 
@@ -678,6 +705,20 @@ mod tests {
         assert_eq!(row_text(&term, 1), "world");
         let snap = term.snapshot();
         assert_eq!(snap.cursor.map(|(c, r, _)| (c, r)), Some((5, 1)));
+    }
+
+    #[test]
+    fn dirty_rows_track_changes() {
+        let mut term = Terminal::new(20, 4);
+        term.feed(b"hello\r\nworld");
+        let mut snap = Snapshot::default();
+        term.snapshot_into(&mut snap);
+        assert_eq!(snap.dirty_rows, vec![true; 4], "fresh buffer: all dirty");
+        term.snapshot_into(&mut snap);
+        assert_eq!(snap.dirty_rows, vec![false; 4], "unchanged frame");
+        term.feed(b"\x1b[2;1HX");
+        term.snapshot_into(&mut snap);
+        assert_eq!(snap.dirty_rows, vec![false, true, false, false]);
     }
 
     #[test]

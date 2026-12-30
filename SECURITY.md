@@ -53,7 +53,8 @@ unlocked vault or master password, and social engineering.
 
 ## Supported versions
 
-Security fixes are made on `main` and shipped in the next release.
+Security fixes are developed on `dev`, merged to `main` only with
+the maintainer's approval, and shipped in the next tagged release.
 Only the latest published release is supported; older releases do
 not receive backported fixes, so please update before reporting
 against an old version if you can do so safely.

@@ -174,3 +174,145 @@ mod tests {
         assert_eq!(usage[0].path, "/var/lib");
     }
 }
+
+/// Content search (issue #20): fixed-string grep, bounded, binary
+/// files skipped (`-I`), line numbers on. The query is a fixed
+/// string (`-F`), never a regex the caller did not ask for.
+pub fn build_content_search_command(root: &str, query: &str, limit: u32) -> Result<String> {
+    require_absolute(root)?;
+    if query.trim().is_empty() || query.contains('\0') || query.contains('\n') {
+        return Err(OpsError::InvalidValue {
+            field: "query",
+            value: query.to_string(),
+            reason: "must be a single non-empty line",
+        });
+    }
+    let limit = limit.clamp(1, 1000);
+    Ok(format!(
+        "grep -rInF --max-count=5 -e {} -- {} 2>/dev/null | head -n {limit}",
+        shell_escape(query),
+        shell_escape(root)
+    ))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContentHit {
+    pub path: String,
+    pub line: u64,
+    pub text: String,
+}
+
+/// Parse `grep -rn` output (`path:line:text`). Paths containing
+/// `:<digits>:` are ambiguous in grep's own format; the first
+/// numeric field wins, matching how editors jump to hits.
+pub fn parse_content_hits(output: &str) -> Vec<ContentHit> {
+    let mut hits = Vec::new();
+    for line in output.lines() {
+        let mut parts = line.splitn(3, ':');
+        let (Some(path), Some(num), Some(text)) = (parts.next(), parts.next(), parts.next()) else {
+            continue;
+        };
+        if !path.starts_with('/') {
+            continue;
+        }
+        let Ok(line_no) = num.parse::<u64>() else {
+            continue;
+        };
+        hits.push(ContentHit {
+            path: path.to_string(),
+            line: line_no,
+            text: text.chars().take(300).collect(),
+        });
+    }
+    hits
+}
+
+/// Config versioning (issue #20): snapshot a file beside itself as
+/// `<path>.veyhost-<stamp>.bak` before an edit. The stamp is
+/// caller-supplied (UTC `YYYYMMDDHHMMSS`) and strictly validated so
+/// it can never become a path.
+pub fn build_config_snapshot_command(path: &str, stamp: &str) -> Result<String> {
+    require_absolute(path)?;
+    if stamp.len() != 14 || !stamp.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(OpsError::InvalidValue {
+            field: "stamp",
+            value: stamp.to_string(),
+            reason: "must be YYYYMMDDHHMMSS digits",
+        });
+    }
+    let backup = format!("{path}.veyhost-{stamp}.bak");
+    Ok(format!(
+        "cp -a -- {} {}",
+        shell_escape(path),
+        shell_escape(&backup)
+    ))
+}
+
+/// Unified diff of a snapshot against the current file. Exit code 1
+/// (files differ) is success for a diff; the caller reads stdout.
+pub fn build_config_diff_command(path: &str, snapshot: &str) -> Result<String> {
+    require_absolute(path)?;
+    require_absolute(snapshot)?;
+    Ok(format!(
+        "diff -u -- {} {} || test $? -eq 1",
+        shell_escape(snapshot),
+        shell_escape(path)
+    ))
+}
+
+/// Restore a config snapshot over the current file, keeping a
+/// pre-restore copy so restore itself is undoable.
+pub fn build_config_restore_command(path: &str, snapshot: &str, stamp: &str) -> Result<String> {
+    require_absolute(snapshot)?;
+    let keep = build_config_snapshot_command(path, stamp)?;
+    Ok(format!(
+        "{keep} && cp -a -- {} {}",
+        shell_escape(snapshot),
+        shell_escape(path)
+    ))
+}
+
+#[cfg(test)]
+mod issue20_tests {
+    use super::*;
+
+    #[test]
+    fn content_search_is_fixed_string_and_bounded() {
+        let cmd = build_content_search_command("/etc", "a.*b; reboot", 50).unwrap();
+        assert!(cmd.contains("grep -rInF"), "{cmd}");
+        assert!(cmd.contains("'a.*b; reboot'"), "{cmd}");
+        assert!(cmd.ends_with("head -n 50"), "{cmd}");
+        assert!(build_content_search_command("etc", "x", 1).is_err());
+        assert!(build_content_search_command("/etc", "a\nb", 1).is_err());
+    }
+
+    #[test]
+    fn content_hits_parse() {
+        let hits = parse_content_hits("/etc/nginx.conf:12: listen 80;\nnoise\n/etc/a:3:x:y\n");
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].line, 12);
+        assert_eq!(hits[1].text, "x:y");
+    }
+
+    #[test]
+    fn config_snapshot_diff_restore() {
+        let snap = build_config_snapshot_command("/etc/app.conf", "20261230120000").unwrap();
+        assert_eq!(
+            snap,
+            "cp -a -- '/etc/app.conf' '/etc/app.conf.veyhost-20261230120000.bak'"
+        );
+        assert!(build_config_snapshot_command("/etc/app.conf", "../evil").is_err());
+        assert!(
+            build_config_diff_command("/etc/app.conf", "/etc/app.conf.veyhost-1.bak")
+                .unwrap()
+                .starts_with("diff -u")
+        );
+        let restore = build_config_restore_command(
+            "/etc/app.conf",
+            "/etc/app.conf.veyhost-20261230110000.bak",
+            "20261230120000",
+        )
+        .unwrap();
+        assert!(restore.contains("&& cp -a"), "{restore}");
+    }
+}

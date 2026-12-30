@@ -23,19 +23,19 @@ cd "$(dirname "$0")/.."
 budget=2000
 # path:cap — caps ratchet down as slices move out.
 caps="
-crates/veyhost-app/src/shell.rs:8150
+crates/veyhost-app/src/shell.rs:7800
 crates/veyhost-app/src/files.rs:4150
 crates/veyhost-app/src/session.rs:3820
 crates/veyhost-app/src/sync_ui.rs:3470
 crates/veyhost-server/src/lib.rs:3440
-crates/veyhost-store/src/sync.rs:2960
+crates/veyhost-store/src/sync.rs:2900
 crates/veyhost-app/src/docker.rs:2890
 crates/veyhost-docker/src/lib.rs:2420
 crates/veyhost-app/src/docker_resources.rs:2400
 crates/veyhost-store/src/team.rs:2300
 crates/veyhost-app/src/ops.rs:2280
 crates/veyhost-app/src/terminal_workspace.rs:2270
-crates/veyhost-store/src/data.rs:2260
+crates/veyhost-store/src/data.rs:2150
 crates/veyhost-app/src/forms.rs:2190
 "
 

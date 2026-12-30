@@ -29,22 +29,25 @@
 //! zeroized on drop, and drops the decrypted data with it.
 
 mod data;
-mod pins;
 mod keys;
+mod pins;
+mod quick_connect;
 pub mod sync;
+mod sync_snapshot;
 pub mod team;
 
 pub use data::{
-    HostDraft, HostsView, IdentityAuthDraft, IdentityDraft, MemberInfo, MemberStatus, QuickConnect,
-    Role, SnippetDraft, TeamIdentity, TeamInvite, TeamKeyPin, TeamVaultState, VaultData,
-    VaultSettings, normalize_pin_hostname, parse_quick_connect,
+    HostDraft, HostsView, IdentityAuthDraft, IdentityDraft, MemberInfo, MemberStatus, Role,
+    SnippetDraft, TeamIdentity, TeamInvite, TeamKeyPin, TeamVaultState, VaultData, VaultSettings,
+    normalize_pin_hostname,
 };
 pub use keys::{
     CertificateInfo, GeneratedKey, SecurityKeyInfo, auth_label, format_unix_utc, generate_ed25519,
-    identity_certificate_info, identity_public_key, identity_security_key_info,
+    generate_rsa, identity_certificate_info, identity_public_key, identity_security_key_info,
     import_certificate_file, import_private_key_file, parse_certificate,
     validate_certificate_identity, validate_private_key_pem, validate_security_key_identity,
 };
+pub use quick_connect::{QuickConnect, parse_quick_connect};
 pub use sync::{
     DEFAULT_SERVER_URL, FieldConflict, RecordSyncState, SignInOutcome, SyncConflict, SyncError,
     SyncReport, SyncSnapshot, SyncState, merge_snapshot_data, resolve_team_conflict,
@@ -225,7 +228,9 @@ impl UnlockedVault {
             recovery_wrapped: self.recovery_wrapped.clone(),
             payload: encrypt_record(&self.key, &plaintext, &payload_aad(self.vault_id)),
         };
-        let json = serde_json::to_vec_pretty(&file).map_err(|e| StoreError::Io(e.to_string()))?;
+        // Compact, not pretty (#93): the payload is ciphertext, so
+        // indentation only bloats every save on the UI thread.
+        let json = serde_json::to_vec(&file).map_err(|e| StoreError::Io(e.to_string()))?;
         write_atomic(&self.path, &json)
     }
 }
@@ -687,7 +692,10 @@ mod tests {
             .map(|e| e.file_name().to_string_lossy().into_owned())
             .filter(|name| name.contains(".tmp-"))
             .collect();
-        assert!(leftovers.is_empty(), "temp files left behind: {leftovers:?}");
+        assert!(
+            leftovers.is_empty(),
+            "temp files left behind: {leftovers:?}"
+        );
         let _ = fs::remove_dir_all(path.parent().unwrap());
     }
 

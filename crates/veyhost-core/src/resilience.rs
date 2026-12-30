@@ -183,6 +183,46 @@ pub fn autocomplete(
     prefix
 }
 
+/// Global command-palette destinations (issue #102): the
+/// palette field matches hosts first (app side); when no host
+/// matches, an exact/prefix command name navigates instead.
+/// Returns the stable command id the app maps to a view.
+pub const PALETTE_COMMANDS: &[(&str, &str)] = &[
+    ("hosts", "Hosts"),
+    ("terminal", "Terminal"),
+    ("monitor", "Monitor"),
+    ("docker", "Docker"),
+    ("files", "Files"),
+    ("services", "Services"),
+    ("logs", "Logs"),
+    ("network", "Network"),
+    ("tunnels", "Tunnels"),
+    ("keys", "Keys"),
+    ("snippets", "Snippets"),
+    ("settings", "Settings"),
+    ("shortcuts", "Keyboard shortcuts"),
+];
+
+pub fn palette_command(query: &str) -> Option<&'static str> {
+    let query = query.trim().to_lowercase();
+    if query.len() < 3 {
+        return None;
+    }
+    PALETTE_COMMANDS
+        .iter()
+        .find(|(id, label)| *id == query || label.to_lowercase() == query)
+        .or_else(|| {
+            let mut matches = PALETTE_COMMANDS
+                .iter()
+                .filter(|(id, _)| id.starts_with(&query));
+            match (matches.next(), matches.next()) {
+                (Some(only), None) => Some(only),
+                _ => None,
+            }
+        })
+        .map(|(id, _)| *id)
+}
+
 // Keyboard shortcuts live in the app crate registry
 // (`crates/veyhost-app/src/shortcuts.rs`, issue #75), which mirrors
 // the actual handlers; there is deliberately no second list here.
@@ -237,6 +277,16 @@ mod tests {
         assert_eq!(log.entries.len(), AUDIT_LOG_CAP);
         assert_eq!(log.for_host(host).len(), AUDIT_LOG_CAP);
         assert!(log.for_host(Uuid::new_v4()).is_empty());
+    }
+
+    #[test]
+    fn palette_command_matches() {
+        assert_eq!(palette_command("docker"), Some("docker"));
+        assert_eq!(palette_command("  Tunnels "), Some("tunnels"));
+        assert_eq!(palette_command("term"), Some("terminal"));
+        assert_eq!(palette_command("s"), None, "too short");
+        assert_eq!(palette_command("se"), None, "too short/ambiguous");
+        assert_eq!(palette_command("nope"), None);
     }
 
     #[test]

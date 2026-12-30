@@ -4,6 +4,7 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use veyhost_core::{TunnelKind, TunnelRule};
@@ -91,7 +92,12 @@ pub async fn start_tunnel(
                         stats.connections.fetch_add(1, Ordering::Relaxed);
                         stats.active.fetch_add(1, Ordering::Relaxed);
                         let target = if kind == TunnelKind::Dynamic {
-                            socks5_handshake(&mut local).await.ok()
+                            // A client that connects and then stalls
+                            // must not pin this task forever.
+                            tokio::time::timeout(HANDSHAKE_TIMEOUT, socks5_handshake(&mut local))
+                                .await
+                                .ok()
+                                .and_then(|r| r.ok())
                         } else {
                             Some(destination)
                         };
@@ -146,9 +152,11 @@ pub async fn start_tunnel(
                     tokio::spawn(async move {
                         stats.connections.fetch_add(1, Ordering::Relaxed);
                         stats.active.fetch_add(1, Ordering::Relaxed);
-                        if let Ok(local) =
-                            tokio::net::TcpStream::connect((destination.0.as_str(), destination.1))
-                                .await
+                        if let Ok(Ok(local)) = tokio::time::timeout(
+                            HANDSHAKE_TIMEOUT,
+                            tokio::net::TcpStream::connect((destination.0.as_str(), destination.1)),
+                        )
+                        .await
                         {
                             relay(local, channel.into_stream(), &stats).await;
                         }
@@ -228,7 +236,16 @@ where
     stream.write_all(&[0x05, 0x00]).await?;
     let mut head = [0u8; 4];
     stream.read_exact(&mut head).await?;
-    if head[0] != 0x05 || head[1] != 0x01 {
+    if head[0] != 0x05 {
+        return Err(invalid("not SOCKS5"));
+    }
+    if head[1] != 0x01 {
+        // BIND / UDP ASSOCIATE: answer with the SOCKS5
+        // "command not supported" reply instead of dropping the
+        // connection silently, so clients report the real reason.
+        let _ = stream
+            .write_all(&[0x05, 0x07, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+            .await;
         return Err(invalid("only SOCKS5 CONNECT is supported"));
     }
     let host = match head[3] {
@@ -249,12 +266,29 @@ where
             stream.read_exact(&mut name).await?;
             String::from_utf8(name).map_err(|_| invalid("SOCKS5 hostname is not UTF-8"))?
         }
-        _ => return Err(invalid("unknown SOCKS5 address type")),
+        _ => {
+            let _ = stream
+                .write_all(&[0x05, 0x08, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+                .await;
+            return Err(invalid("unknown SOCKS5 address type"));
+        }
     };
     let mut port = [0u8; 2];
     stream.read_exact(&mut port).await?;
-    Ok((host, u16::from_be_bytes(port)))
+    let port = u16::from_be_bytes(port);
+    if host.is_empty() || port == 0 {
+        let _ = stream
+            .write_all(&[0x05, 0x08, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+            .await;
+        return Err(invalid("SOCKS5 target host/port is empty"));
+    }
+    Ok((host, port))
 }
+
+/// Bound on the SOCKS5 handshake and on connecting a remote
+/// forward's local destination: long enough for a slow client,
+/// short enough that stalled peers cannot accumulate tasks.
+pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
 fn invalid(message: &str) -> std::io::Error {
     std::io::Error::new(std::io::ErrorKind::InvalidData, message.to_string())
@@ -279,6 +313,38 @@ mod tests {
         let (host, port) = task.await.unwrap().unwrap();
         assert_eq!(host, "example.com");
         assert_eq!(port, 443);
+    }
+
+    #[tokio::test]
+    async fn socks5_unsupported_command_gets_error_reply() {
+        let (mut client, mut server) = tokio::io::duplex(1024);
+        let task = tokio::spawn(async move { socks5_handshake(&mut server).await });
+        client.write_all(&[0x05, 0x01, 0x00]).await.unwrap();
+        let mut reply = [0u8; 2];
+        client.read_exact(&mut reply).await.unwrap();
+        // UDP ASSOCIATE (0x03) to 127.0.0.1:53.
+        client
+            .write_all(&[0x05, 0x03, 0x00, 0x01, 127, 0, 0, 1, 0, 53])
+            .await
+            .unwrap();
+        let mut reply = [0u8; 10];
+        client.read_exact(&mut reply).await.unwrap();
+        assert_eq!(reply[1], 0x07, "command not supported");
+        assert!(task.await.unwrap().is_err());
+    }
+
+    #[tokio::test]
+    async fn socks5_unknown_address_type_gets_error_reply() {
+        let (mut client, mut server) = tokio::io::duplex(1024);
+        let task = tokio::spawn(async move { socks5_handshake(&mut server).await });
+        client.write_all(&[0x05, 0x01, 0x00]).await.unwrap();
+        let mut reply = [0u8; 2];
+        client.read_exact(&mut reply).await.unwrap();
+        client.write_all(&[0x05, 0x01, 0x00, 0x02]).await.unwrap();
+        let mut reply = [0u8; 10];
+        client.read_exact(&mut reply).await.unwrap();
+        assert_eq!(reply[1], 0x08, "address type not supported");
+        assert!(task.await.unwrap().is_err());
     }
 
     #[tokio::test]

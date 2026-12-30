@@ -626,7 +626,26 @@ impl Shell {
     /// Keyboard input, encoded per recipient (app-cursor mode is a
     /// per-session fact, so one byte string cannot serve all).
     pub fn send_terminal_key(&mut self, input: &veyhost_terminal::KeyInput<'_>) {
-        for id in self.input_recipients() {
+        // Read-only hosts (#103) receive no input at all.
+        let recipients: Vec<u64> = self
+            .input_recipients()
+            .into_iter()
+            .filter(|id| {
+                let host_id = self
+                    .term_sessions
+                    .iter()
+                    .find(|s| s.id == *id)
+                    .map(|s| s.host_id);
+                match host_id {
+                    Some(host_id) if self.host_read_only(host_id) => {
+                        self.refuse_read_only(host_id, "terminal input");
+                        false
+                    }
+                    _ => true,
+                }
+            })
+            .collect();
+        for id in recipients {
             if let Some(session) = self.term_sessions.iter_mut().find(|s| s.id == id)
                 && session.state == SessionState::Connected
                 && let Some(bytes) = veyhost_terminal::encode_key(input, session.term.app_cursor())
@@ -655,7 +674,25 @@ impl Shell {
 
     /// Paste, encoded per recipient (bracketed-paste mode differs).
     pub fn send_terminal_paste(&mut self, text: &str) {
-        for id in self.input_recipients() {
+        let recipients: Vec<u64> = self
+            .input_recipients()
+            .into_iter()
+            .filter(|id| {
+                let host_id = self
+                    .term_sessions
+                    .iter()
+                    .find(|s| s.id == *id)
+                    .map(|s| s.host_id);
+                match host_id {
+                    Some(host_id) if self.host_read_only(host_id) => {
+                        self.refuse_read_only(host_id, "paste");
+                        false
+                    }
+                    _ => true,
+                }
+            })
+            .collect();
+        for id in recipients {
             if let Some(session) = self.term_sessions.iter_mut().find(|s| s.id == id)
                 && session.state == SessionState::Connected
             {

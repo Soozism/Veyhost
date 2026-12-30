@@ -432,6 +432,11 @@ impl Shell {
         unit: String,
         action: ServiceAction,
     ) {
+        let label = format!("{} service {unit}", action.verb());
+        if self.refuse_if_read_only(host_id, &label) {
+            return;
+        }
+        self.audit_destructive(host_id, &label);
         let Some(owner) = self.ops_owner(host_id) else {
             self.status_message =
                 Some("Not connected — connect to the host before managing services".into());
@@ -1244,6 +1249,71 @@ impl Shell {
                 .text_color(rgb(text_muted()))
                 .child(footer),
         );
+        // Fleet log search (#113): same query across other hosts'
+        // already-loaded journals; nothing is pulled unopened.
+        if self.ops_ui.logs_search.trim().len() >= 2 {
+            let owned: Vec<(String, Vec<String>)> = self
+                .ops
+                .iter()
+                .filter(|(id, _)| **id != host_id)
+                .filter_map(|(id, ops)| {
+                    if ops.logs.entries.is_empty() {
+                        return None;
+                    }
+                    Some((
+                        self.host_name(*id),
+                        ops.logs
+                            .entries
+                            .iter()
+                            .map(|entry| {
+                                format!("{} {}", entry.unit.as_deref().unwrap_or(""), entry.message)
+                            })
+                            .collect(),
+                    ))
+                })
+                .collect();
+            let refs: Vec<(&str, &[String])> =
+                owned.iter().map(|(h, l)| (h.as_str(), l.as_slice())).collect();
+            let hits =
+                veyhost_monitor::fleet::search_fleet_logs(refs, self.ops_ui.logs_search.trim(), 20);
+            if !hits.is_empty() {
+                let mut section = card()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .mx_5()
+                    .mb_3()
+                    .px_4()
+                    .py_3()
+                    .child(
+                        div()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_size(px(scaled(type_scale::BODY_STRONG)))
+                            .child(format!(
+                                "Fleet log search — {} hit(s) on other hosts",
+                                hits.len()
+                            )),
+                    );
+                for hit in hits {
+                    section = section.child(
+                        div()
+                            .flex()
+                            .gap_2()
+                            .text_size(px(12.5))
+                            .child(chip(hit.host, info()))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .truncate()
+                                    .text_color(rgb(text_secondary()))
+                                    .child(single_line(&hit.line)),
+                            ),
+                    );
+                }
+                view = view.child(section);
+            }
+        }
         view.child(table)
     }
 }
@@ -1390,6 +1460,85 @@ fn section_title(title: &str, count: usize) -> Div {
 impl Shell {
     // ---------- Network page (issue #19) ----------
 
+    /// Join listening sockets with Docker container ports,
+    /// systemd services and UFW allow rules (#109). Facts the app
+    /// has not loaded stay `None` — shown as unknown, not guessed.
+    fn port_map_rows(
+        &self,
+        host_id: Uuid,
+        snapshot: &NetworkSnapshot,
+    ) -> Vec<veyhost_monitor::fleet::PortMapRow> {
+        use std::collections::HashSet;
+        let mut ufw_allowed: Option<HashSet<u16>> = None;
+        for status in &snapshot.firewalls {
+            if let FirewallStatus::Ufw { active: true, rules } = status {
+                ufw_allowed = Some(
+                    rules
+                        .iter()
+                        .filter(|rule| rule.contains("ALLOW"))
+                        .filter_map(|rule| {
+                            rule.split_whitespace()
+                                .next()
+                                .and_then(|first| first.split('/').next())
+                                .and_then(|port| port.parse::<u16>().ok())
+                        })
+                        .collect(),
+                );
+            }
+        }
+        let containers: Vec<(u16, String)> = self
+            .docker
+            .get(&host_id)
+            .and_then(|docker| docker.snapshot.as_ref())
+            .map(|snap| {
+                snap.containers
+                    .iter()
+                    .flat_map(|container| {
+                        container
+                            .ports
+                            .iter()
+                            .filter_map(|port| port.public_port)
+                            .map(|port| (port, container.name.clone()))
+                            .collect::<Vec<_>>()
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let services: Vec<String> = self
+            .ops
+            .get(&host_id)
+            .and_then(|ops| ops.services.snapshot.as_ref())
+            .map(|snap| snap.services.iter().map(|s| s.name.clone()).collect())
+            .unwrap_or_default();
+        let bindings = snapshot
+            .listening
+            .iter()
+            .filter_map(|entry| {
+                let (bind, port) = entry.local.rsplit_once(':')?;
+                let port: u16 = port.parse().ok()?;
+                let process = entry.processes.first().map(|p| p.name.clone());
+                let service = process.as_ref().and_then(|process| {
+                    services
+                        .iter()
+                        .find(|name| name.trim_end_matches(".service") == process.as_str())
+                        .cloned()
+                });
+                Some(veyhost_monitor::fleet::PortBinding {
+                    port,
+                    bind: Some(bind.trim_matches(['[', ']']).to_string()),
+                    process,
+                    container: containers
+                        .iter()
+                        .find(|(public, _)| *public == port)
+                        .map(|(_, name)| name.clone()),
+                    service,
+                    firewall_open: ufw_allowed.as_ref().map(|a| a.contains(&port)),
+                })
+            })
+            .collect();
+        veyhost_monitor::fleet::build_port_map(bindings)
+    }
+
     pub(crate) fn real_network_view(&self, cx: &mut Context<Self>, host: &HostInfo) -> Div {
         let Some(host_id) = host.id else {
             return div().flex_1();
@@ -1494,6 +1643,84 @@ impl Shell {
                         single_line(&error.message)
                     )),
             );
+        }
+
+        // Port map (#109): port <- process/container/service <-
+        // firewall, tunnel suggestion for loopback/closed ports.
+        let port_rows = self.port_map_rows(host_id, snapshot);
+        if !port_rows.is_empty() {
+            body = body.child(section_title("Port map", port_rows.len()));
+            let mut table = card()
+                .flex()
+                .flex_col()
+                .overflow_hidden()
+                .child(table_header(&[
+                    ("Port", 90.),
+                    ("Exposure", 120.),
+                    ("Process / container / service", 0.),
+                    ("Firewall", 110.),
+                    ("Tunnel", 110.),
+                ]));
+            for row in port_rows.iter().take(100) {
+                let owner = [
+                    row.binding.process.clone(),
+                    row.binding.container.as_ref().map(|c| format!("container {c}")),
+                    row.binding.service.as_ref().map(|s| format!("service {s}")),
+                ]
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>()
+                .join(" · ");
+                let (exposure, color) = match row.exposure {
+                    veyhost_monitor::fleet::PortExposure::Loopback => ("loopback", info()),
+                    veyhost_monitor::fleet::PortExposure::Public => ("public", warning()),
+                    veyhost_monitor::fleet::PortExposure::Unknown => ("unknown", text_muted()),
+                };
+                table = table.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .px_4()
+                        .py(px(5.))
+                        .border_b_1()
+                        .border_color(stroke())
+                        .text_size(px(12.5))
+                        .child(cell(row.binding.port.to_string(), 82., text()))
+                        .child(
+                            div()
+                                .w(px(112.))
+                                .flex()
+                                .flex_shrink_0()
+                                .child(chip(exposure, color)),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .truncate()
+                                .text_color(rgb(text_secondary()))
+                                .child(if owner.is_empty() { "—".to_string() } else { owner }),
+                        )
+                        .child(cell(
+                            match row.binding.firewall_open {
+                                Some(true) => "open".into(),
+                                Some(false) => "closed".into(),
+                                None => "unknown".into(),
+                            },
+                            102.,
+                            text_muted(),
+                        ))
+                        .child(cell(
+                            row.suggested_tunnel_port
+                                .map(|p| format!("forward {p}"))
+                                .unwrap_or_else(|| "—".into()),
+                            102.,
+                            text_muted(),
+                        )),
+                );
+            }
+            body = body.child(table);
         }
 
         // Listening ports.
@@ -1729,6 +1956,95 @@ impl Shell {
             );
         }
         body = body.child(table);
+
+        // Routes (issue #19).
+        if !snapshot.routes.is_empty() {
+            body = body.child(section_title("Routes", snapshot.routes.len()));
+            let mut table = card()
+                .flex()
+                .flex_col()
+                .overflow_hidden()
+                .child(table_header(&[
+                    ("Destination", 260.),
+                    ("Via", 200.),
+                    ("Device", 140.),
+                    ("Source", 200.),
+                    ("Metric", 0.),
+                ]));
+            for route in &snapshot.routes {
+                table = table.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .px_4()
+                        .py(px(5.))
+                        .border_b_1()
+                        .border_color(stroke())
+                        .text_size(px(12.5))
+                        .child(cell(route.destination.clone(), 252., text()))
+                        .child(cell(
+                            route.via.clone().unwrap_or_else(|| "—".into()),
+                            192.,
+                            text_secondary(),
+                        ))
+                        .child(cell(
+                            route.dev.clone().unwrap_or_else(|| "—".into()),
+                            132.,
+                            text_secondary(),
+                        ))
+                        .child(cell(
+                            route.src.clone().unwrap_or_else(|| "—".into()),
+                            192.,
+                            text_muted(),
+                        ))
+                        .child(cell(
+                            route
+                                .metric
+                                .map(|m| m.to_string())
+                                .unwrap_or_else(|| "—".into()),
+                            80.,
+                            text_muted(),
+                        )),
+                );
+            }
+            body = body.child(table);
+        }
+
+        // DNS configuration (issue #19).
+        if !snapshot.dns.nameservers.is_empty() || !snapshot.dns.search.is_empty() {
+            body = body.child(section_title("DNS", snapshot.dns.nameservers.len()));
+            let mut table = card().flex().flex_col().overflow_hidden();
+            for server in &snapshot.dns.nameservers {
+                table = table.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .px_4()
+                        .py(px(5.))
+                        .border_b_1()
+                        .border_color(stroke())
+                        .text_size(px(12.5))
+                        .child(cell("nameserver".into(), 140., text_muted()))
+                        .child(cell(server.clone(), 300., text())),
+                );
+            }
+            if !snapshot.dns.search.is_empty() {
+                table = table.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .px_4()
+                        .py(px(5.))
+                        .text_size(px(12.5))
+                        .child(cell("search".into(), 140., text_muted()))
+                        .child(cell(snapshot.dns.search.join(", "), 500., text_secondary())),
+                );
+            }
+            body = body.child(table);
+        }
 
         div()
             .flex()
@@ -2020,7 +2336,93 @@ impl Shell {
                 timer_rows,
             ));
             view = view.child(timers_card);
-        } else {
+        }
+        // Cron schedules under the timers (issue #14): user
+        // crontab, /etc/crontab and /etc/cron.d, read-only here.
+        if !snapshot.cron.is_empty() {
+            let cron: Vec<&veyhost_ops::services::CronEntry> = snapshot
+                .cron
+                .iter()
+                .filter(|entry| {
+                    query.is_empty()
+                        || entry.command.to_lowercase().contains(&query)
+                        || entry.schedule.to_lowercase().contains(&query)
+                        || entry.source.to_lowercase().contains(&query)
+                })
+                .collect();
+            let mut cron_card = card()
+                .flex()
+                .flex_col()
+                .mx_5()
+                .mt_2()
+                .mb_4()
+                .overflow_hidden()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .px_4()
+                        .py_2()
+                        .child(icon(IconName::Timer, 15., accent()))
+                        .child(
+                            div()
+                                .text_size(px(scaled(type_scale::BODY_STRONG)))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child("Cron schedules"),
+                        )
+                        .child(chip(cron.len().to_string(), info())),
+                )
+                .child(table_header(&[
+                    ("Schedule", 180.),
+                    ("User", 120.),
+                    ("Source", 200.),
+                    ("Command", 0.),
+                ]));
+            let mut cron_rows = div().flex().flex_col();
+            if cron.is_empty() {
+                cron_rows = cron_rows.child(empty_row(format!(
+                    "No cron entries match “{}”.",
+                    self.ops_ui.services_search
+                )));
+            }
+            for entry in cron {
+                cron_rows = cron_rows.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .px_4()
+                        .py(px(5.))
+                        .border_b_1()
+                        .border_color(stroke())
+                        .text_size(px(12.5))
+                        .child(cell(entry.schedule.clone(), 172., text()))
+                        .child(cell(
+                            entry.user.clone().unwrap_or_else(|| "—".into()),
+                            112.,
+                            text_secondary(),
+                        ))
+                        .child(cell(entry.source.clone(), 192., text_muted()))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .truncate()
+                                .font_family(MONO_FONT)
+                                .text_size(px(11.5))
+                                .text_color(rgb(text_secondary()))
+                                .child(entry.command.clone()),
+                        ),
+                );
+            }
+            cron_card = cron_card.child(scroll_area(
+                &self.scroll_state("services-cron"),
+                div().max_h(px(168.)),
+                cron_rows,
+            ));
+            view = view.child(cron_card);
+        } else if snapshot.timers.is_empty() {
             view = view.child(div().h(px(16.)));
         }
         view

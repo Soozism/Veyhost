@@ -7469,6 +7469,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "veyhost-cli"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "veyhost-core",
+ "veyhost-ops",
+ "veyhost-store",
+ "zeroize",
+]
+
+[[package]]
 name = "veyhost-core"
 version = "0.1.0"
 dependencies = [

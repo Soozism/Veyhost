@@ -1351,50 +1351,33 @@ impl Shell {
             // focus_ring returns Stateful<Div>; wrap to Div.
             div().flex().flex_col().child(grid)
         };
-        // Fleet exception strip (audit idea 4): only abnormal
-        // hosts, from live monitor snapshots + history forecast.
-        let health: Vec<veyhost_monitor::fleet::HostHealth> = self
-            .monitors
-            .iter()
-            .filter_map(|(host_id, monitor)| {
-                let snapshot = monitor.snapshot.as_ref()?;
-                let name = self
-                    .vault
-                    .as_ref()
-                    .and_then(|v| v.data.host(*host_id))
-                    .map(|h| h.name.clone())?;
-                Some(veyhost_monitor::fleet::HostHealth {
-                    host: name,
-                    reachable: monitor.state == crate::monitor::MonitorState::Live,
-                    cpu_percent: snapshot.cpu_percent,
-                    memory_percent: snapshot.mem.used_percent(),
-                    disk_percent: snapshot
-                        .headline_filesystem()
-                        .map(|fs| fs.used_percent())
-                        .unwrap_or(0.0),
-                    failed_services: Vec::new(),
-                    restarting_containers: Vec::new(),
-                    cert_days_left: None,
-                    disk_full_eta_unix: self
-                        .host_history
-                        .get(host_id)
-                        .and_then(|h| veyhost_monitor::fleet::disk_full_eta_unix(h)),
-                })
-            })
-            .collect();
-        let exceptions = veyhost_monitor::fleet::fleet_exceptions(
-            &health,
-            &veyhost_monitor::fleet::AlertThresholds::default(),
-            chrono::Utc::now().timestamp(),
-        );
-        if !exceptions.is_empty() {
+        // Fleet dashboard (#105/#108): live-host summary plus
+        // only the abnormal hosts, enriched in fleet_ui.
+        let health = self.fleet_health();
+        let exceptions = self.fleet_exceptions_now();
+        if !health.is_empty() {
+            let live = health.iter().filter(|(_, h)| h.reachable).count();
             let mut strip = div()
                 .flex()
                 .flex_wrap()
                 .gap_2()
                 .px_5()
                 .pb_3()
-                .child(chip("Fleet exceptions", warning()));
+                .child(chip(
+                    format!("Fleet · {live}/{} live", health.len()),
+                    if live == health.len() { success() } else { warning() },
+                ))
+                .child(chip(
+                    format!("{} active alerts", self.alert_engine.active_count()),
+                    if self.alert_engine.active_count() == 0 {
+                        text_muted()
+                    } else {
+                        danger()
+                    },
+                ));
+            if exceptions.is_empty() {
+                strip = strip.child(chip("No exceptions", success()));
+            }
             for exception in exceptions.iter().take(12) {
                 strip = strip.child(chip(
                     format!("{}: {}", exception.host, exception.message),
@@ -1402,6 +1385,9 @@ impl Shell {
                 ));
             }
             page = page.child(strip);
+        }
+        if let Some(timeline) = self.incident_timeline_card() {
+            page = page.child(timeline);
         }
         page = page.child(body);
         scroll_area(

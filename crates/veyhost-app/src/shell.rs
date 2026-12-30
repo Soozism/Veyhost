@@ -21,7 +21,7 @@ use gpui_kit_assets::IconName;
 
 use uuid::Uuid;
 use veyhost_store::{
-    HostDraft, IdentityAuthDraft, IdentityDraft, UnlockedVault, create_vault, generate_ed25519,
+    HostDraft, IdentityAuthDraft, IdentityDraft, UnlockedVault, create_vault, generate_ed25519, generate_rsa,
     import_certificate_file, import_private_key_file, unlock_vault, unlock_vault_with_recovery,
     vault_exists, vault_path,
 };
@@ -259,6 +259,8 @@ pub(crate) struct Shell {
     /// (audit section 3 idea 1), local only.
     pub alert_engine: veyhost_monitor::fleet::AlertEngine,
     pub host_history: std::collections::HashMap<Uuid, Vec<veyhost_monitor::fleet::StoredPoint>>,
+    /// Fleet store/probes/runbooks (issues #105-#114).
+    pub fleet: crate::fleet_ui::FleetUi,
     /// Pending auto-reconnects: (host, attempt, fire_at).
     pub reconnect_queue: Vec<(Uuid, u32, Instant)>,
     /// Consecutive failed reconnect attempts per host; reset on
@@ -284,6 +286,11 @@ pub(crate) struct Shell {
     /// it holds focus instead of traversing.
     pub files_focus_editor: FocusHandle,
     pub selected_pid: Option<u32>,
+    /// Process table tree view (issue #100).
+    pub proc_tree_view: bool,
+    /// Last read-only refusal audit (#103), throttled so typing
+    /// at a read-only host does not save the vault per keystroke.
+    pub read_only_refused_at: Option<Instant>,
     pub proc_sort: ProcSort,
     pub proc_sort_desc: bool,
     /// Monotonic epoch for chart-history timestamps.
@@ -769,6 +776,19 @@ impl Shell {
         let crash_notice = vault_path
             .parent()
             .and_then(crate::crash::pending_crash_log);
+        // Fleet history/incidents/baselines from the local store
+        // (#105): history seeds the in-memory map so forecast and
+        // why-slow work across restarts.
+        let fleet = crate::fleet_ui::FleetUi::load();
+        let host_history: std::collections::HashMap<
+            Uuid,
+            Vec<veyhost_monitor::fleet::StoredPoint>,
+        > = fleet
+            .store
+            .history
+            .iter()
+            .filter_map(|(id, points)| Uuid::parse_str(id).ok().map(|id| (id, points.clone())))
+            .collect();
         let mut shell = Self {
             tab,
             nav,
@@ -945,11 +965,12 @@ impl Shell {
             ops_ui: crate::ops::OpsUi::default(),
             snippets_ui: crate::snippets::SnippetsUi::default(),
             tunnels_ui: crate::tunnels_page::TunnelsUi::default(),
-            tunnel_focus: (0..4)
+            tunnel_focus: (0..5)
                 .map(|i| cx.focus_handle().tab_index(110 + i as isize).tab_stop(true))
                 .collect(),
             alert_engine: veyhost_monitor::fleet::AlertEngine::default(),
-            host_history: std::collections::HashMap::new(),
+            host_history,
+            fleet,
             reconnect_queue: Vec::new(),
             reconnect_attempts: std::collections::HashMap::new(),
             last_tunnel_poll: Instant::now(),
@@ -996,6 +1017,8 @@ impl Shell {
             files_focus_remote: cx.focus_handle().tab_index(71).tab_stop(true),
             files_focus_editor: cx.focus_handle().tab_index(72).tab_stop(true),
             selected_pid: None,
+            proc_tree_view: false,
+            read_only_refused_at: None,
             proc_sort: ProcSort::Cpu,
             proc_sort_desc: true,
             epoch: Instant::now(),
@@ -1445,6 +1468,30 @@ impl Shell {
         }
     }
 
+    /// Run a global palette command (#102): navigation
+    /// destinations matched by `veyhost_core::resilience::
+    /// palette_command` when no host matches the query.
+    pub(crate) fn run_palette_command(&mut self, command: &str, cx: &mut Context<Self>) {
+        match command {
+            "hosts" => self.activate_nav(0),
+            "terminal" => self.open_tab(Tab::Terminal),
+            "monitor" => self.open_tab(Tab::Monitor),
+            "docker" => self.open_tab(Tab::Docker),
+            "files" => self.open_tab(Tab::Files),
+            "services" => self.open_tab(Tab::Services),
+            "logs" => self.open_tab(Tab::Logs),
+            "network" => self.open_tab(Tab::Network),
+            "keys" => self.activate_nav(1),
+            "tunnels" => self.activate_nav(2),
+            "settings" => self.activate_nav(3),
+            "shortcuts" => self.open_shortcuts(cx),
+            "snippets" => {
+                self.snippets_open = true;
+            }
+            _ => {}
+        }
+    }
+
     /// Open Settings at the shortcuts card (issue #75).
     pub fn open_shortcuts(&mut self, cx: &mut Context<Self>) {
         self.nav = 3;
@@ -1454,6 +1501,26 @@ impl Shell {
     }
 
     fn apply_confirm(&mut self, cx: &mut Context<Self>) {
+        // Safe ops (#110): a read-only host refuses destructive
+        // remote actions outright, whatever dialog produced them.
+        let read_only_block = match &self.confirm {
+            Some(Confirm::DockerAction { host_id, .. })
+            | Some(Confirm::DockerRemoveImage { host_id, .. })
+            | Some(Confirm::DockerRemoveVolume { host_id, .. })
+            | Some(Confirm::DockerRemoveNetwork { host_id, .. })
+            | Some(Confirm::DockerCompose { host_id, .. })
+            | Some(Confirm::ServiceAction { host_id, .. })
+            | Some(Confirm::GitAction { host_id, .. }) => {
+                self.host_read_only(*host_id).then_some(*host_id)
+            }
+            _ => None,
+        };
+        if let Some(host_id) = read_only_block {
+            self.confirm = None;
+            let name = self.host_name(host_id);
+            self.status_message = Some(format!("{name} is read-only — destructive action refused"));
+            return;
+        }
         match self.confirm.take() {
             Some(Confirm::QuitWithSessions(_)) => {
                 self.allow_close = true;
@@ -1592,6 +1659,25 @@ impl Shell {
             Some(Confirm::GitAction { host_id, action }) => {
                 self.git_run_action(host_id, action);
             }
+            Some(Confirm::ProcessAction {
+                host_id,
+                pid,
+                kill,
+                ..
+            }) => {
+                let action = if kill {
+                    veyhost_monitor::fleet::ProcessAction::Kill
+                } else {
+                    veyhost_monitor::fleet::ProcessAction::Terminate
+                };
+                let command = veyhost_monitor::fleet::process_action_command(pid, action);
+                let label = if kill {
+                    format!("Kill process {pid}")
+                } else {
+                    format!("Terminate process {pid}")
+                };
+                self.run_remote_command(host_id, &label, command, true);
+            }
             None => {}
         }
     }
@@ -1673,6 +1759,74 @@ impl Shell {
         if let Some(vault) = &mut self.vault {
             vault.data.audit_log.record(action, host_id, detail);
             self.save_vault();
+        }
+    }
+
+    /// Read-only host guard (issue #25): refuse a mutating
+    /// operation before any server call, name the refusal in the
+    /// status line and record it in the local audit history.
+    /// Returns true when the caller must stop.
+    pub(crate) fn refuse_if_read_only(&mut self, host_id: Uuid, action: &str) -> bool {
+        let Some(host) = self
+            .vault
+            .as_ref()
+            .and_then(|vault| vault.data.host(host_id))
+            .filter(|host| host.read_only)
+        else {
+            return false;
+        };
+        let name = host.name.clone();
+        self.status_message = Some(format!(
+            "{name} is read-only — {action} refused before any server call.              Clear read-only in Edit host to allow changes."
+        ));
+        self.audit(
+            veyhost_core::resilience::AuditAction::ReadOnlyRefusal,
+            Some(host_id),
+            action,
+        );
+        true
+    }
+
+    /// Record a destructive/mutating operation in the local audit
+    /// history (issue #25): host, action and detail, no secrets.
+    pub(crate) fn audit_destructive(&mut self, host_id: Uuid, detail: &str) {
+        self.audit(
+            veyhost_core::resilience::AuditAction::DestructiveOp,
+            Some(host_id),
+            detail,
+        );
+    }
+
+    /// Is this host marked read-only (#103)?
+    pub(crate) fn host_read_only(&self, host_id: Uuid) -> bool {
+        self.vault
+            .as_ref()
+            .and_then(|v| v.data.host(host_id))
+            .is_some_and(|h| h.read_only)
+    }
+
+    /// Refuse a mutating action on a read-only host: status line
+    /// every time, audit entry at most once a minute.
+    pub(crate) fn refuse_read_only(&mut self, host_id: Uuid, what: &str) {
+        let name = self
+            .vault
+            .as_ref()
+            .and_then(|v| v.data.host(host_id))
+            .map(|h| h.name.clone())
+            .unwrap_or_default();
+        self.status_message = Some(format!(
+            "{name} is a read-only host — {what} refused. Turn read-only off in Edit host to allow it."
+        ));
+        let throttled = self
+            .read_only_refused_at
+            .is_some_and(|at| at.elapsed() < Duration::from_secs(60));
+        if !throttled {
+            self.read_only_refused_at = Some(Instant::now());
+            self.audit(
+                veyhost_core::resilience::AuditAction::ReadOnlyRefusal,
+                Some(host_id),
+                what,
+            );
         }
     }
 
@@ -1776,7 +1930,46 @@ impl Shell {
                 return;
             }
         };
-        let import = veyhost_core::ssh_config::parse_ssh_config(&text);
+        let import = veyhost_core::ssh_config::parse_any_import(&text);
+        self.apply_import(import, "ssh_config");
+    }
+
+    /// Import PuTTY sessions from ~/putty-sessions.reg (or
+    /// ~/veyhost-putty.reg, our own export name) (#98).
+    pub(crate) fn import_putty_reg(&mut self) {
+        let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))
+        else {
+            self.status_message = Some("Could not find your home directory".into());
+            return;
+        };
+        let home = std::path::PathBuf::from(home);
+        let path = ["putty-sessions.reg", "veyhost-putty.reg"]
+            .iter()
+            .map(|name| home.join(name))
+            .find(|path| path.exists());
+        let Some(path) = path else {
+            self.status_message = Some(
+                "No PuTTY export found: save one as ~/putty-sessions.reg first.".into(),
+            );
+            return;
+        };
+        match std::fs::read_to_string(&path) {
+            Ok(text) => {
+                let import = veyhost_core::ssh_config::parse_any_import(&text);
+                self.apply_import(import, "PuTTY");
+            }
+            Err(e) => {
+                self.status_message = Some(format!("No readable {}: {e}", path.display()));
+            }
+        }
+    }
+
+    /// Shared import application for ssh_config and PuTTY (#98).
+    fn apply_import(
+        &mut self,
+        import: veyhost_core::ssh_config::SshConfigImport,
+        label: &str,
+    ) {
         let Some(vault) = &mut self.vault else {
             self.status_message = Some("Unlock your vault first".into());
             return;
@@ -1864,7 +2057,7 @@ impl Shell {
         }
         self.save_vault();
         self.status_message = Some(format!(
-            "ssh_config import: {created} host(s) added, {skipped} skipped, {tunnels_created} tunnel(s){}",
+            "{label} import: {created} host(s) added, {skipped} skipped, {tunnels_created} tunnel(s){}",
             if import.warnings.is_empty() {
                 String::new()
             } else {
@@ -1885,6 +2078,25 @@ impl Shell {
             return;
         };
         let path = std::path::PathBuf::from(home).join("veyhost-ssh-config.txt");
+        match std::fs::write(&path, text) {
+            Ok(()) => {
+                self.status_message = Some(format!("Exported to {}", path.display()));
+            }
+            Err(e) => {
+                self.status_message = Some(format!("Export failed: {e}"));
+            }
+        }
+    }
+
+    /// Export hosts as a PuTTY .reg session file (#98).
+    pub(crate) fn export_putty_reg(&mut self) {
+        let Some(vault) = &self.vault else { return };
+        let text = veyhost_core::ssh_config::export_putty_reg(&vault.data.hosts);
+        let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))
+        else {
+            return;
+        };
+        let path = std::path::PathBuf::from(home).join("veyhost-putty.reg");
         match std::fs::write(&path, text) {
             Ok(()) => {
                 self.status_message = Some(format!("Exported to {}", path.display()));
@@ -2120,9 +2332,13 @@ impl Shell {
                 draft.group,
                 draft.tags,
             ];
+            form.read_only = host.read_only;
             form.auth_mode = auth_mode;
             form.identity_id = draft.identity_id;
             form.original_identity_id = draft.identity_id;
+            form.jump_host_id = host.jump_host_ids.first().copied();
+            form.proxy_url = host.proxy.as_ref().map(|p| p.to_url()).unwrap_or_default();
+            form.agent_forwarding = host.agent_forwarding;
             self.host_form = Some(form);
         }
     }
@@ -2144,6 +2360,9 @@ impl Shell {
         let username = form.fields[3].trim().to_string();
         let host_name = form.fields[0].trim().to_string();
         let hostname = form.fields[1].trim().to_string();
+        let proxy_error = veyhost_core::Proxy::parse_url(&form.proxy_url)
+            .err()
+            .map(|e| format!("Proxy: {e}"));
         // Validate the host basics before creating any identity,
         // so a rejected form never leaves an orphan credential.
         let basic_error = if host_name.is_empty() {
@@ -2161,6 +2380,8 @@ impl Shell {
             && username.is_empty()
         {
             Some("User is required for password/key authentication.")
+        } else if proxy_error.is_some() {
+            proxy_error.as_deref()
         } else {
             None
         };
@@ -2330,6 +2551,12 @@ impl Shell {
             tags: form.fields[5].clone(),
             identity_id,
         };
+        let (jump_host_id, proxy, agent_forwarding, read_only) = (
+            form.jump_host_id,
+            veyhost_core::Proxy::parse_url(&form.proxy_url).ok().flatten(),
+            form.agent_forwarding,
+            form.read_only,
+        );
         let Some(vault) = &mut self.vault else { return };
         let result = match editing {
             Some(id) => vault.data.update_host(id, &draft).map(|()| id),
@@ -2337,6 +2564,18 @@ impl Shell {
         };
         match result {
             Ok(id) => {
+                // Connection section (#97/#103) and read-only
+                // mode (#25, not part of HostDraft) onto the
+                // record, so add and edit both honour them.
+                if let Some(host) = vault.data.hosts.iter_mut().find(|h| h.id == id) {
+                    host.jump_host_ids = jump_host_id
+                        .filter(|jump| *jump != id)
+                        .into_iter()
+                        .collect();
+                    host.proxy = proxy;
+                    host.agent_forwarding = agent_forwarding;
+                    host.read_only = read_only;
+                }
                 self.save_vault();
                 self.nav = 0;
                 self.select_host_id(id);
@@ -2576,20 +2815,23 @@ impl Shell {
                     }
                 }
             }
-            IdentityKind::Generate => {
+            IdentityKind::Generate | IdentityKind::GenerateRsa => {
+                let rsa = form.kind == IdentityKind::GenerateRsa;
                 let comment = if form.fields[4].trim().is_empty() {
                     format!("{}@veyhost", username.trim())
                 } else {
                     form.fields[4].trim().to_string()
                 };
-                match generate_ed25519(
-                    &comment,
-                    if secret.is_empty() {
-                        None
-                    } else {
-                        Some(secret.as_str())
-                    },
-                ) {
+                let passphrase = if secret.is_empty() {
+                    None
+                } else {
+                    Some(secret.as_str())
+                };
+                match if rsa {
+                    generate_rsa(&comment, passphrase, 3072)
+                } else {
+                    generate_ed25519(&comment, passphrase)
+                } {
                     Ok(generated) => {
                         generated_public = Some(generated.public_openssh.clone());
                         IdentityAuthDraft::PrivateKey {
@@ -3169,6 +3411,14 @@ impl Shell {
                 // Monitor tab fill in as samples arrive.
                 if let Some(host_id) = host_id {
                     self.ensure_monitor(id, host_id);
+                    self.request_fleet_probe(host_id);
+                    let name = self.host_name(host_id);
+                    self.record_incident(
+                        &name,
+                        veyhost_monitor::fleet::IncidentKind::HostUp,
+                        format!("{name}: connected"),
+                        "terminal",
+                    );
                     if self.tab == Tab::Files && self.files_host_id() == Some(host_id) {
                         self.ensure_files(host_id);
                     } else if let Some(files) = self.files.get_mut(&host_id)
@@ -3268,7 +3518,17 @@ impl Shell {
                             &veyhost_monitor::fleet::AlertThresholds::default(),
                         );
                         for event in events {
-                            self.status_message = Some(event.message);
+                            self.status_message = Some(event.message.clone());
+                            self.record_incident(
+                                &host_name,
+                                if event.firing {
+                                    veyhost_monitor::fleet::IncidentKind::AlertFired
+                                } else {
+                                    veyhost_monitor::fleet::IncidentKind::AlertResolved
+                                },
+                                event.message,
+                                "monitor",
+                            );
                         }
                         let now_unix = chrono::Utc::now().timestamp();
                         let point = veyhost_monitor::fleet::StoredPoint {
@@ -3286,7 +3546,15 @@ impl Shell {
                             },
                         };
                         let history = self.host_history.entry(host_id).or_default();
-                        history.push(point);
+                        // One stored point per minute bucket: 2 s
+                        // samples would grow the map/file for nothing.
+                        if history.last().is_some_and(|last| now_unix - last.unix_s < 60) {
+                            if let Some(last) = history.last_mut() {
+                                *last = point;
+                            }
+                        } else {
+                            history.push(point);
+                        }
                         if history.len() > 2_000 {
                             *history = veyhost_monitor::fleet::downsample(
                                 history,
@@ -3296,6 +3564,7 @@ impl Shell {
                             );
                         }
                     }
+                    self.save_fleet(false);
                     if let Some(vault) = &mut self.vault
                         && vault.data.record_distro(host_id, detected)
                     {
@@ -3401,6 +3670,13 @@ impl Shell {
                         veyhost_core::resilience::AuditAction::Disconnect,
                         Some(host_id),
                         "connection dropped",
+                    );
+                    let name = self.host_name(host_id);
+                    self.record_incident(
+                        &name,
+                        veyhost_monitor::fleet::IncidentKind::HostDown,
+                        format!("{name}: connection dropped"),
+                        "terminal",
                     );
                 }
                 if let Some(session) = self.term_sessions.iter_mut().find(|t| t.id == id)
@@ -3730,13 +4006,28 @@ impl Shell {
             } => {
                 self.on_service_action_done(id, host_id, op, unit, action, message);
             }
+            SessionEvent::FleetProbeDone {
+                id,
+                host_id,
+                op,
+                result,
+            } => {
+                if self.term_sessions.iter().any(|t| t.id == id) {
+                    self.on_fleet_probe(host_id, op, result);
+                }
+            }
             SessionEvent::SnippetRunDone {
                 id,
                 host_id,
                 op,
                 result,
             } => {
-                self.on_snippet_run_done(id, host_id, op, result);
+                // Runbook steps ride the snippet exec path (#113).
+                if self.runbook_owns(op) {
+                    self.on_runbook_done(op, result);
+                } else {
+                    self.on_snippet_run_done(id, host_id, op, result);
+                }
             }
             SessionEvent::GitDiscovery {
                 id,
@@ -4934,6 +5225,14 @@ impl Shell {
                                 self.ensure_docker(host_id);
                             }
                             self.focus_view_keyboard(window, cx);
+                        } else if let Some(command) =
+                            veyhost_core::resilience::palette_command(&q)
+                        {
+                            // No host matched: global command
+                            // palette destination (#102).
+                            self.palette_query.clear();
+                            self.palette_cursor = 0;
+                            self.run_palette_command(command, cx);
                         }
                     }
                 }
@@ -6753,854 +7052,6 @@ impl Shell {
             .into_any_element()
     }
 
-    fn settings_page(&self, cx: &mut Context<Self>) -> Div {
-        let theme_btn = |label: &'static str, pref: ThemePref, cx: &mut Context<Self>| {
-            let active = self.theme_pref == pref;
-            div()
-                .id(("settings-theme", pref as usize))
-                .role(Role::Button)
-                .aria_selected(active)
-                .aria_label(label)
-                .px(px(12.))
-                .py(px(6.))
-                .rounded(px(radius::CONTROL))
-                .cursor_pointer()
-                .text_size(px(12.5))
-                .font_weight(FontWeight::SEMIBOLD)
-                .when(active, |el| {
-                    el.bg(rgb(accent_deep())).text_color(rgb(on_accent()))
-                })
-                .when(!active, |el| {
-                    el.bg(rgb(surface()))
-                        .border_1()
-                        .border_color(stroke())
-                        .text_color(rgb(text_secondary()))
-                        .hover(|el| el.bg(rgb(raised())))
-                })
-                .when(active, |el| {
-                    el.hover(|el| el.bg(rgb(accent_hover())))
-                })
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.theme_pref = pref;
-                    this.save_appearance();
-                    cx.notify();
-                }))
-                .child(label)
-        };
-        let switch = |id: &'static str,
-                      label: &'static str,
-                      on: bool,
-                      on_click: fn(&mut Shell),
-                      cx: &mut Context<Self>| {
-            div()
-                .id(id)
-                .role(Role::Switch)
-                .aria_toggled(if on {
-                    gpui::Toggled::True
-                } else {
-                    gpui::Toggled::False
-                })
-                .aria_label(label)
-                .flex()
-                .items_center()
-                .gap_3()
-                .cursor_pointer()
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    on_click(this);
-                    cx.notify();
-                }))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .w(px(40.))
-                        .h(px(22.))
-                        .rounded_full()
-                        .px(px(3.))
-                        .when(on, |el| el.bg(rgb(accent_deep())).justify_end())
-                        .when(!on, |el| {
-                            el.bg(rgb(inset())).border_1().border_color(stroke())
-                        })
-                        .child(div().size(px(16.)).rounded_full().bg(rgb(on_accent()))),
-                )
-                .child(div().text_size(px(scaled(type_scale::BODY))).child(label))
-        };
-
-        // Theme preset cards (issue #36): each card previews its own
-        // tokens; clicking previews live across the whole window,
-        // and only Apply persists. Cancel restores the applied one.
-        let fluent_kind = match self.theme_pref {
-            ThemePref::Light => ThemeKind::Light,
-            _ => ThemeKind::Dark,
-        };
-        let mut preset_cards = div().flex().gap_3().flex_wrap();
-        for (index, preset) in ThemePreset::ALL.into_iter().enumerate() {
-            let tokens = preset.theme(fluent_kind);
-            let applied = self.preset == preset;
-            let previewing = self.preview_preset == Some(preset);
-            preset_cards = preset_cards.child(
-                div()
-                    .id(("settings-preset", index))
-                    .role(Role::Button)
-                    .aria_selected(previewing || (applied && self.preview_preset.is_none()))
-                    .aria_label(SharedString::from(format!(
-                        "Preview {} theme{}",
-                        preset.label(),
-                        if applied { " (applied)" } else { "" }
-                    )))
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .p_2()
-                    .rounded(px(radius::CARD))
-                    .cursor_pointer()
-                    .border_1()
-                    .when(
-                        previewing || (applied && self.preview_preset.is_none()),
-                        |el| el.border_color(rgb(accent())),
-                    )
-                    .when(
-                        !previewing && !(applied && self.preview_preset.is_none()),
-                        |el| el.border_color(stroke()),
-                    )
-                    .hover(|el| el.bg(rgb(raised())))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.preview_preset = Some(preset);
-                        cx.notify();
-                    }))
-                    .child(
-                        // Miniature of the preset: sidebar strip,
-                        // surface card, text lines, accent dot.
-                        div()
-                            .flex()
-                            .w(px(132.))
-                            .h(px(76.))
-                            .rounded(px(radius::CONTROL))
-                            .overflow_hidden()
-                            .bg(rgb(tokens.canvas))
-                            .child(div().w(px(30.)).h_full().bg(rgb(tokens.sidebar)))
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap_1()
-                                    .flex_1()
-                                    .p_2()
-                                    .child(
-                                        div()
-                                            .h(px(7.))
-                                            .w(px(56.))
-                                            .rounded_full()
-                                            .bg(rgb(tokens.text)),
-                                    )
-                                    .child(
-                                        div()
-                                            .h(px(7.))
-                                            .w(px(78.))
-                                            .rounded_full()
-                                            .bg(rgb(tokens.text_muted)),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap_1()
-                                            .mt_1()
-                                            .child(dot(tokens.accent, 9.))
-                                            .child(
-                                                div()
-                                                    .h(px(7.))
-                                                    .w(px(40.))
-                                                    .rounded_full()
-                                                    .bg(rgb(tokens.surface)),
-                                            ),
-                                    ),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .text_size(px(scaled(type_scale::BODY)))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child(preset.label()),
-                            )
-                            .when(applied, |el| el.child(chip("Applied", success())))
-                            .when(previewing && !applied, |el| {
-                                el.child(chip("Previewing", info()))
-                            }),
-                    ),
-            );
-        }
-
-        // Terminal scheme rows (issue #36): sample prompt rendered
-        // in the scheme itself; same preview/apply contract.
-        let mut scheme_rows = div().flex().flex_col().gap_2();
-        for (index, scheme) in TerminalScheme::ALL.into_iter().enumerate() {
-            let palette = scheme.palette();
-            let applied = self.terminal_scheme == scheme;
-            let previewing = self.preview_terminal == Some(scheme);
-            scheme_rows = scheme_rows.child(
-                div()
-                    .id(("settings-terminal-scheme", index))
-                    .role(Role::Button)
-                    .aria_selected(previewing || (applied && self.preview_terminal.is_none()))
-                    .aria_label(SharedString::from(format!(
-                        "Preview {} terminal scheme{}",
-                        scheme.label(),
-                        if applied { " (applied)" } else { "" }
-                    )))
-                    .flex()
-                    .items_center()
-                    .gap_3()
-                    .px_3()
-                    .py_2()
-                    .rounded(px(radius::CONTROL))
-                    .cursor_pointer()
-                    .border_1()
-                    .bg(rgb(palette.background))
-                    .when(
-                        previewing || (applied && self.preview_terminal.is_none()),
-                        |el| el.border_color(rgb(accent())),
-                    )
-                    .when(
-                        !previewing && !(applied && self.preview_terminal.is_none()),
-                        |el| el.border_color(stroke()),
-                    )
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.preview_terminal = Some(scheme);
-                        cx.notify();
-                    }))
-                    .child(
-                        div()
-                            .w(px(130.))
-                            .flex_shrink_0()
-                            .text_size(px(scaled(type_scale::BODY)))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(palette.text))
-                            .child(scheme.label()),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .gap_2()
-                            .font_family(MONO_FONT)
-                            .text_size(px(12.))
-                            .child(div().text_color(rgb(palette.accent)).child("user@host:~$"))
-                            .child(div().text_color(rgb(palette.text)).child("ls -la"))
-                            .child(div().text_color(rgb(palette.ansi[4])).child("src/"))
-                            .child(div().text_color(rgb(palette.ansi[2])).child("run.sh"))
-                            .child(div().text_color(rgb(palette.muted)).child("# ok")),
-                    )
-                    .when(applied, |el| el.child(chip("Applied", success())))
-                    .when(previewing && !applied, |el| {
-                        el.child(chip("Previewing", info()))
-                    }),
-            );
-        }
-
-        let preview_actions = |cx: &mut Context<Self>| {
-            div()
-                .flex()
-                .gap_2()
-                .child(
-                    action_button(
-                        "settings-appearance-apply",
-                        IconName::Check,
-                        "Apply preview",
-                        ButtonVariant::Primary,
-                    )
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        if let Some(preset) = this.preview_preset.take() {
-                            this.preset = preset;
-                        }
-                        if let Some(scheme) = this.preview_terminal.take() {
-                            this.terminal_scheme = scheme;
-                        }
-                        this.save_appearance();
-                        this.status_message = Some("Appearance applied".into());
-                        cx.notify();
-                    })),
-                )
-                .child(
-                    action_button(
-                        "settings-appearance-cancel",
-                        IconName::X,
-                        "Cancel preview",
-                        ButtonVariant::Secondary,
-                    )
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.preview_preset = None;
-                        this.preview_terminal = None;
-                        cx.notify();
-                    })),
-                )
-        };
-        let previewing = self.preview_preset.is_some() || self.preview_terminal.is_some();
-
-        // One simple Appearance box (sooz, 2026-12-28): mode,
-        // preset, terminal scheme, glass and motion grouped in a
-        // single card with label-left / control-right rows and one
-        // preview footer. The Vault card stays separate below.
-        let row = |label: &'static str, hint: &'static str| {
-            div()
-                .flex()
-                .flex_col()
-                .gap_1()
-                .w(px(220.))
-                .flex_shrink_0()
-                .child(
-                    div()
-                        .text_size(px(scaled(type_scale::BODY)))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child(label),
-                )
-                .child(
-                    div()
-                        .text_size(px(scaled(type_scale::META)))
-                        .text_color(rgb(text_muted()))
-                        .child(hint),
-                )
-        };
-        let divider = || div().h(px(1.)).bg(stroke());
-
-        let page = div()
-            .flex()
-            .flex_col()
-            .gap_4()
-            .p_6()
-            .child(
-                div()
-                    .text_size(px(scaled(type_scale::TITLE)))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(self.t("Settings")),
-            )
-            .child(
-                card()
-                    .flex()
-                    .flex_col()
-                    .gap_4()
-                    .p_5()
-                    .max_w(px(820.))
-                    .child(caption(self.t("Appearance")))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_4()
-                            .child(row(
-                                self.t("Mode"),
-                                "Fluent preset follows this. Ctrl+Shift+L toggles.",
-                            ))
-                            .child(
-                                div()
-                                    .flex()
-                                    .gap_2()
-                                    .child(theme_btn(self.t("Dark"), ThemePref::Dark, cx))
-                                    .child(theme_btn(self.t("Light"), ThemePref::Light, cx))
-                                    .child(theme_btn(self.t("System"), ThemePref::System, cx)),
-                            ),
-                    )
-                    .child(divider())
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_2()
-                            .child(caption(self.t("Theme")))
-                            .child(preset_cards),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_2()
-                            .child(caption(self.t("Terminal colors")))
-                            .child(scheme_rows),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_4()
-                            .child(row(
-                                self.t("Terminal font"),
-                                "Falls back if the family is not installed.",
-                            ))
-                            .child(div().flex().flex_wrap().gap_2().children(
-                                TerminalFont::ALL.into_iter().enumerate().map(|(index, font)| {
-                                    let active = self.terminal_font == font;
-                                    div()
-                                        .id(("settings-terminal-font", index))
-                                        .role(Role::Button)
-                                        .aria_selected(active)
-                                        .aria_label(font.label())
-                                        .px(px(10.))
-                                        .py(px(5.))
-                                        .rounded(px(radius::CONTROL))
-                                        .cursor_pointer()
-                                        .font_family(font.family())
-                                        .text_size(px(12.))
-                                        .when(active, |el| {
-                                            el.bg(rgb(accent_deep())).text_color(rgb(on_accent()))
-                                        })
-                                        .when(!active, |el| {
-                                            el.bg(rgb(surface()))
-                                                .border_1()
-                                                .border_color(stroke())
-                                                .text_color(rgb(text_secondary()))
-                                                .hover(|el| el.bg(rgb(raised())))
-                                        })
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.terminal_font = font;
-                                            this.save_appearance();
-                                            cx.notify();
-                                        }))
-                                        .child(font.label())
-                                }),
-                            )),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_4()
-                            .child(row(
-                                self.t("Terminal font size"),
-                                "10–20 px; the PTY grid follows.",
-                            ))
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .child(
-                                        icon_button(
-                                            "settings-terminal-size-down",
-                                            IconName::Minus,
-                                            "Decrease terminal font size",
-                                            28.,
-                                        )
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.terminal_font_size =
-                                                this.terminal_font_size.saturating_sub(1).max(10);
-                                            this.save_appearance();
-                                            cx.notify();
-                                        })),
-                                    )
-                                    .child(
-                                        div()
-                                            .w(px(44.))
-                                            .text_center()
-                                            .text_size(px(scaled(type_scale::BODY)))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .child(format!("{} px", self.terminal_font_size)),
-                                    )
-                                    .child(
-                                        icon_button(
-                                            "settings-terminal-size-up",
-                                            IconName::Plus,
-                                            "Increase terminal font size",
-                                            28.,
-                                        )
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.terminal_font_size =
-                                                (this.terminal_font_size + 1).min(20);
-                                            this.save_appearance();
-                                            cx.notify();
-                                        })),
-                                    ),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_4()
-                            .child(row(
-                                self.t("Terminal cursor"),
-                                "Auto follows the remote program.",
-                            ))
-                            .child(div().flex().gap_2().children(
-                                TerminalCursor::ALL.into_iter().enumerate().map(|(index, cursor)| {
-                                    let active = self.terminal_cursor == cursor;
-                                    div()
-                                        .id(("settings-terminal-cursor", index))
-                                        .role(Role::Button)
-                                        .aria_selected(active)
-                                        .aria_label(cursor.label())
-                                        .px(px(10.))
-                                        .py(px(5.))
-                                        .rounded(px(radius::CONTROL))
-                                        .cursor_pointer()
-                                        .text_size(px(12.))
-                                        .when(active, |el| {
-                                            el.bg(rgb(accent_deep())).text_color(rgb(on_accent()))
-                                        })
-                                        .when(!active, |el| {
-                                            el.bg(rgb(surface()))
-                                                .border_1()
-                                                .border_color(stroke())
-                                                .text_color(rgb(text_secondary()))
-                                                .hover(|el| el.bg(rgb(raised())))
-                                        })
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.terminal_cursor = cursor;
-                                            this.save_appearance();
-                                            cx.notify();
-                                        }))
-                                        .child(cursor.label())
-                                }),
-                            )),
-                    )
-                    .child(divider())
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_4()
-                            .child(row(
-                                self.t("Glass"),
-                                "Translucent chrome over a blurred backdrop (acrylic on Windows).",
-                            ))
-                            .child(switch(
-                                "settings-glass",
-                                "Glass material",
-                                self.glass,
-                                |s| {
-                                    s.glass = !s.glass;
-                                    s.save_appearance();
-                                },
-                                cx,
-                            )),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_4()
-                            .child(row(
-                                self.t("UI scale"),
-                                "Scales text and chrome; terminal has its own size.",
-                            ))
-                            .child(div().flex().gap_2().children(
-                                [90_u8, 100, 110, 125].into_iter().enumerate().map(
-                                    |(index, scale)| {
-                                        let active = self.ui_scale == scale;
-                                        div()
-                                            .id(("settings-ui-scale", index))
-                                            .role(Role::Button)
-                                            .aria_selected(active)
-                                            .aria_label(format!("UI scale {scale} percent"))
-                                            .px(px(12.))
-                                            .py(px(6.))
-                                            .rounded(px(radius::CONTROL))
-                                            .cursor_pointer()
-                                            .text_size(px(12.5))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .when(active, |el| {
-                                                el.bg(rgb(accent_deep()))
-                                                    .text_color(rgb(on_accent()))
-                                            })
-                                            .when(!active, |el| {
-                                                el.bg(rgb(surface()))
-                                                    .border_1()
-                                                    .border_color(stroke())
-                                                    .text_color(rgb(text_secondary()))
-                                                    .hover(|el| el.bg(rgb(raised())))
-                                            })
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.ui_scale = scale;
-                                                this.save_appearance();
-                                                cx.notify();
-                                            }))
-                                            .child(format!("{scale}%"))
-                                    },
-                                ),
-                            )),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_4()
-                            .child(row(
-                                self.t("Reduce motion"),
-                                "Stops chart flow; values still update.",
-                            ))
-                            .child(switch(
-                                "settings-reduce-motion",
-                                "Reduce motion",
-                                self.reduced_motion,
-                                |s| s.reduced_motion = !s.reduced_motion,
-                                cx,
-                            )),
-                    )
-                    .child(divider())
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_4()
-                            .child(row(
-                                self.t("Language"),
-                                "Persian mirrors the chrome right-to-left; terminal and host data stay LTR.",
-                            ))
-                            .child(div().flex().gap_2().children(
-                                Language::ALL.into_iter().enumerate().map(|(index, lang)| {
-                                    let active = self.language == lang;
-                                    div()
-                                        .id(("settings-language", index))
-                                        .role(Role::Button)
-                                        .aria_selected(active)
-                                        .aria_label(lang.label())
-                                        .px(px(12.))
-                                        .py(px(6.))
-                                        .rounded(px(radius::CONTROL))
-                                        .cursor_pointer()
-                                        .text_size(px(12.5))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .when(active, |el| {
-                                            el.bg(rgb(accent_deep())).text_color(rgb(on_accent()))
-                                        })
-                                        .when(!active, |el| {
-                                            el.bg(rgb(surface()))
-                                                .border_1()
-                                                .border_color(stroke())
-                                                .text_color(rgb(text_secondary()))
-                                                .hover(|el| el.bg(rgb(raised())))
-                                        })
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.language = lang;
-                                            this.save_appearance();
-                                            cx.notify();
-                                        }))
-                                        .child(lang.label())
-                                }),
-                            )),
-                    )
-                    .child(divider())
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap_4()
-                            .child(
-                                div()
-                                    .text_size(px(scaled(type_scale::META)))
-                                    .text_color(rgb(text_muted()))
-                                    .child(if previewing {
-                                        "Previewing — apply to save, cancel to restore."
-                                    } else {
-                                        "Click a theme or terminal color to preview it live."
-                                    }),
-                            )
-                            .when(previewing, |el| el.child(preview_actions(cx))),
-                    ),
-            )
-            .child(self.shortcuts_card(cx))
-            .child(self.vault_settings_card(cx))
-            .child(self.update_settings_card(cx))
-            .child(self.sync_settings_card(cx))
-            .child(self.team_settings_card(cx));
-        scroll_area(
-            &self.scroll_state("settings-scroll"),
-            div().flex_1().min_h(px(0.)).bg(canvas_bg()),
-            page,
-        )
-    }
-
-    /// Keyboard shortcuts page (issue #75), rendered from the
-    /// single registry in `shortcuts.rs`, plus ssh_config
-    /// export/import (audit section 3 parity item 8).
-    fn shortcuts_card(&self, cx: &mut Context<Self>) -> Div {
-        let mut card = card()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .p_5()
-            .max_w(px(820.))
-            .child(caption(self.t("Keyboard shortcuts")))
-            .child(
-                div()
-                    .text_size(px(scaled(type_scale::META)))
-                    .text_color(rgb(text_muted()))
-                    .child("Ctrl+/ opens this list from anywhere outside the terminal."),
-            )
-            .child(
-                div()
-                    .flex()
-                    .gap_2()
-                    .child(
-                        action_button(
-                            "settings-export-ssh-config",
-                            IconName::Upload,
-                            "Export ssh_config",
-                            ButtonVariant::Secondary,
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.export_ssh_config();
-                            cx.notify();
-                        })),
-                    )
-                    .child(
-                        action_button(
-                            "settings-import-ssh-config",
-                            IconName::Download,
-                            "Import ~/.ssh/config",
-                            ButtonVariant::Secondary,
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.import_ssh_config();
-                            cx.notify();
-                        })),
-                    ),
-            );
-        let mut last_category = "";
-        for (category, keys, action) in crate::shortcuts::SHORTCUTS {
-            if *category != last_category {
-                last_category = category;
-                card = card.child(div().pt_2().child(caption(category)));
-            }
-            card = card.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_4()
-                    .py(px(3.))
-                    .child(
-                        div()
-                            .w(px(220.))
-                            .flex_shrink_0()
-                            .child(
-                                div()
-                                    .flex()
-                                    .px(px(8.))
-                                    .py(px(2.))
-                                    .rounded(px(6.))
-                                    .bg(rgb(inset()))
-                                    .border_1()
-                                    .border_color(stroke())
-                                    .font_family(MONO_FONT)
-                                    .text_size(px(11.5))
-                                    .child(*keys),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(scaled(type_scale::BODY)))
-                            .text_color(rgb(text_secondary()))
-                            .child(*action),
-                    ),
-            );
-        }
-        card
-    }
-
-    fn vault_settings_card(&self, cx: &mut Context<Self>) -> Div {
-        let mut card = card()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .p_4()
-            .child(caption("Vault"));
-        let Some(vault) = &self.vault else {
-            return card.child(
-                div()
-                    .text_size(px(scaled(type_scale::META)))
-                    .text_color(rgb(text_muted()))
-                    .child("Vault is locked."),
-            );
-        };
-        let current = vault.data.settings.auto_lock_minutes;
-        let options: [(Option<u32>, &str); 5] = [
-            (None, "Never"),
-            (Some(5), "5 min"),
-            (Some(15), "15 min"),
-            (Some(30), "30 min"),
-            (Some(60), "60 min"),
-        ];
-        let mut chips = div().flex().gap_2();
-        for (index, (value, label)) in options.into_iter().enumerate() {
-            let active = current == value;
-            chips = chips.child(
-                div()
-                    .id(("settings-auto-lock", index))
-                    .role(Role::Button)
-                    .aria_selected(active)
-                    .aria_label(SharedString::from(format!("Auto-lock {label}")))
-                    .px(px(12.))
-                    .py(px(6.))
-                    .rounded(px(radius::CONTROL))
-                    .cursor_pointer()
-                    .text_size(px(12.5))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .when(active, |el| {
-                        el.bg(rgb(accent_deep())).text_color(rgb(on_accent()))
-                    })
-                    .when(!active, |el| {
-                        el.bg(rgb(surface()))
-                            .border_1()
-                            .border_color(stroke())
-                            .text_color(rgb(text_secondary()))
-                            .hover(|el| el.bg(rgb(raised())))
-                    })
-                    .when(active, |el| el.hover(|el| el.bg(rgb(accent_hover()))))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if let Some(vault) = &mut this.vault {
-                            vault.data.settings.auto_lock_minutes = value;
-                        }
-                        this.save_vault();
-                        this.last_activity = Instant::now();
-                        this.status_message = Some(match value {
-                            Some(minutes) => {
-                                format!("Vault will auto-lock after {minutes} idle minutes")
-                            }
-                            None => "Vault auto-lock off".into(),
-                        });
-                        cx.notify();
-                    }))
-                    .child(label),
-            );
-        }
-        card = card
-            .child(
-                div()
-                    .text_size(px(scaled(type_scale::BODY)))
-                    .child("Auto-lock after inactivity"),
-            )
-            .child(chips)
-            .child(
-                div()
-                    .text_size(px(scaled(type_scale::META)))
-                    .text_color(rgb(text_muted()))
-                    .child(format!(
-                        "Encrypted vault file: {}. Ctrl+L locks immediately.",
-                        self.vault_path.display()
-                    )),
-            )
-            .child(
-                div().flex().child(
-                    action_button(
-                        "settings-lock-vault",
-                        IconName::Lock,
-                        "Lock vault now",
-                        ButtonVariant::Secondary,
-                    )
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.lock_vault();
-                        this.status_message = Some("Vault locked".into());
-                        cx.notify();
-                    })),
-                ),
-            );
-        card
-    }
-
     // ---------- overlays: confirm ----------
 
     /// TOFU prompt / changed-key hard warning. A changed key blocks the
@@ -7882,6 +7333,28 @@ impl Shell {
                 };
                 (title.to_string(), body, label)
             }
+            Some(Confirm::ProcessAction {
+                pid,
+                command,
+                kill,
+                ..
+            }) => (
+                if *kill {
+                    "Kill process".to_string()
+                } else {
+                    "Terminate process".to_string()
+                },
+                if *kill {
+                    format!(
+                        "Kill process {pid} ({command}) with SIGKILL? It stops immediately with no cleanup; in-flight work and unflushed data are lost."
+                    )
+                } else {
+                    format!(
+                        "Terminate process {pid} ({command}) with SIGTERM? It gets a chance to shut down cleanly, but anything it is serving stops."
+                    )
+                },
+                if *kill { "Kill process" } else { "Terminate" },
+            ),
             Some(Confirm::DockerRemoveImage {
                 label,
                 in_use_by,
@@ -8093,6 +7566,42 @@ impl Shell {
             ),
             None => return None,
         };
+        // Safe-ops preflight (#110) on destructive confirmations.
+        let body = match &self.confirm {
+            Some(Confirm::DockerAction {
+                host_id,
+                container_name,
+                ..
+            }) => format!(
+                "{body}{}",
+                self.preflight_text(*host_id, "container action", &[container_name.clone()])
+            ),
+            Some(Confirm::DockerCompose {
+                host_id,
+                containers,
+                ..
+            }) => format!(
+                "{body}{}",
+                self.preflight_text(
+                    *host_id,
+                    "compose action",
+                    &containers.iter().map(|c| c.name.clone()).collect::<Vec<_>>(),
+                )
+            ),
+            Some(Confirm::ServiceAction { host_id, unit, .. }) => format!(
+                "{body}{}",
+                self.preflight_text(*host_id, "service action", &[unit.clone()])
+            ),
+            Some(Confirm::GitAction { host_id, .. }) => {
+                format!("{body}{}", self.preflight_text(*host_id, "git action", &[]))
+            }
+            Some(Confirm::DockerRemoveImage { host_id, .. })
+            | Some(Confirm::DockerRemoveVolume { host_id, .. })
+            | Some(Confirm::DockerRemoveNetwork { host_id, .. }) => {
+                format!("{body}{}", self.preflight_text(*host_id, "removal", &[]))
+            }
+            _ => body,
+        };
         Some(
             div()
                 .absolute()
@@ -8174,10 +7683,15 @@ impl Shell {
     /// machine without a terminal (double-clicked Windows build)
     /// still leaves evidence the user can send. Dismissing renames
     /// the log aside; it is never deleted silently.
-    fn crash_banner(&self, cx: &mut Context<Self>) -> Option<Div> {
+    fn crash_banner(&self, cx: &mut Context<Self>) -> Option<gpui::Stateful<Div>> {
         let path = self.crash_notice.as_ref()?;
         Some(
             div()
+                // Assertive live region (#72): a crash notice must
+                // reach screen-reader users, not only sighted ones.
+                .id("crash-banner")
+                .role(Role::Alert)
+                .aria_label("Veyhost crashed last time")
                 .absolute()
                 .top(px(54.))
                 .left(px(12.))

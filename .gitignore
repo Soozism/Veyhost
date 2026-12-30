@@ -81,3 +81,7 @@ veyhost-*-setup.exe
 Veyhost.app/
 *.old
 crash.log
+
+# Python packaging helpers
+__pycache__/
+*.pyc

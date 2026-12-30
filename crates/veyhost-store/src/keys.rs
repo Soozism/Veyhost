@@ -17,7 +17,7 @@ use std::path::Path;
 
 use rand::RngCore as _;
 use ssh_key::certificate::CertType;
-use ssh_key::private::{Ed25519Keypair, KeypairData};
+use ssh_key::private::{Ed25519Keypair, KeypairData, RsaKeypair};
 use ssh_key::{Algorithm, Certificate, HashAlg, LineEnding, PrivateKey, PublicKey};
 use veyhost_core::{AuthMethod, Identity};
 use zeroize::Zeroizing;
@@ -47,7 +47,7 @@ impl rand_core::TryRng for WorkspaceRng {
 
 impl rand_core::TryCryptoRng for WorkspaceRng {}
 
-/// A freshly generated Ed25519 keypair in OpenSSH formats.
+/// A freshly generated keypair in OpenSSH formats.
 pub struct GeneratedKey {
     /// `-----BEGIN OPENSSH PRIVATE KEY-----` PEM. Zeroized on drop; the
     /// caller moves it into the vault identity and nowhere else.
@@ -73,6 +73,38 @@ pub fn generate_ed25519(comment: &str, passphrase: Option<&str>) -> Result<Gener
     rand::rng().fill_bytes(seed.as_mut());
     let keypair = Ed25519Keypair::from_seed(&seed);
     let mut key = PrivateKey::new(KeypairData::Ed25519(keypair), comment.trim())
+        .map_err(|e| StoreError::Key(e.to_string()))?;
+    let public_openssh = key
+        .public_key()
+        .to_openssh()
+        .map_err(|e| StoreError::Key(e.to_string()))?;
+    if let Some(pass) = passphrase.filter(|p| !p.is_empty()) {
+        key = key
+            .encrypt(&mut WorkspaceRng, pass)
+            .map_err(|e| StoreError::Key(e.to_string()))?;
+    }
+    let private_pem = key
+        .to_openssh(LineEnding::LF)
+        .map_err(|e| StoreError::Key(e.to_string()))?;
+    Ok(GeneratedKey {
+        private_pem,
+        public_openssh,
+    })
+}
+
+/// Generate an RSA keypair (issue #3: Ed25519/RSA generation).
+/// 3072 bits is the default size offered by the UI; 2048 is
+/// refused as below current practice and anything above 4096 is
+/// refused as needlessly slow to generate and use.
+pub fn generate_rsa(comment: &str, passphrase: Option<&str>, bits: usize) -> Result<GeneratedKey> {
+    if !matches!(bits, 3072 | 4096) {
+        return Err(StoreError::Key(format!(
+            "RSA key size must be 3072 or 4096 bits, not {bits}"
+        )));
+    }
+    let keypair =
+        RsaKeypair::random(&mut WorkspaceRng, bits).map_err(|e| StoreError::Key(e.to_string()))?;
+    let mut key = PrivateKey::new(KeypairData::Rsa(keypair), comment.trim())
         .map_err(|e| StoreError::Key(e.to_string()))?;
     let public_openssh = key
         .public_key()
@@ -454,6 +486,29 @@ mod tests {
     use super::*;
     use uuid::Uuid;
     use veyhost_core::Identity;
+
+    #[test]
+    fn generated_rsa_is_a_real_openssh_key() {
+        let generated = generate_rsa("sooz@veyhost", None, 3072).unwrap();
+        assert!(generated.public_openssh.starts_with("ssh-rsa AAAA"));
+        assert!(generated.public_openssh.ends_with("sooz@veyhost"));
+        validate_private_key_pem(&generated.private_pem, None).unwrap();
+        let identity = Identity::new(
+            Uuid::new_v4(),
+            "generated-rsa",
+            "deploy",
+            AuthMethod::PrivateKey {
+                key_pem: generated.private_pem.to_string(),
+                passphrase: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            identity_public_key(&identity).as_deref(),
+            Some(generated.public_openssh.as_str())
+        );
+        assert!(generate_rsa("x", None, 2048).is_err());
+    }
 
     #[test]
     fn generated_ed25519_is_a_real_openssh_key() {

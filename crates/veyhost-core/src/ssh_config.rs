@@ -407,6 +407,48 @@ pub fn parse_putty_reg(text: &str) -> SshConfigImport {
     out
 }
 
+/// Export hosts as a PuTTY `.reg` session file (issue #98),
+/// the inverse of [`parse_putty_reg`]. Names are `%20`-escaped
+/// for spaces like PuTTY itself; backslashes in values are
+/// doubled per .reg string rules. Secrets are never exported
+/// (PuTTY sessions hold none either).
+pub fn export_putty_reg(hosts: &[Host]) -> String {
+    let mut out = String::from("Windows Registry Editor Version 5.00\n");
+    for host in hosts {
+        let name = host.name.replace(' ', "%20").replace('\\', "%5C");
+        out.push_str(&format!(
+            "\n[HKEY_CURRENT_USER\\Software\\SimonTatham\\PuTTY\\Sessions\\{name}]\n"
+        ));
+        out.push_str(&format!(
+            "\"HostName\"=\"{}\"\n",
+            host.hostname.replace('\\', "\\\\").replace('"', "\\\"")
+        ));
+        out.push_str(&format!("\"PortNumber\"=dword:{:08x}\n", host.port));
+        out.push_str("\"Protocol\"=\"ssh\"\n");
+        if let Some(user) = &host.username {
+            out.push_str(&format!(
+                "\"UserName\"=\"{}\"\n",
+                user.replace('\\', "\\\\").replace('"', "\\\"")
+            ));
+        }
+        if host.agent_forwarding {
+            out.push_str("\"AgentFwd\"=dword:00000001\n");
+        }
+    }
+    out
+}
+
+/// Parse either import format, detected by content (#98): a
+/// PuTTY `.reg` export mentions `PuTTY\\Sessions`, anything else
+/// is treated as OpenSSH config text.
+pub fn parse_any_import(text: &str) -> SshConfigImport {
+    if text.contains("PuTTY\\Sessions") {
+        parse_putty_reg(text)
+    } else {
+        parse_ssh_config(text)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -487,6 +529,24 @@ Match user bob
         assert_eq!(web.proxy_jump, vec!["bastion"]);
         assert_eq!(web.forwards.len(), 1);
         assert_eq!(web.forwards[0].destination_port, 80);
+    }
+
+    #[test]
+    fn putty_export_round_trips() {
+        let vault = Uuid::new_v4();
+        let mut web = Host::new(vault, "prod web", "10.0.0.5", 2222).unwrap();
+        web.username = Some("deploy".into());
+        web.agent_forwarding = true;
+        let text = export_putty_reg(&[web]);
+        let import = parse_any_import(&text);
+        assert_eq!(import.hosts.len(), 1);
+        assert_eq!(import.hosts[0].name, "prod web");
+        assert_eq!(import.hosts[0].hostname, "10.0.0.5");
+        assert_eq!(import.hosts[0].port, 2222);
+        assert_eq!(import.hosts[0].username.as_deref(), Some("deploy"));
+        assert!(import.hosts[0].forward_agent);
+        // ssh_config text still routes to the ssh_config parser.
+        assert_eq!(parse_any_import("Host a\n HostName b\n").hosts.len(), 1);
     }
 
     #[test]

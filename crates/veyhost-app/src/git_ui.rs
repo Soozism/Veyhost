@@ -188,6 +188,10 @@ impl Shell {
     /// time per host; the snapshot refreshes when it finishes
     /// either way, so partial effects are visible.
     pub(crate) fn git_run_action(&mut self, host_id: Uuid, action: GitAction) {
+        if self.refuse_if_read_only(host_id, &action.label()) {
+            return;
+        }
+        self.audit_destructive(host_id, &action.label());
         let Some(owner) = self.live_shell_session(host_id) else {
             self.status_message = Some("Not connected — connect before running Git actions".into());
             return;

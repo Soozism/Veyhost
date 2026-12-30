@@ -104,3 +104,21 @@ if [ "$found" -eq 0 ]; then
   printf '%s\n' 'no firewall tool found (ufw, firewall-cmd, nft, iptables)'
   exit_marker fw-none 0
 fi
+
+# Routes and DNS configuration (issue #19), read-only.
+section ip-route
+if command -v ip >/dev/null 2>&1; then
+  ip route 2>&1
+  exit_marker ip-route $?
+else
+  printf '%s\n' 'ip: command not found (iproute2 is not installed)'
+  exit_marker ip-route 127
+fi
+
+section resolv-conf
+if [ -r /etc/resolv.conf ]; then
+  cat /etc/resolv.conf 2>&1
+  exit_marker resolv-conf $?
+else
+  exit_marker resolv-conf 0
+fi

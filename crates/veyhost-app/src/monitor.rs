@@ -562,6 +562,10 @@ impl Shell {
         }
 
         page = page.child(self.overview_band(monitor, snapshot, stale));
+        // Fleet insights (#107/#111/#112/#113/#114).
+        if let Some(card) = self.fleet_card(cx, host) {
+            page = page.child(card);
+        }
         page = page.child(self.process_table(cx, host_id, monitor, snapshot, stale));
         page = page.child(self.monitor_details(monitor, snapshot, stale));
 
@@ -1049,6 +1053,16 @@ impl Shell {
                 muted(info()),
             ))
             .child(self.detail_row(
+                "Logged in".into(),
+                if snapshot.users.is_empty() {
+                    "nobody".into()
+                } else {
+                    snapshot.users.join(", ")
+                },
+                None,
+                muted(info()),
+            ))
+            .child(self.detail_row(
                 "Threads".into(),
                 format!(
                     "{} running · {} total",
@@ -1057,6 +1071,15 @@ impl Shell {
                 None,
                 muted(info()),
             ));
+
+        if snapshot.reboot_required {
+            system = system.child(self.detail_row(
+                "Reboot".into(),
+                "required (updates pending)".into(),
+                None,
+                muted(warning()),
+            ));
+        }
 
         div()
             .flex()
@@ -1076,12 +1099,33 @@ impl Shell {
         snapshot: &Snapshot,
         stale: bool,
     ) -> Div {
-        let rows = sorted_processes(
+        let sorted = sorted_processes(
             &snapshot.processes,
             &self.process_query,
             self.proc_sort,
             self.proc_sort_desc,
         );
+        // Tree view (#100): parent-before-children order with
+        // depth, only without a search query (a filtered tree
+        // would hide parents and mislead).
+        let (rows, depths): (Vec<&ProcessInfo>, std::collections::HashMap<u32, usize>) =
+            if self.proc_tree_view && self.process_query.trim().is_empty() {
+                let forest = veyhost_monitor::fleet::process_tree(&snapshot.processes);
+                let flat = veyhost_monitor::fleet::flatten_process_tree(&forest);
+                let by_pid: std::collections::HashMap<u32, &ProcessInfo> = snapshot
+                    .processes
+                    .iter()
+                    .map(|p| (p.pid, p))
+                    .collect();
+                (
+                    flat.iter()
+                        .filter_map(|(pid, _)| by_pid.get(pid).copied())
+                        .collect(),
+                    flat.into_iter().collect(),
+                )
+            } else {
+                (sorted, std::collections::HashMap::new())
+            };
         let total = rows.len();
         let narrow = self.viewport_w < breakpoints::COMPACT;
 
@@ -1124,6 +1168,21 @@ impl Shell {
                                 .flex()
                                 .items_center()
                                 .gap_2()
+                                .child(
+                                    tool_button(
+                                        "monitor-process-tree",
+                                        IconName::List,
+                                        if self.proc_tree_view {
+                                            "Tree: on"
+                                        } else {
+                                            "Tree: off"
+                                        },
+                                    )
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.proc_tree_view = !this.proc_tree_view;
+                                        cx.notify();
+                                    })),
+                                )
                                 .when_some(host_id, |el, host_id| {
                                     el.child(
                                         tool_button(
@@ -1287,6 +1346,7 @@ impl Shell {
                     div()
                         .flex_1()
                         .min_w(px(0.))
+                        .pl(px(depths.get(&pid).copied().unwrap_or(0) as f32 * 14.))
                         .truncate()
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(rgb(if stale { text_muted() } else { text() }))
@@ -1366,7 +1426,86 @@ impl Shell {
                             " ascending"
                         }
                     ))
-                    .child("Sort: click a header or press C / M / P · ↑↓ select"),
+                    .child(match (host_id, self.selected_pid) {
+                        (Some(host_id), Some(pid)) => {
+                            let command = snapshot
+                                .processes
+                                .iter()
+                                .find(|p| p.pid == pid)
+                                .map(|p| p.command.clone())
+                                .unwrap_or_default();
+                            let cmd_term = command.clone();
+                            let cmd_kill = command.clone();
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(format!("PID {pid}:"))
+                                .child(
+                                    tool_button("proc-terminate", IconName::Square, "Terminate")
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.confirm = Some(
+                                                crate::shell::Confirm::ProcessAction {
+                                                    host_id,
+                                                    pid,
+                                                    command: cmd_term.clone(),
+                                                    kill: false,
+                                                },
+                                            );
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(
+                                    tool_button("proc-kill", IconName::X, "Kill")
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.confirm = Some(
+                                                crate::shell::Confirm::ProcessAction {
+                                                    host_id,
+                                                    pid,
+                                                    command: cmd_kill.clone(),
+                                                    kill: true,
+                                                },
+                                            );
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(
+                                    tool_button("proc-renice", IconName::ArrowDown, "Renice +5")
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            let command =
+                                                veyhost_monitor::fleet::process_action_command(
+                                                    pid,
+                                                    veyhost_monitor::fleet::ProcessAction::Renice(5),
+                                                );
+                                            this.run_remote_command(
+                                                host_id,
+                                                &format!("Renice process {pid}"),
+                                                command,
+                                                true,
+                                            );
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(
+                                    tool_button("proc-ports", IconName::Network, "Ports")
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.run_remote_command(
+                                                host_id,
+                                                &format!("Listening ports (pid {pid})"),
+                                                format!(
+                                                    "ss -tlnp 2>/dev/null | grep -E 'pid={pid},|State' || ss -tln 2>/dev/null | head -n 50"
+                                                ),
+                                                false,
+                                            );
+                                            cx.notify();
+                                        })),
+                                )
+                                .into_any_element()
+                        }
+                        _ => div()
+                            .child("Sort: click a header or press C / M / P · ↑↓ select")
+                            .into_any_element(),
+                    }),
             )
     }
 

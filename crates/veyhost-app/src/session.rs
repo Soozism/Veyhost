@@ -235,6 +235,11 @@ pub enum SessionCmd {
         action: ServiceAction,
         unit: String,
     },
+    /// Fleet probe (issues #111/#114): one read-only exec script
+    /// (config hashes + sshd posture facts), parsed on the worker.
+    FleetProbe {
+        op: u64,
+    },
     /// Run one expanded snippet command, capturing stdout,
     /// stderr and the exit code (bounded, with a timeout).
     SnippetRun {
@@ -651,6 +656,12 @@ pub enum SessionEvent {
         action: ServiceAction,
         message: Result<String, String>,
     },
+    FleetProbeDone {
+        id: u64,
+        host_id: Uuid,
+        op: u64,
+        result: Result<Box<veyhost_monitor::fleet::FleetProbe>, String>,
+    },
     SnippetRunDone {
         id: u64,
         host_id: Uuid,
@@ -935,6 +946,10 @@ impl TermSession {
             .unbounded_send(SessionCmd::ServiceAction { op, action, unit });
     }
 
+    pub fn fleet_probe(&self, op: u64) {
+        let _ = self.cmd_tx.unbounded_send(SessionCmd::FleetProbe { op });
+    }
+
     pub fn snippet_run(&self, op: u64, command: String) {
         let _ = self
             .cmd_tx
@@ -1038,6 +1053,9 @@ pub(crate) fn runtime() -> &'static tokio::runtime::Runtime {
 /// host record's cached Docker/Podman socket (issue #120), tried
 /// before any discovery probe. Returns the UI-side session.
 #[allow(clippy::too_many_arguments)]
+pub(crate) use crate::session_local::open_in_editor;
+pub use crate::session_local::run_local_files_op;
+
 pub fn spawn_session(
     id: u64,
     host_id: Uuid,
@@ -2266,6 +2284,20 @@ async fn run_session(
                         });
                     }));
                 }
+                Some(SessionCmd::FleetProbe { op }) => {
+                    ops_tasks.retain(|task| !task.is_finished());
+                    let connection = connection.clone();
+                    let event_tx = event_tx.clone();
+                    ops_tasks.push(tokio::spawn(async move {
+                        let result = run_fleet_probe(&connection).await;
+                        let _ = event_tx.unbounded_send(SessionEvent::FleetProbeDone {
+                            id,
+                            host_id,
+                            op,
+                            result,
+                        });
+                    }));
+                }
                 Some(SessionCmd::SnippetRun { op, command }) => {
                     ops_tasks.retain(|task| !task.is_finished());
                     let connection = connection.clone();
@@ -2771,6 +2803,29 @@ async fn run_service_action(
 /// One snippet run: the user's own expanded command on an exec
 /// channel, stdout/stderr/exit captured with bounds. A timeout
 /// keeps the partial output and says so.
+/// Fleet probe: stream the read-only script on stdin (`exec sh`,
+/// CR stripped like every embedded script), parse on the worker.
+async fn run_fleet_probe(
+    connection: &SshConnection,
+) -> Result<Box<veyhost_monitor::fleet::FleetProbe>, String> {
+    let script = veyhost_monitor::fleet::FLEET_PROBE_SCRIPT.replace('\r', "");
+    let captured = run_exec_capture(
+        connection,
+        veyhost_ops::SH_EXEC_COMMAND,
+        Some(script.as_bytes()),
+        Duration::from_secs(30),
+        64 * 1024,
+    )
+    .await?;
+    if captured.timed_out {
+        return Err("Fleet probe did not finish within 30 seconds".into());
+    }
+    Ok(Box::new(veyhost_monitor::fleet::parse_fleet_probe(
+        &captured_text(&captured.stdout),
+        chrono::Utc::now().timestamp(),
+    )))
+}
+
 async fn run_snippet(
     connection: &SshConnection,
     command: &str,
@@ -3731,100 +3786,6 @@ async fn run_remote_edit(
     }
 }
 
-/// Open a file in the user's editor: `$VISUAL`, then `$EDITOR`
-/// (split on whitespace — no shell quoting, documented), else the
-/// platform default opener. Returns the editor name for display.
-fn open_in_editor(path: &std::path::Path) -> Result<String, String> {
-    for var in ["VISUAL", "EDITOR"] {
-        if let Ok(editor) = std::env::var(var)
-            && !editor.trim().is_empty()
-        {
-            let mut parts = editor.split_whitespace();
-            let program = parts.next().unwrap_or_default();
-            let args: Vec<&str> = parts.collect();
-            return std::process::Command::new(program)
-                .args(&args)
-                .arg(path)
-                .spawn()
-                .map(|_| editor.clone())
-                .map_err(|e| format!("Could not start editor {editor}: {e}"));
-        }
-    }
-    #[cfg(target_os = "windows")]
-    let (program, args): (&str, Vec<&str>) = ("cmd", vec!["/C", "start", ""]);
-    #[cfg(target_os = "macos")]
-    let (program, args): (&str, Vec<&str>) = ("open", vec![]);
-    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-    let (program, args): (&str, Vec<&str>) = ("xdg-open", vec![]);
-    std::process::Command::new(program)
-        .args(&args)
-        .arg(path)
-        .spawn()
-        .map(|_| "the system editor".to_string())
-        .map_err(|e| format!("Could not open the system editor: {e}"))
-}
-
-/// Run one local filesystem operation on a blocking worker and
-/// report through the same event channel as session events.
-pub fn run_local_files_op(
-    event_tx: mpsc::UnboundedSender<SessionEvent>,
-    host_id: Uuid,
-    op: u64,
-    kind: LocalFilesOp,
-) {
-    runtime().spawn_blocking(move || match kind {
-        LocalFilesOp::List { path } => {
-            let result = veyhost_sftp::list_local(&path).map_err(|e| e.user_message());
-            let _ = event_tx.unbounded_send(SessionEvent::LocalFilesList {
-                host_id,
-                op,
-                path,
-                result,
-            });
-        }
-        LocalFilesOp::Mkdir { path } => {
-            let message = veyhost_sftp::mkdir_local(&path)
-                .map(|()| format!("Created folder {path}"))
-                .map_err(|e| e.user_message());
-            let _ = event_tx.unbounded_send(SessionEvent::LocalFilesOpDone { host_id, message });
-        }
-        LocalFilesOp::Rename { old, new } => {
-            let message = veyhost_sftp::rename_local(&old, &new)
-                .map(|()| format!("Renamed to {new}"))
-                .map_err(|e| e.user_message());
-            let _ = event_tx.unbounded_send(SessionEvent::LocalFilesOpDone { host_id, message });
-        }
-        LocalFilesOp::Delete { paths } => {
-            let mut removed = 0usize;
-            let mut message = None;
-            for path in &paths {
-                match veyhost_sftp::delete_local(path) {
-                    Ok(count) => removed += count,
-                    Err(e) => {
-                        message = Some(Err(format!(
-                            "Deleted {removed} item(s), then failed: {}",
-                            e.user_message()
-                        )));
-                        break;
-                    }
-                }
-            }
-            let message = message.unwrap_or_else(|| {
-                Ok(format!(
-                    "Deleted {removed} item{} from this computer",
-                    if removed == 1 { "" } else { "s" }
-                ))
-            });
-            let _ = event_tx.unbounded_send(SessionEvent::LocalFilesOpDone { host_id, message });
-        }
-        LocalFilesOp::Chmod { path, mode } => {
-            let message = veyhost_sftp::chmod_local(&path, mode)
-                .map(|()| format!("Permissions of {path} set to {mode:03o}"))
-                .map_err(|e| e.user_message());
-            let _ = event_tx.unbounded_send(SessionEvent::LocalFilesOpDone { host_id, message });
-        }
-    });
-}
 
 #[cfg(test)]
 mod tests {

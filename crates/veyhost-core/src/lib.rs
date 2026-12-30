@@ -386,6 +386,82 @@ impl Proxy {
         Ok(())
     }
 
+    /// Parse `socks5://[user:pass@]host:port` or
+    /// `http://[user:pass@]host:port` (the host-form field,
+    /// issue #97). Empty input is `Ok(None)` (no proxy). The
+    /// result is validated; a malformed proxy is an error, never
+    /// a silent direct connection.
+    pub fn parse_url(text: &str) -> Result<Option<Self>> {
+        let text = text.trim();
+        if text.is_empty() {
+            return Ok(None);
+        }
+        let (scheme, rest) = text
+            .split_once("://")
+            .ok_or_else(|| ValidationError::InvalidProxy("expected socks5:// or http://".into()))?;
+        let socks = match scheme.to_ascii_lowercase().as_str() {
+            "socks5" | "socks" => true,
+            "http" => false,
+            _ => {
+                return Err(ValidationError::InvalidProxy(format!(
+                    "unsupported proxy scheme {scheme:?} (use socks5:// or http://)"
+                )));
+            }
+        };
+        let (credentials, hostport) = match rest.rsplit_once('@') {
+            Some((creds, hostport)) => (Some(creds), hostport),
+            None => (None, rest),
+        };
+        let (username, password) = match credentials {
+            Some(creds) => {
+                let (user, pass) = creds.split_once(':').ok_or_else(|| {
+                    ValidationError::InvalidProxy("proxy credentials must be user:password".into())
+                })?;
+                (Some(user.to_string()), Some(pass.to_string()))
+            }
+            None => (None, None),
+        };
+        let (host, port) = hostport
+            .rsplit_once(':')
+            .ok_or_else(|| ValidationError::InvalidProxy("proxy must be host:port".into()))?;
+        let host = host.trim_matches(['[', ']']).to_string();
+        let port: u16 = port
+            .parse()
+            .map_err(|_| ValidationError::InvalidProxy("proxy port must be 1-65535".into()))?;
+        let proxy = if socks {
+            Proxy::Socks5 {
+                host,
+                port,
+                username,
+                password,
+            }
+        } else {
+            Proxy::HttpConnect {
+                host,
+                port,
+                username,
+                password,
+            }
+        };
+        proxy.validate()?;
+        Ok(Some(proxy))
+    }
+
+    /// Inverse of [`Proxy::parse_url`], for prefilling the host
+    /// form. Includes the password: only ever put this in the
+    /// form field (zeroized on drop), never in logs/status.
+    pub fn to_url(&self) -> String {
+        let (host, port, username, password) = self.endpoint();
+        let scheme = match self {
+            Proxy::Socks5 { .. } => "socks5",
+            Proxy::HttpConnect { .. } => "http",
+        };
+        match (username, password) {
+            (Some(user), Some(pass)) => format!("{scheme}://{user}:{pass}@{host}:{port}"),
+            _ => format!("{scheme}://{host}:{port}"),
+        }
+    }
+
     pub fn endpoint(&self) -> (&str, u16, Option<&str>, Option<&str>) {
         match self {
             Proxy::Socks5 {
@@ -587,6 +663,10 @@ pub struct HostInventory {
     pub provider: Option<String>,
     pub location: Option<String>,
     pub renewal_date: Option<DateTime<Utc>>,
+    /// Free-form cost note (e.g. "€9.99/mo"); issue #27 scope.
+    /// Serde-defaulted so vaults written before it existed open.
+    #[serde(default)]
+    pub cost: Option<String>,
     pub notes: Option<String>,
 }
 
@@ -1071,6 +1151,17 @@ mod tests {
     }
 
     #[test]
+    fn inventory_without_cost_field_still_deserializes() {
+        // Vaults written before issue #27's cost field (#27).
+        let inv: HostInventory = serde_json::from_str(
+            r#"{"provider":"Hetzner","location":"fsn1","renewal_date":null,"notes":null}"#,
+        )
+        .unwrap();
+        assert_eq!(inv.provider.as_deref(), Some("Hetzner"));
+        assert_eq!(inv.cost, None);
+    }
+
+    #[test]
     fn host_serde_round_trip() {
         let vault = Uuid::new_v4();
         let mut host = Host::new(vault, "db", "10.0.0.5", 2222).unwrap();
@@ -1285,6 +1376,22 @@ mod tests {
         rule.kind = TunnelKind::Dynamic;
         rule.destination_port = 0;
         rule.validate().unwrap();
+    }
+
+    #[test]
+    fn proxy_url_round_trip() {
+        assert_eq!(Proxy::parse_url("  ").unwrap(), None);
+        let p = Proxy::parse_url("socks5://user:pass@127.0.0.1:1080")
+            .unwrap()
+            .unwrap();
+        assert_eq!(p.to_url(), "socks5://user:pass@127.0.0.1:1080");
+        let p = Proxy::parse_url("http://proxy.example.com:3128")
+            .unwrap()
+            .unwrap();
+        assert!(matches!(p, Proxy::HttpConnect { .. }));
+        assert!(Proxy::parse_url("ftp://x:21").is_err());
+        assert!(Proxy::parse_url("socks5://noport").is_err());
+        assert!(Proxy::parse_url("socks5://user@h:1080").is_err());
     }
 
     #[test]

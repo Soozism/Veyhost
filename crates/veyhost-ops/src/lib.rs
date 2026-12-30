@@ -48,12 +48,21 @@
 
 use std::borrow::Cow;
 
+pub mod ai;
+pub mod certs;
 pub mod file_tools;
 pub mod git;
+pub mod health;
 pub mod logs;
+pub mod mcp;
 pub mod network;
+pub mod packages;
+pub mod protocols;
+pub mod runbooks;
 pub mod services;
 pub mod snippets;
+pub mod users;
+pub mod web_k8s;
 
 pub use snippets::{Snippet, SnippetVariable};
 

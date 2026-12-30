@@ -241,6 +241,14 @@ pub(crate) enum Confirm {
         host_id: Uuid,
         action: veyhost_ops::git::GitAction,
     },
+    /// Terminate/kill a remote process (issue #100); consequence
+    /// named in the dialog, SIGKILL distinguished from SIGTERM.
+    ProcessAction {
+        host_id: Uuid,
+        pid: u32,
+        command: String,
+        kill: bool,
+    },
 }
 
 /// Window for the double-Escape exit gesture in focus mode.

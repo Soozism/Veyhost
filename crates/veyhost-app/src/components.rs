@@ -175,9 +175,14 @@ fn action_button_state(
 
 /// The one busy/loading chip (issue #78): every loading state
 /// reads the same way instead of hand-rolled `◐ …` chips.
-pub(crate) fn busy_chip(label: impl Into<SharedString>) -> Div {
+pub(crate) fn busy_chip(label: impl Into<SharedString>) -> Stateful<Div> {
     let label = label.into();
+    // Role::Status is a live region: screen readers announce the
+    // busy state appearing/changing without moving focus (#72).
     chip(format!("◐ {label}"), info())
+        .id(SharedString::from(format!("busy-chip-{label}")))
+        .role(Role::Status)
+        .aria_label(label)
 }
 
 /// Icon-only button: always carries an accessible name and a tooltip.

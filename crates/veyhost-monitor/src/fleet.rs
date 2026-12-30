@@ -486,6 +486,9 @@ pub fn why_slow(current: &Snapshot, baseline: &[StoredPoint]) -> SlowdownReport 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PortBinding {
     pub port: u16,
+    /// Bind address as reported (`127.0.0.1`, `0.0.0.0`, `[::]`).
+    #[serde(default)]
+    pub bind: Option<String>,
     pub process: Option<String>,
     pub container: Option<String>,
     pub service: Option<String>,
@@ -816,6 +819,352 @@ pub fn context_pack(host: &str, snapshot: &Snapshot, exceptions: &[FleetExceptio
     out
 }
 
+// ---------- capacity report (#112) ----------
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CapacityReport {
+    pub current_percent: f64,
+    pub growth_percent_per_day: f64,
+    pub eta_unix: Option<i64>,
+    pub days_left: Option<i64>,
+}
+
+/// Disk capacity from stored history: current use, growth rate and
+/// the forecast full date. `None` with too little history; a flat
+/// or shrinking disk reports no ETA instead of a fabricated date.
+pub fn capacity_report(points: &[StoredPoint], now_unix_s: i64) -> Option<CapacityReport> {
+    if points.len() < 3 {
+        return None;
+    }
+    let last = points.iter().max_by_key(|p| p.unix_s)?;
+    let first = points.iter().min_by_key(|p| p.unix_s)?;
+    let span_days = (last.unix_s - first.unix_s) as f64 / 86_400.0;
+    if span_days <= 0.0 {
+        return None;
+    }
+    let eta = disk_full_eta_unix(points);
+    Some(CapacityReport {
+        current_percent: last.disk_percent,
+        growth_percent_per_day: (last.disk_percent - first.disk_percent) / span_days,
+        eta_unix: eta,
+        days_left: eta.map(|eta| (eta - now_unix_s) / 86_400),
+    })
+}
+
+// ---------- port map join (#109) ----------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PortExposure {
+    /// Bound to loopback only: reachable via SSH tunnel, not the LAN.
+    Loopback,
+    /// Bound to a wildcard/public address.
+    Public,
+    Unknown,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PortMapRow {
+    pub binding: PortBinding,
+    pub exposure: PortExposure,
+    /// One-click tunnel suggestion: loopback or firewall-closed
+    /// ports are exactly the ones forwarding helps with.
+    pub suggested_tunnel_port: Option<u16>,
+}
+
+pub fn port_exposure(bind: Option<&str>) -> PortExposure {
+    match bind.map(str::trim) {
+        Some("127.0.0.1" | "::1" | "[::1]" | "localhost") => PortExposure::Loopback,
+        Some(addr) if addr.starts_with("127.") => PortExposure::Loopback,
+        Some("") | None => PortExposure::Unknown,
+        Some(_) => PortExposure::Public,
+    }
+}
+
+/// Join listening sockets with container/service/firewall facts
+/// (already merged into `PortBinding`s by the caller), de-duplicated
+/// by port preferring the row that knows the most, sorted by port.
+pub fn build_port_map(bindings: Vec<PortBinding>) -> Vec<PortMapRow> {
+    let score = |b: &PortBinding| {
+        b.process.is_some() as u8
+            + b.container.is_some() as u8
+            + b.service.is_some() as u8
+            + b.firewall_open.is_some() as u8
+            + b.bind.is_some() as u8
+    };
+    let mut by_port: BTreeMap<u16, PortBinding> = BTreeMap::new();
+    for binding in bindings {
+        match by_port.get(&binding.port) {
+            Some(existing) if score(existing) >= score(&binding) => {}
+            _ => {
+                by_port.insert(binding.port, binding);
+            }
+        }
+    }
+    by_port
+        .into_values()
+        .map(|binding| {
+            let exposure = port_exposure(binding.bind.as_deref());
+            let suggested =
+                if exposure == PortExposure::Loopback || binding.firewall_open == Some(false) {
+                    Some(binding.port)
+                } else {
+                    suggested_tunnel_port(&binding)
+                };
+            PortMapRow {
+                binding,
+                exposure,
+                suggested_tunnel_port: suggested,
+            }
+        })
+        .collect()
+}
+
+// ---------- reactive runbooks (#113) ----------
+
+fn safe_unit_name(name: &str) -> Option<&str> {
+    (!name.is_empty()
+        && name.len() <= 128
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '@' | ':')))
+    .then_some(name)
+}
+
+/// Diagnostic, read-only runbook steps for one fleet exception.
+/// Every step still needs explicit approval before it runs
+/// (`RunbookStep`); nothing here mutates the host.
+pub fn runbook_for_exception(exception: &FleetException) -> Vec<RunbookStep> {
+    let message = exception.message.as_str();
+    if let Some(service) = message.strip_prefix("service failed: ") {
+        let unit = safe_unit_name(service.trim());
+        return vec![
+            RunbookStep::new(
+                "Service status",
+                unit.map(|u| format!("systemctl status {u} --no-pager -n 50"))
+                    .unwrap_or_else(|| "systemctl --failed --no-pager".into()),
+            ),
+            RunbookStep::new(
+                "Recent service logs",
+                unit.map(|u| format!("journalctl -u {u} --no-pager -n 100"))
+                    .unwrap_or_else(|| "journalctl -p err --no-pager -n 100".into()),
+            ),
+        ];
+    }
+    if let Some(container) = message.strip_prefix("container restarting: ") {
+        let name = safe_unit_name(container.trim());
+        return vec![
+            RunbookStep::new(
+                "Container state",
+                name.map(|n| format!("docker inspect --format '{{{{.State.Status}}}} {{{{.State.ExitCode}}}} {{{{.RestartCount}}}}' {n}"))
+                    .unwrap_or_else(|| "docker ps -a".into()),
+            ),
+            RunbookStep::new(
+                "Recent container logs",
+                name.map(|n| format!("docker logs --tail 100 {n}"))
+                    .unwrap_or_else(|| "docker ps -a".into()),
+            ),
+        ];
+    }
+    if message.starts_with("disk") {
+        return vec![
+            RunbookStep::new("Filesystem usage", "df -h"),
+            RunbookStep::new(
+                "Largest directories",
+                "du -x -d 1 /var /home 2>/dev/null | sort -h | tail -20",
+            ),
+            RunbookStep::new("Journal size", "journalctl --disk-usage"),
+        ];
+    }
+    if message.starts_with("memory") || message.starts_with("CPU") {
+        return vec![
+            RunbookStep::new("Top processes", "ps aux --sort=-%cpu | head -20"),
+            RunbookStep::new("Memory pressure", "free -h; vmstat 1 3"),
+        ];
+    }
+    if message == "unreachable" {
+        return vec![RunbookStep::new(
+            "Reachability from the host itself",
+            "uptime; ip -brief address",
+        )];
+    }
+    if message.starts_with("certificate") {
+        return vec![RunbookStep::new(
+            "Certificate files",
+            "ls -la /etc/letsencrypt/live 2>/dev/null; ls -la /etc/ssl/certs | head",
+        )];
+    }
+    Vec::new()
+}
+
+// ---------- fleet probe: config drift + posture facts (#111/#114) ----------
+
+/// Read-only POSIX sh probe, streamed over one SSH exec channel:
+/// SHA-256 of well-known config files (content never leaves the
+/// host), effective sshd auth settings, and the 24 h failed-login
+/// count. Unknown facts stay unknown — never guessed defaults.
+pub const FLEET_PROBE_SCRIPT: &str = r#"for f in /etc/ssh/sshd_config /etc/hosts /etc/resolv.conf /etc/fstab /etc/crontab /etc/nginx/nginx.conf /etc/docker/daemon.json /etc/systemd/system.conf; do
+  if [ -r "$f" ]; then
+    h=$(sha256sum "$f" 2>/dev/null | awk '{print $1}')
+    [ -n "$h" ] && printf 'config %s %s\n' "$h" "$f"
+  fi
+done
+pw=unknown; root=unknown
+if command -v sshd >/dev/null 2>&1; then
+  out=$(sshd -T 2>/dev/null)
+  if [ -n "$out" ]; then
+    pw=$(printf '%s\n' "$out" | awk '$1=="passwordauthentication"{print $2; exit}')
+    root=$(printf '%s\n' "$out" | awk '$1=="permitrootlogin"{print $2; exit}')
+  fi
+fi
+if [ -z "$pw" ] || [ "$pw" = unknown ]; then
+  pw=$(awk 'tolower($1)=="passwordauthentication"{print tolower($2); exit}' /etc/ssh/sshd_config 2>/dev/null)
+fi
+if [ -z "$root" ] || [ "$root" = unknown ]; then
+  root=$(awk 'tolower($1)=="permitrootlogin"{print tolower($2); exit}' /etc/ssh/sshd_config 2>/dev/null)
+fi
+printf 'posture password_auth %s\n' "${pw:-unknown}"
+printf 'posture root_login %s\n' "${root:-unknown}"
+if command -v journalctl >/dev/null 2>&1; then
+  out=$(journalctl --since=-24h -u ssh -u sshd --no-pager -q 2>&1 | head -c 262144)
+  case "$out" in
+    *"not seeing messages"*|*"Permission denied"*|*"No journal files"*)
+      printf 'posture failed_logins_24h unknown\n' ;;
+    *)
+      n=$(printf '%s\n' "$out" | grep -ci 'failed password')
+      printf 'posture failed_logins_24h %s\n' "${n:-0}" ;;
+  esac
+else
+  printf 'posture failed_logins_24h unknown\n'
+fi
+"#;
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct FleetProbe {
+    pub fingerprints: Vec<ConfigFingerprint>,
+    pub facts: PostureFacts,
+}
+
+fn yes_no(value: &str) -> Option<bool> {
+    match value.to_ascii_lowercase().as_str() {
+        "yes" | "true" => Some(true),
+        "no" | "false" => Some(false),
+        _ => None,
+    }
+}
+
+/// Parse [`FLEET_PROBE_SCRIPT`] output. Malformed lines are
+/// ignored; a root-login value other than plain `yes`
+/// (`prohibit-password`, `forced-commands-only`) is not "root
+/// login enabled" for posture purposes.
+pub fn parse_fleet_probe(output: &str, unix_s: i64) -> FleetProbe {
+    let mut probe = FleetProbe::default();
+    for line in output.lines() {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        match fields.as_slice() {
+            ["config", hash, path]
+                if hash.len() == 64 && hash.chars().all(|c| c.is_ascii_hexdigit()) =>
+            {
+                probe.fingerprints.push(ConfigFingerprint {
+                    path: path.to_string(),
+                    sha256_hex: hash.to_ascii_lowercase(),
+                    unix_s,
+                });
+            }
+            ["posture", "password_auth", value] => {
+                probe.facts.password_auth_enabled = yes_no(value);
+            }
+            ["posture", "root_login", value] => {
+                probe.facts.root_login_enabled = match value.to_ascii_lowercase().as_str() {
+                    "yes" => Some(true),
+                    "no" | "prohibit-password" | "forced-commands-only" | "without-password" => {
+                        Some(false)
+                    }
+                    _ => None,
+                };
+            }
+            ["posture", "failed_logins_24h", value] => {
+                probe.facts.failed_logins_24h = value.parse().ok();
+            }
+            _ => {}
+        }
+    }
+    probe.fingerprints.sort_by(|a, b| a.path.cmp(&b.path));
+    probe.fingerprints.dedup_by(|a, b| a.path == b.path);
+    probe
+}
+
+// ---------- persistent fleet store (#105/#106/#111) ----------
+
+/// Local-only fleet state: downsampled history, incident timeline
+/// and config baselines, keyed by host id. Stored as one JSON file
+/// in the app data dir — never synced, nothing leaves the device.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct FleetStore {
+    #[serde(default)]
+    pub history: BTreeMap<String, Vec<StoredPoint>>,
+    #[serde(default)]
+    pub incidents: Vec<Incident>,
+    #[serde(default)]
+    pub config_baselines: BTreeMap<String, Vec<ConfigFingerprint>>,
+}
+
+pub const HISTORY_BUCKET_S: i64 = 60;
+pub const HISTORY_RETENTION_S: i64 = 7 * 86_400;
+pub const INCIDENT_CAP: usize = 500;
+
+impl FleetStore {
+    /// Missing or corrupt file = empty store, never a startup
+    /// failure (history is a convenience, not vault data).
+    pub fn load(path: &std::path::Path) -> Self {
+        std::fs::read(path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default()
+    }
+
+    /// Prune to retention/caps, then write atomically
+    /// (tmp + rename) so a crash cannot corrupt the store.
+    pub fn save(&mut self, path: &std::path::Path, now_unix_s: i64) -> std::io::Result<()> {
+        self.prune(now_unix_s);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let tmp = path.with_extension("json.tmp");
+        std::fs::write(&tmp, serde_json::to_vec(self).unwrap_or_default())?;
+        std::fs::rename(&tmp, path)
+    }
+
+    pub fn prune(&mut self, now_unix_s: i64) {
+        for points in self.history.values_mut() {
+            *points = downsample(points, HISTORY_BUCKET_S, HISTORY_RETENTION_S, now_unix_s);
+        }
+        self.history.retain(|_, points| !points.is_empty());
+        self.incidents = incident_timeline(std::mem::take(&mut self.incidents));
+        self.incidents.truncate(INCIDENT_CAP);
+        for baseline in self.config_baselines.values_mut() {
+            baseline.truncate(64);
+        }
+    }
+
+    /// Record an incident, suppressing an identical host+summary
+    /// repeat within a minute (alert flapping / reconnect loops).
+    pub fn record_incident(&mut self, incident: Incident) -> bool {
+        let duplicate = self.incidents.iter().any(|existing| {
+            existing.host == incident.host
+                && existing.summary == incident.summary
+                && (existing.unix_s - incident.unix_s).abs() < 60
+        });
+        if duplicate {
+            return false;
+        }
+        self.incidents.push(incident);
+        self.incidents = incident_timeline(std::mem::take(&mut self.incidents));
+        self.incidents.truncate(INCIDENT_CAP);
+        true
+    }
+}
+
 // ---------- process tree / actions (parity item 6) ----------
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -870,6 +1219,23 @@ pub fn process_tree(processes: &[ProcessInfo]) -> Vec<ProcessNode> {
         .collect()
 }
 
+/// Flatten a process forest to `(pid, depth)` in display order
+/// (issue #100 tree view): parents before children, depth for
+/// indentation. Every pid in the forest appears exactly once.
+pub fn flatten_process_tree(roots: &[ProcessNode]) -> Vec<(u32, usize)> {
+    fn walk(node: &ProcessNode, depth: usize, out: &mut Vec<(u32, usize)>) {
+        out.push((node.pid, depth));
+        for child in &node.children {
+            walk(child, depth + 1, out);
+        }
+    }
+    let mut out = Vec::new();
+    for root in roots {
+        walk(root, 0, &mut out);
+    }
+    out
+}
+
 /// Shell command for a process action. PID is numeric-only by type;
 /// priority is clamped to the nice range.
 pub fn process_action_command(pid: u32, action: ProcessAction) -> String {
@@ -909,8 +1275,10 @@ pub fn parse_listening_ports(ss_output: &str) -> Vec<PortBinding> {
             .nth(1)
             .and_then(|rest| rest.split('"').next())
             .map(str::to_string);
+        let bind = local.rsplit_once(':').map(|(addr, _)| addr.to_string());
         out.push(PortBinding {
             port,
+            bind,
             process,
             container: None,
             service: None,
@@ -1068,11 +1436,146 @@ LISTEN 0 4096 127.0.0.1:5432 0.0.0.0:*\n";
     }
 
     #[test]
+    fn flatten_tree_depths() {
+        let node = |pid, children| ProcessNode {
+            pid,
+            command: format!("p{pid}"),
+            cpu_percent: None,
+            mem_percent: 0.0,
+            children,
+        };
+        let roots = vec![node(
+            1,
+            vec![node(2, vec![node(3, vec![])]), node(4, vec![])],
+        )];
+        assert_eq!(
+            flatten_process_tree(&roots),
+            vec![(1, 0), (2, 1), (3, 2), (4, 1)]
+        );
+    }
+
+    #[test]
     fn why_slow_names_top_process() {
         let mut snap = sample_snapshot();
         snap.cpu_percent = Some(97.0);
         let baseline: Vec<StoredPoint> = (0..5).map(|i| point(i * 60, 50.0)).collect();
         let report = why_slow(&snap, &baseline);
         assert!(!report.evidence.is_empty());
+    }
+    #[test]
+    fn capacity_portmap_runbook() {
+        let points: Vec<StoredPoint> = (0..10)
+            .map(|i| point(i * 86_400, 50.0 + i as f64 * 5.0))
+            .collect();
+        let report = capacity_report(&points, 9 * 86_400).unwrap();
+        assert!((report.growth_percent_per_day - 5.0).abs() < 0.01);
+        assert_eq!(report.days_left, Some(1));
+        assert!(capacity_report(&points[..2], 0).is_none());
+
+        let rows = build_port_map(vec![
+            PortBinding {
+                port: 5432,
+                bind: Some("127.0.0.1".into()),
+                process: Some("postgres".into()),
+                container: None,
+                service: None,
+                firewall_open: None,
+            },
+            PortBinding {
+                port: 5432,
+                bind: None,
+                process: None,
+                container: Some("db".into()),
+                service: None,
+                firewall_open: None,
+            },
+            PortBinding {
+                port: 22,
+                bind: Some("0.0.0.0".into()),
+                process: Some("sshd".into()),
+                container: None,
+                service: Some("ssh".into()),
+                firewall_open: Some(true),
+            },
+        ]);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].binding.port, 22);
+        assert_eq!(rows[0].exposure, PortExposure::Public);
+        assert_eq!(rows[0].suggested_tunnel_port, None);
+        assert_eq!(rows[1].exposure, PortExposure::Loopback);
+        assert_eq!(rows[1].suggested_tunnel_port, Some(5432));
+        assert_eq!(rows[1].binding.process.as_deref(), Some("postgres"));
+
+        let steps = runbook_for_exception(&FleetException {
+            host: "a".into(),
+            severity: 2,
+            message: "service failed: api.service".into(),
+        });
+        assert_eq!(steps.len(), 2);
+        assert!(steps[0].command.contains("api.service"));
+        // Hostile names are never interpolated into a command.
+        let steps = runbook_for_exception(&FleetException {
+            host: "a".into(),
+            severity: 2,
+            message: "service failed: x; rm -rf /".into(),
+        });
+        assert!(!steps[0].command.contains("rm -rf"));
+        assert!(
+            runbook_for_exception(&FleetException {
+                host: "a".into(),
+                severity: 1,
+                message: "something else".into(),
+            })
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn probe_parse_and_store_round_trip() {
+        let hash = "a".repeat(64);
+        let out = format!(
+            "config {hash} /etc/ssh/sshd_config\n\
+             config notahash /etc/hosts\n\
+             posture password_auth yes\n\
+             posture root_login prohibit-password\n\
+             posture failed_logins_24h 12\n\
+             garbage line\n"
+        );
+        let probe = parse_fleet_probe(&out, 42);
+        assert_eq!(probe.fingerprints.len(), 1);
+        assert_eq!(probe.facts.password_auth_enabled, Some(true));
+        assert_eq!(probe.facts.root_login_enabled, Some(false));
+        assert_eq!(probe.facts.failed_logins_24h, Some(12));
+        assert!(FLEET_PROBE_SCRIPT.contains("sha256sum"));
+        assert!(!FLEET_PROBE_SCRIPT.contains("rm "));
+
+        let dir = std::env::temp_dir().join(format!("veyhost-fleet-test-{}", std::process::id()));
+        let path = dir.join("fleet.json");
+        let mut store = FleetStore::default();
+        store.history.insert(
+            "host-1".into(),
+            (0..5).map(|i| point(i * 3600, 50.0)).collect(),
+        );
+        let incident = Incident {
+            unix_s: 100,
+            host: "web".into(),
+            kind: IncidentKind::AlertFired,
+            summary: "web: CPU at 95%".into(),
+            link: "monitor".into(),
+        };
+        assert!(store.record_incident(incident.clone()));
+        assert!(!store.record_incident(incident)); // repeat suppressed
+        store
+            .config_baselines
+            .insert("host-1".into(), probe.fingerprints);
+        store.save(&path, 5 * 3600).unwrap();
+        let loaded = FleetStore::load(&path);
+        assert_eq!(loaded.incidents.len(), 1);
+        assert_eq!(loaded.history["host-1"].len(), 5);
+        assert_eq!(loaded.config_baselines["host-1"].len(), 1);
+        // Corrupt file loads as empty, never panics.
+        std::fs::write(&path, b"{nope").unwrap();
+        assert_eq!(FleetStore::load(&path), FleetStore::default());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

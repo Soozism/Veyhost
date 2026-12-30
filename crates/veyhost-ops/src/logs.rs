@@ -110,6 +110,68 @@ pub fn build_log_command(query: &LogQuery) -> Result<String> {
     Ok(cmd)
 }
 
+/// Common log files offered beside the journal (issue #15).
+/// Hosts without systemd still have these; opening one rides the
+/// same exec channel (`tail`), which is the SFTP-equivalent read
+/// without transferring the whole file.
+pub const COMMON_LOG_FILES: [&str; 8] = [
+    "/var/log/syslog",
+    "/var/log/messages",
+    "/var/log/auth.log",
+    "/var/log/secure",
+    "/var/log/kern.log",
+    "/var/log/dmesg",
+    "/var/log/nginx/access.log",
+    "/var/log/nginx/error.log",
+];
+
+/// Build a `tail` command for one log file. The path must be an
+/// absolute `/var/log/…` path with no traversal or shell
+/// metacharacters; `follow` streams with `tail -F` (survives
+/// log rotation). Compressed rotations (`.gz`) are read with
+/// `zcat | tail` and cannot follow.
+pub fn build_log_file_command(path: &str, lines: u32, follow: bool) -> Result<String> {
+    if lines == 0 || lines > 100_000 {
+        return Err(OpsError::InvalidValue {
+            field: "lines",
+            value: lines.to_string(),
+            reason: "must be between 1 and 100000",
+        });
+    }
+    let ok = path.starts_with("/var/log/")
+        && path.len() <= 255
+        && !path.contains("..")
+        && path
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '-' | '_'));
+    if !ok {
+        return Err(OpsError::InvalidValue {
+            field: "log file",
+            value: path.to_string(),
+            reason: "expected an absolute /var/log/ path",
+        });
+    }
+    if let Some(stripped) = path.strip_suffix(".gz") {
+        let _ = stripped;
+        if follow {
+            return Err(OpsError::InvalidValue {
+                field: "log file",
+                value: path.to_string(),
+                reason: "compressed rotations cannot be followed",
+            });
+        }
+        return Ok(format!(
+            "zcat {} 2>&1 | tail -n {lines}",
+            shell_escape(path)
+        ));
+    }
+    Ok(format!(
+        "tail -n {lines}{} {} 2>&1",
+        if follow { " -F" } else { "" },
+        shell_escape(path)
+    ))
+}
+
 /// One journal entry.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LogEntry {
@@ -284,6 +346,31 @@ mod tests {
     use super::*;
 
     const ENTRY: &str = r#"{"__CURSOR":"s=abc;i=1","__REALTIME_TIMESTAMP":"1798469548934069","_SYSTEMD_UNIT":"nginx.service","PRIORITY":"6","MESSAGE":"Started nginx.","_PID":"1234","SYSLOG_IDENTIFIER":"systemd"}"#;
+
+    #[test]
+    fn log_file_command_validates_path() {
+        assert_eq!(
+            build_log_file_command("/var/log/auth.log", 200, false).unwrap(),
+            "tail -n 200 '/var/log/auth.log' 2>&1"
+        );
+        assert_eq!(
+            build_log_file_command("/var/log/nginx/error.log", 50, true).unwrap(),
+            "tail -n 50 -F '/var/log/nginx/error.log' 2>&1"
+        );
+        assert!(build_log_file_command("/var/log/syslog.1.gz", 10, false)
+            .unwrap()
+            .starts_with("zcat "));
+        for bad in [
+            "/etc/passwd",
+            "/var/log/../etc/passwd",
+            "/var/log/x; reboot",
+            "relative.log",
+            "/var/log/$(reboot)",
+        ] {
+            assert!(build_log_file_command(bad, 10, false).is_err(), "{bad}");
+        }
+        assert!(build_log_file_command("/var/log/syslog.gz", 10, true).is_err());
+    }
 
     #[test]
     fn command_building_escapes_and_validates() {

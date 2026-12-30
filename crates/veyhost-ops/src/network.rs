@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     OpsError, Result, looks_like_permission_denied, normalize_script_line_endings, section,
-    split_sections,
+    shell_escape, split_sections,
 };
 
 /// The network script as embedded at compile time. Do not send this
@@ -567,11 +567,227 @@ pub struct NetworkSnapshot {
     pub listening: Vec<SocketEntry>,
     pub connections: Vec<SocketEntry>,
     pub interfaces: Vec<Interface>,
+    /// Routing table (`ip route`), default route first as printed.
+    #[serde(default)]
+    pub routes: Vec<RouteEntry>,
+    /// `/etc/resolv.conf` contents.
+    #[serde(default)]
+    pub dns: DnsConfig,
     /// One entry per detected firewall backend; `[NoneDetected]` when
     /// no tool exists, `[Unknown]` when the firewall section never
     /// arrived. Never empty.
     pub firewalls: Vec<FirewallStatus>,
     pub errors: Vec<SectionError>,
+}
+
+/// One `ip route` row.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RouteEntry {
+    /// `default`, `192.168.1.0/24`, `local 127.0.0.0/8`, …
+    pub destination: String,
+    pub via: Option<String>,
+    pub dev: Option<String>,
+    pub proto: Option<String>,
+    pub scope: Option<String>,
+    pub src: Option<String>,
+    pub metric: Option<u32>,
+}
+
+/// Parse `ip route` text. Unknown key/value pairs are ignored;
+/// a line with no destination is skipped.
+pub fn parse_ip_route(output: &str) -> Vec<RouteEntry> {
+    let mut routes = Vec::new();
+    for line in output.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with("Error") {
+            continue;
+        }
+        let mut parts = line.split_whitespace().peekable();
+        let mut destination = parts.next().unwrap_or_default().to_string();
+        // `local 127.0.0.0/8 dev lo …`, `broadcast …`, `multicast …`
+        if matches!(
+            destination.as_str(),
+            "local" | "broadcast" | "multicast" | "anycast"
+        ) && let Some(next) = parts.next()
+        {
+            destination = format!("{destination} {next}");
+        }
+        let mut route = RouteEntry {
+            destination,
+            ..Default::default()
+        };
+        while let Some(key) = parts.next() {
+            let Some(value) = parts.next() else { break };
+            match key {
+                "via" => route.via = Some(value.to_string()),
+                "dev" => route.dev = Some(value.to_string()),
+                "proto" => route.proto = Some(value.to_string()),
+                "scope" => route.scope = Some(value.to_string()),
+                "src" => route.src = Some(value.to_string()),
+                "metric" => route.metric = value.parse().ok(),
+                _ => {}
+            }
+        }
+        routes.push(route);
+    }
+    routes
+}
+
+/// DNS resolver configuration from `/etc/resolv.conf`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DnsConfig {
+    pub nameservers: Vec<String>,
+    pub search: Vec<String>,
+    pub options: Vec<String>,
+}
+
+pub fn parse_resolv_conf(output: &str) -> DnsConfig {
+    let mut dns = DnsConfig::default();
+    for line in output.lines() {
+        let line = line.split(['#', ';']).next().unwrap_or_default().trim();
+        let mut parts = line.split_whitespace();
+        match parts.next() {
+            Some("nameserver") => {
+                if let Some(server) = parts.next() {
+                    dns.nameservers.push(server.to_string());
+                }
+            }
+            Some("search") | Some("domain") => {
+                dns.search.extend(parts.map(str::to_string));
+            }
+            Some("options") => dns.options.extend(parts.map(str::to_string)),
+            _ => {}
+        }
+    }
+    dns
+}
+
+/// A server-side network diagnostic (issue #19), run from the
+/// server so the answer reflects its network position.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NetworkTool {
+    Ping,
+    Dig,
+    Traceroute,
+    PortCheck { port: u16 },
+}
+
+fn validate_network_target(target: &str) -> Result<&str> {
+    let target = target.trim();
+    let ok = !target.is_empty()
+        && target.len() <= 253
+        && !target.starts_with('-')
+        && target
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ':' | '%'));
+    if ok {
+        Ok(target)
+    } else {
+        Err(OpsError::InvalidValue {
+            field: "network target",
+            value: target.to_string(),
+            reason: "expected a hostname or IP address",
+        })
+    }
+}
+
+/// Build a bounded diagnostic command (few packets / short
+/// timeouts; missing tools report honestly via the shell). The
+/// target is validated and shell-escaped.
+pub fn build_network_tool_command(tool: NetworkTool, target: &str) -> Result<String> {
+    let target = shell_escape(validate_network_target(target)?);
+    Ok(match tool {
+        NetworkTool::Ping => format!("ping -c 4 -W 2 {target} 2>&1"),
+        NetworkTool::Dig => format!(
+            "if command -v dig >/dev/null 2>&1; then dig +time=3 +tries=1 {target} 2>&1; \
+             elif command -v nslookup >/dev/null 2>&1; then nslookup {target} 2>&1; \
+             else echo 'dig/nslookup: command not found'; exit 127; fi"
+        ),
+        NetworkTool::Traceroute => format!(
+            "if command -v traceroute >/dev/null 2>&1; then traceroute -m 20 -w 2 {target} 2>&1; \
+             elif command -v tracepath >/dev/null 2>&1; then tracepath -m 20 {target} 2>&1; \
+             else echo 'traceroute: command not found'; exit 127; fi"
+        ),
+        NetworkTool::PortCheck { port } => {
+            if port == 0 {
+                return Err(OpsError::InvalidValue {
+                    field: "port",
+                    value: "0".into(),
+                    reason: "port must be 1-65535",
+                });
+            }
+            let inner = format!(
+                "exec 3<>/dev/tcp/{}/{}",
+                validate_network_target(target.trim_matches('\''))?,
+                port
+            );
+            format!(
+                "if command -v nc >/dev/null 2>&1; then nc -vz -w 3 {target} {port} 2>&1; \
+                 elif timeout 3 bash -c {} 2>/dev/null; then echo 'port {port} open'; \
+                 else echo 'port {port} closed or unreachable'; exit 1; fi",
+                shell_escape(&inner)
+            )
+        }
+    })
+}
+
+/// Firewall backends the UI can edit (with confirmation there;
+/// this builder only produces the exact command).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FirewallBackend {
+    Ufw,
+    Firewalld,
+}
+
+/// Build an allow/deny (or remove) rule command for one port.
+/// Never wraps in sudo: a login without permission gets the
+/// tool's own refusal, reported honestly.
+pub fn build_firewall_rule_command(
+    backend: FirewallBackend,
+    allow: bool,
+    remove: bool,
+    port: u16,
+    protocol: &str,
+) -> Result<String> {
+    if port == 0 {
+        return Err(OpsError::InvalidValue {
+            field: "port",
+            value: "0".into(),
+            reason: "port must be 1-65535",
+        });
+    }
+    if !matches!(protocol, "tcp" | "udp") {
+        return Err(OpsError::InvalidValue {
+            field: "protocol",
+            value: protocol.to_string(),
+            reason: "expected tcp or udp",
+        });
+    }
+    Ok(match (backend, allow, remove) {
+        (FirewallBackend::Ufw, true, false) => format!("ufw allow {port}/{protocol} 2>&1"),
+        (FirewallBackend::Ufw, false, false) => format!("ufw deny {port}/{protocol} 2>&1"),
+        (FirewallBackend::Ufw, true, true) => {
+            format!("ufw delete allow {port}/{protocol} 2>&1")
+        }
+        (FirewallBackend::Ufw, false, true) => {
+            format!("ufw delete deny {port}/{protocol} 2>&1")
+        }
+        (FirewallBackend::Firewalld, true, false) => format!(
+            "firewall-cmd --permanent --add-port={port}/{protocol} 2>&1 && firewall-cmd --reload 2>&1"
+        ),
+        (FirewallBackend::Firewalld, true, true) => format!(
+            "firewall-cmd --permanent --remove-port={port}/{protocol} 2>&1 && firewall-cmd --reload 2>&1"
+        ),
+        // firewalld has no per-port deny rule in the default zone
+        // model; refusing is honest instead of inventing a rich rule.
+        (FirewallBackend::Firewalld, false, _) => {
+            return Err(OpsError::InvalidValue {
+                field: "firewall action",
+                value: "deny".into(),
+                reason: "firewalld: remove the allow rule instead",
+            });
+        }
+    })
 }
 
 fn note_tool_error(errors: &mut Vec<SectionError>, name: &str, body: &str, exit_code: Option<i32>) {
@@ -648,6 +864,18 @@ pub fn parse_network_output(output: &str) -> NetworkSnapshot {
         });
     }
     snapshot.firewalls = firewalls;
+    if let Some(found) = section(&sections, "ip-route") {
+        note_tool_error(
+            &mut snapshot.errors,
+            "ip-route",
+            &found.body,
+            found.exit_code,
+        );
+        snapshot.routes = parse_ip_route(&found.body);
+    }
+    if let Some(found) = section(&sections, "resolv-conf") {
+        snapshot.dns = parse_resolv_conf(&found.body);
+    }
     snapshot
 }
 
@@ -879,6 +1107,54 @@ table inet filter {
             [FirewallStatus::Unknown { .. }]
         ));
         assert_eq!(empty.errors.len(), 3);
+    }
+
+    #[test]
+    fn parses_routes_and_resolv_conf() {
+        let routes = parse_ip_route(
+            "default via 192.168.1.1 dev eth0 proto dhcp src 192.168.1.10 metric 100\n\
+             192.168.1.0/24 dev eth0 proto kernel scope link src 192.168.1.10\n\
+             local 127.0.0.0/8 dev lo table local proto kernel scope host src 127.0.0.1\n",
+        );
+        assert_eq!(routes.len(), 3);
+        assert_eq!(routes[0].destination, "default");
+        assert_eq!(routes[0].via.as_deref(), Some("192.168.1.1"));
+        assert_eq!(routes[0].metric, Some(100));
+        assert_eq!(routes[2].destination, "local 127.0.0.0/8");
+
+        let dns = parse_resolv_conf(
+            "# comment\nnameserver 1.1.1.1\nnameserver 8.8.8.8 ; inline\nsearch lan example.com\noptions ndots:2 timeout:1\n",
+        );
+        assert_eq!(dns.nameservers, vec!["1.1.1.1", "8.8.8.8"]);
+        assert_eq!(dns.search, vec!["lan", "example.com"]);
+        assert_eq!(dns.options, vec!["ndots:2", "timeout:1"]);
+    }
+
+    #[test]
+    fn network_tool_and_firewall_commands_are_validated() {
+        assert_eq!(
+            build_network_tool_command(NetworkTool::Ping, "example.com").unwrap(),
+            "ping -c 4 -W 2 'example.com' 2>&1"
+        );
+        assert!(build_network_tool_command(NetworkTool::Ping, "-c").is_err());
+        assert!(build_network_tool_command(NetworkTool::Dig, "a; reboot").is_err());
+        assert!(
+            build_network_tool_command(NetworkTool::PortCheck { port: 0 }, "example.com").is_err()
+        );
+        let port = build_network_tool_command(NetworkTool::PortCheck { port: 443 }, "example.com")
+            .unwrap();
+        assert!(port.contains("nc -vz -w 3 'example.com' 443"), "{port}");
+        assert_eq!(
+            build_firewall_rule_command(FirewallBackend::Ufw, true, false, 443, "tcp").unwrap(),
+            "ufw allow 443/tcp 2>&1"
+        );
+        assert!(
+            build_firewall_rule_command(FirewallBackend::Firewalld, false, false, 443, "tcp")
+                .is_err()
+        );
+        assert!(
+            build_firewall_rule_command(FirewallBackend::Ufw, true, false, 443, "icmp").is_err()
+        );
     }
 
     #[test]

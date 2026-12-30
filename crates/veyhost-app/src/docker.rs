@@ -858,6 +858,11 @@ impl Shell {
         container_name: String,
         action: ContainerAction,
     ) {
+        let label = format!("{} container {container_name}", action.label());
+        if self.refuse_if_read_only(host_id, &label) {
+            return;
+        }
+        self.audit_destructive(host_id, &label);
         let Some(owner) = self.docker_owner(host_id) else {
             self.status_message =
                 Some("Not connected — connect to the host before managing containers".into());
@@ -1122,6 +1127,10 @@ impl Shell {
         busy_label: String,
         action: DockerResourceAction,
     ) {
+        if self.refuse_if_read_only(host_id, &busy_label) {
+            return;
+        }
+        self.audit_destructive(host_id, &busy_label);
         let Some(owner) = self.docker_owner(host_id) else {
             self.status_message =
                 Some("Not connected — connect to the host before managing Docker".into());
@@ -1138,6 +1147,9 @@ impl Shell {
     }
 
     pub(crate) fn docker_pull(&mut self, host_id: Uuid, reference: String) {
+        if self.refuse_if_read_only(host_id, &format!("Pull image {reference}")) {
+            return;
+        }
         let Some(owner) = self.docker_owner(host_id) else {
             self.status_message =
                 Some("Not connected — connect to the host before pulling images".into());
@@ -1165,6 +1177,9 @@ impl Shell {
         label: String,
         containers: Vec<ContainerSummary>,
     ) {
+        if self.refuse_if_read_only(host_id, &format!("Compose pull {label}")) {
+            return;
+        }
         let Some(owner) = self.docker_owner(host_id) else {
             self.status_message =
                 Some("Not connected — connect to the host before pulling images".into());

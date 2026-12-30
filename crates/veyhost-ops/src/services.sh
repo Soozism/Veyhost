@@ -20,8 +20,7 @@ if ! command -v systemctl >/dev/null 2>&1; then
   section systemctl-missing
   printf '%s\n' 'systemctl: command not found (systemd is not installed)'
   exit_marker systemctl-missing 127
-  exit 0
-fi
+else
 
 section units
 systemctl list-units --type=service --all --no-legend --plain --no-pager 2>&1
@@ -34,3 +33,33 @@ exit_marker unit-files $?
 section timers
 systemctl list-timers --all --no-legend --plain --no-pager 2>&1
 exit_marker timers $?
+fi
+
+# Cron schedules (issue #14): independent of systemd, read-only.
+# "no crontab for <user>" (exit 1) is an empty list, parsed as such.
+section crontab-user
+if command -v crontab >/dev/null 2>&1; then
+  crontab -l 2>&1
+  exit_marker crontab-user $?
+else
+  printf '%s\n' 'crontab: command not found'
+  exit_marker crontab-user 127
+fi
+
+section crontab-system
+if [ -r /etc/crontab ]; then
+  cat /etc/crontab 2>&1
+  exit_marker crontab-system $?
+else
+  exit_marker crontab-system 0
+fi
+
+section cron-d
+if [ -d /etc/cron.d ]; then
+  for f in /etc/cron.d/*; do
+    [ -f "$f" ] && [ -r "$f" ] || continue
+    printf '@@file:%s@@\n' "${f##*/}"
+    cat "$f" 2>&1
+  done
+fi
+exit_marker cron-d 0

@@ -1,0 +1,21 @@
+[package]
+name = "veyhost-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Veyhost companion CLI and MCP stdio server (issue #29)"
+
+[[bin]]
+name = "veyhost-cli"
+path = "src/main.rs"
+
+[dependencies]
+veyhost-core = { path = "../veyhost-core" }
+veyhost-ops = { path = "../veyhost-ops" }
+veyhost-store = { path = "../veyhost-store" }
+serde_json.workspace = true
+zeroize.workspace = true
+
+[lints]
+workspace = true

@@ -69,8 +69,19 @@ pub(crate) struct HostForm {
     pub key_text: String,
     pub key_passphrase: String,
     pub show_passphrase: bool,
+    /// Read-only host mode (issues #25/#103): destructive
+    /// operations, terminal input and snippet runs are refused
+    /// before any server call.
+    pub read_only: bool,
     /// Public key of a just-generated inline key, shown after save.
     pub generated_public: Option<String>,
+    /// Jump host (issue #97): first hop; None = direct.
+    pub jump_host_id: Option<Uuid>,
+    /// Proxy URL field (index 10): socks5:// or http://, may
+    /// carry credentials, so it is masked and zeroized on drop.
+    pub proxy_url: String,
+    /// Explicit agent forwarding, default off (issue #97).
+    pub agent_forwarding: bool,
     pub error: Option<String>,
 }
 
@@ -99,7 +110,11 @@ impl HostForm {
             key_text: String::new(),
             key_passphrase: String::new(),
             show_passphrase: false,
+            read_only: false,
             generated_public: None,
+            jump_host_id: None,
+            proxy_url: String::new(),
+            agent_forwarding: false,
             error: None,
         }
     }
@@ -116,6 +131,7 @@ impl HostForm {
             },
             HostAuthMode::Identity | HostAuthMode::None => {}
         }
+        fields.push(10); // proxy URL, always visible
         fields
     }
 
@@ -126,6 +142,7 @@ impl HostForm {
             7 => Some(&mut self.key_path),
             8 => Some(&mut self.key_text),
             9 => Some(&mut self.key_passphrase),
+            10 => Some(&mut self.proxy_url),
             _ => None,
         }
     }
@@ -139,6 +156,7 @@ impl Drop for HostForm {
         self.password.zeroize();
         self.key_text.zeroize();
         self.key_passphrase.zeroize();
+        self.proxy_url.zeroize();
     }
 }
 
@@ -178,6 +196,8 @@ pub(crate) enum IdentityKind {
     /// FIDO2 security-key handle file, optional certificate (#3).
     SecurityKey,
     Generate,
+    /// Generate an RSA-3072 keypair (issue #3).
+    GenerateRsa,
 }
 
 /// Identity add/edit form state.
@@ -226,7 +246,7 @@ impl IdentityForm {
             IdentityKind::KeyFile => &[0, 1, 3, 2],
             IdentityKind::Certificate => &[0, 1, 3, 5, 2],
             IdentityKind::SecurityKey => &[0, 1, 3, 5, 2],
-            IdentityKind::Generate => &[0, 1, 4, 2],
+            IdentityKind::Generate | IdentityKind::GenerateRsa => &[0, 1, 4, 2],
         }
     }
 }
@@ -355,7 +375,7 @@ fn error_line(error: &Option<String>) -> Option<Div> {
 /// A selectable chip (identity choice, group suggestion, kind selector).
 /// `id` must be unique per rendered instance (see `components::action_button`):
 /// two identities can share a display label, so the label is never the id.
-fn choice_chip(id: impl Into<ElementId>, label: String, active: bool) -> gpui::Stateful<Div> {
+pub(crate) fn choice_chip(id: impl Into<ElementId>, label: String, active: bool) -> gpui::Stateful<Div> {
     div()
         .id(id)
         .role(Role::Button)
@@ -926,6 +946,44 @@ impl Shell {
         }
 
         body = body.child(self.host_auth_section(cx));
+        body = body.child(self.host_connection_section(cx));
+        // Read-only toggle (issue #25), same checkbox pattern as
+        // the connect prompt's save-to-vault row.
+        body = body.child(
+            div()
+                .id("host-form-read-only")
+                .role(Role::Button)
+                .aria_label("Read-only host")
+                .flex()
+                .items_center()
+                .gap_2()
+                .cursor_pointer()
+                .text_size(px(scaled(type_scale::BODY)))
+                .rounded(px(radius::CONTROL))
+                .px_2()
+                .py_1()
+                .on_click(cx.listener(|this, _, _, cx| {
+                    if let Some(form) = &mut this.host_form {
+                        form.read_only = !form.read_only;
+                    }
+                    cx.notify();
+                }))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .size(px(18.))
+                        .rounded(px(5.))
+                        .border_1()
+                        .border_color(stroke_strong())
+                        .when(form.read_only, |el| {
+                            el.bg(rgb(accent_deep()))
+                                .child(icon(IconName::Check, 13., on_accent()))
+                        }),
+                )
+                .child("Read-only host (refuse container/service/Git changes)"),
+        );
         body = body.children(error_line(&form.error)).child(
             div()
                 .flex()
@@ -1003,7 +1061,7 @@ impl Shell {
     /// One auth field (indices 6..=9) with the same click-to-focus
     /// behaviour as the host fields. Secret fields get a show/hide
     /// eye toggle with its own unique id.
-    fn host_auth_field(
+    pub(crate) fn host_auth_field(
         &self,
         cx: &mut Context<Self>,
         index: usize,
@@ -1019,6 +1077,8 @@ impl Shell {
                     Some(("host-form-toggle-password", form.show_password, "password")),
                 ),
                 7 => (form.key_path.clone(), false, None),
+                // Proxy URL may embed credentials: masked.
+                10 => (form.proxy_url.clone(), true, None),
                 8 => {
                     // Never render pasted key material back; show only
                     // that something is there and how big it is.
@@ -1630,6 +1690,7 @@ impl Shell {
             (IdentityKind::Certificate, "Certificate"),
             (IdentityKind::SecurityKey, "Security key"),
             (IdentityKind::Generate, "Generate Ed25519"),
+            (IdentityKind::GenerateRsa, "Generate RSA-3072"),
         ];
         let mut kind_chips = div().flex().flex_wrap().gap_1();
         for (index, (kind, label)) in kinds.into_iter().enumerate() {
@@ -1744,7 +1805,7 @@ impl Shell {
                             "FIDO2 (sk-ssh-ed25519 / sk-ecdsa): the private key stays on the                              authenticator. Signing goes through your local ssh-agent — load                              the key with ssh-add and touch the device when it blinks.                              Hardware sign-in is pending verification on a real authenticator.",
                         ),
                 ),
-            IdentityKind::Generate => body
+            IdentityKind::Generate | IdentityKind::GenerateRsa => body
                 .child(self.identity_field(cx, 4, "Key comment", "deploy@veyhost"))
                 .child(self.identity_field(
                     cx,
@@ -1757,7 +1818,7 @@ impl Shell {
                         .text_size(px(scaled(type_scale::META)))
                         .text_color(rgb(text_muted()))
                         .child(
-                            "A new Ed25519 keypair is generated here. The private key goes into the vault; you copy the public key to the server.",
+                            "A new keypair is generated here. The private key goes into the vault; you copy the public key to the server.",
                         ),
                 ),
         };

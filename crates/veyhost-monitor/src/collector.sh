@@ -33,6 +33,9 @@ while :; do
     for d in /proc/[0-9]*; do
       [ -d "$d" ] && printf 'P %s\n' "${d#/proc/}"
     done
+    # Logged-in users (issue #11); who reads utmp, installs nothing.
+    who 2>/dev/null | awk '{ print "U", $1 }'
+    [ -e /var/run/reboot-required ] && printf 'R 1\n'
     printf '@@END@@\n'
   } | awk -f /dev/fd/3 3<<'VEYHOST_AWK'
 function esc(s,   out, i, c) {
@@ -71,6 +74,8 @@ state == 1 && $1 == "T" { ntemp++; temp_path[ntemp] = $2; next }
 state == 1 && $1 == "F" { nfreq++; freq_path[nfreq] = $2; next }
 state == 1 && $1 == "B" { block[$2] = 1; nblock++; next }
 state == 1 && $1 == "P" { npid++; pids[npid] = $2; next }
+state == 1 && $1 == "U" { if (!($2 in seen_user)) { seen_user[$2] = 1; nuser++; users[nuser] = $2 } next }
+state == 1 && $1 == "R" { reboot = 1; next }
 END {
   # /proc/stat: aggregate + per-core counters.
   ncpu = 0

@@ -88,6 +88,13 @@ pub struct Sample {
     pub freq_khz: Option<u64>,
     pub host: HostFacts,
     pub procs: Vec<ProcSample>,
+    /// Logged-in usernames (`who`), de-duplicated; empty when
+    /// nobody is logged in or from an older collector.
+    #[serde(default)]
+    pub users: Vec<String>,
+    /// `/var/run/reboot-required` present (Debian/Ubuntu).
+    #[serde(default)]
+    pub reboot_required: bool,
 }
 
 /// `/proc/meminfo` figures in kB, in wire order.
@@ -193,11 +200,18 @@ pub fn parse_sample_line(line: &str) -> Result<Sample> {
     struct ErrorLine {
         error: String,
     }
-    if let Ok(err) = serde_json::from_str::<ErrorLine>(line) {
-        return Err(ParseError::Collector(err.error));
-    }
-    let sample: Sample =
-        serde_json::from_str(line).map_err(|e| ParseError::InvalidSample(e.to_string()))?;
+    // Happy path parses once (#93): the collector error line is
+    // only tried after a sample parse fails, instead of every
+    // 2 s sample paying for a doomed ErrorLine parse first.
+    let sample: Sample = match serde_json::from_str(line) {
+        Ok(sample) => sample,
+        Err(e) => {
+            if let Ok(err) = serde_json::from_str::<ErrorLine>(line) {
+                return Err(ParseError::Collector(err.error));
+            }
+            return Err(ParseError::InvalidSample(e.to_string()));
+        }
+    };
     if sample.v != 1 {
         return Err(ParseError::InvalidSample(format!(
             "unsupported collector protocol version {}",
@@ -292,6 +306,10 @@ pub struct Snapshot {
     pub freq_mhz: Option<f64>,
     pub host: HostFacts,
     pub processes: Vec<ProcessInfo>,
+    /// Logged-in usernames, de-duplicated.
+    pub users: Vec<String>,
+    /// A reboot is pending (package updates require it).
+    pub reboot_required: bool,
 }
 
 impl Snapshot {
@@ -552,6 +570,8 @@ pub fn derive(prev: Option<&Sample>, cur: &Sample, elapsed: Duration) -> Snapsho
         freq_mhz: cur.freq_khz.map(|khz| khz as f64 / 1000.0),
         host: cur.host.clone(),
         processes,
+        users: cur.users.clone(),
+        reboot_required: cur.reboot_required,
     }
 }
 
@@ -766,6 +786,24 @@ mod tests {
         assert_eq!(sample.procs[1].user, "deploy");
         assert_eq!(sample.procs[2].command, "[kworker/0:1H]");
         assert_eq!(sample.freq_khz, Some(3_400_000));
+    }
+
+    #[test]
+    fn users_and_reboot_required_parse_with_defaults() {
+        // Older collector: fields absent -> empty/false.
+        let sample = parse_sample_line(SAMPLE_JSON).unwrap();
+        assert!(sample.users.is_empty());
+        assert!(!sample.reboot_required);
+        let with = SAMPLE_JSON.replace(
+            r#""procs":"#,
+            r#""users":["deploy","root"],"reboot_required":true,"procs":"#,
+        );
+        let sample = parse_sample_line(&with).unwrap();
+        assert_eq!(sample.users, vec!["deploy", "root"]);
+        assert!(sample.reboot_required);
+        let snap = derive(None, &sample, Duration::from_secs(2));
+        assert_eq!(snap.users, vec!["deploy", "root"]);
+        assert!(snap.reboot_required);
     }
 
     #[test]

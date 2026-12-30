@@ -25,8 +25,8 @@ use std::collections::HashMap;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    Result, looks_like_no_systemd, looks_like_permission_denied, normalize_script_line_endings,
-    section, shell_escape, split_sections, validate_unit_name,
+    OpsError, Result, looks_like_no_systemd, looks_like_permission_denied,
+    normalize_script_line_endings, section, shell_escape, split_sections, validate_unit_name,
 };
 
 /// The services script as embedded at compile time. Do not send this
@@ -300,6 +300,10 @@ pub fn classify_service_result(stderr: &str, exit_code: Option<i32>) -> Option<S
 pub struct ServicesSnapshot {
     pub services: Vec<ServiceInfo>,
     pub timers: Vec<TimerInfo>,
+    /// Cron entries (user crontab, /etc/crontab, /etc/cron.d/*).
+    /// Present even when systemd is absent — cron is independent.
+    #[serde(default)]
+    pub cron: Vec<CronEntry>,
     #[serde(skip)]
     pub failure: Option<ServiceFailure>,
 }
@@ -307,11 +311,13 @@ pub struct ServicesSnapshot {
 /// Parse the services script's full stdout.
 pub fn parse_services_output(output: &str) -> ServicesSnapshot {
     let sections = split_sections(output);
+    let cron = parse_cron_sections(&sections);
     if let Some(missing) = section(&sections, "systemctl-missing") {
         let _ = missing;
         return ServicesSnapshot {
             services: Vec::new(),
             timers: Vec::new(),
+            cron,
             failure: Some(ServiceFailure::NotSystemd),
         };
     }
@@ -329,6 +335,7 @@ pub fn parse_services_output(output: &str) -> ServicesSnapshot {
         return ServicesSnapshot {
             services: Vec::new(),
             timers: Vec::new(),
+            cron,
             failure: classify_service_result(&units.body, units.exit_code).or(Some(
                 ServiceFailure::Unknown("systemctl list-units failed".into()),
             )),
@@ -338,6 +345,7 @@ pub fn parse_services_output(output: &str) -> ServicesSnapshot {
         return ServicesSnapshot {
             services: Vec::new(),
             timers: Vec::new(),
+            cron,
             failure: Some(ServiceFailure::Unknown(
                 "services sections missing from script output".into(),
             )),
@@ -352,8 +360,245 @@ pub fn parse_services_output(output: &str) -> ServicesSnapshot {
             files.map(|s| parse_unit_files(&s.body)).unwrap_or_default(),
         ),
         timers: timers.map(|s| parse_timers(&s.body)).unwrap_or_default(),
+        cron,
         failure: None,
     }
+}
+
+// ---------- cron (issue #14) ----------
+
+/// One cron entry. `user` is set for system crontabs
+/// (`/etc/crontab`, `/etc/cron.d/*`), which carry a user column;
+/// the login's own crontab has none.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CronEntry {
+    /// Five fields (`30 2 * * 1-5`) or an `@daily`-style alias.
+    pub schedule: String,
+    pub user: Option<String>,
+    pub command: String,
+    /// `user`, `/etc/crontab` or `/etc/cron.d/<file>`.
+    pub source: String,
+}
+
+const CRON_ALIASES: [&str; 8] = [
+    "@reboot",
+    "@yearly",
+    "@annually",
+    "@monthly",
+    "@weekly",
+    "@daily",
+    "@midnight",
+    "@hourly",
+];
+
+fn cron_field_ok(field: &str, min: u32, max: u32, names: &[&str]) -> bool {
+    if field.is_empty() {
+        return false;
+    }
+    field.split(',').all(|part| {
+        let (range, step) = match part.split_once('/') {
+            Some((range, step)) => (range, Some(step)),
+            None => (part, None),
+        };
+        if let Some(step) = step
+            && step.parse::<u32>().map(|n| n == 0).unwrap_or(true)
+        {
+            return false;
+        }
+        if range == "*" {
+            return true;
+        }
+        let value = |text: &str| -> Option<u32> {
+            if let Ok(n) = text.parse::<u32>() {
+                return (min..=max).contains(&n).then_some(n);
+            }
+            names
+                .iter()
+                .position(|name| name.eq_ignore_ascii_case(text))
+                .map(|i| min + i as u32)
+        };
+        match range.split_once('-') {
+            Some((lo, hi)) => match (value(lo), value(hi)) {
+                (Some(lo), Some(hi)) => lo <= hi,
+                _ => false,
+            },
+            None => value(range).is_some(),
+        }
+    })
+}
+
+/// Validate a cron schedule: an `@alias` or five fields with
+/// ranges/lists/steps and month/weekday names, each in range.
+pub fn validate_cron_schedule(schedule: &str) -> Result<()> {
+    let invalid = |reason: &'static str| OpsError::InvalidValue {
+        field: "cron schedule",
+        value: schedule.to_string(),
+        reason,
+    };
+    let schedule = schedule.trim();
+    if CRON_ALIASES.contains(&schedule) {
+        return Ok(());
+    }
+    let fields: Vec<&str> = schedule.split_whitespace().collect();
+    if fields.len() != 5 {
+        return Err(invalid("expected five fields or an @alias"));
+    }
+    let months = [
+        "JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC",
+    ];
+    let days = ["SUN", "MON", "TUE", "WED", "THU", "FRI", "SAT"];
+    let checks = [
+        (fields[0], 0, 59, &[][..]),
+        (fields[1], 0, 23, &[][..]),
+        (fields[2], 1, 31, &[][..]),
+        (fields[3], 1, 12, &months[..]),
+        (fields[4], 0, 7, &days[..]),
+    ];
+    if checks
+        .iter()
+        .all(|(field, min, max, names)| cron_field_ok(field, *min, *max, names))
+    {
+        Ok(())
+    } else {
+        Err(invalid("a field is out of range or malformed"))
+    }
+}
+
+/// Parse one crontab's text. Comments, blank lines and environment
+/// assignments (`PATH=…`) are skipped; lines that do not parse as
+/// a schedule + command are skipped rather than invented into
+/// entries. `system` crontabs have a user column before the command.
+pub fn parse_crontab(text: &str, source: &str, system: bool) -> Vec<CronEntry> {
+    let mut entries = Vec::new();
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        // Environment assignment: NAME=value (no spaces around = in
+        // the name part). A schedule never contains '='.
+        if let Some((name, _)) = line.split_once('=')
+            && !name.is_empty()
+            && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+            && !name.chars().next().is_some_and(|c| c.is_ascii_digit())
+        {
+            continue;
+        }
+        let mut parts = line.split_whitespace();
+        let first = parts.next().unwrap_or_default();
+        let (schedule, rest_start) = if first.starts_with('@') {
+            if validate_cron_schedule(first).is_err() {
+                continue;
+            }
+            (first.to_string(), 1)
+        } else {
+            let fields: Vec<&str> = line.split_whitespace().take(5).collect();
+            if fields.len() < 5 {
+                continue;
+            }
+            let schedule = fields.join(" ");
+            if validate_cron_schedule(&schedule).is_err() {
+                continue;
+            }
+            (schedule, 5)
+        };
+        let rest: Vec<&str> = line.split_whitespace().skip(rest_start).collect();
+        let (user, command) = if system {
+            if rest.len() < 2 {
+                continue;
+            }
+            (Some(rest[0].to_string()), rest[1..].join(" "))
+        } else {
+            if rest.is_empty() {
+                continue;
+            }
+            (None, rest.join(" "))
+        };
+        entries.push(CronEntry {
+            schedule,
+            user,
+            command,
+            source: source.to_string(),
+        });
+    }
+    entries
+}
+
+fn parse_cron_sections(sections: &[crate::Section]) -> Vec<CronEntry> {
+    let mut cron = Vec::new();
+    if let Some(user) = section(sections, "crontab-user") {
+        // `crontab -l` exits 1 with "no crontab for <user>" when
+        // none exists: that is an empty list, not an error entry.
+        if !user.body.to_lowercase().contains("no crontab for") {
+            cron.extend(parse_crontab(&user.body, "user", false));
+        }
+    }
+    if let Some(system) = section(sections, "crontab-system") {
+        cron.extend(parse_crontab(&system.body, "/etc/crontab", true));
+    }
+    if let Some(dir) = section(sections, "cron-d") {
+        let mut source = "/etc/cron.d".to_string();
+        let mut body = String::new();
+        let flush = |source: &str, body: &str, cron: &mut Vec<CronEntry>| {
+            cron.extend(parse_crontab(body, source, true));
+        };
+        for line in dir.body.lines() {
+            if let Some(file) = line
+                .strip_prefix("@@file:")
+                .and_then(|rest| rest.strip_suffix("@@"))
+            {
+                flush(&source, &body, &mut cron);
+                source = format!("/etc/cron.d/{file}");
+                body.clear();
+            } else {
+                body.push_str(line);
+                body.push('\n');
+            }
+        }
+        flush(&source, &body, &mut cron);
+    }
+    cron
+}
+
+/// Build the command that installs `text` as the login's crontab.
+/// The whole text is validated line by line first (every
+/// non-comment, non-environment line must parse as an entry) and
+/// then single-quote escaped, so the content can never break out
+/// into a second command. Comments/environment are preserved.
+pub fn build_user_crontab_install_command(text: &str) -> Result<String> {
+    if text.contains('\0') {
+        return Err(OpsError::InvalidValue {
+            field: "crontab",
+            value: String::new(),
+            reason: "contains a NUL byte",
+        });
+    }
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if parse_crontab(line, "user", false).len() == 1 {
+            continue;
+        }
+        // Environment assignment lines are fine too.
+        if let Some((name, _)) = line.split_once('=')
+            && !name.is_empty()
+            && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        {
+            continue;
+        }
+        return Err(OpsError::InvalidValue {
+            field: "crontab line",
+            value: line.to_string(),
+            reason: "not a valid cron entry",
+        });
+    }
+    let mut text = text.to_string();
+    if !text.is_empty() && !text.ends_with('\n') {
+        text.push('\n');
+    }
+    Ok(format!("printf %s {} | crontab -", shell_escape(&text)))
 }
 
 /// A service action the UI can offer.
@@ -424,6 +669,75 @@ Mon 2026-12-28 14:56:49 UTC 10s Mon 2026-12-28 14:55:48 UTC 50s ago home-assista
 -                             - -                                 - apt-daily-upgrade.timer      apt-daily-upgrade.service
 Tue 2026-12-29 03:00:00 UTC 12h 3min -                              - logrotate.timer              logrotate.service
 ";
+
+    #[test]
+    fn cron_schedule_validation() {
+        for ok in [
+            "30 2 * * 1-5",
+            "*/15 * * * *",
+            "0 0 1 JAN *",
+            "0 9 * * MON-FRI",
+            "0,30 8-18/2 * * 0,7",
+            "@daily",
+            "@reboot",
+        ] {
+            assert!(validate_cron_schedule(ok).is_ok(), "{ok}");
+        }
+        for bad in [
+            "61 * * * *",
+            "* 24 * * *",
+            "* * 0 * *",
+            "* * * 13 *",
+            "* * * * 8",
+            "*/0 * * * *",
+            "* * * *",
+            "* * * * * *",
+            "@every 5m",
+            "0 0 * FOO *",
+            "5-1 * * * *",
+            "a b c d e",
+        ] {
+            assert!(validate_cron_schedule(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn parses_user_and_system_crontabs() {
+        let user = "# comment\nPATH=/usr/bin\n30 2 * * * /usr/bin/backup --full\n@weekly ~/cleanup.sh\nnot a cron line\n";
+        let entries = parse_crontab(user, "user", false);
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].schedule, "30 2 * * *");
+        assert_eq!(entries[0].command, "/usr/bin/backup --full");
+        assert_eq!(entries[0].user, None);
+        assert_eq!(entries[1].schedule, "@weekly");
+
+        let system = "17 * * * * root cd / && run-parts /etc/cron.hourly\n";
+        let entries = parse_crontab(system, "/etc/crontab", true);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].user.as_deref(), Some("root"));
+        assert_eq!(entries[0].command, "cd / && run-parts /etc/cron.hourly");
+    }
+
+    #[test]
+    fn crontab_install_command_is_escaped_and_validated() {
+        let cmd = build_user_crontab_install_command("30 2 * * * echo 'hi'; reboot\n").unwrap();
+        assert_eq!(
+            cmd,
+            "printf %s '30 2 * * * echo '\\''hi'\\''; reboot\n' | crontab -"
+        );
+        assert!(build_user_crontab_install_command("bogus line\n").is_err());
+        assert!(build_user_crontab_install_command("99 * * * * x\n").is_err());
+    }
+
+    #[test]
+    fn snapshot_carries_cron_even_without_systemd() {
+        let output = "@@veyhost:systemctl-missing@@\nsystemctl: command not found\n@@veyhost:exit:systemctl-missing:127@@\n@@veyhost:crontab-user@@\n30 2 * * * /bin/true\n@@veyhost:exit:crontab-user:0@@\n@@veyhost:cron-d@@\n@@file:sysstat@@\n*/10 * * * * root /usr/lib/sa/sa1 1 1\n@@veyhost:exit:cron-d:0@@\n";
+        let snapshot = parse_services_output(output);
+        assert!(snapshot.failure.is_some());
+        assert_eq!(snapshot.cron.len(), 2);
+        assert_eq!(snapshot.cron[1].source, "/etc/cron.d/sysstat");
+        assert_eq!(snapshot.cron[1].user.as_deref(), Some("root"));
+    }
 
     #[test]
     fn parses_and_merges_services() {

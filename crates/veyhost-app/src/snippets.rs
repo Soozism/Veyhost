@@ -24,7 +24,7 @@ use uuid::Uuid;
 use veyhost_store::SnippetDraft;
 
 use crate::components::*;
-use crate::forms::form_field;
+use crate::forms::{choice_chip, form_field};
 use crate::session::{SessionState, SnippetOutput};
 use crate::shell::{Confirm, HostInfo, MainView, Shell, Tab};
 use crate::theme::*;
@@ -58,6 +58,9 @@ pub(crate) struct SnippetForm {
 pub(crate) enum SnippetTarget {
     /// Type the expanded command into the active terminal.
     Terminal,
+    /// Insert into the active terminal without pressing Enter
+    /// (issue #8): the user reviews/edits, then runs it.
+    Insert,
     /// Exec on the selected host, capture the output.
     ExecCurrent,
     /// Exec on every checked host, one result each.
@@ -283,7 +286,28 @@ impl Shell {
     /// without a live session is reported, never skipped and
     /// never auto-connected (it may need a password prompt).
     fn dispatch_snippet_exec(&mut self, host: &HostInfo, command: String) {
+        self.dispatch_exec(host, command, false);
+    }
+
+    /// `allow_read_only` is for the read-only file/process tools
+    /// (preview, disk usage, ports); snippets and mutating
+    /// actions are refused on read-only hosts (#103).
+    fn dispatch_exec(&mut self, host: &HostInfo, command: String, allow_read_only: bool) {
         let host_id = host.id.expect("vault host");
+        if !allow_read_only && self.host_read_only(host_id) {
+            self.refuse_read_only(host_id, "snippet/command run");
+            self.snippets_ui.results.push(SnippetResult {
+                op: 0,
+                host_id: Some(host_id),
+                owner_session: None,
+                host_name: host.name.clone(),
+                state: SnippetResultState::Error(
+                    "Read-only host: command refused.".into(),
+                ),
+                expanded: true,
+            });
+            return;
+        }
         match self.snippet_owner(host_id) {
             Some(owner) => {
                 self.next_ops_op += 1;
@@ -313,6 +337,42 @@ impl Shell {
         }
     }
 
+    /// Run one built-in remote command (file tools #99, process
+    /// actions #100) and show its captured output in the results
+    /// panel, reusing the snippet exec path. Mutating commands
+    /// are refused on read-only hosts.
+    pub(crate) fn run_remote_command(
+        &mut self,
+        host_id: Uuid,
+        label: &str,
+        command: String,
+        mutating: bool,
+    ) {
+        let Some(host) = self.hosts().into_iter().find(|h| h.id == Some(host_id)) else {
+            self.status_message = Some("Host not found.".into());
+            return;
+        };
+        self.snippets_ui.results.clear();
+        self.snippets_ui.results_for = Some(label.to_string());
+        self.dispatch_exec(&host, command, !mutating);
+        if let Some(result) = self.snippets_ui.results.first_mut() {
+            result.expanded = true;
+        }
+        self.snippets_open = true;
+        let dispatched = self
+            .snippets_ui
+            .results
+            .first()
+            .is_some_and(|r| matches!(r.state, SnippetResultState::Running));
+        if mutating && dispatched {
+            self.audit(
+                veyhost_core::resilience::AuditAction::DestructiveOp,
+                Some(host_id),
+                label,
+            );
+        }
+    }
+
     pub(crate) fn submit_snippet_run(&mut self) {
         let Some(run) = &self.snippets_ui.run else {
             return;
@@ -334,7 +394,8 @@ impl Shell {
         }
         let run = self.snippets_ui.run.take().expect("checked above");
         match run.target {
-            SnippetTarget::Terminal => {
+            SnippetTarget::Terminal | SnippetTarget::Insert => {
+                let insert_only = run.target == SnippetTarget::Insert;
                 let Some(session) = self.active_session().filter(|s| {
                     (s.is_shell() || s.is_local()) && s.state == SessionState::Connected
                 }) else {
@@ -349,13 +410,23 @@ impl Shell {
                 };
                 let session_id = session.id;
                 let host_id = session.host_id;
+                if self.host_read_only(host_id) {
+                    self.refuse_read_only(host_id, "snippet run");
+                    return;
+                }
                 let host = self.hosts().into_iter().find(|h| h.id == Some(host_id));
                 match expand_for_host(&run.command, &run.vars, host.as_ref()) {
                     Ok(expanded) => {
                         if let Some(session) =
                             self.term_sessions.iter().find(|s| s.id == session_id)
                         {
-                            session.send_input(format!("{expanded}\n").into_bytes());
+                            session.send_input(
+                                if insert_only {
+                                    expanded.into_bytes()
+                                } else {
+                                    format!("{expanded}\n").into_bytes()
+                                },
+                            );
                         }
                         self.snippets_open = false;
                         self.nav = 0;
@@ -365,8 +436,11 @@ impl Shell {
                         if let Some(i) = self.hosts().iter().position(|h| h.id == Some(host_id)) {
                             self.host = i;
                         }
-                        self.status_message =
-                            Some(format!("Snippet “{}” sent to the terminal", run.name));
+                        self.status_message = Some(if insert_only {
+                            format!("Snippet “{}” inserted — press Enter to run", run.name)
+                        } else {
+                            format!("Snippet “{}” sent to the terminal", run.name)
+                        });
                     }
                     Err(message) => {
                         self.snippets_ui.run = Some(SnippetRunDialog {
@@ -874,6 +948,46 @@ impl Shell {
                     self.snippets_ui.query_cursor,
                 ),
             ))
+            .when(!self.snippets_ui.query.trim().is_empty(), |el| {
+                // Local autocomplete (#101): snippet names/commands
+                // and host names, prefix-ranked by the core helper.
+                let (snippet_names, host_names): (Vec<String>, Vec<String>) = self
+                    .vault
+                    .as_ref()
+                    .map(|vault| {
+                        (
+                            vault
+                                .data
+                                .snippets
+                                .iter()
+                                .flat_map(|s| [s.name.clone(), s.command.clone()])
+                                .collect(),
+                            vault.data.hosts.iter().map(|h| h.name.clone()).collect(),
+                        )
+                    })
+                    .unwrap_or_default();
+                let suggestions = veyhost_core::resilience::autocomplete(
+                    &self.snippets_ui.query,
+                    &[],
+                    &snippet_names,
+                    &host_names,
+                    5,
+                );
+                let mut chips = div().flex().flex_wrap().gap_1();
+                for (index, suggestion) in suggestions.into_iter().enumerate() {
+                    let value = suggestion.clone();
+                    chips = chips.child(
+                        choice_chip(("snippet-suggestion", index), suggestion, false).on_click(
+                            cx.listener(move |this, _, _, cx| {
+                                this.snippets_ui.query_cursor = value.len();
+                                this.snippets_ui.query = value.clone();
+                                cx.notify();
+                            }),
+                        ),
+                    );
+                }
+                el.child(chips)
+            })
             .child(scroll_area(
                 &self.scroll_state("snippets-list"),
                 div().flex_1().min_h(px(0.)),
@@ -926,10 +1040,10 @@ impl Shell {
         index: usize,
         result: &SnippetResult,
     ) -> Div {
-        let (state_chip, detail): (Div, Option<Div>) = match &result.state {
-            SnippetResultState::Running => (busy_chip("Running…"), None),
+        let (state_chip, detail): (gpui::AnyElement, Option<Div>) = match &result.state {
+            SnippetResultState::Running => (busy_chip("Running…").into_any_element(), None),
             SnippetResultState::NotConnected => (
-                chip("○ Not connected", warning()),
+                chip("○ Not connected", warning()).into_any_element(),
                 Some(
                     div()
                         .text_size(px(scaled(type_scale::META)))
@@ -940,7 +1054,7 @@ impl Shell {
                 ),
             ),
             SnippetResultState::Error(message) => (
-                chip("✕ Failed", danger()),
+                chip("✕ Failed", danger()).into_any_element(),
                 Some(
                     div()
                         .text_size(px(scaled(type_scale::META)))
@@ -994,7 +1108,7 @@ impl Shell {
                             stderr,
                         ))
                     });
-                (chip(label, color), Some(detail))
+                (chip(label, color).into_any_element(), Some(detail))
             }
         };
         let expanded = result.expanded;
@@ -1227,11 +1341,16 @@ impl Shell {
         );
 
         // Target choice.
-        let targets: [(SnippetTarget, &str, IconName); 3] = [
+        let targets: [(SnippetTarget, &str, IconName); 4] = [
             (
                 SnippetTarget::Terminal,
                 "Current terminal",
                 IconName::SquareTerminal,
+            ),
+            (
+                SnippetTarget::Insert,
+                "Insert only",
+                IconName::Pencil,
             ),
             (
                 SnippetTarget::ExecCurrent,
@@ -1292,14 +1411,20 @@ impl Shell {
         body = body.child(target_row);
 
         match run.target {
-            SnippetTarget::Terminal => {
+            SnippetTarget::Terminal | SnippetTarget::Insert => {
+                let insert_only = run.target == SnippetTarget::Insert;
                 let label = match self
                     .active_session()
                     .filter(|s| s.state == SessionState::Connected)
                 {
                     Some(session) => format!(
-                        "Types the command into the terminal on {} and presses Enter.",
-                        session.host_name
+                        "Types the command into the terminal on {}{}.",
+                        session.host_name,
+                        if insert_only {
+                            " without pressing Enter"
+                        } else {
+                            " and presses Enter"
+                        }
                     ),
                     None => "No connected terminal right now — connect first, or choose exec."
                         .to_string(),

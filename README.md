@@ -58,7 +58,7 @@ Foundation in progress. What exists today:
 |---|---|---|
 | `veyhost-core` | Domain model: hosts, groups, tags, identities, snippets, tunnels, vaults, workspaces, known hosts; validation | Implemented + tested |
 | `veyhost-vault` | Argon2id KDF, XChaCha20-Poly1305 record encryption, vault-key wrapping, recovery keys, X25519 sharing keypairs + per-member team-key wrapping (HKDF-SHA256) | Implemented + tested |
-| `veyhost-monitor` | Agentless collector (POSIX sh + awk script streamed over SSH exec stdin, JSON lines every 2s, nothing persisted on the server) plus parsers/derivation for CPU per-core, memory/swap, load, network/disk rates, filesystems, temperatures, processes, and chart history | Implemented + tested; collector verified live against OpenSSH |
+| `veyhost-monitor` | Agentless collector (POSIX sh + awk script streamed over SSH exec stdin, JSON lines every 2s, nothing persisted on the server) plus parsers/derivation for CPU per-core, memory/swap, load, network/disk rates, filesystems, temperatures, processes, chart history, and the fleet logic (alerts/history/incidents/exceptions/why-slow/port map/drift/posture/preflight/runbooks/context pack, issues #105-#114) | Implemented + tested; collector verified live against OpenSSH |
 | `veyhost-sync` | Sync protocol + HTTP client: encrypted record envelopes, revisions, tombstones, delta push/pull, field merge, account/device/vault API, team vault roles/invites/key-rotation API | Implemented + tested |
 | `veyhost-server` | Axum sync server: accounts (Argon2id), device-bound hashed expiring session tokens, login/register rate limits, devices + revoke, wrapped-key vault slots, team vault membership/roles with server-side Viewer push rejection and atomic removal rotation, encrypted record push/pull on SQLite or PostgreSQL (`VEYHOST_DATABASE_URL`), native TLS or reverse proxy, passkey (WebAuthn) sign-in: browser ceremony page + single-use ticket/poll flow, pure-Rust ES256/EdDSA verification (no OpenSSL) | Implemented + integration-tested; live-verified (two devices, two team accounts, plaintext scan, TLS, passkey enroll/login with a synthetic authenticator) |
 | `veyhost-ssh` | russh connection layer: classified connect errors, async TOFU host-key decisions, password/keyboard-interactive/key (incl. passphrase) auth, OpenSSH user-certificate auth (local expiry/principal checks), FIDO2 security-key signing via ssh-agent (sk-ssh-ed25519/sk-ecdsa, hardware-pending) and ssh-agent auth, PTY + exec channels, jump hosts, SOCKS5/HTTP CONNECT proxies (fail-closed: a configured proxy is never bypassed), startup command, per-host environment and opt-in agent forwarding (issue #80) | Implemented; integration-tested against an in-process russh server, certificate auth verified live against OpenSSH sshd with a test CA, security-key path verified with a fake agent signing the PROTOCOL.u2f payload plus a real ssh-agent |
@@ -90,13 +90,29 @@ an account. Of files (issue #6): in-app text/image preview, remote
 search, archive handling and disk-usage views are not done (remote
 search/archives are a separate issue); remote edit polls the temp
 copy every second instead of an OS file watcher, and `$EDITOR` is
-split on whitespace (no shell quoting). Of monitoring: logged-in users, recent/failed logins, pending
-updates, reboot-required, SMART and Windows/PowerShell hosts (rest of
-#11), process actions/tree view/per-process I/O/open ports (rest of
-#12), and multi-host dashboard, persistent history and threshold
-alerts (#13) are not done; history is in-memory only, filesystems are
-local mounts only (`df -l`), and temperature/frequency appear only
-when the server exposes them. A real host with no session shows its
+split on whitespace (no shell quoting). Of monitoring: logged-in users,
+pending updates, reboot-required, SMART and Windows/PowerShell hosts
+(rest of #11) and per-process I/O (rest of #12) are not done;
+filesystems are local mounts only (`df -l`), and
+temperature/frequency appear only when the server exposes them.
+Fleet features (issues #105-#114): the Hosts page shows a fleet
+summary, exception chips (thresholds, failed services, restarting
+containers, disk-full forecast) and a persisted incident timeline;
+threshold alerts fire once with hysteresis and are recorded as
+incidents; downsampled history (1-minute buckets, 7 days) persists
+locally in `fleet-history.json` in the data dir and is never synced.
+The Monitor tab adds why-slow (against the host's own baseline),
+capacity forecast, security posture and config-drift (one read-only
+probe per connection: config SHA-256 hashes and sshd auth facts —
+content never leaves the host), approval-gated diagnostic runbooks,
+and a copyable read-only AI context pack (no credentials). The
+Network tab joins listening ports with process/container/service/
+firewall state and suggests tunnels for loopback or firewall-closed
+ports; Logs search also covers other hosts' already-loaded journals.
+Destructive confirmations carry a safe-ops preflight (read-only
+hosts refuse, dependents and rollback state named). Certificate
+expiry and pending-security-update facts are not collected yet and
+show as unknown in the posture score. A real host with no session shows its
 stored connection details and pinned host key — no simulated metrics. There
 is no demo/sample mode: every host and metric comes from the user's vault
 and servers, and empty states say so. The left sidebar collapses to an icon

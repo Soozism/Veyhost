@@ -3906,6 +3906,60 @@ impl Shell {
                             this.files_ask_chmod_path(host_id, side, Some(path))
                         },
                     ))
+                    .when(kind == PaneKind::Remote, |el| {
+                        el.child(item(
+                            "files-menu-preview",
+                            IconName::Eye,
+                            if is_dir {
+                                "Disk usage".into()
+                            } else {
+                                "Preview (first 64 KiB)".into()
+                            },
+                            false,
+                            cx,
+                            |this, _, host_id, _, path, is_dir| {
+                                this.files_tool(host_id, path, is_dir, "preview")
+                            },
+                        ))
+                        .child(item(
+                            "files-menu-archive",
+                            IconName::FileArchive,
+                            "Archive (.tar.gz)".into(),
+                            false,
+                            cx,
+                            |this, _, host_id, _, path, is_dir| {
+                                this.files_tool(host_id, path, is_dir, "archive")
+                            },
+                        ))
+                        .when(
+                            !is_dir
+                                && (path.ends_with(".tar.gz")
+                                    || path.ends_with(".tgz")
+                                    || path.ends_with(".zip")),
+                            |el| {
+                                el.child(item(
+                                    "files-menu-extract",
+                                    IconName::FolderOpen,
+                                    "Extract here".into(),
+                                    false,
+                                    cx,
+                                    |this, _, host_id, _, path, is_dir| {
+                                        this.files_tool(host_id, path, is_dir, "extract")
+                                    },
+                                ))
+                            },
+                        )
+                        .child(item(
+                            "files-menu-search-name",
+                            IconName::Search,
+                            "Search this name under parent".into(),
+                            false,
+                            cx,
+                            |this, _, host_id, _, path, is_dir| {
+                                this.files_tool(host_id, path, is_dir, "search")
+                            },
+                        ))
+                    })
                     .child(item(
                         "files-menu-copy-path",
                         IconName::Copy,
