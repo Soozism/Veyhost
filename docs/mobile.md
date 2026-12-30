@@ -77,10 +77,11 @@ conflict surface.
 - No biometric unlock yet; master password (or recovery key) each
   unlock. No push/realtime sync; pull on unlock, on demand, and
   pull-to-refresh.
-- Not store-ready: no store listing, privacy labels, signing
-  identities, or release signing config. Android release builds
-  currently use the debug signing config from the Flutter template;
-  iOS builds are unsigned (`--no-codesign` in CI).
+- Not store-ready: no store listing or privacy labels. Android
+  release signing is wired (below) but no keystore/secrets are
+  configured yet, so APKs are debug-signed with a build warning;
+  iOS builds are unsigned (`--no-codesign`) until Apple Developer
+  signing/TestFlight is set up.
 
 ## Layout
 
@@ -112,8 +113,55 @@ drift fails loudly, snippet-grammar tests mirroring
 fake sync server.
 
 CI: `.github/workflows/mobile.yml` runs analyze + tests, builds an
-Android APK (debug-signed artifact) and an unsigned iOS build on
-changes under `mobile/`.
+Android APK and an unsigned iOS build on changes under `mobile/`.
+The release workflow (`.github/workflows/release.yml`, issue #67)
+also builds mobile on a version tag: the APK
+(`veyhost-<version>-android.apk`, version from the root
+`Cargo.toml` — `scripts/check-version.py`) is a checksummed
+release asset; iOS compiles unsigned and the `.app` is kept as a
+workflow artifact only, never a release download, because it is
+not installable without Apple signing.
+
+## Release signing (Android)
+
+Until this is configured, every APK is **debug-signed**: fine for
+sideload testing, not store-ready, and a later properly signed
+build may not upgrade over it in place. To configure:
+
+1. Create an upload keystore (keep it offline, back it up — losing
+   it means losing the ability to update the app identity):
+
+   ```sh
+   keytool -genkeypair -v -keystore veyhost-release.jks \
+     -alias veyhost -keyalg RSA -keysize 4096 -validity 10000
+   ```
+
+2. Local builds: copy it somewhere outside the repo and create
+   `mobile/android/key.properties` (gitignored, as are `*.jks` /
+   `*.keystore`):
+
+   ```properties
+   storeFile=/absolute/path/veyhost-release.jks
+   storePassword=…
+   keyAlias=veyhost
+   keyPassword=…
+   ```
+
+3. CI/release: set repository secrets
+   `ANDROID_KEYSTORE_BASE64` (`base64 -w0 veyhost-release.jks`),
+   `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS`,
+   `ANDROID_KEY_PASSWORD`. The release workflow decodes the
+   keystore to runner-temp and passes passwords only to the build
+   step; `mobile/android/app/build.gradle.kts` picks them up from
+   the environment. A configured-but-broken keystore fails the
+   build — it never silently falls back to the debug key.
+
+For Play Store distribution, enroll in Play App Signing and treat
+the keystore above as the upload key. iOS distribution needs an
+Apple Developer account, a distribution certificate + provisioning
+profile (or Xcode automatic signing with a team), and TestFlight/
+App Store Connect setup; none of that exists yet, which is why
+there is no iOS download.
 
 ## Verification state (Stage 6)
 

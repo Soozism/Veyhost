@@ -57,6 +57,18 @@ pub const MANIFEST_SCHEMA: u32 = 1;
 pub const MAX_MANIFEST_BYTES: usize = 1024 * 1024;
 /// Hard cap on an artifact download (the app binary is tens of MB).
 pub const MAX_ARTIFACT_BYTES: u64 = 512 * 1024 * 1024;
+/// Freeze protection (issue #62): a signed manifest whose
+/// `released_at` is older than this is refused as stale. Without
+/// an expiry, a network/server attacker can replay the last
+/// signed manifest forever and freeze clients on a vulnerable
+/// version while every check reports "up to date". 180 days is
+/// deliberately generous — a channel that publishes nothing for
+/// half a year must publish a fresh manifest (even for the same
+/// version) before clients accept it again; the error says so.
+pub const MAX_MANIFEST_AGE_SECS: i64 = 180 * 24 * 60 * 60;
+/// Clock-skew allowance for a manifest dated slightly in the
+/// future (publisher clock ahead of the client).
+pub const MAX_MANIFEST_FUTURE_SKEW_SECS: i64 = 24 * 60 * 60;
 
 #[derive(Debug, thiserror::Error)]
 pub enum UpdateError {
@@ -80,6 +92,8 @@ pub enum UpdateError {
     BadSignature,
     #[error("manifest is for channel {found:?}, this client follows {expected:?}")]
     WrongChannel { found: String, expected: String },
+    #[error("update manifest is stale or rolled back: {0}")]
+    StaleManifest(String),
     #[error("manifest has no artifact for this platform ({0})")]
     NoArtifact(String),
     #[error("artifact size mismatch: manifest says {expected} bytes, downloaded {actual}")]
@@ -140,7 +154,9 @@ pub struct Manifest {
     pub version: String,
     /// Release channel this manifest belongs to (`stable`, `beta`, …).
     pub channel: String,
-    /// RFC 3339 release timestamp (informational).
+    /// RFC 3339 release timestamp. Signed, and checked for
+    /// freshness/rollback at check time (issue #62) — not merely
+    /// informational.
     pub released_at: String,
     /// Optional release-notes URL shown in the UI.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -162,6 +178,17 @@ impl Manifest {
         serde_json::to_vec(self).expect("manifest serializes")
     }
 
+    /// `released_at` as Unix seconds; malformed timestamps are a
+    /// bad manifest, never silently ignored (issue #62).
+    pub fn released_at_unix(&self) -> Result<i64> {
+        parse_rfc3339_unix(&self.released_at).ok_or_else(|| {
+            UpdateError::BadManifest(format!(
+                "released_at {:?} is not an RFC 3339 timestamp",
+                self.released_at
+            ))
+        })
+    }
+
     pub fn validate(&self) -> Result<()> {
         if self.format != MANIFEST_FORMAT {
             return Err(UpdateError::BadManifest(format!(
@@ -178,6 +205,7 @@ impl Manifest {
         parse_version(&self.version).ok_or_else(|| {
             UpdateError::BadManifest(format!("version {:?} is not semver", self.version))
         })?;
+        self.released_at_unix()?;
         if self.artifacts.is_empty() {
             return Err(UpdateError::BadManifest("no artifacts".into()));
         }
@@ -458,11 +486,174 @@ pub fn check_url_allowed(url: &str) -> Result<()> {
     Err(UpdateError::InsecureUrl(url.to_string()))
 }
 
+// ---------- release timestamps / freeze protection (#62) ----------
+
+/// Days since the Unix epoch for a civil date (Howard Hinnant's
+/// algorithm); exact for the full RFC 3339 year range we accept.
+fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp = if month > 2 { month - 3 } else { month + 9 } as i64;
+    let doy = (153 * mp + 2) / 5 + day as i64 - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    (if month <= 2 { y + 1 } else { y }, month, day)
+}
+
+/// Parse an RFC 3339 timestamp (`2026-12-28T00:00:00Z`,
+/// `…+03:30`, optional fractional seconds) to Unix seconds.
+/// Strict: anything else is `None`, so a signed manifest cannot
+/// smuggle an unparseable date past the freshness check.
+pub fn parse_rfc3339_unix(text: &str) -> Option<i64> {
+    let bytes = text.as_bytes();
+    if bytes.len() < 20 {
+        return None;
+    }
+    let num = |range: std::ops::Range<usize>| -> Option<i64> {
+        let slice = text.get(range)?;
+        if slice.bytes().all(|b| b.is_ascii_digit()) {
+            slice.parse().ok()
+        } else {
+            None
+        }
+    };
+    if bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || (bytes[10] != b'T' && bytes[10] != b't')
+        || bytes[13] != b':'
+        || bytes[16] != b':'
+    {
+        return None;
+    }
+    let year = num(0..4)?;
+    let month = num(5..7)? as u32;
+    let day = num(8..10)? as u32;
+    let hour = num(11..13)?;
+    let minute = num(14..16)?;
+    let second = num(17..19)?;
+    if !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || hour > 23
+        || minute > 59
+        || second > 60
+    {
+        return None;
+    }
+    // Reject impossible dates (Feb 30) by round-tripping.
+    let days = days_from_civil(year, month, day);
+    if civil_from_days(days) != (year, month, day) {
+        return None;
+    }
+    let mut rest = &text[19..];
+    if let Some(frac) = rest.strip_prefix('.') {
+        let digits = frac.bytes().take_while(|b| b.is_ascii_digit()).count();
+        if digits == 0 {
+            return None;
+        }
+        rest = &frac[digits..];
+    }
+    let offset_secs = if rest == "Z" || rest == "z" {
+        0
+    } else if rest.len() == 6 && (rest.starts_with('+') || rest.starts_with('-')) {
+        let sign = if rest.starts_with('-') { -1 } else { 1 };
+        let oh = rest.get(1..3)?.parse::<i64>().ok()?;
+        let om = rest.get(4..6)?.parse::<i64>().ok()?;
+        if rest.as_bytes()[3] != b':' || oh > 23 || om > 59 {
+            return None;
+        }
+        sign * (oh * 3600 + om * 60)
+    } else {
+        return None;
+    };
+    Some(days * 86_400 + hour * 3600 + minute * 60 + second.min(59) - offset_secs)
+}
+
+/// Format Unix seconds as an RFC 3339 UTC timestamp (the form
+/// `packaging/make-manifest.py` emits).
+pub fn format_rfc3339_utc(unix: i64) -> String {
+    let days = unix.div_euclid(86_400);
+    let secs = unix.rem_euclid(86_400);
+    let (year, month, day) = civil_from_days(days);
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
+        secs / 3600,
+        (secs % 3600) / 60,
+        secs % 60
+    )
+}
+
+/// The newest manifest this client has ever accepted on a
+/// channel, persisted in `update.settings` (issue #62). A later
+/// check that is offered anything older — lower version, or an
+/// earlier `released_at` — is a freeze/rollback attempt (or a
+/// misconfigured mirror) and is refused, even though the old
+/// manifest's signature still verifies.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ManifestHighWater {
+    pub channel: String,
+    pub version: String,
+    pub released_at_unix: i64,
+}
+
+/// Freshness + rollback gate for a verified manifest (#62).
+/// `now_unix` is injected for tests.
+pub fn check_manifest_freshness(
+    manifest: &Manifest,
+    now_unix: i64,
+    seen: Option<&ManifestHighWater>,
+) -> Result<i64> {
+    let released = manifest.released_at_unix()?;
+    if released > now_unix + MAX_MANIFEST_FUTURE_SKEW_SECS {
+        return Err(UpdateError::StaleManifest(format!(
+            "released_at {} is in the future",
+            manifest.released_at
+        )));
+    }
+    if released < now_unix - MAX_MANIFEST_AGE_SECS {
+        return Err(UpdateError::StaleManifest(format!(
+            "released_at {} is more than {} days old; the update channel may be frozen —              download the latest release manually or ask the channel operator to publish a fresh manifest",
+            manifest.released_at,
+            MAX_MANIFEST_AGE_SECS / 86_400
+        )));
+    }
+    if let Some(seen) = seen
+        && seen.channel == manifest.channel
+        && (version_is_newer(&seen.version, &manifest.version) || released < seen.released_at_unix)
+    {
+        return Err(UpdateError::StaleManifest(format!(
+            "manifest {} ({}) is older than {} ({}) already seen on this channel;              refusing a possible freeze/rollback replay",
+            manifest.version,
+            manifest.released_at,
+            seen.version,
+            format_rfc3339_utc(seen.released_at_unix)
+        )));
+    }
+    Ok(released)
+}
+
 // ---------- check / download ----------
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CheckOutcome {
-    UpToDate { current: String, latest: String },
+    UpToDate {
+        current: String,
+        latest: String,
+        /// For the caller's persisted high-water mark (#62).
+        latest_released_at_unix: i64,
+    },
     Available(Box<AvailableUpdate>),
 }
 
@@ -471,22 +662,40 @@ pub struct AvailableUpdate {
     pub version: String,
     pub channel: String,
     pub released_at: String,
+    pub released_at_unix: i64,
     pub notes_url: Option<String>,
     pub platform: String,
     pub artifact: Artifact,
 }
 
 fn http_client() -> Result<reqwest::Client> {
+    // Redirects (issue #62): reqwest's default policy follows up
+    // to 10, including HTTPS → plain HTTP. Every hop must pass
+    // the same URL policy as the initial URL (HTTPS, or loopback
+    // HTTP), and the chain is capped at 5.
+    let redirect = reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= 5 {
+            return attempt.error("too many update redirects");
+        }
+        match check_url_allowed(attempt.url().as_str()) {
+            Ok(()) => attempt.follow(),
+            Err(_) => attempt.error("update redirect to a non-HTTPS URL refused"),
+        }
+    });
     reqwest::Client::builder()
         .user_agent(concat!("veyhost/", env!("CARGO_PKG_VERSION")))
         .timeout(std::time::Duration::from_secs(120))
+        .redirect(redirect)
         .build()
         .map_err(|e| UpdateError::Http(e.to_string()))
 }
 
 /// Fetch + verify the manifest at `manifest_url` and decide whether
 /// it offers something newer than `current_version` on `channel`
-/// for `platform`.
+/// for `platform`. `seen` is the persisted high-water mark from
+/// previous checks; a manifest older than it (or simply stale)
+/// is refused (issue #62). The caller records the returned
+/// version/`released_at` as the new high-water mark.
 pub async fn check(
     manifest_url: &str,
     channel: &str,
@@ -494,6 +703,7 @@ pub async fn check(
     platform: &str,
     preferred_kind: Option<&str>,
     public_key: &VerifyingKey,
+    seen: Option<&ManifestHighWater>,
 ) -> Result<CheckOutcome> {
     if manifest_url.trim().is_empty() {
         return Err(UpdateError::NoManifestUrl);
@@ -518,10 +728,16 @@ pub async fn check(
             expected: channel.to_string(),
         });
     }
+    let now_unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let released_at_unix = check_manifest_freshness(&manifest, now_unix, seen)?;
     if !version_is_newer(&manifest.version, current_version) {
         return Ok(CheckOutcome::UpToDate {
             current: current_version.to_string(),
             latest: manifest.version.clone(),
+            latest_released_at_unix: released_at_unix,
         });
     }
     let artifact = manifest
@@ -532,6 +748,7 @@ pub async fn check(
         version: manifest.version.clone(),
         channel: manifest.channel.clone(),
         released_at: manifest.released_at.clone(),
+        released_at_unix,
         notes_url: manifest.notes_url.clone(),
         platform: platform.to_string(),
         artifact,
@@ -663,6 +880,32 @@ pub enum Applied {
     InstallerLaunched { installer: PathBuf },
 }
 
+/// Re-verify a staged file against the signed manifest artifact
+/// immediately before applying it (issue #62 TOCTOU): the bytes
+/// verified at download time may have been swapped in the
+/// staging directory since (another local process, a sync tool,
+/// a hostile download). Size and SHA-256 must both match; on
+/// mismatch nothing is applied and the staged file is left for
+/// inspection.
+pub fn verify_staged(staged: &Path, artifact: &Artifact) -> Result<()> {
+    let metadata = std::fs::metadata(staged)
+        .map_err(|e| UpdateError::Apply(format!("staged file {}: {e}", staged.display())))?;
+    if metadata.len() != artifact.size {
+        return Err(UpdateError::SizeMismatch {
+            expected: artifact.size,
+            actual: metadata.len(),
+        });
+    }
+    let actual = sha256_file(staged)?;
+    if actual != artifact.sha256.to_lowercase() {
+        return Err(UpdateError::HashMismatch {
+            expected: artifact.sha256.clone(),
+            actual,
+        });
+    }
+    Ok(())
+}
+
 /// Replace `exe` with the staged file, keeping `<exe>.old` as the
 /// rollback copy. Works while `exe` is running: renaming a running
 /// executable is allowed on Windows, Linux and macOS (overwriting
@@ -672,13 +915,10 @@ pub enum Applied {
 /// bare exe inside a bundle/package breaks code-signing/package
 /// ownership — those installs must use `ArtifactKind::Installer`
 /// artifacts (DMG/DEB). This path is for portable/AppImage builds.
-pub fn apply_replace_exe(staged: &Path, exe: &Path) -> Result<Applied> {
-    if !staged.is_file() {
-        return Err(UpdateError::Apply(format!(
-            "staged file {} does not exist",
-            staged.display()
-        )));
-    }
+pub fn apply_replace_exe(staged: &Path, exe: &Path, artifact: &Artifact) -> Result<Applied> {
+    // TOCTOU (#62): re-hash what is about to become the exe
+    // before touching the current one.
+    verify_staged(staged, artifact)?;
     let backup = exe.with_extension(match exe.extension() {
         Some(ext) => format!("{}.old", ext.to_string_lossy()),
         None => "old".to_string(),
@@ -698,14 +938,18 @@ pub fn apply_replace_exe(staged: &Path, exe: &Path) -> Result<Applied> {
         ".{}.incoming",
         exe.file_name().unwrap_or_default().to_string_lossy()
     ));
-    let install = (|| -> std::io::Result<()> {
-        std::fs::copy(staged, &incoming)?;
+    let install = (|| -> Result<()> {
+        std::fs::copy(staged, &incoming).map_err(io_err)?;
+        // Verify the copy that will actually be renamed into
+        // place, closing the swap-during-copy window (#62).
+        verify_staged(&incoming, artifact)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt as _;
-            std::fs::set_permissions(&incoming, std::fs::Permissions::from_mode(0o755))?;
+            std::fs::set_permissions(&incoming, std::fs::Permissions::from_mode(0o755))
+                .map_err(io_err)?;
         }
-        std::fs::rename(&incoming, exe)?;
+        std::fs::rename(&incoming, exe).map_err(io_err)?;
         Ok(())
     })();
     if let Err(e) = install {
@@ -734,13 +978,9 @@ pub fn apply_replace_exe(staged: &Path, exe: &Path) -> Result<Applied> {
 /// is opened in Finder; a DEB is handed to the system package
 /// handler via `xdg-open`. The app should exit right after so the
 /// installer can replace its files.
-pub fn apply_installer(staged: &Path) -> Result<Applied> {
-    if !staged.is_file() {
-        return Err(UpdateError::Apply(format!(
-            "staged installer {} does not exist",
-            staged.display()
-        )));
-    }
+pub fn apply_installer(staged: &Path, artifact: &Artifact) -> Result<Applied> {
+    // TOCTOU (#62): re-hash immediately before launch.
+    verify_staged(staged, artifact)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
@@ -767,20 +1007,23 @@ pub fn apply_installer(staged: &Path) -> Result<Applied> {
     })
 }
 
-/// Apply a staged artifact of the given kind. `exe` is the running
-/// executable (or `$APPIMAGE` path for AppImage installs).
-pub fn apply(staged: &Path, kind: ArtifactKind, exe: &Path) -> Result<Applied> {
+/// Apply a staged artifact. `exe` is the running executable (or
+/// `$APPIMAGE` path for AppImage installs). The artifact (from
+/// the verified manifest) is required so the staged bytes are
+/// re-verified at apply time (issue #62) — there is deliberately
+/// no apply entry point that skips verification.
+pub fn apply(staged: &Path, artifact: &Artifact, exe: &Path) -> Result<Applied> {
     // An AppImage only replaces itself when this process *is* that
     // AppImage ($APPIMAGE set, and `exe` is that path). A deb /
     // tarball install that downloads the AppImage artifact launches
     // it as a hand-off instead of overwriting /usr/bin.
-    if kind == ArtifactKind::AppImage && std::env::var_os("APPIMAGE").is_none() {
-        return apply_installer(staged);
+    if artifact.kind == ArtifactKind::AppImage && std::env::var_os("APPIMAGE").is_none() {
+        return apply_installer(staged, artifact);
     }
-    if kind.replaces_exe() {
-        apply_replace_exe(staged, exe)
+    if artifact.kind.replaces_exe() {
+        apply_replace_exe(staged, exe, artifact)
     } else {
-        apply_installer(staged)
+        apply_installer(staged, artifact)
     }
 }
 
@@ -831,6 +1074,14 @@ pub struct UpdateSettings {
     /// Check in the background shortly after launch. Download and
     /// apply always need an explicit click — never silent.
     pub auto_check: bool,
+    /// Freeze/rollback high-water mark (issue #62): newest
+    /// manifest version + `released_at` accepted on `seen_channel`.
+    /// Written by the client after each successful check, not a
+    /// user preference; hand-editing it only weakens the owner's
+    /// own freeze protection, like deleting the settings file.
+    pub seen_channel: Option<String>,
+    pub seen_version: Option<String>,
+    pub seen_released_at_unix: Option<i64>,
     // NOTE: no public-key field, by design (audit #46 item 4).
     // The verification key is compile-time pinned only
     // (`pinned_public_key`); a `public_key = …` line left in an
@@ -844,6 +1095,9 @@ impl Default for UpdateSettings {
             manifest_url: String::new(),
             channel: "stable".to_string(),
             auto_check: true,
+            seen_channel: None,
+            seen_version: None,
+            seen_released_at_unix: None,
         }
     }
 }
@@ -877,6 +1131,15 @@ impl UpdateSettings {
                 "manifest_url" => settings.manifest_url = value.to_string(),
                 "channel" if !value.is_empty() => settings.channel = value.to_string(),
                 "auto_check" => settings.auto_check = matches!(value, "on" | "true" | "1" | "yes"),
+                "seen_channel" if !value.is_empty() => {
+                    settings.seen_channel = Some(value.to_string())
+                }
+                "seen_version" if !value.is_empty() => {
+                    settings.seen_version = Some(value.to_string())
+                }
+                "seen_released_at" => {
+                    settings.seen_released_at_unix = value.parse().ok();
+                }
                 // `public_key` (and anything unknown) is ignored:
                 // the pinned key cannot be overridden from this
                 // plaintext file (audit #46 item 4).
@@ -887,18 +1150,55 @@ impl UpdateSettings {
     }
 
     pub fn serialize(&self) -> String {
-        format!(
+        let mut out = format!(
             "# Veyhost update settings. Safe to hand-edit.\n\
              # manifest_url: signed update manifest to check (empty = build default).\n\
              # channel: stable | beta. auto_check: check on launch (never auto-installs).\n\
              # The verification public key is pinned at build time and cannot be set here.\n\
+             # seen_*: newest manifest accepted (freeze/rollback protection, written by the app).\n\
              manifest_url = {}\n\
              channel = {}\n\
              auto_check = {}\n",
             self.manifest_url,
             self.channel,
             if self.auto_check { "on" } else { "off" },
-        )
+        );
+        if let (Some(channel), Some(version), Some(released)) = (
+            &self.seen_channel,
+            &self.seen_version,
+            self.seen_released_at_unix,
+        ) {
+            out.push_str(&format!(
+                "seen_channel = {channel}\nseen_version = {version}\nseen_released_at = {released}\n"
+            ));
+        }
+        out
+    }
+
+    /// The persisted high-water mark, if complete.
+    pub fn high_water(&self) -> Option<ManifestHighWater> {
+        Some(ManifestHighWater {
+            channel: self.seen_channel.clone()?,
+            version: self.seen_version.clone()?,
+            released_at_unix: self.seen_released_at_unix?,
+        })
+    }
+
+    /// Record an accepted manifest as the high-water mark.
+    /// Monotonic within a channel: an older manifest never lowers
+    /// it. Switching channels replaces the mark (the old channel's
+    /// mark would false-positive as a rollback on the new one).
+    pub fn record_seen(&mut self, channel: &str, version: &str, released_at_unix: i64) {
+        if let Some(seen) = self.high_water()
+            && seen.channel == channel
+            && (version_is_newer(&seen.version, version)
+                || released_at_unix < seen.released_at_unix)
+        {
+            return;
+        }
+        self.seen_channel = Some(channel.to_string());
+        self.seen_version = Some(version.to_string());
+        self.seen_released_at_unix = Some(released_at_unix);
     }
 
     pub fn load(path: &Path) -> Self {
@@ -1124,7 +1424,14 @@ mod tests {
         let staged = dir.join("staged");
         std::fs::write(&staged, b"new-binary").unwrap();
 
-        let applied = apply_replace_exe(&staged, &exe).unwrap();
+        let artifact = Artifact {
+            url: "https://example.com/veyhost".into(),
+            sha256: sha256_hex(b"new-binary"),
+            size: b"new-binary".len() as u64,
+            kind: ArtifactKind::Binary,
+            file_name: "staged".into(),
+        };
+        let applied = apply_replace_exe(&staged, &exe, &artifact).unwrap();
         assert_eq!(std::fs::read(&exe).unwrap(), b"new-binary");
         let Applied::ReplacedExe { backup, .. } = applied else {
             panic!("expected ReplacedExe");
@@ -1134,7 +1441,28 @@ mod tests {
         assert!(!backup.exists());
 
         // Missing staged file: exe untouched.
-        assert!(apply_replace_exe(&dir.join("nope"), &exe).is_err());
+        assert!(apply_replace_exe(&dir.join("nope"), &exe, &artifact).is_err());
+        assert_eq!(std::fs::read(&exe).unwrap(), b"new-binary");
+
+        // Issue #62 TOCTOU: staged bytes swapped after download
+        // verification are refused at apply, exe untouched — for
+        // both the exe-replace and installer paths.
+        std::fs::write(&staged, b"evil-binary").unwrap();
+        let mut evil = artifact.clone();
+        evil.size = b"evil-binary".len() as u64;
+        assert!(matches!(
+            apply_replace_exe(&staged, &exe, &artifact),
+            Err(UpdateError::HashMismatch { .. }) | Err(UpdateError::SizeMismatch { .. })
+        ));
+        assert!(verify_staged(&staged, &artifact).is_err());
+        assert!(apply_installer(&staged, &artifact).is_err());
+        assert_eq!(std::fs::read(&exe).unwrap(), b"new-binary");
+        // Same-size swap: hash alone catches it.
+        std::fs::write(&staged, b"new-binarX").unwrap();
+        assert!(matches!(
+            apply(&staged, &artifact, &exe),
+            Err(UpdateError::HashMismatch { .. })
+        ));
         assert_eq!(std::fs::read(&exe).unwrap(), b"new-binary");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1163,6 +1491,9 @@ mod tests {
             manifest_url: "https://example.com/manifest.json".into(),
             channel: "beta".into(),
             auto_check: false,
+            seen_channel: Some("beta".into()),
+            seen_version: Some("0.3.0".into()),
+            seen_released_at_unix: Some(1_800_000_000),
         };
         assert_eq!(UpdateSettings::parse(&settings.serialize()), settings);
         assert_eq!(UpdateSettings::parse(""), UpdateSettings::default());
@@ -1256,5 +1587,92 @@ mod tests {
             Some(dir.join("data"))
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn rfc3339_parse_format_round_trip() {
+        for (text, unix) in [
+            ("1970-01-01T00:00:00Z", 0),
+            ("2026-12-28T00:00:00Z", 1_798_416_000),
+            ("2026-12-28T03:30:00+03:30", 1_798_416_000),
+            ("2026-12-27T19:00:00-05:00", 1_798_416_000),
+            ("2024-02-29T12:00:00.5Z", 1_709_208_000),
+        ] {
+            assert_eq!(parse_rfc3339_unix(text), Some(unix), "{text}");
+        }
+        assert_eq!(format_rfc3339_utc(1_798_416_000), "2026-12-28T00:00:00Z");
+        assert_eq!(format_rfc3339_utc(0), "1970-01-01T00:00:00Z");
+        for bad in [
+            "",
+            "2026-12-28",
+            "2026-02-30T00:00:00Z",
+            "2026-13-01T00:00:00Z",
+            "2026-12-28 00:00:00Z",
+            "2026-12-28T25:00:00Z",
+            "yesterday",
+            "2026-12-28T00:00:00+25:00",
+        ] {
+            assert_eq!(parse_rfc3339_unix(bad), None, "{bad}");
+        }
+        // Malformed released_at fails manifest validation.
+        let mut manifest = test_manifest();
+        manifest.released_at = "not-a-date".into();
+        assert!(manifest.validate().is_err());
+    }
+
+    #[test]
+    fn manifest_freshness_freeze_and_rollback() {
+        // Issue #62.
+        let manifest = test_manifest(); // 0.2.0, 2026-12-28
+        let released = manifest.released_at_unix().unwrap();
+        // Fresh: ok.
+        assert!(check_manifest_freshness(&manifest, released + 3600, None).is_ok());
+        // Frozen replay: same signed manifest served >180 days
+        // later is refused, not "up to date".
+        assert!(matches!(
+            check_manifest_freshness(&manifest, released + MAX_MANIFEST_AGE_SECS + 1, None),
+            Err(UpdateError::StaleManifest(_))
+        ));
+        // Future-dated beyond skew: refused.
+        assert!(
+            check_manifest_freshness(
+                &manifest,
+                released - MAX_MANIFEST_FUTURE_SKEW_SECS - 1,
+                None
+            )
+            .is_err()
+        );
+        // Rollback: a newer manifest was already seen.
+        let seen = ManifestHighWater {
+            channel: "stable".into(),
+            version: "0.3.0".into(),
+            released_at_unix: released + 86_400,
+        };
+        assert!(matches!(
+            check_manifest_freshness(&manifest, released + 90_000, Some(&seen)),
+            Err(UpdateError::StaleManifest(_))
+        ));
+        // Same version re-published fresh (new released_at) after
+        // the seen mark: ok — that is how a quiet channel renews.
+        let mut renewed = manifest.clone();
+        renewed.released_at = format_rfc3339_utc(released + 90_000);
+        let seen_same = ManifestHighWater {
+            channel: "stable".into(),
+            version: "0.2.0".into(),
+            released_at_unix: released,
+        };
+        assert!(check_manifest_freshness(&renewed, released + 90_000, Some(&seen_same)).is_ok());
+        // Other channel's mark does not block.
+        let seen_beta = ManifestHighWater {
+            channel: "beta".into(),
+            ..seen.clone()
+        };
+        assert!(check_manifest_freshness(&manifest, released + 3600, Some(&seen_beta)).is_ok());
+        // Settings high-water is monotonic.
+        let mut settings = UpdateSettings::default();
+        settings.record_seen("stable", "0.3.0", released + 86_400);
+        settings.record_seen("stable", "0.2.0", released);
+        assert_eq!(settings.high_water().unwrap().version, "0.3.0");
+        let parsed = UpdateSettings::parse(&settings.serialize());
+        assert_eq!(parsed.high_water(), settings.high_water());
     }
 }

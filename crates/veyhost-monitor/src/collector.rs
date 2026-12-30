@@ -105,13 +105,13 @@ pub struct MemKb {
 impl MemKb {
     pub fn to_mem_info(&self) -> MemInfo {
         MemInfo {
-            total_bytes: self.total * 1024,
-            free_bytes: self.free * 1024,
-            available_bytes: self.available * 1024,
-            buffers_bytes: self.buffers * 1024,
-            cached_bytes: self.cached * 1024,
-            swap_total_bytes: self.swap_total * 1024,
-            swap_free_bytes: self.swap_free * 1024,
+            total_bytes: self.total.saturating_mul(1024),
+            free_bytes: self.free.saturating_mul(1024),
+            available_bytes: self.available.saturating_mul(1024),
+            buffers_bytes: self.buffers.saturating_mul(1024),
+            cached_bytes: self.cached.saturating_mul(1024),
+            swap_total_bytes: self.swap_total.saturating_mul(1024),
+            swap_free_bytes: self.swap_free.saturating_mul(1024),
         }
     }
 }
@@ -349,9 +349,9 @@ fn derive_filesystems(fs: &[FsKb]) -> Vec<FilesystemUsage> {
         }
         let usage = FilesystemUsage {
             filesystem: row.filesystem.clone(),
-            total_bytes: row.total_kb * 1024,
-            used_bytes: row.used_kb * 1024,
-            available_bytes: row.available_kb * 1024,
+            total_bytes: row.total_kb.saturating_mul(1024),
+            used_bytes: row.used_kb.saturating_mul(1024),
+            available_bytes: row.available_kb.saturating_mul(1024),
             mount_point: row.mount_point.clone(),
         };
         // Bind mounts repeat the same filesystem; keep the shortest
@@ -381,8 +381,14 @@ pub fn derive(prev: Option<&Sample>, cur: &Sample, elapsed: Duration) -> Snapsho
     let secs = elapsed.as_secs_f64();
     let have_prev = prev.is_some() && secs > 0.05;
 
+    // Guard both sides (issue #60): parse_sample_line rejects an
+    // empty cpu list, but derive() is public and a hostile or
+    // truncated sample must yield None, never an index panic.
     let cpu_percent = if have_prev {
-        Some(prev.unwrap().cpu[0].usage_percent(&cur.cpu[0]))
+        match (prev.and_then(|p| p.cpu.first()), cur.cpu.first()) {
+            (Some(before), Some(now)) => Some(before.usage_percent(now)),
+            _ => None,
+        }
     } else {
         None
     };
@@ -407,7 +413,9 @@ pub fn derive(prev: Option<&Sample>, cur: &Sample, elapsed: Duration) -> Snapsho
     let swap_used_percent = if mem.swap_total_bytes == 0 {
         0.0
     } else {
-        (mem.swap_total_bytes - mem.swap_free_bytes) as f64 / mem.swap_total_bytes as f64 * 100.0
+        mem.swap_total_bytes.saturating_sub(mem.swap_free_bytes) as f64
+            / mem.swap_total_bytes as f64
+            * 100.0
     };
 
     let mut net = Vec::new();
@@ -499,7 +507,10 @@ pub fn derive(prev: Option<&Sample>, cur: &Sample, elapsed: Duration) -> Snapsho
         .map(|p| {
             let cpu_percent = if have_prev {
                 prev_procs.get(&p.pid).map(|old| {
-                    let delta_ticks = (p.utime + p.stime).saturating_sub(old.utime + old.stime);
+                    let delta_ticks = p
+                        .utime
+                        .saturating_add(p.stime)
+                        .saturating_sub(old.utime.saturating_add(old.stime));
                     delta_ticks as f64 / cur.hz as f64 / secs * 100.0
                 })
             } else {
@@ -512,7 +523,7 @@ pub fn derive(prev: Option<&Sample>, cur: &Sample, elapsed: Duration) -> Snapsho
                 user: p.user.clone(),
                 state: p.state.clone(),
                 threads: p.threads,
-                rss_bytes: p.rss_kb * 1024,
+                rss_bytes: p.rss_kb.saturating_mul(1024),
                 command: p.command.clone(),
                 cpu_percent,
                 mem_percent: if mem.total_bytes == 0 {
@@ -948,5 +959,23 @@ mod tests {
             std::thread::sleep(Duration::from_millis(100));
         };
         assert!(status.success() || status.code() == Some(141));
+    }
+    #[test]
+    fn derive_tolerates_empty_cpu_and_absurd_counters() {
+        // Issue #60: no index panic, no overflow panic.
+        let mut first = parse_sample_line(SAMPLE_JSON).unwrap();
+        let mut second = first.clone();
+        first.cpu.clear();
+        second.cpu.clear();
+        second.mem.total = u64::MAX;
+        second.mem.swap_total = 1;
+        second.mem.swap_free = u64::MAX;
+        second.procs[0].utime = u64::MAX;
+        second.procs[0].stime = u64::MAX;
+        second.procs[0].rss_kb = u64::MAX;
+        let snap = derive(Some(&first), &second, Duration::from_secs(2));
+        assert_eq!(snap.cpu_percent, None);
+        assert_eq!(snap.mem.total_bytes, u64::MAX);
+        assert_eq!(snap.swap_used_percent, 0.0);
     }
 }

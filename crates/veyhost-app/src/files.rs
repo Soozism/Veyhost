@@ -1,5 +1,19 @@
 //! Stage D (issue #6): real dual-pane SFTP file manager.
 //!
+//! Issue #124: the Files tab is a small workspace of its own
+//! with SFTP / Git / Editor sub-tabs. SFTP is the dual pane
+//! below, generalized: the right pane is always this host, the
+//! left ("peer") pane is picked by the user — this computer
+//! (default, the original Stage D layout) or another saved
+//! server, browsed over that server's own SSH connection and
+//! transferred server->server streamed through this machine.
+//! Git (issue #122) is a lightweight repository UI over the
+//! server's own git (`crate::git_ui` + `veyhost_ops::git`):
+//! discovery, status/branch/diff/log, pull/push/commit/clone/
+//! checkout. Editor (issue #123) is a lightweight in-app code
+//! editor over SFTP — see editor.rs — with the system-editor
+//! flow kept next to it.
+//!
 //! RustyFiles language: local pane | remote pane, breadcrumb path
 //! bars, dense sortable tables with tabular sizes/dates, multi-
 //! select, keyboard navigation (Tab/F6 switch pane, arrows, Enter,
@@ -63,6 +77,139 @@ impl PaneSide {
         }
     }
 }
+
+/// Files sub-tabs (issue #124). Per host, like the panes: each
+/// host workspace remembers which sub-tab it was left on.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub(crate) enum FilesSubTab {
+    #[default]
+    Sftp,
+    Git,
+    Editor,
+}
+
+impl FilesSubTab {
+    pub(crate) const ALL: [FilesSubTab; 3] =
+        [FilesSubTab::Sftp, FilesSubTab::Git, FilesSubTab::Editor];
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            FilesSubTab::Sftp => "SFTP",
+            FilesSubTab::Git => "Git",
+            FilesSubTab::Editor => "Editor",
+        }
+    }
+
+    pub(crate) fn icon(self) -> IconName {
+        match self {
+            FilesSubTab::Sftp => IconName::HardDriveUpload,
+            FilesSubTab::Git => IconName::Waypoints,
+            FilesSubTab::Editor => IconName::FileCode,
+        }
+    }
+
+    pub(crate) fn key(self) -> &'static str {
+        match self {
+            FilesSubTab::Sftp => "sftp",
+            FilesSubTab::Git => "git",
+            FilesSubTab::Editor => "editor",
+        }
+    }
+
+    pub(crate) fn from_key(key: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|t| t.key() == key)
+    }
+}
+
+/// What the left (peer) SFTP pane shows (issue #124): this
+/// computer, or another saved server. The right pane is always
+/// the workspace host itself.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub(crate) enum PeerRef {
+    #[default]
+    Local,
+    Host(Uuid),
+}
+
+impl PeerRef {
+    pub(crate) fn host_id(self) -> Option<Uuid> {
+        match self {
+            PeerRef::Local => None,
+            PeerRef::Host(id) => Some(id),
+        }
+    }
+
+    /// A host cannot be its own peer: both panes would be the
+    /// same SFTP session and every transfer a self-copy.
+    pub(crate) fn is_valid_for(self, primary: Uuid) -> bool {
+        self.host_id() != Some(primary)
+    }
+}
+
+/// What a pane is backed by, derived from its side + peer pick.
+/// `PaneSide` stays the *position* (left/right, focus, keyboard);
+/// `PaneKind` decides path syntax and which session/filesystem
+/// an operation rides.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum PaneKind {
+    LocalFs,
+    Remote,
+}
+
+/// Git sub-tab state (issue #122; the #124 shell pinned the
+/// folder). `repo_path: None` follows the SFTP remote pane's
+/// current folder. Snapshot/discovery are the last data read
+/// from the server — kept (and labelled) across a disconnect,
+/// never invented. Operation ids make stale results ignorable,
+/// like every other page.
+#[derive(Default)]
+pub(crate) struct GitTabState {
+    pub repo_path: Option<String>,
+    pub discovery: Option<veyhost_ops::git::GitDiscovery>,
+    /// Root the current/last discovery searched.
+    pub discover_root: Option<String>,
+    pub discovering: bool,
+    pub discover_op: u64,
+    pub discover_error: Option<String>,
+    pub snapshot: Option<veyhost_ops::git::GitSnapshot>,
+    /// Folder the current/last snapshot probed.
+    pub snapshot_repo: Option<String>,
+    pub loading: bool,
+    pub load_op: u64,
+    pub error: Option<String>,
+    /// Label of the mutating action in flight, if any (one at a
+    /// time per host, like service actions).
+    pub action_busy: Option<String>,
+    pub action_op: u64,
+    /// Last finished action's full result (ok?, git's message
+    /// with any hint) — the status bar only fits one line.
+    pub action_result: Option<(bool, String)>,
+    pub commit_message: String,
+    pub commit_cursor: usize,
+    pub clone_url: String,
+    pub clone_cursor: usize,
+    pub clone_dir: String,
+    pub clone_dir_cursor: usize,
+    pub new_branch: String,
+    pub new_branch_cursor: usize,
+    pub show_diff: bool,
+    pub show_log: bool,
+}
+
+impl GitTabState {
+    pub(crate) fn new() -> Self {
+        Self {
+            show_diff: true,
+            show_log: true,
+            ..Self::default()
+        }
+    }
+}
+
+/// Editor sub-tab state lives in editor.rs (issue #123);
+/// live system-editor sessions are `HostFiles::edits`, shared
+/// with the SFTP toolbar chips.
+pub(crate) use crate::editor::EditorTabState;
 
 /// (list_op, entries len, show_hidden, sort, sort_desc) + view.
 type VisibleCache = ((u64, usize, bool, SortKey, bool), Rc<Vec<FileEntry>>);
@@ -138,7 +285,7 @@ impl PaneState {
         entries
     }
 
-    fn cursor_entry(&self, show_hidden: bool) -> Option<FileEntry> {
+    pub(crate) fn cursor_entry(&self, show_hidden: bool) -> Option<FileEntry> {
         self.visible(show_hidden).get(self.cursor).cloned()
     }
 
@@ -167,12 +314,25 @@ pub(crate) struct HostFiles {
     pub active: PaneSide,
     pub show_hidden: bool,
     pub remote_home: Option<String>,
+    /// Issue #124 sub-tab + peer pick, per host.
+    pub sub_tab: FilesSubTab,
+    pub peer: PeerRef,
+    pub peer_picker_open: bool,
+    /// Peer-server pane state (used when `peer` is a host; the
+    /// local pane state is kept untouched meanwhile, so picking
+    /// "This computer" again returns to the same folder).
+    pub peer_pane: PaneState,
+    pub peer_owner_session: Option<u64>,
+    pub peer_home: Option<String>,
+    pub git: GitTabState,
+    pub editor: EditorTabState,
     /// Path bar being edited (Ctrl+L or click), with its text.
     pub editing_path: Option<(PaneSide, String)>,
     /// Cursor byte index into the editing path text.
     pub editing_path_cursor: usize,
-    /// Active remote edits (edit id, remote path).
-    pub edits: Vec<(u64, String)>,
+    /// Active remote edits (edit id, remote path, pane side —
+    /// a peer-server edit rides the peer session, not the owner's).
+    pub edits: Vec<(u64, String, PaneSide)>,
 }
 
 impl HostFiles {
@@ -184,6 +344,18 @@ impl HostFiles {
             active: PaneSide::Remote,
             show_hidden: false,
             remote_home: None,
+            // Screenshot affordance, like VEYHOST_DOCKER_VIEW.
+            sub_tab: std::env::var("VEYHOST_FILES_VIEW")
+                .ok()
+                .and_then(|v| FilesSubTab::from_key(&v))
+                .unwrap_or_default(),
+            peer: PeerRef::default(),
+            peer_picker_open: false,
+            peer_pane: PaneState::new(String::new()),
+            peer_owner_session: None,
+            peer_home: None,
+            git: GitTabState::new(),
+            editor: EditorTabState::default(),
             editing_path: None,
             editing_path_cursor: 0,
             edits: Vec::new(),
@@ -192,6 +364,7 @@ impl HostFiles {
 
     pub fn pane(&self, side: PaneSide) -> &PaneState {
         match side {
+            PaneSide::Local if self.peer.host_id().is_some() => &self.peer_pane,
             PaneSide::Local => &self.local,
             PaneSide::Remote => &self.remote,
         }
@@ -199,8 +372,34 @@ impl HostFiles {
 
     pub fn pane_mut(&mut self, side: PaneSide) -> &mut PaneState {
         match side {
+            PaneSide::Local if self.peer.host_id().is_some() => &mut self.peer_pane,
             PaneSide::Local => &mut self.local,
             PaneSide::Remote => &mut self.remote,
+        }
+    }
+
+    pub fn pane_kind(&self, side: PaneSide) -> PaneKind {
+        match side {
+            PaneSide::Remote => PaneKind::Remote,
+            PaneSide::Local if self.peer.host_id().is_some() => PaneKind::Remote,
+            PaneSide::Local => PaneKind::LocalFs,
+        }
+    }
+
+    /// Session carrying a remote pane (`None` for the local pane
+    /// or a disconnected remote/peer).
+    pub fn session_for(&self, side: PaneSide) -> Option<u64> {
+        match side {
+            PaneSide::Remote => self.owner_session,
+            PaneSide::Local => self.peer_owner_session,
+        }
+    }
+
+    pub fn home_for(&self, side: PaneSide) -> Option<String> {
+        match (side, self.pane_kind(side)) {
+            (_, PaneKind::LocalFs) => Some(local_home()),
+            (PaneSide::Remote, _) => self.remote_home.clone(),
+            (PaneSide::Local, _) => self.peer_home.clone(),
         }
     }
 }
@@ -220,6 +419,9 @@ pub(crate) struct TransferJob {
     pub host_id: Uuid,
     pub host_name: String,
     pub direction: Direction,
+    /// Pane refreshed when the job lands (the destination side;
+    /// direction alone no longer implies it for peer transfers).
+    pub dest_side: PaneSide,
     /// e.g. "3 items → /home/deploy" / "report.pdf → Downloads".
     pub label: String,
     pub control: Arc<TransferControl>,
@@ -301,8 +503,30 @@ pub(crate) struct DraggedFiles {
     pub label: String,
 }
 
+/// A session carrying the editor document went away: clear
+/// in-flight load/save so the editor never spins forever, and
+/// say plainly that unsaved changes survive in the buffer.
+fn release_editor_side(files: &mut HostFiles, side: PaneSide) {
+    let editor = &mut files.editor;
+    if editor.side != Some(side) {
+        return;
+    }
+    if editor.loading {
+        editor.loading = false;
+        editor.error = Some("Connection closed while loading — reconnect and retry".into());
+    }
+    if editor.saving {
+        editor.saving = false;
+        editor.saving_text = None;
+        editor.error = Some(
+            "Connection closed while saving — the remote file may be partially written;              your changes are still in the editor"
+                .into(),
+        );
+    }
+}
+
 impl Shell {
-    fn next_files_op(&mut self) -> u64 {
+    pub(crate) fn next_files_op(&mut self) -> u64 {
         self.next_files_op += 1;
         self.next_files_op
     }
@@ -312,67 +536,165 @@ impl Shell {
         self.host().and_then(|h| h.id)
     }
 
-    /// Make sure files state exists for the host and both panes
-    /// are loading/loaded. Called when the Files tab is shown and
-    /// when a session connects while it is shown. The remote pane
-    /// opens SFTP lazily on the owner session.
-    pub(crate) fn ensure_files(&mut self, host_id: Uuid) {
-        let live_session = self
-            .term_sessions
+    pub(crate) fn live_shell_session(&self, host_id: Uuid) -> Option<u64> {
+        self.term_sessions
             .iter()
             .rev()
             .find(|s| s.host_id == host_id && s.is_shell() && s.state == SessionState::Connected)
-            .map(|s| s.id);
+            .map(|s| s.id)
+    }
+
+    /// Make sure files state exists for the host and both panes
+    /// are loading/loaded. Called when the Files tab is shown and
+    /// when a session connects while it is shown. Remote panes
+    /// (this host and a peer server, issue #124) open SFTP lazily
+    /// on their own sessions; a disconnected peer stays honestly
+    /// disconnected until the user connects it.
+    pub(crate) fn ensure_files(&mut self, host_id: Uuid) {
+        let live_session = self.live_shell_session(host_id);
+        let peer_id = self
+            .files
+            .get(&host_id)
+            .and_then(|f| f.peer.host_id())
+            .filter(|peer| *peer != host_id);
+        let peer_session = peer_id.and_then(|peer| self.live_shell_session(peer));
         let files = self.files.entry(host_id).or_insert_with(HostFiles::new);
         if files.owner_session.is_none() {
             files.owner_session = live_session;
         }
+        if files.peer_owner_session.is_none() {
+            files.peer_owner_session = peer_session;
+        }
         let owner = files.owner_session;
-        let need_local = !files.local.loaded && !files.local.loading;
+        let peer_owner = files.peer_owner_session;
+        let need_local =
+            files.peer.host_id().is_none() && !files.local.loaded && !files.local.loading;
         let need_remote = owner.is_some() && !files.remote.loaded && !files.remote.loading;
+        let need_peer = peer_owner.is_some() && !files.peer_pane.loaded && !files.peer_pane.loading;
         if need_local {
             let path = files.local.path.clone();
             self.files_list_local(host_id, path);
         }
         if need_remote && let Some(session_id) = owner {
-            let op = self.next_files_op();
-            if let Some(files) = self.files.get_mut(&host_id) {
-                files.remote.loading = true;
-                files.remote.list_op = op;
-                files.remote.error = None;
-            }
-            if let Some(session) = self.term_sessions.iter().find(|s| s.id == session_id) {
-                session.files_open(op);
-            }
+            self.files_open_remote(host_id, PaneSide::Remote, session_id);
+        }
+        if need_peer && let Some(session_id) = peer_owner {
+            self.files_open_remote(host_id, PaneSide::Local, session_id);
         }
     }
 
-    /// A session went away: if it carried a host's files, the
-    /// remote pane becomes honestly disconnected (listing kept,
-    /// marked), running jobs fail, edits stop.
+    /// First listing of a remote pane: resolve its home, then list.
+    fn files_open_remote(&mut self, host_id: Uuid, side: PaneSide, session_id: u64) {
+        let op = self.next_files_op();
+        if let Some(files) = self.files.get_mut(&host_id) {
+            let pane = files.pane_mut(side);
+            pane.loading = true;
+            pane.list_op = op;
+            pane.error = None;
+        }
+        if let Some(session) = self.term_sessions.iter().find(|s| s.id == session_id) {
+            session.files_open(op);
+        }
+    }
+
+    /// Switch the Files sub-tab for a host (issue #124).
+    pub(crate) fn files_set_sub_tab(&mut self, host_id: Uuid, sub_tab: FilesSubTab) {
+        if let Some(files) = self.files.get_mut(&host_id) {
+            files.sub_tab = sub_tab;
+            files.peer_picker_open = false;
+        }
+        if sub_tab == FilesSubTab::Sftp {
+            self.ensure_files(host_id);
+        }
+        if sub_tab == FilesSubTab::Git {
+            self.ensure_git(host_id);
+        }
+    }
+
+    /// Pick the SFTP peer pane endpoint (issue #124): this
+    /// computer or another saved server. The previous peer's
+    /// listing is dropped (it belonged to that server); the
+    /// local pane state survives a round-trip to a peer.
+    pub(crate) fn files_set_peer(&mut self, host_id: Uuid, peer: PeerRef) {
+        if !peer.is_valid_for(host_id) {
+            self.status_message =
+                Some("A host cannot be its own peer — pick another server or this computer".into());
+            return;
+        }
+        let peer_session = peer
+            .host_id()
+            .and_then(|peer_id| self.live_shell_session(peer_id));
+        if let Some(files) = self.files.get_mut(&host_id) {
+            if files.peer == peer {
+                files.peer_picker_open = false;
+                return;
+            }
+            files.peer = peer;
+            files.peer_picker_open = false;
+            files.peer_owner_session = peer_session;
+            files.peer_home = None;
+            files.peer_pane = PaneState::new(String::new());
+            files.active = PaneSide::Local;
+            if files
+                .editing_path
+                .as_ref()
+                .is_some_and(|(side, _)| *side == PaneSide::Local)
+            {
+                files.editing_path = None;
+            }
+            // Edits on the old peer keep running on its session;
+            // only the pane changes.
+        }
+        self.ensure_files(host_id);
+    }
+
+    /// A session went away: panes it carried (its own host's
+    /// remote pane, and any workspace using it as peer) become
+    /// honestly disconnected, running jobs for those workspaces
+    /// fail, edits on that session stop.
     pub(crate) fn release_files(&mut self, session_id: u64) {
+        let mut affected: Vec<Uuid> = Vec::new();
         for (host_id, files) in self.files.iter_mut() {
+            let mut hit = false;
             if files.owner_session == Some(session_id) {
                 files.owner_session = None;
                 files.remote.loading = false;
-                files.edits.clear();
-                let host_id = *host_id;
-                for job in self.transfer_jobs.iter_mut() {
-                    if job.host_id == host_id && job.is_active() {
-                        job.state = JobState::Failed;
-                        job.summary = Some(
-                            "Connection closed during transfer — partial files were kept; reconnect and resume to continue".into(),
-                        );
-                    }
+                // Git reads/actions rode this session too; the
+                // last snapshot stays, labelled disconnected.
+                files.git.loading = false;
+                files.git.discovering = false;
+                files.git.action_busy = None;
+                files.edits.retain(|(_, _, side)| *side != PaneSide::Remote);
+                release_editor_side(files, PaneSide::Remote);
+                hit = true;
+            }
+            if files.peer_owner_session == Some(session_id) {
+                files.peer_owner_session = None;
+                files.peer_pane.loading = false;
+                files.edits.retain(|(_, _, side)| *side != PaneSide::Local);
+                release_editor_side(files, PaneSide::Local);
+                hit = true;
+            }
+            if hit {
+                affected.push(*host_id);
+            }
+        }
+        for host_id in affected {
+            for job in self.transfer_jobs.iter_mut() {
+                if job.host_id == host_id && job.is_active() {
+                    job.state = JobState::Failed;
+                    job.summary = Some(
+                        "Connection closed during transfer — partial files were kept; reconnect and resume to continue".into(),
+                    );
                 }
-                if self.pending_conflict.as_ref().is_some_and(|c| {
-                    self.transfer_jobs
-                        .iter()
-                        .any(|j| j.id == c.job && j.host_id == host_id)
-                }) {
-                    // Dropping the reply resolves as Skip in the worker.
-                    self.pending_conflict = None;
-                }
+            }
+            if self.pending_conflict.as_ref().is_some_and(|c| {
+                self.transfer_jobs
+                    .iter()
+                    .any(|j| j.id == c.job && j.host_id == host_id)
+            }) {
+                // Dropping the reply resolves as Skip in the worker.
+                self.pending_conflict = None;
             }
         }
     }
@@ -392,16 +714,22 @@ impl Shell {
         );
     }
 
-    fn files_list_remote(&mut self, host_id: Uuid, path: String) {
-        let Some(session_id) = self.files.get(&host_id).and_then(|f| f.owner_session) else {
-            self.status_message = Some("Not connected — connect to browse remote files".into());
+    fn files_list_remote(&mut self, host_id: Uuid, side: PaneSide, path: String) {
+        let Some(session_id) = self.files.get(&host_id).and_then(|f| f.session_for(side)) else {
+            self.status_message = Some(match side {
+                PaneSide::Remote => "Not connected — connect to browse remote files".into(),
+                PaneSide::Local => {
+                    "Peer server not connected — connect it to browse its files".into()
+                }
+            });
             return;
         };
         let op = self.next_files_op();
         if let Some(files) = self.files.get_mut(&host_id) {
-            files.remote.loading = true;
-            files.remote.list_op = op;
-            files.remote.error = None;
+            let pane = files.pane_mut(side);
+            pane.loading = true;
+            pane.list_op = op;
+            pane.error = None;
         }
         if let Some(session) = self.term_sessions.iter().find(|s| s.id == session_id) {
             session.files_list(op, path);
@@ -413,13 +741,13 @@ impl Shell {
             return;
         };
         let path = files.pane(side).path.clone();
-        match side {
-            PaneSide::Local => self.files_list_local(host_id, path),
-            PaneSide::Remote => {
-                if files.remote_home.is_none() && path.is_empty() {
+        match files.pane_kind(side) {
+            PaneKind::LocalFs => self.files_list_local(host_id, path),
+            PaneKind::Remote => {
+                if files.home_for(side).is_none() && path.is_empty() {
                     self.ensure_files(host_id);
                 } else {
-                    self.files_list_remote(host_id, path);
+                    self.files_list_remote(host_id, side, path);
                 }
             }
         }
@@ -428,6 +756,7 @@ impl Shell {
     /// Navigate a pane to a directory path (breadcrumb, path entry,
     /// Enter on a folder, Backspace/up).
     pub(crate) fn files_navigate(&mut self, host_id: Uuid, side: PaneSide, path: String) {
+        let kind = self.files.get(&host_id).map(|f| f.pane_kind(side));
         if let Some(files) = self.files.get_mut(&host_id) {
             files.active = side;
             let pane = files.pane_mut(side);
@@ -436,21 +765,21 @@ impl Shell {
             pane.cursor = 0;
             pane.anchor = None;
         }
-        match side {
-            PaneSide::Local => self.files_list_local(host_id, path),
-            PaneSide::Remote => self.files_list_remote(host_id, path),
+        match kind {
+            Some(PaneKind::Remote) => self.files_list_remote(host_id, side, path),
+            _ => self.files_list_local(host_id, path),
         }
     }
 
     fn files_parent(&self, host_id: Uuid, side: PaneSide) -> Option<String> {
         let files = self.files.get(&host_id)?;
         let path = &files.pane(side).path;
-        match side {
-            PaneSide::Remote => {
+        match files.pane_kind(side) {
+            PaneKind::Remote => {
                 let parent = parent_remote(path);
                 (parent != *path).then_some(parent)
             }
-            PaneSide::Local => std::path::Path::new(path)
+            PaneKind::LocalFs => std::path::Path::new(path)
                 .parent()
                 .map(|p| p.display().to_string()),
         }
@@ -463,26 +792,24 @@ impl Shell {
     }
 
     pub(crate) fn files_go_home(&mut self, host_id: Uuid, side: PaneSide) {
-        let home = match side {
-            PaneSide::Local => Some(local_home()),
-            PaneSide::Remote => self.files.get(&host_id).and_then(|f| f.remote_home.clone()),
-        };
+        let home = self.files.get(&host_id).and_then(|f| f.home_for(side));
         if let Some(home) = home {
             self.files_navigate(host_id, side, home);
         }
     }
 
     /// Open the cursor/selected entry: directory navigates, remote
-    /// file opens the remote-edit flow, local file opens in the
-    /// system editor (documented; no fake preview).
+    /// file opens the remote-edit flow, local file is named
+    /// honestly (no fake preview).
     pub(crate) fn files_open_entry(&mut self, host_id: Uuid, side: PaneSide, entry: &FileEntry) {
         if entry.is_dir() {
             self.files_navigate(host_id, side, entry.path.clone());
             return;
         }
-        match side {
-            PaneSide::Remote => self.files_edit_remote(host_id, entry),
-            PaneSide::Local => {
+        let kind = self.files.get(&host_id).map(|f| f.pane_kind(side));
+        match kind {
+            Some(PaneKind::Remote) => self.files_edit_remote(host_id, side, entry),
+            _ => {
                 self.status_message = Some(format!(
                     "Local file {} — use Upload to send it, or open it from your file manager",
                     entry.name
@@ -491,25 +818,26 @@ impl Shell {
         }
     }
 
-    pub(crate) fn files_edit_remote(&mut self, host_id: Uuid, entry: &FileEntry) {
-        let Some(session_id) = self.files.get(&host_id).and_then(|f| f.owner_session) else {
+    pub(crate) fn files_edit_remote(&mut self, host_id: Uuid, side: PaneSide, entry: &FileEntry) {
+        let Some(session_id) = self.files.get(&host_id).and_then(|f| f.session_for(side)) else {
             self.status_message = Some("Not connected — connect to edit remote files".into());
             return;
         };
         if entry.is_dir() {
             return;
         }
-        if self
-            .files
-            .get(&host_id)
-            .is_some_and(|f| f.edits.iter().any(|(_, p)| p == &entry.path))
-        {
+        if self.files.get(&host_id).is_some_and(|f| {
+            f.edits
+                .iter()
+                .any(|(_, p, s)| p == &entry.path && *s == side)
+        }) {
             self.status_message = Some(format!("{} is already being edited", entry.name));
             return;
         }
         let edit = self.next_files_op();
         if let Some(files) = self.files.get_mut(&host_id) {
-            files.edits.push((edit, entry.path.clone()));
+            files.edits.push((edit, entry.path.clone(), side));
+            files.editor.last_system_path = Some(entry.path.clone());
         }
         if let Some(session) = self.term_sessions.iter().find(|s| s.id == session_id) {
             session.edit_start(edit, entry.path.clone());
@@ -518,9 +846,14 @@ impl Shell {
     }
 
     pub(crate) fn files_stop_edit(&mut self, host_id: Uuid, edit: u64) {
-        let owner = self.files.get(&host_id).and_then(|f| f.owner_session);
+        let owner = self.files.get(&host_id).and_then(|f| {
+            f.edits
+                .iter()
+                .find(|(id, _, _)| *id == edit)
+                .and_then(|(_, _, side)| f.session_for(*side))
+        });
         if let Some(files) = self.files.get_mut(&host_id) {
-            files.edits.retain(|(id, _)| *id != edit);
+            files.edits.retain(|(id, _, _)| *id != edit);
         }
         if let Some(session_id) = owner
             && let Some(session) = self.term_sessions.iter().find(|s| s.id == session_id)
@@ -532,7 +865,10 @@ impl Shell {
     }
 
     /// Start a transfer of the given source paths from one pane
-    /// into the other pane's current directory.
+    /// into the other pane's current directory. Local peer =
+    /// upload/download on the owner's session (Stage D); server
+    /// peer = streamed server->server transfer between the two
+    /// sessions' SFTP clients (issue #124).
     pub(crate) fn files_transfer(&mut self, host_id: Uuid, from: PaneSide, sources: Vec<String>) {
         if sources.is_empty() {
             self.status_message = Some("Select at least one file or folder first".into());
@@ -541,31 +877,71 @@ impl Shell {
         let Some(files) = self.files.get(&host_id) else {
             return;
         };
-        let Some(session_id) = files.owner_session else {
-            self.status_message = Some("Not connected — connect before transferring files".into());
-            return;
+        let dest_side = from.other();
+        let peer = files.peer;
+        let direction = match (files.pane_kind(from), files.pane_kind(dest_side)) {
+            (PaneKind::LocalFs, PaneKind::Remote) => Direction::Upload,
+            (PaneKind::Remote, PaneKind::LocalFs) => Direction::Download,
+            (PaneKind::Remote, PaneKind::Remote) => Direction::RemoteToRemote,
+            (PaneKind::LocalFs, PaneKind::LocalFs) => {
+                self.status_message = Some("Both panes are local — nothing to transfer".into());
+                return;
+            }
         };
-        let (direction, dest_dir) = match from {
-            PaneSide::Local => (Direction::Upload, files.remote.path.clone()),
-            PaneSide::Remote => (Direction::Download, files.local.path.clone()),
-        };
+        let dest_dir = files.pane(dest_side).path.clone();
         if dest_dir.is_empty() {
-            self.status_message = Some("Remote folder is not loaded yet".into());
+            self.status_message = Some("Destination folder is not loaded yet".into());
             return;
         }
-        let host_name = self
-            .hosts()
-            .into_iter()
+        // Sessions each side needs; honest refusal naming the
+        // disconnected end instead of a job that instantly fails.
+        let owner_session = files.owner_session;
+        let peer_session = files.peer_owner_session;
+        match direction {
+            Direction::Upload | Direction::Download if owner_session.is_none() => {
+                self.status_message =
+                    Some("Not connected — connect before transferring files".into());
+                return;
+            }
+            Direction::RemoteToRemote if owner_session.is_none() => {
+                self.status_message =
+                    Some("This host is not connected — connect it before transferring".into());
+                return;
+            }
+            Direction::RemoteToRemote if peer_session.is_none() => {
+                self.status_message =
+                    Some("Peer server is not connected — connect it before transferring".into());
+                return;
+            }
+            _ => {}
+        }
+        let hosts = self.hosts();
+        let host_name = hosts
+            .iter()
             .find(|h| h.id == Some(host_id))
-            .map(|h| h.name)
+            .map(|h| h.name.clone())
             .unwrap_or_else(|| "host".into());
+        let peer_name = peer.host_id().and_then(|peer_id| {
+            hosts
+                .iter()
+                .find(|h| h.id == Some(peer_id))
+                .map(|h| h.name.clone())
+        });
+        let queue_name = match (&peer_name, direction) {
+            (Some(peer), Direction::RemoteToRemote) => match from {
+                PaneSide::Local => format!("{peer} → {host_name}"),
+                PaneSide::Remote => format!("{host_name} → {peer}"),
+            },
+            _ => host_name,
+        };
+        let from_kind = files.pane_kind(from);
         let label = if sources.len() == 1 {
-            let name = match from {
-                PaneSide::Local => std::path::Path::new(&sources[0])
+            let name = match from_kind {
+                PaneKind::LocalFs => std::path::Path::new(&sources[0])
                     .file_name()
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_else(|| sources[0].clone()),
-                PaneSide::Remote => veyhost_sftp::base_name_remote(&sources[0]),
+                PaneKind::Remote => veyhost_sftp::base_name_remote(&sources[0]),
             };
             format!("{name} → {dest_dir}")
         } else {
@@ -576,8 +952,9 @@ impl Shell {
         self.transfer_jobs.push(TransferJob {
             id: job_id,
             host_id,
-            host_name,
+            host_name: queue_name,
             direction,
+            dest_side,
             label: label.clone(),
             control: control.clone(),
             state: JobState::Running,
@@ -602,14 +979,50 @@ impl Shell {
             sources,
             dest_dir,
         };
-        if let Some(session) = self.term_sessions.iter().find(|s| s.id == session_id) {
-            session.transfer_start(job_id, spec, control);
+        match direction {
+            Direction::Upload | Direction::Download => {
+                if let Some(session) =
+                    owner_session.and_then(|id| self.term_sessions.iter().find(|s| s.id == id))
+                {
+                    session.transfer_start(job_id, spec, control);
+                }
+            }
+            Direction::RemoteToRemote => {
+                let (source_session, dest_session) = match from {
+                    PaneSide::Local => (peer_session, owner_session),
+                    PaneSide::Remote => (owner_session, peer_session),
+                };
+                let source_rx = source_session.and_then(|id| {
+                    self.term_sessions
+                        .iter()
+                        .find(|s| s.id == id)
+                        .map(|s| s.request_sftp_client())
+                });
+                let dest_rx = dest_session.and_then(|id| {
+                    self.term_sessions
+                        .iter()
+                        .find(|s| s.id == id)
+                        .map(|s| s.request_sftp_client())
+                });
+                if let (Some(source_rx), Some(dest_rx)) = (source_rx, dest_rx) {
+                    crate::session::spawn_peer_transfer(
+                        host_id,
+                        job_id,
+                        source_rx,
+                        dest_rx,
+                        spec,
+                        control,
+                        self.session_event_tx.clone(),
+                    );
+                }
+            }
         }
         self.status_message = Some(format!(
             "{} started: {label}",
             match direction {
                 Direction::Upload => "Upload",
                 Direction::Download => "Download",
+                Direction::RemoteToRemote => "Server-to-server transfer",
             }
         ));
     }
@@ -662,8 +1075,18 @@ impl Shell {
                 if pane.cursor >= visible_len {
                     pane.cursor = visible_len.saturating_sub(1);
                 }
-                if side == PaneSide::Remote && files.remote_home.is_none() && !path.is_empty() {
-                    files.remote_home = Some(path);
+                if !path.is_empty() {
+                    match side {
+                        PaneSide::Remote if files.remote_home.is_none() => {
+                            files.remote_home = Some(path);
+                        }
+                        PaneSide::Local
+                            if files.peer.host_id().is_some() && files.peer_home.is_none() =>
+                        {
+                            files.peer_home = Some(path);
+                        }
+                        _ => {}
+                    }
                 }
             }
             Err(message) => {
@@ -714,11 +1137,11 @@ impl Shell {
     }
 
     pub(crate) fn on_transfer_done(&mut self, host_id: Uuid, job: u64, outcome: TransferOutcome) {
-        let direction = self
+        let dest_side = self
             .transfer_jobs
             .iter()
             .find(|j| j.id == job)
-            .map(|j| j.direction);
+            .map(|j| j.dest_side);
         if let Some(job) = self.transfer_jobs.iter_mut().find(|j| j.id == job) {
             job.state = if outcome.cancelled {
                 JobState::Cancelled
@@ -740,11 +1163,7 @@ impl Shell {
             self.pending_conflict = None;
         }
         // The destination pane shows the result.
-        if let Some(direction) = direction {
-            let dest_side = match direction {
-                Direction::Upload => PaneSide::Remote,
-                Direction::Download => PaneSide::Local,
-            };
+        if let Some(dest_side) = dest_side {
             self.files_refresh(host_id, dest_side);
         }
     }
@@ -785,12 +1204,12 @@ impl Shell {
                 let Some(dir) = self.files.get(&host_id).map(|f| f.pane(side).path.clone()) else {
                     return;
                 };
-                match side {
-                    PaneSide::Remote => {
+                match self.files.get(&host_id).map(|f| f.pane_kind(side)) {
+                    Some(PaneKind::Remote) => {
                         let path = join_remote(&dir, &name);
-                        self.send_remote_op(host_id, FilesOpKind::Mkdir { path });
+                        self.send_remote_op(host_id, side, FilesOpKind::Mkdir { path });
                     }
-                    PaneSide::Local => {
+                    _ => {
                         let path = std::path::Path::new(&dir).join(&name).display().to_string();
                         self.send_local_op(host_id, LocalFilesOp::Mkdir { path });
                     }
@@ -818,12 +1237,12 @@ impl Shell {
                         return;
                     }
                 };
-                match side {
-                    PaneSide::Remote => {
+                match self.files.get(&host_id).map(|f| f.pane_kind(side)) {
+                    Some(PaneKind::Remote) => {
                         let new = join_remote(&parent_remote(&path), &name);
-                        self.send_remote_op(host_id, FilesOpKind::Rename { old: path, new });
+                        self.send_remote_op(host_id, side, FilesOpKind::Rename { old: path, new });
                     }
-                    PaneSide::Local => {
+                    _ => {
                         let parent = std::path::Path::new(&path)
                             .parent()
                             .map(|p| p.display().to_string())
@@ -860,13 +1279,11 @@ impl Shell {
                         return;
                     }
                 };
-                match side {
-                    PaneSide::Remote => {
-                        self.send_remote_op(host_id, FilesOpKind::Chmod { path, mode })
+                match self.files.get(&host_id).map(|f| f.pane_kind(side)) {
+                    Some(PaneKind::Remote) => {
+                        self.send_remote_op(host_id, side, FilesOpKind::Chmod { path, mode })
                     }
-                    PaneSide::Local => {
-                        self.send_local_op(host_id, LocalFilesOp::Chmod { path, mode })
-                    }
+                    _ => self.send_local_op(host_id, LocalFilesOp::Chmod { path, mode }),
                 }
             }
             FilesDialog::Delete {
@@ -875,17 +1292,19 @@ impl Shell {
                 targets,
             } => {
                 let paths: Vec<String> = targets.into_iter().map(|(p, _, _)| p).collect();
-                match side {
-                    PaneSide::Remote => self.send_remote_op(host_id, FilesOpKind::Delete { paths }),
-                    PaneSide::Local => self.send_local_op(host_id, LocalFilesOp::Delete { paths }),
+                match self.files.get(&host_id).map(|f| f.pane_kind(side)) {
+                    Some(PaneKind::Remote) => {
+                        self.send_remote_op(host_id, side, FilesOpKind::Delete { paths })
+                    }
+                    _ => self.send_local_op(host_id, LocalFilesOp::Delete { paths }),
                 }
             }
             FilesDialog::ContextMenu { .. } => {}
         }
     }
 
-    fn send_remote_op(&mut self, host_id: Uuid, kind: FilesOpKind) {
-        let Some(session_id) = self.files.get(&host_id).and_then(|f| f.owner_session) else {
+    fn send_remote_op(&mut self, host_id: Uuid, side: PaneSide, kind: FilesOpKind) {
+        let Some(session_id) = self.files.get(&host_id).and_then(|f| f.session_for(side)) else {
             self.status_message = Some("Not connected".into());
             return;
         };
@@ -998,6 +1417,7 @@ impl Shell {
         key: &str,
         control: bool,
         shift: bool,
+        insert: Option<&str>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
@@ -1007,6 +1427,16 @@ impl Shell {
         let Some(host_id) = self.files_host_id() else {
             return false;
         };
+        // Pane keyboard belongs to the SFTP sub-tab (issue
+        // #124); the Editor sub-tab claims typing for its
+        // buffer (issue #123); Git claims nothing yet.
+        let sub_tab = self.files.get(&host_id).map(|f| f.sub_tab);
+        if sub_tab == Some(FilesSubTab::Editor) {
+            return self.editor_on_key(host_id, key, control, shift, insert, window, cx);
+        }
+        if sub_tab != Some(FilesSubTab::Sftp) {
+            return false;
+        }
         // Path entry editing claims typing first.
         if self
             .files
@@ -1025,12 +1455,13 @@ impl Shell {
                         .get_mut(&host_id)
                         .and_then(|f| f.editing_path.take());
                     if let Some((side, text)) = editing {
-                        let path = match side {
-                            PaneSide::Remote => {
+                        let kind = self.files.get(&host_id).map(|f| f.pane_kind(side));
+                        let path = match kind {
+                            Some(PaneKind::Remote) => {
                                 let home = self
                                     .files
                                     .get(&host_id)
-                                    .and_then(|f| f.remote_home.clone())
+                                    .and_then(|f| f.home_for(side))
                                     .unwrap_or_else(|| "/".into());
                                 let expanded = if text == "~" {
                                     home.clone()
@@ -1042,13 +1473,13 @@ impl Shell {
                                     let current = self
                                         .files
                                         .get(&host_id)
-                                        .map(|f| f.remote.path.clone())
+                                        .map(|f| f.pane(side).path.clone())
                                         .unwrap_or_default();
                                     join_remote(&current, &text)
                                 };
                                 normalize_remote(&expanded)
                             }
-                            PaneSide::Local => {
+                            _ => {
                                 if text == "~" {
                                     local_home()
                                 } else if let Some(rest) = text.strip_prefix("~/") {
@@ -1189,7 +1620,11 @@ impl Shell {
             }
             "escape" => {
                 if let Some(files) = self.files.get_mut(&host_id) {
-                    files.pane_mut(active).selected.clear();
+                    if files.peer_picker_open {
+                        files.peer_picker_open = false;
+                    } else {
+                        files.pane_mut(active).selected.clear();
+                    }
                 }
             }
             _ => return false,
@@ -1341,9 +1776,9 @@ fn fmt_modified(unix: Option<i64>) -> String {
 }
 
 /// Breadcrumb segments: (label, full path) from root to current.
-fn breadcrumbs(side: PaneSide, path: &str) -> Vec<(String, String)> {
-    match side {
-        PaneSide::Remote => {
+fn breadcrumbs(kind: PaneKind, path: &str) -> Vec<(String, String)> {
+    match kind {
+        PaneKind::Remote => {
             let mut crumbs = vec![("/".to_string(), "/".to_string())];
             let mut current = String::new();
             for part in path.split('/').filter(|p| !p.is_empty()) {
@@ -1353,7 +1788,7 @@ fn breadcrumbs(side: PaneSide, path: &str) -> Vec<(String, String)> {
             }
             crumbs
         }
-        PaneSide::Local => {
+        PaneKind::LocalFs => {
             let mut crumbs = Vec::new();
             let mut current = std::path::PathBuf::new();
             for component in std::path::Path::new(path).components() {
@@ -1376,8 +1811,32 @@ fn breadcrumbs(side: PaneSide, path: &str) -> Vec<(String, String)> {
 }
 
 impl Shell {
-    /// The real Files tab: dual panes + transfer queue. Rendered
-    /// inside the real host workspace.
+    /// Human name of a pane's endpoint for dialogs/menus:
+    /// "this computer", the host name, or the peer server name.
+    pub(crate) fn files_pane_where(&self, host_id: Uuid, side: PaneSide) -> String {
+        let Some(files) = self.files.get(&host_id) else {
+            return "the server".into();
+        };
+        if files.pane_kind(side) == PaneKind::LocalFs {
+            return "this computer".into();
+        }
+        let endpoint = match side {
+            PaneSide::Remote => Some(host_id),
+            PaneSide::Local => files.peer.host_id(),
+        };
+        endpoint
+            .and_then(|id| {
+                self.hosts()
+                    .into_iter()
+                    .find(|h| h.id == Some(id))
+                    .map(|h| h.name)
+            })
+            .unwrap_or_else(|| "the server".into())
+    }
+
+    /// The real Files tab (issue #124): SFTP / Git / Editor
+    /// sub-tabs over this host. Rendered inside the real host
+    /// workspace (and focus mode).
     pub(crate) fn real_files_view(
         &self,
         cx: &mut Context<Self>,
@@ -1386,36 +1845,136 @@ impl Shell {
         let Some(host_id) = host.id else {
             return div();
         };
-        let connected = self
+        let sub_tab = self
             .files
             .get(&host_id)
-            .is_some_and(|f| f.owner_session.is_some());
-        let mut page = div()
+            .map(|f| f.sub_tab)
+            .unwrap_or_default();
+        let page = div()
             .flex()
             .flex_col()
             .flex_1()
             .min_h(px(0.))
             .px_5()
             .pb_4()
-            .gap_3();
+            .gap_3()
+            .child(self.files_subtab_bar(cx, host_id, sub_tab));
+        match sub_tab {
+            FilesSubTab::Sftp => page.child(self.files_sftp_view(cx, host_id, host)),
+            FilesSubTab::Git => page.child(self.files_git_view(cx, host_id, host)),
+            FilesSubTab::Editor => page.child(self.files_editor_view(cx, host_id, host)),
+        }
+    }
 
-        // Toolbar row: connection state, hidden toggle, edits,
-        // keyboard hints (real shortcuts, all wired in files_on_key).
-        let show_hidden = self.files.get(&host_id).is_some_and(|f| f.show_hidden);
-        let edits: Vec<(u64, String)> = self
-            .files
-            .get(&host_id)
-            .map(|f| f.edits.clone())
-            .unwrap_or_default();
+    /// Segmented SFTP/Git/Editor switcher, same language as the
+    /// Docker sub-view pills.
+    fn files_subtab_bar(&self, cx: &mut Context<Self>, host_id: Uuid, sub_tab: FilesSubTab) -> Div {
+        let mut bar = div().flex().items_center().gap_1();
+        for (index, tab) in FilesSubTab::ALL.into_iter().enumerate() {
+            let selected = tab == sub_tab;
+            bar = bar.child(
+                div()
+                    .id(("files-subtab", index))
+                    .role(Role::Tab)
+                    .aria_label(SharedString::from(format!("Files {} tab", tab.label())))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .px(px(12.))
+                    .py(px(6.))
+                    .rounded(px(radius::CONTROL))
+                    .cursor_pointer()
+                    .text_size(px(12.5))
+                    .font_weight(if selected {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::NORMAL
+                    })
+                    .when(selected, |el| {
+                        el.bg(tint(accent(), 0.14))
+                            .border_1()
+                            .border_color(tint(accent(), 0.45))
+                            .text_color(rgb(text()))
+                    })
+                    .when(!selected, |el| {
+                        el.bg(rgb(surface()))
+                            .border_1()
+                            .border_color(stroke())
+                            .text_color(rgb(text_secondary()))
+                    })
+                    .hover(|el| el.bg(rgb(raised())))
+                    .child(icon(
+                        tab.icon(),
+                        14.,
+                        if selected { accent() } else { text_muted() },
+                    ))
+                    .child(tab.label())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.files_set_sub_tab(host_id, tab);
+                        cx.notify();
+                    })),
+            );
+        }
+        bar
+    }
+
+    /// SFTP sub-tab: toolbar (connection, peer picker, hidden
+    /// toggle, edits), dual panes, transfer queue.
+    fn files_sftp_view(
+        &self,
+        cx: &mut Context<Self>,
+        host_id: Uuid,
+        host: &crate::shell::HostInfo,
+    ) -> Div {
+        let files = self.files.get(&host_id);
+        let connected = files.is_some_and(|f| f.owner_session.is_some());
+        let peer = files.map(|f| f.peer).unwrap_or_default();
+        let peer_connected = files.is_some_and(|f| f.peer_owner_session.is_some());
+        let peer_name = peer.host_id().and_then(|peer_id| {
+            self.hosts()
+                .into_iter()
+                .find(|h| h.id == Some(peer_id))
+                .map(|h| h.name)
+        });
+        let mut page = div().flex().flex_col().flex_1().min_h(px(0.)).gap_3();
+
+        let show_hidden = files.is_some_and(|f| f.show_hidden);
+        let edits: Vec<(u64, String, PaneSide)> =
+            files.map(|f| f.edits.clone()).unwrap_or_default();
+        let peer_label = match (&peer_name, peer.host_id()) {
+            (Some(name), _) => format!("Peer: {name}"),
+            (None, Some(_)) => "Peer: saved server".to_string(),
+            _ => "Peer: This computer".to_string(),
+        };
         let mut toolbar = div()
             .flex()
+            .flex_wrap()
             .items_center()
             .gap_2()
             .child(if connected {
                 chip("● SFTP connected", success())
+            } else if peer.host_id().is_some() {
+                chip("○ This host not connected", warning())
             } else {
                 chip("○ Not connected — local pane only", warning())
             })
+            .when(peer.host_id().is_some(), |el| {
+                el.child(if peer_connected {
+                    chip("● Peer connected", success())
+                } else {
+                    chip("○ Peer not connected", warning())
+                })
+            })
+            .child(
+                tool_button("files-peer-picker-toggle", IconName::Server, &peer_label).on_click(
+                    cx.listener(move |this, _, _, cx| {
+                        if let Some(files) = this.files.get_mut(&host_id) {
+                            files.peer_picker_open = !files.peer_picker_open;
+                        }
+                        cx.notify();
+                    }),
+                ),
+            )
             .child(
                 tool_button(
                     "files-hidden-toggle",
@@ -1437,7 +1996,7 @@ impl Shell {
                     cx.notify();
                 })),
             );
-        for (edit, path) in &edits {
+        for (edit, path, _side) in &edits {
             let edit = *edit;
             let name = veyhost_sftp::base_name_remote(path);
             toolbar = toolbar.child(
@@ -1478,6 +2037,9 @@ impl Shell {
                 ),
         );
         page = page.child(toolbar);
+        if files.is_some_and(|f| f.peer_picker_open) {
+            page = page.child(self.files_peer_picker(cx, host_id));
+        }
 
         // Dual panes with the transfer bridge between them.
         let panes = div()
@@ -1495,11 +2057,140 @@ impl Shell {
         page.child(self.transfer_queue(cx, host_id))
     }
 
+    /// Peer picker (issue #124): this computer, or any other
+    /// saved server. Picking a disconnected server is allowed —
+    /// its pane then offers Connect, nothing auto-connects.
+    fn files_peer_picker(&self, cx: &mut Context<Self>, host_id: Uuid) -> Div {
+        let peer = self.files.get(&host_id).map(|f| f.peer).unwrap_or_default();
+        let mut panel = div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .p_2()
+            .rounded(px(radius::PANEL))
+            .bg(rgb(surface()))
+            .border_1()
+            .border_color(stroke())
+            .child(
+                div()
+                    .px_2()
+                    .py_1()
+                    .text_size(px(11.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(text_muted()))
+                    .child("Left pane (peer) — transfers stream through this computer"),
+            );
+        let mut row_index = 0usize;
+        let mut add_row = |panel: Div,
+                           label: String,
+                           detail: String,
+                           ic: IconName,
+                           selected: bool,
+                           pick: PeerRef,
+                           cx: &mut Context<Self>| {
+            let index = row_index;
+            row_index += 1;
+            panel.child(
+                div()
+                    .id(("files-peer-option", index))
+                    .role(Role::Button)
+                    .aria_label(SharedString::from(format!("Use {label} as peer pane")))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .px_2()
+                    .py(px(6.))
+                    .rounded(px(7.))
+                    .cursor_pointer()
+                    .when(selected, |el| el.bg(tint(accent(), 0.14)))
+                    .hover(|el| el.bg(rgb(raised())))
+                    .child(icon(
+                        ic,
+                        15.,
+                        if selected { accent() } else { text_muted() },
+                    ))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .child(div().text_size(px(12.5)).truncate().child(label))
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(rgb(text_muted()))
+                                    .truncate()
+                                    .child(detail),
+                            ),
+                    )
+                    .when(selected, |el| {
+                        el.child(icon(IconName::Check, 14., accent()))
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.files_set_peer(host_id, pick);
+                        cx.notify();
+                    })),
+            )
+        };
+        panel = add_row(
+            panel,
+            "This computer".into(),
+            "Local filesystem (upload / download)".into(),
+            IconName::Laptop,
+            peer == PeerRef::Local,
+            PeerRef::Local,
+            cx,
+        );
+        for other in self.hosts().into_iter().filter(|h| h.id != Some(host_id)) {
+            let Some(other_id) = other.id else { continue };
+            let live = self.live_shell_session(other_id).is_some();
+            panel = add_row(
+                panel,
+                other.name.clone(),
+                format!(
+                    "{}@{}:{} · {}",
+                    other.username,
+                    other.address,
+                    other.port,
+                    if live { "connected" } else { "not connected" }
+                ),
+                IconName::Server,
+                peer == PeerRef::Host(other_id),
+                PeerRef::Host(other_id),
+                cx,
+            );
+        }
+        // Cap the picker so a long host list scrolls instead of
+        // crushing the panes below it.
+        scroll_area(
+            &self.scroll_state("files-peer-picker"),
+            div().max_h(px(320.)).flex().flex_col(),
+            panel,
+        )
+    }
+
     fn files_bridge(&self, cx: &mut Context<Self>, host_id: Uuid) -> Div {
-        let connected = self
-            .files
-            .get(&host_id)
-            .is_some_and(|f| f.owner_session.is_some());
+        let files = self.files.get(&host_id);
+        let peer_is_host = files.is_some_and(|f| f.peer.host_id().is_some());
+        let enabled = files.is_some_and(|f| {
+            f.owner_session.is_some() && (!peer_is_host || f.peer_owner_session.is_some())
+        });
+        let (right_label, left_label, right_tip, left_tip) = if peer_is_host {
+            (
+                "send",
+                "send",
+                "Send selected from peer server to this host (F5 in peer pane)",
+                "Send selected from this host to peer server (F5 in host pane)",
+            )
+        } else {
+            (
+                "upload",
+                "download",
+                "Upload selected to remote folder (F5 in local pane)",
+                "Download selected to local folder (F5 in remote pane)",
+            )
+        };
         div()
             .flex()
             .flex_col()
@@ -1512,43 +2203,43 @@ impl Shell {
                 icon_button(
                     "files-upload-selected",
                     IconName::ArrowRight,
-                    "Upload selected to remote folder (F5 in local pane)",
+                    right_tip,
                     36.,
                 )
-                .when(connected, |el| {
+                .when(enabled, |el| {
                     el.on_click(cx.listener(move |this, _, _, cx| {
                         this.files_transfer_selected(host_id, PaneSide::Local);
                         cx.notify();
                     }))
                 })
-                .when(!connected, |el| el.opacity(0.4)),
+                .when(!enabled, |el| el.opacity(0.4)),
             )
             .child(
                 div()
                     .text_size(px(10.5))
                     .text_color(rgb(text_faint()))
-                    .child("upload"),
+                    .child(right_label),
             )
             .child(
                 icon_button(
                     "files-download-selected",
                     IconName::ArrowLeft,
-                    "Download selected to local folder (F5 in remote pane)",
+                    left_tip,
                     36.,
                 )
-                .when(connected, |el| {
+                .when(enabled, |el| {
                     el.on_click(cx.listener(move |this, _, _, cx| {
                         this.files_transfer_selected(host_id, PaneSide::Remote);
                         cx.notify();
                     }))
                 })
-                .when(!connected, |el| el.opacity(0.4)),
+                .when(!enabled, |el| el.opacity(0.4)),
             )
             .child(
                 div()
                     .text_size(px(10.5))
                     .text_color(rgb(text_faint()))
-                    .child("download"),
+                    .child(left_label),
             )
     }
 
@@ -1563,14 +2254,45 @@ impl Shell {
         let pane = files.map(|f| f.pane(side));
         let active = files.is_some_and(|f| f.active == side);
         let show_hidden = files.is_some_and(|f| f.show_hidden);
-        let connected = files.is_some_and(|f| f.owner_session.is_some());
-        let (title, subtitle, title_icon) = match side {
-            PaneSide::Local => (
+        let kind = files.map(|f| f.pane_kind(side)).unwrap_or(PaneKind::Remote);
+        let connected = match kind {
+            PaneKind::LocalFs => true,
+            PaneKind::Remote => files.is_some_and(|f| f.session_for(side).is_some()),
+        };
+        let transfer_enabled = files.is_some_and(|f| {
+            f.owner_session.is_some()
+                && (f.peer.host_id().is_none() || f.peer_owner_session.is_some())
+        });
+        let peer_host = files
+            .and_then(|f| f.peer.host_id())
+            .and_then(|peer_id| self.hosts().into_iter().find(|h| h.id == Some(peer_id)));
+        let (title, subtitle, title_icon) = match (side, kind) {
+            (_, PaneKind::LocalFs) => (
                 "This computer".to_string(),
-                "Local filesystem".to_string(),
+                "Local filesystem · peer".to_string(),
                 IconName::Laptop,
             ),
-            PaneSide::Remote => (
+            (PaneSide::Local, PaneKind::Remote) => {
+                let (name, addr) = peer_host
+                    .as_ref()
+                    .map(|h| {
+                        (
+                            h.name.clone(),
+                            format!("{}@{}:{}", h.username, h.address, h.port),
+                        )
+                    })
+                    .unwrap_or_else(|| ("Peer server".into(), String::new()));
+                (
+                    name,
+                    if connected {
+                        format!("SFTP peer · {addr}")
+                    } else {
+                        "SFTP peer · not connected".to_string()
+                    },
+                    IconName::Server,
+                )
+            }
+            (PaneSide::Remote, PaneKind::Remote) => (
                 host.name.clone(),
                 if connected {
                     format!("SFTP · {}@{}:{}", host.username, host.address, host.port)
@@ -1788,7 +2510,7 @@ impl Shell {
                         }),
                 );
             } else {
-                for (index, (label, full)) in breadcrumbs(side, &path).into_iter().enumerate() {
+                for (index, (label, full)) in breadcrumbs(kind, &path).into_iter().enumerate() {
                     if index > 0 {
                         crumbs = crumbs.child(icon(IconName::ChevronRight, 12., text_faint()));
                     }
@@ -1972,25 +2694,30 @@ impl Shell {
             .child(
                 action_button(
                     SharedString::from(format!("files-{side_key}-transfer")),
-                    match side {
-                        PaneSide::Local => IconName::HardDriveUpload,
-                        PaneSide::Remote => IconName::HardDriveDownload,
+                    match (side, kind) {
+                        (PaneSide::Local, PaneKind::LocalFs) => IconName::HardDriveUpload,
+                        (PaneSide::Remote, PaneKind::Remote) if peer_host.is_none() => {
+                            IconName::HardDriveDownload
+                        }
+                        _ => IconName::ArrowRight,
                     },
-                    match (side, self.viewport_w < 1100.0) {
-                        (PaneSide::Local, false) => "Upload selected",
-                        (PaneSide::Remote, false) => "Download selected",
-                        (PaneSide::Local, true) => "Upload",
-                        (PaneSide::Remote, true) => "Download",
+                    match (side, kind, peer_host.is_some(), self.viewport_w < 1100.0) {
+                        (PaneSide::Local, PaneKind::LocalFs, _, false) => "Upload selected",
+                        (PaneSide::Local, PaneKind::LocalFs, _, true) => "Upload",
+                        (PaneSide::Remote, _, false, false) => "Download selected",
+                        (PaneSide::Remote, _, false, true) => "Download",
+                        (_, _, _, false) => "Send selected",
+                        (_, _, _, true) => "Send",
                     },
                     ButtonVariant::Secondary,
                 )
-                .when(connected, |el| {
+                .when(transfer_enabled, |el| {
                     el.on_click(cx.listener(move |this, _, _, cx| {
                         this.files_transfer_selected(host_id, side);
                         cx.notify();
                     }))
                 })
-                .when(!connected, |el| el.opacity(0.45)),
+                .when(!transfer_enabled, |el| el.opacity(0.45)),
             );
         pane_el.child(footer)
     }
@@ -2011,12 +2738,19 @@ impl Shell {
         let active = files.is_some_and(|f| f.active == side);
         let side_key = side.key();
 
+        let kind = files.map(|f| f.pane_kind(side)).unwrap_or(PaneKind::Remote);
+        let connect_target = match side {
+            PaneSide::Remote => host_id,
+            PaneSide::Local => files.and_then(|f| f.peer.host_id()).unwrap_or(host_id),
+        };
         // Disconnected remote pane: honest state, Connect action.
-        if side == PaneSide::Remote && !connected {
+        if kind == PaneKind::Remote && !connected {
             let has_listing = pane.is_some_and(|p| p.loaded && !p.entries.is_empty());
             if !has_listing {
                 return div()
-                    .id("files-remote-disconnected")
+                    .id(SharedString::from(format!(
+                        "files-{side_key}-disconnected"
+                    )))
                     .flex()
                     .flex_col()
                     .flex_1()
@@ -2037,19 +2771,24 @@ impl Shell {
                             .text_center()
                             .text_size(px(type_scale::BODY))
                             .text_color(rgb(text_muted()))
-                            .child(
-                                "Connect to this host to browse its files over SFTP. The local pane keeps working meanwhile.",
-                            ),
+                            .child(match side {
+                                PaneSide::Remote => {
+                                    "Connect to this host to browse its files over SFTP. The peer pane keeps working meanwhile."
+                                }
+                                PaneSide::Local => {
+                                    "Connect to the peer server to browse its files over SFTP. Nothing connects automatically."
+                                }
+                            }),
                     )
                     .child(
                         action_button(
-                            "files-remote-connect",
+                            SharedString::from(format!("files-{side_key}-connect")),
                             IconName::SquareTerminal,
                             "Connect",
                             ButtonVariant::Primary,
                         )
                         .on_click(cx.listener(move |this, _, window, cx| {
-                            this.connect_host(host_id, window, cx);
+                            this.connect_host(connect_target, window, cx);
                             cx.notify();
                         })),
                     );
@@ -2126,15 +2865,8 @@ impl Shell {
 
         let cursor = pane.map(|p| p.cursor).unwrap_or(0);
         let selected: HashSet<String> = pane.map(|p| p.selected.clone()).unwrap_or_default();
-        let mut list = div()
-            .id(SharedString::from(format!("files-list-{side_key}")))
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_h(px(0.))
-            .overflow_y_scroll()
-            .py(px(4.));
-        if side == PaneSide::Remote && !connected {
+        let mut list = div().flex().flex_col().py(px(4.));
+        if kind == PaneKind::Remote && !connected {
             list = list.child(
                 div()
                     .flex()
@@ -2345,7 +3077,17 @@ impl Shell {
                 });
             list = list.child(row);
         }
-        list
+        div()
+            .id(SharedString::from(format!("files-{side_key}-body")))
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h(px(0.))
+            .child(scroll_area(
+                &self.scroll_state(&format!("files-list-{side_key}")),
+                div().flex_1().min_h(px(0.)),
+                list,
+            ))
     }
 
     fn transfer_queue(&self, cx: &mut Context<Self>, host_id: Uuid) -> Div {
@@ -2472,6 +3214,7 @@ impl Shell {
                         match job.direction {
                             Direction::Upload => IconName::HardDriveUpload,
                             Direction::Download => IconName::HardDriveDownload,
+                            Direction::RemoteToRemote => IconName::Waypoints,
                         },
                         15.,
                         state_color,
@@ -2762,6 +3505,7 @@ impl Shell {
                 Some(self.files_dialog_shell("Rename", body, actions))
             }
             FilesDialog::Chmod {
+                host_id,
                 name,
                 input,
                 cursor,
@@ -2789,10 +3533,7 @@ impl Shell {
                             .text_color(rgb(text_secondary()))
                             .child(format!(
                                 "Permissions for {name} ({}). Octal, e.g. 755 for a folder, 644 for a file.",
-                                match side {
-                                    PaneSide::Local => "this computer",
-                                    PaneSide::Remote => "the server",
-                                }
+                                self.files_pane_where(*host_id, *side)
                             )),
                     )
                     .child(self.files_text_input(
@@ -2847,11 +3588,12 @@ impl Shell {
                     );
                 Some(self.files_dialog_shell("Permissions", body, actions))
             }
-            FilesDialog::Delete { side, targets, .. } => {
-                let where_text = match side {
-                    PaneSide::Local => "this computer",
-                    PaneSide::Remote => "the server",
-                };
+            FilesDialog::Delete {
+                host_id,
+                side,
+                targets,
+            } => {
+                let where_text = self.files_pane_where(*host_id, *side);
                 let mut list = div().flex().flex_col().gap(px(2.));
                 for (_, name, is_dir) in targets.iter().take(8) {
                     list = list.child(
@@ -2959,6 +3701,15 @@ impl Shell {
         x: f32,
         y: f32,
     ) -> Div {
+        let kind = self
+            .files
+            .get(&host_id)
+            .map(|f| f.pane_kind(side))
+            .unwrap_or(PaneKind::Remote);
+        let peer_is_host = self
+            .files
+            .get(&host_id)
+            .is_some_and(|f| f.peer.host_id().is_some());
         let item =
             |id: &'static str,
              ic: IconName,
@@ -3040,7 +3791,7 @@ impl Shell {
                         },
                         if is_dir {
                             "Open folder".into()
-                        } else if side == PaneSide::Remote {
+                        } else if kind == PaneKind::Remote {
                             "Edit in system editor".into()
                         } else {
                             "Open".into()
@@ -3061,15 +3812,37 @@ impl Shell {
                             }
                         },
                     ))
+                    .when(kind == PaneKind::Remote && !is_dir, |el| {
+                        el.child(item(
+                            "files-menu-edit-in-app",
+                            IconName::FileCode,
+                            "Edit in app".into(),
+                            false,
+                            cx,
+                            |this, _, host_id, side, path, _| {
+                                if let Some(entry) = this.files.get(&host_id).and_then(|f| {
+                                    f.pane(side)
+                                        .entries
+                                        .iter()
+                                        .find(|e| e.path == path)
+                                        .cloned()
+                                }) {
+                                    this.editor_open(host_id, side, &entry);
+                                }
+                            },
+                        ))
+                    })
                     .child(item(
                         "files-menu-transfer",
-                        match side {
-                            PaneSide::Local => IconName::HardDriveUpload,
-                            PaneSide::Remote => IconName::HardDriveDownload,
+                        match (side, peer_is_host) {
+                            (_, true) => IconName::Waypoints,
+                            (PaneSide::Local, false) => IconName::HardDriveUpload,
+                            (PaneSide::Remote, false) => IconName::HardDriveDownload,
                         },
-                        match side {
-                            PaneSide::Local => "Upload selected".into(),
-                            PaneSide::Remote => "Download selected".into(),
+                        match (side, peer_is_host) {
+                            (_, true) => "Send selected to other server".into(),
+                            (PaneSide::Local, false) => "Upload selected".into(),
+                            (PaneSide::Remote, false) => "Download selected".into(),
                         },
                         false,
                         cx,
@@ -3282,5 +4055,47 @@ fn fmt_duration(secs: u64) -> String {
         format!("{}m {}s", secs / 60, secs % 60)
     } else {
         format!("{}h {}m", secs / 3600, (secs % 3600) / 60)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sub_tabs_are_stable_and_round_trip_keys() {
+        let labels: Vec<&str> = FilesSubTab::ALL.iter().map(|t| t.label()).collect();
+        assert_eq!(labels, ["SFTP", "Git", "Editor"]);
+        for tab in FilesSubTab::ALL {
+            assert_eq!(FilesSubTab::from_key(tab.key()), Some(tab));
+        }
+        assert_eq!(FilesSubTab::from_key("nope"), None);
+        assert_eq!(FilesSubTab::default(), FilesSubTab::Sftp);
+    }
+
+    #[test]
+    fn peer_cannot_be_the_host_itself() {
+        let host = Uuid::new_v4();
+        let other = Uuid::new_v4();
+        assert!(PeerRef::Local.is_valid_for(host));
+        assert!(PeerRef::Host(other).is_valid_for(host));
+        assert!(!PeerRef::Host(host).is_valid_for(host));
+    }
+
+    #[test]
+    fn pane_kind_and_state_follow_peer_pick() {
+        let mut files = HostFiles::new();
+        files.local.path = "/home/me".into();
+        assert_eq!(files.pane_kind(PaneSide::Local), PaneKind::LocalFs);
+        assert_eq!(files.pane(PaneSide::Local).path, "/home/me");
+
+        files.peer = PeerRef::Host(Uuid::new_v4());
+        files.peer_pane.path = "/srv".into();
+        assert_eq!(files.pane_kind(PaneSide::Local), PaneKind::Remote);
+        assert_eq!(files.pane(PaneSide::Local).path, "/srv");
+        // Local state survives the round-trip to a peer.
+        files.peer = PeerRef::Local;
+        assert_eq!(files.pane(PaneSide::Local).path, "/home/me");
+        assert_eq!(files.pane_kind(PaneSide::Remote), PaneKind::Remote);
     }
 }

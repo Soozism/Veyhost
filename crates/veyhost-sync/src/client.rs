@@ -11,12 +11,13 @@ use std::time::Duration;
 use uuid::Uuid;
 
 use crate::{
-    AuthResponse, ChangeRoleRequest, CreateTeamVaultRequest, CreateVaultRequest, Credentials,
-    DeviceListResponse, DeviceResponse, InviteMemberRequest, PasskeyEnrollRequest,
-    PasskeyListResponse, PasskeyPollRequest, PasskeyStatusResponse, PasskeyTicketResponse,
-    PublishSharingKeyRequest, PullRequest, PullResponse, PushRequest, PushResponse,
-    RegisterDeviceRequest, RemoveMemberRequest, RemoveMemberResponse, SharingKeyResponse,
-    TeamVaultInfo, TeamVaultListResponse, VaultInfo, VaultListResponse,
+    AuthResponse, ChangeRoleRequest, ChangeRoleResponse, CreateTeamVaultRequest,
+    CreateVaultRequest, Credentials, DeviceListResponse, DeviceResponse, InviteMemberRequest,
+    PasskeyEnrollRequest, PasskeyListResponse, PasskeyPollRequest, PasskeyStatusResponse,
+    PasskeyTicketResponse, PublishSharingKeyRequest, PullRequest, PullResponse, PushRequest,
+    PushResponse, RegisterDeviceRequest, RemoveMemberRequest, RemoveMemberResponse,
+    RewrapMemberKeyRequest, SharingKeyResponse, TeamVaultInfo, TeamVaultListResponse, VaultInfo,
+    VaultListResponse,
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -36,11 +37,46 @@ pub enum ClientError {
 
 pub type Result<T> = std::result::Result<T, ClientError>;
 
+/// Whether `host` is provably local without resolving DNS: loopback,
+/// private, link-local or unique-local IP literals, `localhost`
+/// (including `*.localhost`), and mDNS `*.local` names. A public
+/// hostname is never assumed local — it could resolve anywhere, and
+/// a DNS answer could change between check and connect — so plain
+/// http to one would send the account password and bearer token in
+/// cleartext over an untrusted network (issue #57).
+fn host_is_local(host: &reqwest::Url) -> bool {
+    use std::net::IpAddr;
+    match host.host_str() {
+        None => false,
+        Some(name) => {
+            let name = name.trim_end_matches('.').to_ascii_lowercase();
+            if name == "localhost" || name.ends_with(".localhost") || name.ends_with(".local") {
+                return true;
+            }
+            let bare = name.trim_start_matches('[').trim_end_matches(']');
+            match bare.parse::<IpAddr>() {
+                Ok(IpAddr::V4(ip)) => {
+                    ip.is_loopback() || ip.is_private() || ip.is_link_local() || ip.is_unspecified()
+                }
+                Ok(IpAddr::V6(ip)) => {
+                    ip.is_loopback()
+                        || ip.is_unspecified()
+                        // fe80::/10 link-local, fc00::/7 unique-local.
+                        || (ip.segments()[0] & 0xffc0) == 0xfe80
+                        || (ip.segments()[0] & 0xfe00) == 0xfc00
+                }
+                Err(_) => false,
+            }
+        }
+    }
+}
+
 /// Normalize a user-entered server URL: trim, drop trailing slashes,
-/// require http(s). Plain http is allowed for self-hosted LAN installs
-/// (records stay end-to-end encrypted; the account password and token
-/// are the only things TLS would additionally protect, and the UI
-/// says so next to the field).
+/// require https, except plain http to a provably local host (see
+/// [`host_is_local`]) for self-hosted LAN installs. Records stay
+/// end-to-end encrypted either way, but the account password and
+/// bearer token are only protected by TLS, so http to a public host
+/// is refused rather than warned about (issue #57).
 pub fn normalize_server_url(raw: &str) -> Result<String> {
     let url = raw.trim().trim_end_matches('/');
     if url.is_empty() {
@@ -49,7 +85,16 @@ pub fn normalize_server_url(raw: &str) -> Result<String> {
     let parsed = reqwest::Url::parse(url)
         .map_err(|_| ClientError::InvalidUrl(format!("{url} is not a valid URL")))?;
     match parsed.scheme() {
-        "http" | "https" => {}
+        "https" => {}
+        "http" if host_is_local(&parsed) => {}
+        "http" => {
+            return Err(ClientError::InvalidUrl(
+                "plain http is only allowed for localhost/LAN servers; \
+                 use https for a public sync server so your account \
+                 password and token are not sent in cleartext"
+                    .into(),
+            ));
+        }
         other => {
             return Err(ClientError::InvalidUrl(format!(
                 "scheme {other} is not http or https"
@@ -85,6 +130,23 @@ impl SyncClient {
     pub fn new(server_url: &str) -> Result<Self> {
         let base = normalize_server_url(server_url)?;
         let http = reqwest::Client::builder()
+            // Never let a redirect downgrade https to http (that
+            // would re-send the bearer token in cleartext) or wander
+            // to another host; the sync API does not redirect.
+            .redirect(reqwest::redirect::Policy::custom(|attempt| {
+                let downgrade = attempt.previous().last().is_some_and(|prev| {
+                    prev.scheme() == "https" && attempt.url().scheme() != "https"
+                });
+                let cross_host = attempt
+                    .previous()
+                    .last()
+                    .is_some_and(|prev| prev.host_str() != attempt.url().host_str());
+                if downgrade || cross_host || attempt.previous().len() >= 3 {
+                    attempt.error("refusing sync server redirect")
+                } else {
+                    attempt.follow()
+                }
+            }))
             .timeout(Duration::from_secs(30))
             .connect_timeout(Duration::from_secs(10))
             .user_agent(concat!("veyhost/", env!("CARGO_PKG_VERSION")))
@@ -282,6 +344,7 @@ impl SyncClient {
         &self,
         token: &str,
         public_key_b64: &str,
+        replace_existing: bool,
     ) -> Result<SharingKeyResponse> {
         let response = self
             .http
@@ -289,6 +352,7 @@ impl SyncClient {
             .bearer_auth(token)
             .json(&PublishSharingKeyRequest {
                 public_key_b64: public_key_b64.to_string(),
+                replace_existing,
             })
             .send()
             .await
@@ -371,8 +435,8 @@ impl SyncClient {
         token: &str,
         vault_id: Uuid,
         account_id: Uuid,
-        role: crate::Role,
-    ) -> Result<TeamVaultInfo> {
+        req: &ChangeRoleRequest,
+    ) -> Result<ChangeRoleResponse> {
         let response = self
             .http
             .put(format!(
@@ -380,7 +444,30 @@ impl SyncClient {
                 self.base
             ))
             .bearer_auth(token)
-            .json(&ChangeRoleRequest { role })
+            .json(req)
+            .send()
+            .await
+            .map_err(map_reqwest_err)?;
+        decode(response).await
+    }
+
+    /// Store a re-wrapped team key for a member who recovered
+    /// their sharing identity (issue #56).
+    pub async fn rewrap_member_key(
+        &self,
+        token: &str,
+        vault_id: Uuid,
+        account_id: Uuid,
+        req: &RewrapMemberKeyRequest,
+    ) -> Result<TeamVaultInfo> {
+        let response = self
+            .http
+            .put(format!(
+                "{}/v1/team-vaults/{vault_id}/members/{account_id}/wrapped-key",
+                self.base
+            ))
+            .bearer_auth(token)
+            .json(req)
             .send()
             .await
             .map_err(map_reqwest_err)?;
@@ -475,5 +562,39 @@ mod tests {
         assert!(normalize_server_url("ftp://example.com").is_err());
         assert!(normalize_server_url("https://user:pass@example.com").is_err());
         assert!(normalize_server_url("not a url").is_err());
+    }
+
+    #[test]
+    fn plain_http_only_for_local_hosts() {
+        // Issue #57: password + token must not go cleartext to a
+        // public host just because the user typed http.
+        for public in [
+            "http://sync.example.com",
+            "http://example.com:8787",
+            "http://8.8.8.8:8787",
+            "http://172.32.0.1:8787",
+            "http://[2606:4700:4700::1111]:8787",
+            "http://localhost.evil.example.com",
+            "http://evil-local.example.com",
+            "http://nas.lan",
+        ] {
+            assert!(normalize_server_url(public).is_err(), "{public} accepted");
+        }
+        for local in [
+            "http://localhost:8787",
+            "http://dev.localhost:8787",
+            "http://nas.local:8787",
+            "http://127.0.0.1:8787",
+            "http://192.168.1.20:8787",
+            "http://10.0.0.5:8787",
+            "http://172.16.0.5:8787",
+            "http://169.254.1.5:8787",
+            "http://[::1]:8787",
+            "http://[fe80::1]:8787",
+            "http://[fd00::1]:8787",
+        ] {
+            assert!(normalize_server_url(local).is_ok(), "{local} refused");
+        }
+        assert!(normalize_server_url("https://sync.example.com").is_ok());
     }
 }

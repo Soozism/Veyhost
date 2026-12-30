@@ -36,6 +36,12 @@ use zeroize::Zeroizing;
 /// waiting for the user's host-key decision) and for authentication.
 pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 pub const DEFAULT_AUTH_TIMEOUT: Duration = Duration::from_secs(30);
+/// Default cap on collected exec output per stream (issue #60):
+/// a hostile/broken server must not OOM the client by streaming
+/// forever from a one-shot command.
+pub const DEFAULT_EXEC_MAX_BYTES: usize = 16 * 1024 * 1024;
+/// Default wall-clock budget for a one-shot exec (#60).
+pub const DEFAULT_EXEC_TIMEOUT: Duration = Duration::from_secs(120);
 
 #[derive(Debug, thiserror::Error)]
 pub enum SshError {
@@ -73,6 +79,10 @@ pub enum SshError {
     Transport(String),
     #[error("command did not report an exit status")]
     NoExitStatus,
+    #[error("command output exceeded the {limit}-byte safety cap")]
+    ExecOutputTooLarge { limit: usize },
+    #[error("command timed out after {0:?}")]
+    ExecTimeout(Duration),
 }
 
 impl SshError {
@@ -116,11 +126,31 @@ impl SshError {
             ),
             SshError::Transport(detail) => format!("SSH transport error: {detail}"),
             SshError::NoExitStatus => "The command did not report an exit status.".into(),
+            SshError::ExecOutputTooLarge { limit } => format!(
+                "The command produced more than {limit} bytes of output and was stopped.                  Narrow the command (head/tail/grep) and try again."
+            ),
+            SshError::ExecTimeout(limit) => format!(
+                "The command did not finish within {} seconds and was stopped.",
+                limit.as_secs()
+            ),
         }
     }
 }
 
 pub type Result<T> = std::result::Result<T, SshError>;
+
+/// Sink for human-readable connection-progress lines (issue #119:
+/// the connecting screen's "Show logs" / error-state connection
+/// log). Lines name stages only — resolving, TCP, handshake, host
+/// key, authentication method — never secret material. `None`
+/// (the default entry points) costs one branch per stage.
+pub type ConnectLog = Arc<dyn Fn(String) + Send + Sync>;
+
+fn log_line(log: &Option<ConnectLog>, line: String) {
+    if let Some(log) = log {
+        log(line);
+    }
+}
 
 impl From<russh::Error> for SshError {
     fn from(e: russh::Error) -> Self {
@@ -168,10 +198,17 @@ impl HostKeyVerifier for PinnedFingerprint {
     }
 }
 
-/// Verifier that trusts every key. Only for tests against throwaway
-/// servers; never wire this into the app.
+/// Verifier that trusts every key. Only for tests against
+/// throwaway servers (issue #61): it is not part of the public
+/// API of a normal build at all — it exists only under
+/// `cfg(test)` or the explicitly-named
+/// `insecure-test-verifiers` feature, which only dev-dependencies
+/// of test crates enable. The app cannot name it, so it cannot
+/// be wired in by accident.
+#[cfg(any(test, feature = "insecure-test-verifiers"))]
 pub struct TrustAllKeys;
 
+#[cfg(any(test, feature = "insecure-test-verifiers"))]
 impl HostKeyVerifier for TrustAllKeys {
     fn verify(&self, _prompt: HostKeyPrompt) -> Pin<Box<dyn Future<Output = bool> + Send>> {
         Box::pin(async { true })
@@ -204,11 +241,28 @@ pub enum SshAuth {
         certificate: Option<String>,
         agent_socket: Option<String>,
     },
-    /// Sign with whatever identities the local ssh-agent holds
-    /// (including security keys loaded into it). No secret stored.
+    /// Sign with identities the local ssh-agent holds (including
+    /// security keys loaded into it). No secret stored.
+    /// `key_fingerprint` pins the single identity (SHA256
+    /// fingerprint) that may be offered (issue #61); `None`
+    /// offers identities in agent order up to a small cap.
     Agent {
         agent_socket: Option<String>,
+        key_fingerprint: Option<String>,
     },
+}
+
+impl SshAuth {
+    /// Short method name for the connection log; never the secret.
+    fn label(&self) -> &'static str {
+        match self {
+            SshAuth::Password(_) => "password",
+            SshAuth::PrivateKey { .. } => "private key",
+            SshAuth::Certificate { .. } => "certificate",
+            SshAuth::SecurityKey { .. } => "security key",
+            SshAuth::Agent { .. } => "ssh-agent",
+        }
+    }
 }
 
 /// Everything needed to open one SSH connection.
@@ -263,7 +317,10 @@ impl ConnectParams {
                 certificate: certificate.clone(),
                 agent_socket: None,
             },
-            AuthMethod::Agent => SshAuth::Agent { agent_socket: None },
+            AuthMethod::Agent { key_fingerprint } => SshAuth::Agent {
+                agent_socket: None,
+                key_fingerprint: key_fingerprint.clone(),
+            },
             AuthMethod::Interactive => {
                 return Err(SshError::UnsupportedAuth(
                     "interactive auth needs a connect-time prompt (issue #4 follow-up); attach a password or key identity",
@@ -294,6 +351,7 @@ struct Handler {
     /// True while the verifier future is pending; pauses the handshake
     /// timeout so reading a fingerprint never times the connection out.
     prompt_pending: Arc<AtomicBool>,
+    log: Option<ConnectLog>,
 }
 
 impl client::Handler for Handler {
@@ -314,9 +372,24 @@ impl client::Handler for Handler {
         if let Ok(mut slot) = self.presented.lock() {
             *slot = Some(prompt.clone());
         }
+        log_line(
+            &self.log,
+            format!(
+                "Host key presented: {} {}",
+                prompt.key_type, prompt.fingerprint_sha256
+            ),
+        );
         self.prompt_pending.store(true, Ordering::SeqCst);
         let trusted = self.verifier.verify(prompt).await;
         self.prompt_pending.store(false, Ordering::SeqCst);
+        log_line(
+            &self.log,
+            if trusted {
+                "Host key trusted".into()
+            } else {
+                "Host key rejected".into()
+            },
+        );
         Ok(trusted)
     }
 }
@@ -341,8 +414,17 @@ impl SshConnection {
         params: ConnectParams,
         verifier: Arc<dyn HostKeyVerifier>,
     ) -> Result<Self> {
-        let stream = tcp_connect(&params).await?;
-        Self::connect_over_stream(params, verifier, stream, None).await
+        Self::connect_with_log(params, verifier, None).await
+    }
+
+    /// [`Self::connect`] reporting each stage to `log` (issue #119).
+    pub async fn connect_with_log(
+        params: ConnectParams,
+        verifier: Arc<dyn HostKeyVerifier>,
+        log: Option<ConnectLog>,
+    ) -> Result<Self> {
+        let stream = tcp_connect(&params, &log).await?;
+        Self::connect_over_stream(params, verifier, stream, None, log).await
     }
 
     /// Connect through an already-authenticated jump host connection
@@ -354,6 +436,23 @@ impl SshConnection {
         params: ConnectParams,
         verifier: Arc<dyn HostKeyVerifier>,
     ) -> Result<Self> {
+        Self::connect_via_jump_with_log(jump, params, verifier, None).await
+    }
+
+    /// [`Self::connect_via_jump`] reporting each stage to `log`.
+    pub async fn connect_via_jump_with_log(
+        jump: SshConnection,
+        params: ConnectParams,
+        verifier: Arc<dyn HostKeyVerifier>,
+        log: Option<ConnectLog>,
+    ) -> Result<Self> {
+        log_line(
+            &log,
+            format!(
+                "Opening tunnel through jump host to {}:{}...",
+                params.hostname, params.port
+            ),
+        );
         let channel = jump
             .handle
             .channel_open_direct_tcpip(params.hostname.clone(), params.port as u32, "127.0.0.1", 0)
@@ -369,6 +468,7 @@ impl SshConnection {
             verifier,
             channel.into_stream(),
             Some(Box::new(jump)),
+            log,
         )
         .await
     }
@@ -378,6 +478,7 @@ impl SshConnection {
         verifier: Arc<dyn HostKeyVerifier>,
         stream: S,
         jump: Option<Box<SshConnection>>,
+        log: Option<ConnectLog>,
     ) -> Result<Self>
     where
         S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
@@ -397,7 +498,15 @@ impl SshConnection {
             verifier,
             presented: presented.clone(),
             prompt_pending: prompt_pending.clone(),
+            log: log.clone(),
         };
+        log_line(
+            &log,
+            format!(
+                "Starting SSH handshake with {}:{}...",
+                params.hostname, params.port
+            ),
+        );
 
         // Handshake with a timeout that pauses while the user is deciding
         // on a host key: a silent server times out, a slow reader doesn't.
@@ -426,6 +535,15 @@ impl SshConnection {
             }
         };
 
+        log_line(&log, "SSH handshake complete".into());
+        log_line(
+            &log,
+            format!(
+                "Authenticating as {} ({})...",
+                params.username,
+                params.auth.label()
+            ),
+        );
         let auth_fut = authenticate(&mut handle, &params);
         match tokio::time::timeout(params.auth_timeout, auth_fut).await {
             Ok(result) => result?,
@@ -436,6 +554,7 @@ impl SshConnection {
                 });
             }
         }
+        log_line(&log, "Authentication succeeded".into());
         Ok(Self {
             handle,
             _jump: jump,
@@ -531,32 +650,66 @@ impl SshConnection {
         Ok(channel.into_stream())
     }
 
-    /// Run a command on an exec channel and collect its output.
-    /// Used by monitoring collectors and ops actions; interactive shells
-    /// use a PTY channel instead.
+    /// Run a command on an exec channel and collect its output,
+    /// bounded by [`DEFAULT_EXEC_MAX_BYTES`] per stream and
+    /// [`DEFAULT_EXEC_TIMEOUT`] (issue #60). Used by monitoring
+    /// collectors and ops actions; interactive shells use a PTY
+    /// channel instead, long-running streams use
+    /// [`Self::open_exec`].
     pub async fn exec(&self, command: &str) -> Result<ExecOutput> {
+        self.exec_with_limits(command, DEFAULT_EXEC_MAX_BYTES, DEFAULT_EXEC_TIMEOUT)
+            .await
+    }
+
+    /// [`Self::exec`] with explicit output/time budgets. On
+    /// exceeding either, the channel is closed and an error is
+    /// returned — partial output is never presented as complete.
+    pub async fn exec_with_limits(
+        &self,
+        command: &str,
+        max_bytes_per_stream: usize,
+        timeout: Duration,
+    ) -> Result<ExecOutput> {
         let mut channel = self.handle.channel_open_session().await?;
         channel.exec(true, command).await?;
-        let mut stdout = Vec::new();
-        let mut stderr = Vec::new();
-        let mut exit_status = None;
-        while let Some(msg) = channel.wait().await {
-            match msg {
-                ChannelMsg::Data { data } => stdout.extend_from_slice(&data),
-                ChannelMsg::ExtendedData { data, ext } => {
-                    if ext == 1 {
-                        stderr.extend_from_slice(&data);
+        let collect = async {
+            let mut stdout = Vec::new();
+            let mut stderr = Vec::new();
+            let mut exit_status = None;
+            while let Some(msg) = channel.wait().await {
+                match msg {
+                    ChannelMsg::Data { data } => {
+                        if stdout.len() + data.len() > max_bytes_per_stream {
+                            return Err(SshError::ExecOutputTooLarge {
+                                limit: max_bytes_per_stream,
+                            });
+                        }
+                        stdout.extend_from_slice(&data);
                     }
+                    ChannelMsg::ExtendedData { data, ext } => {
+                        if ext == 1 {
+                            if stderr.len() + data.len() > max_bytes_per_stream {
+                                return Err(SshError::ExecOutputTooLarge {
+                                    limit: max_bytes_per_stream,
+                                });
+                            }
+                            stderr.extend_from_slice(&data);
+                        }
+                    }
+                    ChannelMsg::ExitStatus { exit_status: code } => exit_status = Some(code),
+                    _ => {}
                 }
-                ChannelMsg::ExitStatus { exit_status: code } => exit_status = Some(code),
-                _ => {}
             }
+            Ok(ExecOutput {
+                stdout,
+                stderr,
+                exit_status: exit_status.ok_or(SshError::NoExitStatus)?,
+            })
+        };
+        match tokio::time::timeout(timeout, collect).await {
+            Ok(result) => result,
+            Err(_) => Err(SshError::ExecTimeout(timeout)),
         }
-        Ok(ExecOutput {
-            stdout,
-            stderr,
-            exit_status: exit_status.ok_or(SshError::NoExitStatus)?,
-        })
     }
 
     pub async fn disconnect(&self) -> Result<()> {
@@ -631,7 +784,11 @@ fn exec_event(msg: ChannelMsg) -> Option<ExecEvent> {
 
 /// Resolve + TCP connect with classified errors, so "refused", "DNS" and
 /// "timeout" are never collapsed into one vague transport error.
-async fn tcp_connect(params: &ConnectParams) -> Result<tokio::net::TcpStream> {
+async fn tcp_connect(
+    params: &ConnectParams,
+    log: &Option<ConnectLog>,
+) -> Result<tokio::net::TcpStream> {
+    log_line(log, format!("Resolving {}...", params.hostname));
     let addrs: Vec<std::net::SocketAddr> =
         tokio::net::lookup_host((params.hostname.as_str(), params.port))
             .await
@@ -648,11 +805,13 @@ async fn tcp_connect(params: &ConnectParams) -> Result<tokio::net::TcpStream> {
     }
     let mut last_err: Option<std::io::Error> = None;
     for addr in addrs {
+        log_line(log, format!("Connecting to {addr}..."));
         match tokio::time::timeout(params.connect_timeout, tokio::net::TcpStream::connect(addr))
             .await
         {
             Ok(Ok(stream)) => {
                 let _ = stream.set_nodelay(true);
+                log_line(log, format!("TCP connection established to {addr}"));
                 return Ok(stream);
             }
             Ok(Err(e)) => last_err = Some(e),
@@ -766,8 +925,17 @@ async fn authenticate(handle: &mut client::Handle<Handler>, params: &ConnectPara
             )
             .await?
         }
-        SshAuth::Agent { agent_socket } => {
-            agent_auth(handle, &params.username, agent_socket.as_deref()).await?
+        SshAuth::Agent {
+            agent_socket,
+            key_fingerprint,
+        } => {
+            agent_auth(
+                handle,
+                &params.username,
+                agent_socket.as_deref(),
+                key_fingerprint.as_deref(),
+            )
+            .await?
         }
     };
     if authenticated {
@@ -958,14 +1126,55 @@ async fn key_auth(
     Ok(result.success())
 }
 
-/// ssh-agent auth: try every identity the agent holds (plain keys,
-/// certificates and security keys alike — the agent signs, including
-/// driving a FIDO2 authenticator). An empty agent is a specific
-/// error, not an auth failure.
+/// Maximum agent identities offered to one server when the
+/// identity is not pinned to a fingerprint (issue #61). Servers
+/// typically allow ~6 auth attempts; offering more only leaks
+/// the user's key inventory to a hostile server and can trip
+/// lockouts. Pin a fingerprint on the identity to offer exactly
+/// one key (OpenSSH `IdentitiesOnly` semantics).
+pub const MAX_AGENT_IDENTITIES_OFFERED: usize = 6;
+
+/// SHA256 fingerprint of an agent identity's public key, in the
+/// same `SHA256:…` form as host-key fingerprints.
+fn agent_identity_fingerprint(identity: &russh::keys::agent::AgentIdentity) -> String {
+    use russh::keys::agent::AgentIdentity;
+    match identity {
+        AgentIdentity::PublicKey { key, .. } => key.fingerprint(HashAlg::Sha256).to_string(),
+        AgentIdentity::Certificate { certificate, .. } => certificate
+            .public_key()
+            .fingerprint(HashAlg::Sha256)
+            .to_string(),
+    }
+}
+
+/// Which agent identities may be offered, by index (issue #61).
+/// Pinned: only the matching fingerprint (empty = the pinned key
+/// is not loaded; the caller errors without offering anything).
+/// Unpinned: the first [`MAX_AGENT_IDENTITIES_OFFERED`].
+fn select_agent_identities(fingerprints: &[String], pinned: Option<&str>) -> Vec<usize> {
+    match pinned {
+        Some(pin) => fingerprints
+            .iter()
+            .position(|fp| fp == pin)
+            .into_iter()
+            .collect(),
+        None => (0..fingerprints.len().min(MAX_AGENT_IDENTITIES_OFFERED)).collect(),
+    }
+}
+
+/// ssh-agent auth. With a pinned fingerprint only that identity
+/// is offered; without one, identities are tried in agent order
+/// up to [`MAX_AGENT_IDENTITIES_OFFERED`] (plain keys,
+/// certificates and security keys alike — the agent signs,
+/// including driving a FIDO2 authenticator). An empty agent, or
+/// a pinned key that is not loaded, is a specific error, not an
+/// auth failure — and in the pinned case nothing is offered to
+/// the server at all.
 async fn agent_auth(
     handle: &mut client::Handle<Handler>,
     username: &str,
     socket: Option<&str>,
+    key_fingerprint: Option<&str>,
 ) -> Result<bool> {
     use russh::keys::agent::AgentIdentity;
     let mut agent_client = connect_agent(socket).await?;
@@ -977,8 +1186,18 @@ async fn agent_auth(
             "ssh-agent holds no identities; load a key with ssh-add first".into(),
         ));
     }
+    let fingerprints: Vec<String> = identities.iter().map(agent_identity_fingerprint).collect();
+    let selected = select_agent_identities(&fingerprints, key_fingerprint);
+    if selected.is_empty() {
+        return Err(SshError::SecurityKeyUnavailable(format!(
+            "the pinned agent key ({}) is not loaded in ssh-agent; load it with ssh-add first",
+            key_fingerprint.unwrap_or_default()
+        )));
+    }
     let hash_alg = handle.best_supported_rsa_hash().await?.flatten();
-    for identity in identities {
+    let mut identities: Vec<Option<AgentIdentity>> = identities.into_iter().map(Some).collect();
+    for index in selected {
+        let identity = identities[index].take().expect("selected once");
         let result = match identity {
             AgentIdentity::PublicKey { key, .. } => {
                 handle
@@ -1012,6 +1231,31 @@ async fn agent_auth(
     Ok(false)
 }
 
+/// May the stored password answer this keyboard-interactive
+/// round? (Issue #61.) Only when the server asks exactly one
+/// non-echo prompt that names a password, and only once per
+/// login. Anything else — multiple prompts (password + OTP),
+/// an echo prompt, a "verification code" / "passcode" prompt,
+/// or a second round — must not receive the password: a hostile
+/// or misconfigured server could otherwise harvest it into a
+/// field that is logged, echoed, or meant for a one-time code,
+/// and multi-factor logins would silently burn the password as
+/// the second factor. Those logins fail honestly instead until
+/// interactive prompting exists.
+fn should_answer_keyboard_prompt(prompts: &[client::Prompt], already_answered: bool) -> bool {
+    if already_answered || prompts.len() != 1 {
+        return false;
+    }
+    let prompt = &prompts[0];
+    if prompt.echo {
+        return false;
+    }
+    let text = prompt.prompt.to_lowercase();
+    // "password" only: "passcode"/"verification code"/"token"
+    // prompts are one-time-code fields, not password fields.
+    text.contains("password")
+}
+
 async fn keyboard_interactive_password(
     handle: &mut client::Handle<Handler>,
     username: &str,
@@ -1021,18 +1265,21 @@ async fn keyboard_interactive_password(
     let mut response = handle
         .authenticate_keyboard_interactive_start(username, None::<String>)
         .await?;
+    let mut answered = false;
     // Bound the prompt rounds so a hostile server cannot loop us forever.
     for _ in 0..8 {
         match response {
             Response::Success => return Ok(true),
             Response::Failure { .. } => return Ok(false),
             Response::InfoRequest { prompts, .. } => {
-                // Answer every prompt with the password. Servers ask one
-                // "Password:" prompt in practice; multi-factor prompts
-                // will simply fail auth, honestly.
-                let answers = prompts.iter().map(|_| password.to_string()).collect();
+                if !should_answer_keyboard_prompt(&prompts, answered) {
+                    // Not a plain password prompt (or a repeat):
+                    // never send the password here.
+                    return Ok(false);
+                }
+                answered = true;
                 response = handle
-                    .authenticate_keyboard_interactive_respond(answers)
+                    .authenticate_keyboard_interactive_respond(vec![password.to_string()])
                     .await?;
             }
         }
@@ -1173,6 +1420,21 @@ mod tests {
     }
 
     #[test]
+    fn auth_labels_name_the_method_never_the_secret() {
+        let password = SshAuth::Password(Zeroizing::new("hunter2".into()));
+        assert_eq!(password.label(), "password");
+        assert!(!password.label().contains("hunter2"));
+        assert_eq!(
+            SshAuth::Agent {
+                agent_socket: None,
+                key_fingerprint: None
+            }
+            .label(),
+            "ssh-agent"
+        );
+    }
+
+    #[test]
     fn error_messages_are_specific() {
         let refused = SshError::ConnectionRefused {
             hostname: "db.example.com".into(),
@@ -1180,5 +1442,72 @@ mod tests {
         };
         assert!(refused.user_message().contains("db.example.com:2222"));
         assert!(refused.user_message().contains("refused"));
+    }
+    #[test]
+    fn keyboard_interactive_only_answers_single_password_prompt_once() {
+        // Issue #61.
+        let prompt = |text: &str, echo: bool| client::Prompt {
+            prompt: text.into(),
+            echo,
+        };
+        assert!(should_answer_keyboard_prompt(
+            &[prompt("Password: ", false)],
+            false
+        ));
+        assert!(should_answer_keyboard_prompt(
+            &[prompt("deploy@host's password: ", false)],
+            false
+        ));
+        // Second round: never send it again.
+        assert!(!should_answer_keyboard_prompt(
+            &[prompt("Password: ", false)],
+            true
+        ));
+        // Multi-prompt (password + OTP): send nothing.
+        assert!(!should_answer_keyboard_prompt(
+            &[
+                prompt("Password: ", false),
+                prompt("Verification code: ", false)
+            ],
+            false
+        ));
+        // One-time-code fields must not receive the password.
+        for text in [
+            "Verification code: ",
+            "Passcode: ",
+            "One-time token: ",
+            "PIN: ",
+        ] {
+            assert!(
+                !should_answer_keyboard_prompt(&[prompt(text, false)], false),
+                "{text}"
+            );
+        }
+        // Echo prompts and empty rounds: no.
+        assert!(!should_answer_keyboard_prompt(
+            &[prompt("Password: ", true)],
+            false
+        ));
+        assert!(!should_answer_keyboard_prompt(&[], false));
+    }
+
+    #[test]
+    fn agent_identity_selection_pins_or_caps() {
+        // Issue #61.
+        let fps: Vec<String> = (0..10).map(|i| format!("SHA256:fp{i}")).collect();
+        assert_eq!(
+            select_agent_identities(&fps, Some("SHA256:fp7")),
+            vec![7],
+            "pinned: exactly the pinned identity, even beyond the cap"
+        );
+        assert!(
+            select_agent_identities(&fps, Some("SHA256:missing")).is_empty(),
+            "pinned but not loaded: offer nothing"
+        );
+        assert_eq!(
+            select_agent_identities(&fps, None),
+            (0..MAX_AGENT_IDENTITIES_OFFERED).collect::<Vec<_>>(),
+            "unpinned: capped, not the whole keyring"
+        );
     }
 }

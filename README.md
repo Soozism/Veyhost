@@ -11,6 +11,45 @@ plaintext secrets.
 The UI direction follows Argus and RustyFiles: GPUI, dense tables, live
 charts, dual panes, and a hard rule that the UI thread never blocks on I/O.
 
+## Download and install
+
+Releases are published on the
+[GitHub Releases page](https://github.com/Soozism/Veyhost/releases)
+from version tags. Pick one file for your platform:
+
+| Platform | Download |
+|---|---|
+| Windows x86_64 | `veyhost-<version>-windows-x86_64.msi` (recommended; per-user, no admin). `-setup.exe` is the same install via NSIS; `-portable.zip` needs no install and keeps its data beside the exe |
+| macOS Apple Silicon / Intel | `Veyhost-<version>-macos-aarch64.dmg` / `…-macos-x86_64.dmg` (drag to Applications), or `-portable.zip` |
+| Linux x86_64 / ARM64 | `Veyhost-<version>-x86_64.AppImage` / `…-aarch64.AppImage` (self-updating) or `veyhost_<version>_amd64.deb` / `…_arm64.deb`; `.tar.gz` and `-portable.zip` also available |
+| Android | `veyhost-<version>-android.apk` (sideload; no Play Store listing yet) |
+| iOS | No installable build yet — distribution needs Apple Developer signing/TestFlight, not set up; CI only proves it compiles |
+
+The bare `-portable` / `-portable.exe` files are self-update
+artifacts the app downloads itself for portable installs; you do
+not need them by hand. Verify any download against the release's
+`SHA256SUMS.txt` (`sha256sum -c SHA256SUMS.txt` on Linux/macOS,
+`Get-FileHash` on Windows).
+
+> **⚠️ Builds are not code-signed yet.** No Authenticode
+> certificate, no Apple Developer ID/notarization, and the Android
+> APK is debug-signed until release signing is configured. Expect
+> warnings, and check the checksum above because of them:
+>
+> - **Windows SmartScreen:** "Windows protected your PC" →
+>   **More info** → **Run anyway**.
+> - **macOS Gatekeeper:** right-click `Veyhost.app` → **Open** →
+>   **Open** (a plain double-click is blocked), or allow it in
+>   System Settings → Privacy & Security.
+> - **Android:** allow "install unknown apps" for your
+>   browser/file manager. A future properly signed build may not
+>   upgrade over the debug-signed one in place.
+>
+> Auto-update is still integrity-checked: the app verifies an
+> Ed25519-signed manifest against a pinned release key and the
+> SHA-256 of every artifact before applying an update
+> (`docs/packaging.md`).
+
 ## Status
 
 Foundation in progress. What exists today:
@@ -24,7 +63,7 @@ Foundation in progress. What exists today:
 | `veyhost-server` | Axum sync server: accounts (Argon2id), device-bound hashed expiring session tokens, login/register rate limits, devices + revoke, wrapped-key vault slots, team vault membership/roles with server-side Viewer push rejection and atomic removal rotation, encrypted record push/pull on SQLite, native TLS or reverse proxy, passkey (WebAuthn) sign-in: browser ceremony page + single-use ticket/poll flow, pure-Rust ES256/EdDSA verification (no OpenSSL) | Implemented + integration-tested; live-verified (two devices, two team accounts, plaintext scan, TLS, passkey enroll/login with a synthetic authenticator) |
 | `veyhost-ssh` | russh connection layer: classified connect errors, async TOFU host-key decisions, password/keyboard-interactive/key (incl. passphrase) auth, OpenSSH user-certificate auth (local expiry/principal checks), FIDO2 security-key signing via ssh-agent (sk-ssh-ed25519/sk-ecdsa, hardware-pending) and ssh-agent auth, PTY + exec channels, jump hosts | Implemented; integration-tested against an in-process russh server, certificate auth verified live against OpenSSH sshd with a test CA, security-key path verified with a fake agent signing the PROTOCOL.u2f payload plus a real ssh-agent |
 | `veyhost-store` | Local encrypted vault file (Argon2id-wrapped vault key, XChaCha20-Poly1305 payload, recovery-key slot, atomic writes), host/group/tag/identity CRUD and search, Ed25519 generation, private-key/certificate/security-key import validation (cert key-match + validity, sk- key check) with certificate/security-key facts for the UI | Implemented + tested |
-| `veyhost-sftp` | SFTP over the existing SSH connection (`russh-sftp`, stream-generic): remote list/stat/mkdir/rename/delete/chmod, recursive transfer engine with progress, pause/cancel, conflict decisions (overwrite/skip/rename/resume) and per-file errors, local filesystem listing/ops | Implemented + tested; integration-tested against an in-process russh SFTP server and verified live against OpenSSH (checksum round-trips, resume, permission-denied) |
+| `veyhost-sftp` | SFTP over the existing SSH connection (`russh-sftp`, stream-generic): remote list/stat/mkdir/rename/delete/chmod, recursive transfer engine with progress, pause/cancel, conflict decisions (overwrite/skip/rename/resume) and per-file errors, local filesystem listing/ops, streamed server-to-server transfers (issue #124 peer pane) | Implemented + tested; integration-tested against in-process russh SFTP servers (incl. two-server peer copy/skip/resume) and verified live against OpenSSH (checksum round-trips, resume, permission-denied) |
 | `veyhost-docker` | Docker/Podman Engine API client over the daemon Unix socket forwarded through SSH (`direct-streamlocal`, direct HTTP/1.1 per request instead of bollard — see crate docs): socket discovery with missing/permission-denied/forwarding-refused classification, version/info/list/stats/inspect, lifecycle actions, multiplexed log streaming, exec hijack, daemon events, images (list/pull-progress/remove/prune), volumes and networks (list/inspect/create/remove/prune) with exact prune previews, Compose project discovery from labels with up/down/restart/pull/aggregated logs over existing containers | Implemented + tested; integration-tested against a faithful fake daemon and through in-process russh streamlocal + jump host; verified live against a real Podman 4.9.3 API service over OpenSSH (containers list/inspect/logs/remove/events; images/volumes/networks list + in-use marking + prune previews, volume/network create-inspect-remove, Compose discovery — the VM blocks actually running containers and has no registry, so running-container Compose lifecycle and a successful registry pull are fake-daemon-verified only, see design.md Stages E/F; `examples/live_podman.rs` reruns the live check) |
 | `veyhost-terminal` | Terminal emulation on `alacritty_terminal`: grid snapshots with abstract colors, selection, scrollback + case-insensitive search (wrap-spanning matches, highlight state), key/paste/mouse encoding, asciinema cast v2 recording (output-only) + replay player, local shell PTY (`portable-pty`, ConPTY on Windows) | Implemented + tested; local shell echo/resize and cast record→export→parse→replay verified live (`examples/record_demo.rs`) |
 | `veyhost-ops` | Agentless ops backend over SSH exec: journalctl log queries/stream parsing with honest failure classification (no systemd / no permission / no entries), network snapshot script + parser (listening ports, connections, interfaces, ufw/firewalld/nftables/iptables firewall state), systemd services/timers snapshot + service-action commands, snippet variable extraction/expansion | Implemented + tested; verified live against OpenSSH + systemd (see Stage G) |
@@ -128,7 +167,4 @@ GitHub Security Advisories, not as a public issue — see
 
 ## License
 
-Licensing is undecided and no license has been chosen yet. Until
-the owner adds one, no license is granted and all rights are
-reserved: this repository being publicly visible does not grant
-permission to use, copy, modify or distribute the code.
+Apache-2.0 — see [`LICENSE`](LICENSE).

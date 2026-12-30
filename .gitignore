@@ -9,6 +9,9 @@ Cargo.lock.orig
 *.pem
 *.key
 *.p12
+*.pfx
+*.cer
+*.crt
 id_rsa*
 id_ed25519*
 *.db
@@ -18,13 +21,48 @@ id_ed25519*
 *.sqlite3
 vault*.json
 recovery-key*.txt
+# Update-manifest signing key (docs/packaging.md keygen example)
+release-key*.txt
+*signing-key*.txt
+# Android release signing (docs/mobile.md): keystore + passwords
+*.jks
+*.keystore
+key.properties
+# Apple signing material
+*.mobileprovision
+*.p8
 
 # Editor / OS
 .idea/
 .vscode/
 .DS_Store
 Thumbs.db
+*.swp
+*~
 
-# Release artifacts (Stage 5 packaging output)
+# Release artifacts (packaging output, wherever it lands)
+# Published assets come from the release workflow allowlist
+# (packaging/release-assets.py), never from a local commit.
 /dist/
 /.pkg-tmp/
+*.msi
+*.msix
+*.dmg
+*.pkg
+*.AppImage
+*.deb
+*.rpm
+*.apk
+*.aab
+*.ipa
+*.wixpdb
+*.wixobj
+SHA256SUMS*.txt
+manifest.json
+manifest.unsigned.json
+veyhost-*-portable
+veyhost-*-portable.exe
+veyhost-*-setup.exe
+Veyhost.app/
+*.old
+crash.log

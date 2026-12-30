@@ -3,6 +3,7 @@ name = "veyhost-update"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
 description = "Veyhost auto-update: Ed25519-signed manifest, SHA-256-verified download, staged apply with rollback"
 
 [dependencies]

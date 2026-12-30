@@ -1039,7 +1039,13 @@ impl Shell {
         // single-pane banner, now above the layout).
         if let Some(session) = self.active_session() {
             let banner = match &session.state {
-                SessionState::Failed(message) => Some((message.clone(), danger())),
+                // A visible failed pane shows the error screen
+                // (issue #119) with the log and actions; the
+                // banner only covers a failed session hidden
+                // behind another pane.
+                SessionState::Failed(message) if !self.layout_leaves().contains(&session.id) => {
+                    Some((message.clone(), danger()))
+                }
                 SessionState::Disconnected(Some(reason)) => Some((reason.clone(), warning())),
                 _ => None,
             };
@@ -1116,7 +1122,16 @@ impl Shell {
                 if multi || self.is_recording(*id) || self.broadcast_on {
                     pane = pane.child(self.pane_header(cx, session, focused));
                 }
-                pane.child(self.terminal_pane(cx, session, pane_index, focused, !multi))
+                if session.is_shell()
+                    && matches!(
+                        session.state,
+                        SessionState::Connecting | SessionState::Failed(_)
+                    )
+                {
+                    pane.child(self.connecting_screen(cx, session))
+                } else {
+                    pane.child(self.terminal_pane(cx, session, pane_index, focused, !multi))
+                }
             }
             PaneNode::Split {
                 dir,
@@ -1274,6 +1289,242 @@ impl Shell {
             layout.set_ratio_at(&path, ratio);
         }
         cx.notify();
+    }
+
+    /// Termius-like connecting screen (issue #119), shown in the
+    /// pane while a shell attempt is live and kept as the error
+    /// state when it fails: host identity, an animated progress
+    /// line, "Show logs" for the real connection log, and — on
+    /// failure — the log plus Close / Edit host / Start over.
+    /// Lightweight: one centered column, no extra state beyond
+    /// the session's capped log lines.
+    fn connecting_screen(
+        &self,
+        cx: &mut Context<Self>,
+        session: &crate::session::TermSession,
+    ) -> Div {
+        let id = session.id;
+        let host_id = session.host_id;
+        let (failed, message) = match &session.state {
+            SessionState::Failed(message) => (true, Some(message.clone())),
+            _ => (false, None),
+        };
+        let show_logs = failed || session.show_connect_logs;
+        let elapsed = session.connect_started.elapsed().as_secs_f32();
+        let (seg_left, seg_width) = connect_progress_segment(elapsed, self.reduced_motion, failed);
+        let accent_color = if failed { danger() } else { accent() };
+
+        let mut column = div()
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap_3()
+            .w_full()
+            .max_w(px(560.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .size(px(56.))
+                    .rounded(px(14.))
+                    .bg(tint(accent_color, 0.14))
+                    .border_1()
+                    .border_color(tint(accent_color, 0.35))
+                    .child(icon(
+                        if failed {
+                            IconName::TriangleAlert
+                        } else {
+                            IconName::Server
+                        },
+                        28.,
+                        accent_color,
+                    )),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .text_center()
+                    .truncate()
+                    .text_size(px(type_scale::TITLE))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(rgb(text()))
+                    .child(session.host_name.clone()),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .text_center()
+                    .truncate()
+                    .font_family(MONO_FONT)
+                    .text_size(px(type_scale::META))
+                    .text_color(rgb(text_muted()))
+                    .child(session.address_label.clone()),
+            )
+            .child(
+                div()
+                    .text_size(px(type_scale::BODY))
+                    .text_color(rgb(if failed { danger() } else { text_secondary() }))
+                    .child(if failed {
+                        "Connection failed".to_string()
+                    } else if elapsed >= 1.0 {
+                        format!("Connecting… {elapsed:.0}s")
+                    } else {
+                        "Connecting…".to_string()
+                    }),
+            )
+            // Progress line: a thin track with a sweeping segment
+            // while connecting (static under reduced motion), a
+            // full danger line on failure.
+            .child(
+                div()
+                    .relative()
+                    .w_full()
+                    .max_w(px(420.))
+                    .h(px(3.))
+                    .rounded_full()
+                    .bg(pressed())
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .absolute()
+                            .left(gpui::relative(seg_left))
+                            .top(px(0.))
+                            .w(gpui::relative(seg_width))
+                            .h_full()
+                            .rounded_full()
+                            .bg(rgb(accent_color)),
+                    ),
+            );
+        if let Some(message) = message {
+            column = column.child(
+                div()
+                    .w_full()
+                    .px_4()
+                    .py_3()
+                    .rounded(px(radius::CONTROL))
+                    .bg(tint(danger(), 0.10))
+                    .border_1()
+                    .border_color(tint(danger(), 0.35))
+                    .text_size(px(type_scale::BODY))
+                    .text_color(rgb(text()))
+                    .text_center()
+                    .child(message),
+            );
+        }
+        // Actions. Connecting: Show/Hide logs + Close (cancel).
+        // Failed: Start over (primary), Edit host, Close; the log
+        // is always visible there, so no toggle.
+        let mut actions = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .justify_center()
+            .gap_2();
+        if failed {
+            actions = actions
+                .child(
+                    action_button(
+                        ("connect-start-over", id as usize),
+                        IconName::RotateCw,
+                        "Start over",
+                        ButtonVariant::Primary,
+                    )
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.reconnect_session(id, window, cx);
+                        cx.notify();
+                    })),
+                )
+                .child(
+                    action_button(
+                        ("connect-edit-host", id as usize),
+                        IconName::Pencil,
+                        "Edit host",
+                        ButtonVariant::Secondary,
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.open_edit_host(host_id);
+                        cx.notify();
+                    })),
+                );
+        } else {
+            actions = actions.child(
+                action_button(
+                    ("connect-toggle-logs", id as usize),
+                    IconName::ScrollText,
+                    if session.show_connect_logs {
+                        "Hide logs"
+                    } else {
+                        "Show logs"
+                    },
+                    ButtonVariant::Secondary,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if let Some(session) = this.term_sessions.iter_mut().find(|t| t.id == id) {
+                        session.show_connect_logs = !session.show_connect_logs;
+                    }
+                    cx.notify();
+                })),
+            );
+        }
+        actions = actions.child(
+            action_button(
+                ("connect-close", id as usize),
+                IconName::X,
+                "Close",
+                ButtonVariant::Secondary,
+            )
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.close_session(id);
+                cx.notify();
+            })),
+        );
+        column = column.child(actions);
+        if show_logs {
+            let mut log_lines = div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .px_4()
+                .py_3()
+                .font_family(MONO_FONT)
+                .text_size(px(11.5))
+                .text_color(rgb(text_secondary()));
+            if session.connect_log.is_empty() {
+                log_lines = log_lines.child(div().child("No connection log yet."));
+            }
+            for line in &session.connect_log {
+                log_lines = log_lines.child(div().child(line.clone()));
+            }
+            column = column.child(scroll_area(
+                &self.scroll_state(&format!("connect-log-{id}")),
+                div()
+                    .w_full()
+                    .max_h(px(220.))
+                    .rounded(px(radius::CONTROL))
+                    .bg(rgb(inset()))
+                    .border_1()
+                    .border_color(stroke())
+                    .overflow_hidden(),
+                log_lines,
+            ));
+        }
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h(px(0.))
+            .min_w(px(0.))
+            .items_center()
+            .justify_center()
+            .px_5()
+            .py_5()
+            .rounded(px(radius::PANEL))
+            .overflow_hidden()
+            .bg(surface_bg())
+            .border_1()
+            .border_color(stroke())
+            .child(column)
     }
 
     /// Slim per-pane header (split panes, broadcast, recording):
@@ -1855,6 +2106,31 @@ fn trim_speed(speed: f64) -> String {
     }
 }
 
+/// Connecting-screen progress segment (issue #119): `(left,
+/// width)` as track fractions. Connecting sweeps a 35% segment
+/// back and forth on a 1.4 s cycle; reduced motion parks it at
+/// the start; failure fills the track.
+pub(crate) fn connect_progress_segment(
+    elapsed_secs: f32,
+    reduced_motion: bool,
+    failed: bool,
+) -> (f32, f32) {
+    const WIDTH: f32 = 0.35;
+    if failed {
+        return (0.0, 1.0);
+    }
+    if reduced_motion {
+        return (0.0, WIDTH);
+    }
+    let phase = (elapsed_secs.max(0.0) % 1.4) / 1.4;
+    let triangle = if phase < 0.5 {
+        phase * 2.0
+    } else {
+        2.0 - phase * 2.0
+    };
+    (triangle * (1.0 - WIDTH), WIDTH)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1924,5 +2200,19 @@ mod tests {
         assert_eq!(fmt_clock(0.0), "0:00");
         assert_eq!(fmt_clock(65.9), "1:05");
         assert_eq!(fmt_clock(3600.0), "60:00");
+    }
+
+    #[test]
+    fn connect_progress_segment_sweeps_parks_and_fills() {
+        // Start of cycle: segment at the left edge.
+        assert_eq!(connect_progress_segment(0.0, false, false), (0.0, 0.35));
+        // Half cycle: segment at the right edge, never past it.
+        let (left, width) = connect_progress_segment(0.7, false, false);
+        assert!((left + width - 1.0).abs() < 0.001, "{left}+{width}");
+        // Full cycle wraps back to the start.
+        assert_eq!(connect_progress_segment(1.4, false, false), (0.0, 0.35));
+        // Reduced motion parks; failure fills the track.
+        assert_eq!(connect_progress_segment(9.9, true, false), (0.0, 0.35));
+        assert_eq!(connect_progress_segment(9.9, false, true), (0.0, 1.0));
     }
 }

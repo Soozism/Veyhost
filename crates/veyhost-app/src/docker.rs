@@ -1743,13 +1743,7 @@ impl Shell {
             .mx_5()
             .overflow_hidden()
             .child(table_header(&cols));
-        let mut rows = div()
-            .id("docker-rows")
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_h(px(0.))
-            .overflow_y_scroll();
+        let mut rows = div().flex().flex_col();
         if containers.is_empty() {
             rows = rows.child(
                 div()
@@ -1768,7 +1762,11 @@ impl Shell {
         for (index, container) in containers {
             rows = rows.child(self.docker_row(cx, host_id, index, container, docker, medium, wide));
         }
-        table = table.child(rows);
+        table = table.child(scroll_area(
+            &self.scroll_state("docker-rows"),
+            div().flex_1().min_h(px(0.)),
+            rows,
+        ));
 
         let mut view = div()
             .flex()
@@ -2385,12 +2383,8 @@ impl Shell {
                     ),
             );
         let mut lines = div()
-            .id("docker-log-lines")
             .flex()
             .flex_col()
-            .flex_1()
-            .min_h(px(0.))
-            .overflow_y_scroll()
             .px_3()
             .py_2()
             .font_family("monospace")
@@ -2450,7 +2444,11 @@ impl Shell {
                     .child(format!("Log stream ended: {error}")),
             );
         }
-        pane = pane.child(lines);
+        pane = pane.child(scroll_area(
+            &self.scroll_state("docker-log-lines"),
+            div().flex_1().min_h(px(0.)),
+            lines,
+        ));
         pane
     }
 

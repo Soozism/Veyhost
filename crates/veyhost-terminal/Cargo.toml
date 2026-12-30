@@ -3,6 +3,7 @@ name = "veyhost-terminal"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
 description = "Veyhost terminal emulation on alacritty_terminal: grid snapshots, selection, scrollback search, key/mouse/paste encoding, asciinema cast recording/replay, local shell PTY"
 
 [dependencies]

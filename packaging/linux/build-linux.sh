@@ -23,6 +23,10 @@ BIN="${1:-$ROOT/target/release/veyhost-app}"
 OUT="${2:-$ROOT/dist}"
 VERSION="${VERSION:-$(sed -n 's/^version = "\(.*\)"/\1/p' "$ROOT/Cargo.toml" | head -1)}"
 ARCH="${ARCH:-$(uname -m)}"
+# Debian version form (issue #66): prerelease 0.2.0-beta.1 becomes
+# 0.2.0~beta.1 so it sorts before 0.2.0; build metadata is dropped.
+DEB_VERSION="${VERSION%%+*}"
+DEB_VERSION="${DEB_VERSION/-/'~'}"
 case "$ARCH" in
   x86_64) DEB_ARCH=amd64 ;;
   aarch64) DEB_ARCH=arm64 ;;
@@ -61,20 +65,21 @@ mkdir -p "$DEB/DEBIAN" "$DEB/usr/bin" \
   "$DEB/usr/share/applications" \
   "$DEB/usr/share/icons/hicolor/512x512/apps" \
   "$DEB/usr/share/icons/hicolor/256x256/apps" \
-  "$DEB/usr/share/doc/veyhost"
+  "$DEB/usr/share/doc/veyhost" "$DEB/usr/share/metainfo"
 install -m 0755 "$BIN" "$DEB/usr/bin/veyhost"
 install -m 0644 "$ROOT/packaging/linux/veyhost.desktop" "$DEB/usr/share/applications/"
 [ -f "$ROOT/packaging/icons/veyhost-512.png" ] && install -m 0644 "$ROOT/packaging/icons/veyhost-512.png" "$DEB/usr/share/icons/hicolor/512x512/apps/veyhost.png" || true
 [ -f "$ROOT/packaging/icons/veyhost-256.png" ] && install -m 0644 "$ROOT/packaging/icons/veyhost-256.png" "$DEB/usr/share/icons/hicolor/256x256/apps/veyhost.png" || true
 install -m 0644 "$ROOT/README.md" "$DEB/usr/share/doc/veyhost/"
+install -m 0644 "$ROOT/packaging/linux/veyhost.appdata.xml" "$DEB/usr/share/metainfo/"
 INSTALLED_KB="$(du -sk "$DEB/usr" | cut -f1)"
 cat > "$DEB/DEBIAN/control" <<EOF
 Package: veyhost
-Version: $VERSION
+Version: $DEB_VERSION
 Section: net
 Priority: optional
 Architecture: $DEB_ARCH
-Depends: libc6, libgcc-s1, libxcb1, libxkbcommon0, libxkbcommon-x11-0
+Depends: libc6, libgcc-s1, libxcb1, libxkbcommon0, libxkbcommon-x11-0, libfontconfig1, libwayland-client0, libwayland-cursor0
 Installed-Size: $INSTALLED_KB
 Maintainer: Veyhost maintainers
 Description: SSH client with agentless server operations
@@ -82,7 +87,9 @@ Description: SSH client with agentless server operations
  agentless monitoring, Docker/Podman management, dual-pane SFTP,
  systemd/logs/network ops, and zero-knowledge E2E-encrypted sync.
 EOF
-find "$DEB" -type d -exec chmod 0755 {} +
+# chmod 0755 alone preserves a setgid bit inherited from a
+# setgid parent (dpkg-deb rejects 2755); clear it explicitly.
+find "$DEB" -type d -exec chmod 0755 {} + -exec chmod g-s {} +
 dpkg-deb --root-owner-group --build "$DEB" "$OUT/veyhost_${VERSION}_${DEB_ARCH}.deb" >/dev/null
 echo "deb:      $OUT/veyhost_${VERSION}_${DEB_ARCH}.deb"
 
@@ -106,7 +113,9 @@ if [ "${SKIP_APPIMAGE:-0}" = "1" ]; then
 fi
 APPDIR="$WORK/Veyhost.AppDir"
 mkdir -p "$APPDIR/usr/bin" "$APPDIR/usr/share/applications" \
-  "$APPDIR/usr/share/icons/hicolor/512x512/apps"
+  "$APPDIR/usr/share/icons/hicolor/512x512/apps" \
+  "$APPDIR/usr/share/metainfo"
+install -m 0644 "$ROOT/packaging/linux/veyhost.appdata.xml" "$APPDIR/usr/share/metainfo/"
 install -m 0755 "$BIN" "$APPDIR/usr/bin/veyhost"
 install -m 0644 "$ROOT/packaging/linux/veyhost.desktop" "$APPDIR/usr/share/applications/"
 install -m 0644 "$ROOT/packaging/linux/veyhost.desktop" "$APPDIR/veyhost.desktop"
@@ -124,18 +133,62 @@ chmod +x "$APPDIR/AppRun"
 
 APPIMAGETOOL="${APPIMAGETOOL:-$(command -v appimagetool || true)}"
 if [ -z "$APPIMAGETOOL" ]; then
+  # Pinned appimagetool (issue #65): exact release + SHA-256,
+  # verified on download and on every reuse of the cache. Never
+  # the floating `continuous` channel. Bump version and both
+  # hashes together, deliberately.
+  APPIMAGETOOL_VERSION="1.9.1"
+  case "$ARCH" in
+    x86_64)  APPIMAGETOOL_SHA256="ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0" ;;
+    aarch64) APPIMAGETOOL_SHA256="f0837e7448a0c1e4e650a93bb3e85802546e60654ef287576f46c71c126a9158" ;;
+    *) echo "no pinned appimagetool for arch $ARCH (set APPIMAGETOOL= or SKIP_APPIMAGE=1)" >&2; exit 1 ;;
+  esac
   CACHE="${XDG_CACHE_HOME:-$HOME/.cache}/veyhost"
   mkdir -p "$CACHE"
-  APPIMAGETOOL="$CACHE/appimagetool-$ARCH.AppImage"
+  APPIMAGETOOL="$CACHE/appimagetool-$APPIMAGETOOL_VERSION-$ARCH.AppImage"
   if [ ! -x "$APPIMAGETOOL" ]; then
-    echo "downloading appimagetool to $APPIMAGETOOL"
+    echo "downloading appimagetool $APPIMAGETOOL_VERSION to $APPIMAGETOOL"
     curl -fL --retry 3 -o "$APPIMAGETOOL.tmp" \
-      "https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-$ARCH.AppImage"
+      "https://github.com/AppImage/appimagetool/releases/download/$APPIMAGETOOL_VERSION/appimagetool-$ARCH.AppImage"
+    echo "$APPIMAGETOOL_SHA256  $APPIMAGETOOL.tmp" | sha256sum -c - >/dev/null || {
+      echo "appimagetool checksum mismatch; refusing to run it" >&2
+      rm -f "$APPIMAGETOOL.tmp"; exit 1; }
     chmod +x "$APPIMAGETOOL.tmp"
     mv "$APPIMAGETOOL.tmp" "$APPIMAGETOOL"
+  else
+    echo "$APPIMAGETOOL_SHA256  $APPIMAGETOOL" | sha256sum -c - >/dev/null || {
+      echo "cached appimagetool checksum mismatch: $APPIMAGETOOL" >&2; exit 1; }
   fi
 fi
-find "$APPDIR" -type d -exec chmod 0755 {} +
-ARCH="$ARCH" "$APPIMAGETOOL" --appimage-extract-and-run "$APPDIR" \
+# Pinned type2 runtime (issue #65): appimagetool 1.9.1 otherwise
+# downloads the floating `continuous` runtime at packaging time
+# and embeds it unverified. Fetch the exact release, verify its
+# SHA-256, and pass it explicitly. APPIMAGE_RUNTIME overrides.
+if [ -z "${APPIMAGE_RUNTIME:-}" ]; then
+  RUNTIME_VERSION="20251108"
+  case "$ARCH" in
+    x86_64)  RUNTIME_SHA256="2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d" ;;
+    aarch64) RUNTIME_SHA256="00cbdfcf917cc6c0ff6d3347d59e0ca1f7f45a6df1a428a0d6d8a78664d87444" ;;
+    *) echo "no pinned AppImage runtime for arch $ARCH (set APPIMAGE_RUNTIME= or SKIP_APPIMAGE=1)" >&2; exit 1 ;;
+  esac
+  CACHE="${XDG_CACHE_HOME:-$HOME/.cache}/veyhost"
+  mkdir -p "$CACHE"
+  APPIMAGE_RUNTIME="$CACHE/runtime-$RUNTIME_VERSION-$ARCH"
+  if [ ! -f "$APPIMAGE_RUNTIME" ]; then
+    echo "downloading AppImage runtime $RUNTIME_VERSION to $APPIMAGE_RUNTIME"
+    curl -fL --retry 3 -o "$APPIMAGE_RUNTIME.tmp" \
+      "https://github.com/AppImage/type2-runtime/releases/download/$RUNTIME_VERSION/runtime-$ARCH"
+    echo "$RUNTIME_SHA256  $APPIMAGE_RUNTIME.tmp" | sha256sum -c - >/dev/null || {
+      echo "AppImage runtime checksum mismatch; refusing to embed it" >&2
+      rm -f "$APPIMAGE_RUNTIME.tmp"; exit 1; }
+    mv "$APPIMAGE_RUNTIME.tmp" "$APPIMAGE_RUNTIME"
+  else
+    echo "$RUNTIME_SHA256  $APPIMAGE_RUNTIME" | sha256sum -c - >/dev/null || {
+      echo "cached AppImage runtime checksum mismatch: $APPIMAGE_RUNTIME" >&2; exit 1; }
+  fi
+fi
+find "$APPDIR" -type d -exec chmod 0755 {} + -exec chmod g-s {} +
+ARCH="$ARCH" "$APPIMAGETOOL" --appimage-extract-and-run \
+  --runtime-file "$APPIMAGE_RUNTIME" "$APPDIR" \
   "$OUT/Veyhost-$VERSION-$ARCH.AppImage" >/dev/null
 echo "appimage: $OUT/Veyhost-$VERSION-$ARCH.AppImage"

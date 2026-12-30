@@ -610,30 +610,37 @@ fn error_line(error: &Option<String>) -> Option<Div> {
     })
 }
 
-fn output_block(index: usize, label: &'static str, text: &str) -> Div {
-    let mut block = div().flex().flex_col().gap_1().child(caption(label)).child(
-        div()
-            .id(("snippet-output", index))
-            .max_h(px(180.))
-            .overflow_y_scroll()
-            .px_3()
-            .py_2()
-            .rounded(px(radius::CONTROL))
-            .bg(rgb(inset()))
-            .border_1()
-            .border_color(stroke())
-            .font_family(MONO_FONT)
-            .text_size(px(11.5))
-            .text_color(rgb(text_secondary()))
-            .children(if text.is_empty() {
-                vec![div().child("(empty)")]
-            } else {
-                text.lines()
-                    .take(200)
-                    .map(|line| div().child(line.to_string()))
-                    .collect()
-            }),
-    );
+fn output_block(state: &ScrollState, label: &'static str, text: &str) -> Div {
+    let mut block = div()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .child(caption(label))
+        .child(scroll_area(
+            state,
+            div()
+                .max_h(px(180.))
+                .rounded(px(radius::CONTROL))
+                .bg(rgb(inset()))
+                .border_1()
+                .border_color(stroke()),
+            div()
+                .flex()
+                .flex_col()
+                .px_3()
+                .py_2()
+                .font_family(MONO_FONT)
+                .text_size(px(11.5))
+                .text_color(rgb(text_secondary()))
+                .children(if text.is_empty() {
+                    vec![div().child("(empty)")]
+                } else {
+                    text.lines()
+                        .take(200)
+                        .map(|line| div().child(line.to_string()))
+                        .collect()
+                }),
+        ));
     if text.lines().count() > 200 {
         block = block.child(
             div()
@@ -673,14 +680,7 @@ impl Shell {
             .map(|vault| vault.data.snippets.len())
             .unwrap_or(0);
 
-        let mut list = div()
-            .id("snippets-list")
-            .flex()
-            .flex_col()
-            .gap_1()
-            .flex_1()
-            .min_h(px(0.))
-            .overflow_y_scroll();
+        let mut list = div().flex().flex_col().gap_1();
         if snippets.is_empty() {
             list = list.child(
                 div()
@@ -874,7 +874,11 @@ impl Shell {
                     self.snippets_ui.query_cursor,
                 ),
             ))
-            .child(list);
+            .child(scroll_area(
+                &self.scroll_state("snippets-list"),
+                div().flex_1().min_h(px(0.)),
+                list,
+            ));
 
         // Last run's results, one row per host.
         if !self.snippets_ui.results.is_empty() {
@@ -902,17 +906,15 @@ impl Shell {
                         ),
                     ),
             );
-            let mut rows = div()
-                .id("snippets-results")
-                .flex()
-                .flex_col()
-                .gap_1()
-                .max_h(px(320.))
-                .overflow_y_scroll();
+            let mut rows = div().flex().flex_col().gap_1();
             for (index, result) in self.snippets_ui.results.iter().enumerate() {
                 rows = rows.child(self.snippet_result_row(cx, index, result));
             }
-            results = results.child(rows);
+            results = results.child(scroll_area(
+                &self.scroll_state("snippets-results"),
+                div().max_h(px(320.)),
+                rows,
+            ));
             panel = panel.child(results);
         }
         Some(panel)
@@ -980,9 +982,17 @@ impl Shell {
                     );
                 }
                 detail = detail
-                    .child(output_block(index * 2, "stdout", stdout))
+                    .child(output_block(
+                        &self.scroll_state(&format!("snippet-output-{}", index * 2)),
+                        "stdout",
+                        stdout,
+                    ))
                     .when(!stderr.is_empty(), |el| {
-                        el.child(output_block(index * 2 + 1, "stderr", stderr))
+                        el.child(output_block(
+                            &self.scroll_state(&format!("snippet-output-{}", index * 2 + 1)),
+                            "stderr",
+                            stderr,
+                        ))
                     });
                 (chip(label, color), Some(detail))
             }
@@ -1322,13 +1332,7 @@ impl Shell {
                 );
             }
             SnippetTarget::Multiple => {
-                let mut host_rows = div()
-                    .id("snippet-run-hosts")
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .max_h(px(200.))
-                    .overflow_y_scroll();
+                let mut host_rows = div().flex().flex_col().gap_1();
                 if hosts.is_empty() {
                     host_rows = host_rows.child(
                         div()
@@ -1400,7 +1404,11 @@ impl Shell {
                     );
                 }
                 body = body
-                    .child(host_rows)
+                    .child(scroll_area(
+                        &self.scroll_state("snippet-run-hosts"),
+                        div().max_h(px(200.)),
+                        host_rows,
+                    ))
                     .child(
                         div()
                             .text_size(px(type_scale::META))

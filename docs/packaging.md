@@ -7,9 +7,20 @@ applied, and — honestly — what is not yet true on Windows/macOS.
 
 | Platform | Installer | Portable | Self-update artifact |
 |---|---|---|---|
-| Windows x86_64/aarch64 | MSI (WiX, per-user) + NSIS setup exe (per-user) | `…-portable.zip` | MSI by default; raw `…-portable.exe` for portable installs |
+| Windows x86_64 | MSI (WiX, per-user) + NSIS setup exe (per-user) | `…-portable.zip` | MSI by default; raw `…-portable.exe` for portable installs |
 | macOS aarch64/x86_64 | `Veyhost-….dmg` (drag to Applications) | `…-portable.zip` (bare binary folder) | DMG by default; raw `…-portable` binary for portable installs |
 | Linux x86_64/aarch64 | `.deb`, AppImage, `.tar.gz` | `…-portable.zip` | AppImage (replaces itself); raw `…-portable` binary for portable installs |
+| Android | `veyhost-<version>-android.apk` (sideload) | — | none (manual reinstall; see `docs/mobile.md`) |
+
+**Which Windows installer?** The MSI is the recommended default
+(it is what auto-update uses, and it upgrades in place via
+MajorUpgrade). The NSIS setup exe installs to the same per-user
+location and exists for environments that prefer/block MSI; do
+not mix the two on one machine. Windows ARM64 is **not** in the
+release matrix yet: the packaging scripts and manifest support
+`aarch64`, but the GPUI/MSVC ARM64 build has not been verified on
+a real runner, so it is not published (issue #68). Linux ARM64
+is published (`ubuntu-24.04-arm`).
 
 Build scripts (each takes `[binary] [out-dir]`, reads `VERSION` from
 the workspace `Cargo.toml` unless overridden):
@@ -37,8 +48,11 @@ derived from `docs/logo/veyhost-logo-v3.png`.
   Start Menu shortcut, no admin/UAC. Data: `%APPDATA%\Veyhost`.
 - macOS: `/Applications/Veyhost.app`. Data:
   `~/Library/Application Support/Veyhost`.
-- Linux `.deb`: `/usr/bin/veyhost` + desktop file + hicolor icons;
-  depends on `libxcb1`, `libxkbcommon0`, `libxkbcommon-x11-0`.
+- Linux `.deb`: `/usr/bin/veyhost` + desktop file + hicolor icons
+  + AppStream metadata; depends on `libxcb1`, `libxkbcommon0`,
+  `libxkbcommon-x11-0`, `libfontconfig1`, `libwayland-client0`,
+  `libwayland-cursor0` (fontconfig/Wayland are dlopened by GPUI,
+  so they do not show in `ldd` but are required at runtime).
   Data: `$XDG_DATA_HOME/veyhost` or `~/.local/share/veyhost`.
 - Uninstallers never delete the data directory (the encrypted vault).
 
@@ -179,6 +193,28 @@ manually against the built Linux artifacts (see the Stage 5
 report): a local server served a signed 0.2.0 manifest pointing at
 the portable binary, and a copy of the 0.1.0 binary updated itself.
 
+## Versioning (issue #66)
+
+One source of truth: `version` in the root `Cargo.toml`
+(`[workspace.package]`). Desktop installers, portable builds, the
+update manifest, the Android APK (`mobile/pubspec.yaml` name part)
+and iOS (`$(FLUTTER_BUILD_NAME)` from pubspec) all derive from it;
+`scripts/check-version.py` fails CI if any copy drifts, and
+`CHANGELOG.md` (Keep a Changelog) records every release. The
+mobile `+build` number is the only extra: bump it for every store
+upload, it is not compared to the desktop version.
+
+Releasing: bump `Cargo.toml` + `pubspec.yaml` name, move the
+CHANGELOG Unreleased entries under the new version, tag
+`v<version>`. Prereleases (`v0.2.0-beta.1`) publish as GitHub
+prereleases (never "latest") with a signed **beta**-channel
+manifest. Formats that cannot carry a prerelease suffix derive a
+numeric form in the packaging scripts: MSI `Package Version` and
+NSIS `VIProductVersion` and the macOS bundle versions use
+`0.2.0`; the Debian package version uses `0.2.0~beta.1` (sorts
+before `0.2.0`); file names, `DisplayVersion` and the manifest
+keep the full semver.
+
 ## GitHub Actions release workflow
 
 `.github/workflows/release.yml`: pushing tag `v<version>` (must
@@ -198,6 +234,19 @@ suite, a `veyhost-app` compile check and packaging sanity checks
 a `make-manifest.py` smoke run). Per-OS installer packaging still
 only runs in the release workflow.
 
+Supply chain (issue #65): every GitHub Action is pinned to a full
+commit SHA (version in the trailing comment), runner images are
+pinned (no `*-latest`), the Rust toolchain is pinned in
+`rust-toolchain.toml`, WiX (5.0.2) and NSIS (3.11.0) are pinned in
+the release workflow, and `appimagetool` is pinned to an exact
+release with a SHA-256 verified on download and cache reuse in
+`packaging/linux/build-linux.sh` (never the `continuous`
+channel). `.github/dependabot.yml` proposes weekly grouped bumps
+for Actions, Cargo and pub; CI runs `cargo audit` (RustSec) and
+`cargo deny check advisories licenses sources` (policy:
+`deny.toml` — permissive licenses, crates.io only). Bump pins
+deliberately, one at a time, and let CI verify.
+
 Required repo configuration before the first real release:
 
 - `secrets.VEYHOST_UPDATE_SIGNING_KEY` — base64 Ed25519 private key
@@ -211,12 +260,6 @@ Required repo configuration before the first real release:
 
 ## Honest limits (Windows / macOS)
 
-- **Not built or run here.** This stage was developed on Linux:
-  the Linux artifacts are really built and verified; the Windows
-  MSI/NSIS definitions, PowerShell packaging, macOS bundle/DMG
-  script, and the release workflow are written and reviewed but
-  have **not executed on Windows/macOS or in CI yet**. First CI
-  run / first run on sooz's Windows PC is the real test.
 - **No code signing yet.** There is no Authenticode certificate and
   no Apple Developer ID: Windows installers are unsigned
   (SmartScreen warning) and the macOS bundle is ad-hoc signed, not
@@ -224,7 +267,19 @@ Required repo configuration before the first real release:
   Open is the workaround). The scripts already accept
   `SIGN_CERT_THUMBPRINT` (Windows, signtool) and
   `SIGN_IDENTITY`/`NOTARY_PROFILE` (macOS, codesign + notarytool)
-  so wiring real certificates is configuration, not code.
+  so wiring real certificates is configuration, not code. Users
+  are told this up front: the README download section and every
+  GitHub Release (`.github/release-notes.md`, prepended by the
+  release workflow) carry the SmartScreen/Gatekeeper/Android
+  debug-key warnings and the `SHA256SUMS.txt` verification step
+  (issue #64). Update those the day real signing lands.
+- **Published assets are allowlisted** (issue #63):
+  `packaging/release-assets.py` defines exactly what a release
+  contains per platform; `.wixpdb`, stray files and per-platform
+  checksum files fail the workflow. One `SHA256SUMS.txt` covers
+  the whole release. The bare `-portable` binaries are published
+  deliberately — they are the portable self-update artifacts in
+  the signed manifest — and the release notes say so.
 - **Update apply on Windows/macOS is untested on those OSes.** The
   rename-aside replace is the standard technique and is tested on
   Linux, but the running-exe rename, MSI/NSIS hand-off, and DMG

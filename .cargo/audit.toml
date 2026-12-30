@@ -1,0 +1,8 @@
+# cargo-audit exceptions (issue #65). Keep in sync with the
+# ignore list in deny.toml, which carries the full reasoning.
+# RUSTSEC-2026-0740: zbus 6.9 via GPUI -> oo7 -> ashpd 0.14.3
+# pins zbus <6.10, so the fix cannot be selected yet; reachable
+# only through the local D-Bus session bus. Remove as soon as
+# upstream allows zbus >=6.10.
+[advisories]
+ignore = ["RUSTSEC-2026-0740"]

@@ -61,16 +61,35 @@ use veyhost_sync::{
     PushRequest, RecordEnvelope, RecordKind, VaultInfo, merge_json_fields,
 };
 use veyhost_vault::{EncryptedRecord, SecretKey, decrypt_record, encrypt_record, unwrap_vault_key};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::data::{TeamIdentity, VaultData, VaultSettings};
 use crate::{Result as StoreResult, StoreError, UnlockedVault};
 
 pub use veyhost_sync::DEFAULT_SERVER_URL;
 
+/// Scrub every string inside a JSON value (issue #58). Record
+/// JSON can carry passwords/keys (identity records), so sync
+/// bookkeeping that holds it zeroizes on drop instead of leaving
+/// plaintext copies in freed heap.
+pub(crate) fn zeroize_json(value: &mut serde_json::Value) {
+    match value {
+        serde_json::Value::String(s) => s.zeroize(),
+        serde_json::Value::Array(items) => items.iter_mut().for_each(zeroize_json),
+        serde_json::Value::Object(map) => {
+            for (mut key, value) in std::mem::take(map) {
+                key.zeroize();
+                let mut value = value;
+                zeroize_json(&mut value);
+            }
+        }
+        _ => {}
+    }
+}
+
 /// Per-record sync bookkeeping. `base` is the last JSON both sides
 /// agreed on (`None` = agreed deleted / never existed on the server).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct RecordSyncState {
     pub kind: RecordKind,
     pub revision: u64,
@@ -86,7 +105,7 @@ pub struct RecordSyncState {
 /// One field both sides changed differently. Values are kept for the
 /// conflict UI; secret-looking fields are masked there, never here
 /// (this state lives inside the encrypted payload).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct FieldConflict {
     pub field: String,
     pub local: Option<serde_json::Value>,
@@ -98,7 +117,7 @@ pub struct FieldConflict {
 /// currently in the vault); resolving "theirs" rewrites the
 /// conflicted fields from `remote`, resolving "mine" keeps `merged`.
 /// Either way the auto-merged disjoint fields survive.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct SyncConflict {
     pub id: Uuid,
     pub kind: RecordKind,
@@ -108,6 +127,73 @@ pub struct SyncConflict {
     pub merged: Option<serde_json::Value>,
     pub remote: Option<serde_json::Value>,
     pub server_revision: u64,
+}
+
+impl std::fmt::Debug for RecordSyncState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // `base` is record JSON and can contain secrets (#58).
+        f.debug_struct("RecordSyncState")
+            .field("kind", &self.kind)
+            .field("revision", &self.revision)
+            .field("base", &self.base.as_ref().map(|_| "[redacted]"))
+            .field("needs_reencrypt", &self.needs_reencrypt)
+            .finish()
+    }
+}
+
+impl Drop for RecordSyncState {
+    fn drop(&mut self) {
+        if let Some(base) = &mut self.base {
+            zeroize_json(base);
+        }
+    }
+}
+
+impl std::fmt::Debug for FieldConflict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FieldConflict")
+            .field("field", &self.field)
+            .field("local", &self.local.as_ref().map(|_| "[redacted]"))
+            .field("remote", &self.remote.as_ref().map(|_| "[redacted]"))
+            .finish()
+    }
+}
+
+impl Drop for FieldConflict {
+    fn drop(&mut self) {
+        if let Some(local) = &mut self.local {
+            zeroize_json(local);
+        }
+        if let Some(remote) = &mut self.remote {
+            zeroize_json(remote);
+        }
+    }
+}
+
+impl std::fmt::Debug for SyncConflict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SyncConflict")
+            .field("id", &self.id)
+            .field("kind", &self.kind)
+            .field("label", &self.label)
+            .field("fields", &self.fields)
+            .field("merged", &self.merged.as_ref().map(|_| "[redacted]"))
+            .field("remote", &self.remote.as_ref().map(|_| "[redacted]"))
+            .field("server_revision", &self.server_revision)
+            .finish()
+    }
+}
+
+impl Drop for SyncConflict {
+    fn drop(&mut self) {
+        if let Some(merged) = &mut self.merged {
+            zeroize_json(merged);
+        }
+        if let Some(remote) = &mut self.remote {
+            zeroize_json(remote);
+        }
+        // `fields` zeroize via FieldConflict's own Drop.
+    }
 }
 
 /// Sync account + delta state, persisted inside the encrypted vault.
@@ -180,6 +266,15 @@ impl std::fmt::Debug for SyncState {
     }
 }
 
+impl Drop for SyncState {
+    fn drop(&mut self) {
+        if let Some(token) = &mut self.token {
+            token.zeroize();
+        }
+        // records/conflicts zeroize their JSON via their own Drop.
+    }
+}
+
 impl SyncState {
     pub fn signed_in(&self) -> bool {
         self.token.is_some() && self.account_id.is_some()
@@ -241,6 +336,18 @@ pub struct SyncSnapshot {
     key: SecretKey,
     wrapped_key: veyhost_vault::WrappedVaultKey,
     recovery_wrapped: Option<EncryptedRecord>,
+}
+
+impl std::fmt::Debug for SyncSnapshot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // The snapshot is a full decrypted-vault clone for
+        // background sync (#58): never printable, and its data
+        // zeroizes on drop through the secret types it contains.
+        f.debug_struct("SyncSnapshot")
+            .field("vault_id", &self.vault_id)
+            .field("data", &self.data)
+            .finish_non_exhaustive()
+    }
 }
 
 impl SyncSnapshot {
@@ -1303,8 +1410,10 @@ impl SyncSnapshot {
     }
 
     /// Passkey sign-in (issue #3): request a login ticket, hand the
-    /// browser URL to `open_browser` (the app opens the system
-    /// browser; WebAuthn runs on the server's origin there), poll
+    /// browser URL and the confirmation code the user must type
+    /// into that page to `open_browser` (the app opens the system
+    /// browser and shows the code; WebAuthn runs on the server's
+    /// origin there), poll
     /// until the ceremony completes or the ticket expires, then run
     /// the exact same device-binding + sync as password sign-in.
     /// The account password is not involved and remains available
@@ -1313,7 +1422,7 @@ impl SyncSnapshot {
         &mut self,
         server_url: &str,
         device_name: &str,
-        open_browser: impl FnOnce(&str) -> std::result::Result<(), String>,
+        open_browser: impl FnOnce(&str, &str) -> std::result::Result<(), String>,
     ) -> Result<SignInOutcome> {
         let server_url = normalize_server_url(server_url)?;
         self.data.sync.server_url = server_url.clone();
@@ -1322,7 +1431,11 @@ impl SyncSnapshot {
             .passkey_login_ticket()
             .await
             .map_err(map_client_err)?;
-        open_browser(&format!("{server_url}{}", ticket.browser_url)).map_err(SyncError::Invalid)?;
+        open_browser(
+            &format!("{server_url}{}", ticket.browser_url),
+            &ticket.confirm_code,
+        )
+        .map_err(SyncError::Invalid)?;
         let status = poll_passkey_ticket(&client, &ticket).await?;
         let auth = status.auth.ok_or_else(|| {
             SyncError::Invalid("passkey login completed without a session".into())
@@ -1338,7 +1451,7 @@ impl SyncSnapshot {
     pub async fn enroll_passkey(
         &self,
         label: &str,
-        open_browser: impl FnOnce(&str) -> std::result::Result<(), String>,
+        open_browser: impl FnOnce(&str, &str) -> std::result::Result<(), String>,
     ) -> Result<()> {
         let token = self.token()?;
         let client = self.client()?;
@@ -1346,10 +1459,10 @@ impl SyncSnapshot {
             .passkey_enroll_ticket(&token, label)
             .await
             .map_err(map_client_err)?;
-        open_browser(&format!(
-            "{}{}",
-            self.data.sync.server_url, ticket.browser_url
-        ))
+        open_browser(
+            &format!("{}{}", self.data.sync.server_url, ticket.browser_url),
+            &ticket.confirm_code,
+        )
         .map_err(SyncError::Invalid)?;
         poll_passkey_ticket(&client, &ticket).await?;
         Ok(())

@@ -434,7 +434,10 @@ impl Terminal {
                     let char_len = query.chars().count();
                     // Segment the match per visual line.
                     let mut segments: Vec<SearchMatch> = Vec::new();
-                    for &(line, col) in &cells[char_index..char_index + char_len] {
+                    for &(line, col) in cells
+                        .get(char_index..char_index.saturating_add(char_len))
+                        .unwrap_or(&[])
+                    {
                         match segments.last_mut() {
                             Some(segment)
                                 if segment.line == line && segment.col + segment.len == col =>

@@ -28,6 +28,7 @@
 //!   with its target in listings.
 
 mod client;
+pub mod editor;
 mod local;
 mod transfer;
 
@@ -37,7 +38,8 @@ pub use local::{
 };
 pub use transfer::{
     ConflictDecision, ConflictInfo, ConflictResolver, Direction, TransferControl,
-    TransferFileError, TransferOutcome, TransferProgress, TransferSpec, run_transfer,
+    TransferFileError, TransferOutcome, TransferProgress, TransferSpec, run_remote_transfer,
+    run_transfer,
 };
 
 use russh_sftp::client::error::Error as ProtoError;

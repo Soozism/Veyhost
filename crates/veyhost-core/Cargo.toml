@@ -3,6 +3,7 @@ name = "veyhost-core"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
 description = "Veyhost domain model: hosts, groups, identities, snippets, tunnels, vaults, workspaces"
 
 [dependencies]
@@ -10,6 +11,7 @@ serde.workspace = true
 thiserror.workspace = true
 uuid.workspace = true
 chrono.workspace = true
+zeroize.workspace = true
 
 [dev-dependencies]
 serde_json.workspace = true

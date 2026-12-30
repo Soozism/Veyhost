@@ -1,6 +1,6 @@
 //! Inspector pane and status bar.
 
-use gpui::{Context, Div, FontWeight, SharedString, Stateful, div, prelude::*, px, rgb};
+use gpui::{Context, Div, FontWeight, SharedString, div, prelude::*, px, rgb};
 use gpui_kit_assets::IconName;
 
 use crate::charts;
@@ -12,16 +12,15 @@ use crate::theme::*;
 impl Shell {
     // ---------- inspector ----------
 
-    pub(crate) fn inspector(&self, cx: &mut Context<Self>) -> Stateful<gpui::Div> {
+    pub(crate) fn inspector(&self, cx: &mut Context<Self>) -> Div {
         // Issue 3: on the real Docker tab the inspector is
         // narrower and starts closed (shell decides visibility);
         // other tabs keep the established 296px pane.
         let docker_real = self.tab == Tab::Docker;
-        let base = div()
-            .id("inspector-pane")
-            .flex()
-            .flex_col()
-            .overflow_y_scroll()
+        // Frame: fixed width, full height, chrome. Content:
+        // padding/gap, laid out at natural height so its cards
+        // overflow and scroll instead of shrinking (issue #121).
+        let frame = div()
             .min_h(px(0.))
             .max_h_full()
             .w(px(if docker_real { 272. } else { 296. }))
@@ -29,22 +28,24 @@ impl Shell {
             .h_full()
             .bg(sidebar_bg())
             .border_l_1()
-            .border_color(stroke())
-            .p_4()
-            .gap_3();
+            .border_color(stroke());
+        let base = div().flex().flex_col().p_4().gap_3();
 
         let Some(host) = self.host() else {
-            return base
-                .items_center()
-                .justify_center()
-                .child(icon(IconName::PanelRight, 30., text_faint()))
-                .child(
-                    div()
-                        .text_size(px(12.5))
-                        .text_color(rgb(text_muted()))
-                        .text_center()
-                        .child("Select a host to see its details here."),
-                );
+            return scroll_area(
+                &self.scroll_state("inspector-pane"),
+                frame,
+                base.items_center()
+                    .justify_center()
+                    .child(icon(IconName::PanelRight, 30., text_faint()))
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .text_color(rgb(text_muted()))
+                            .text_center()
+                            .child("Select a host to see its details here."),
+                    ),
+            );
         };
 
         // Inspector follows context: container details on the Docker tab,
@@ -351,7 +352,7 @@ impl Shell {
         }
         // Actions sit directly under the content they act on.
         if let Some(host_id) = host.id {
-            return panel.child(
+            panel = panel.child(
                 div()
                     .flex()
                     .gap_2()
@@ -384,7 +385,7 @@ impl Shell {
                     ),
             );
         }
-        panel
+        scroll_area(&self.scroll_state("inspector-pane"), frame, panel)
     }
 
     // ---------- status bar ----------

@@ -26,7 +26,7 @@ use veyhost_store::{
     SignInOutcome, SyncError, SyncReport, SyncSnapshot, UnlockedVault, VaultData, VaultInfo,
     merge_snapshot_data, resolve_team_conflict, sharing_key_fingerprint,
 };
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::components::*;
 use crate::forms::{form_field, visibility_toggle};
@@ -69,6 +69,10 @@ pub(crate) enum SyncTaskResult {
         baseline: VaultData,
         data: VaultData,
     },
+    /// Confirmation code to show while a passkey ceremony waits in
+    /// the browser (issue #54); the ceremony is still running, so
+    /// this does not clear the busy state.
+    PasskeyCode(String),
     /// Passkey list refresh / enroll / delete (issue #3); the string
     /// is an optional success notice.
     Passkeys {
@@ -102,6 +106,12 @@ pub(crate) enum KeyConfirmKind {
         vault_id: Uuid,
     },
     PinMember {
+        vault_id: Uuid,
+        account_id: Uuid,
+    },
+    /// Re-wrap the team key for a member's recovered sharing
+    /// key (issue #56).
+    Rewrap {
         vault_id: Uuid,
         account_id: Uuid,
     },
@@ -171,9 +181,20 @@ pub(crate) struct SyncUi {
     pub confirm_key: Option<(KeyConfirmKind, MemberKeyCheck)>,
     /// (account, email) awaiting forget-pin confirmation (#44).
     pub confirm_forget_pin: Option<(Uuid, String)>,
+    /// Sharing-key recovery awaiting confirmation (#56).
+    pub confirm_recover_sharing: bool,
     pub last_attempt: Option<Instant>,
     pub tx: mpsc::Sender<SyncTaskResult>,
     pub rx: mpsc::Receiver<SyncTaskResult>,
+}
+
+impl Drop for SyncUi {
+    fn drop(&mut self) {
+        // Issue #58: form passwords scrubbed on drop, not only
+        // on submit/lock paths.
+        self.account_password.zeroize();
+        self.master_password.zeroize();
+    }
 }
 
 impl Default for SyncUi {
@@ -211,6 +232,7 @@ impl Default for SyncUi {
             confirm_cancel_invite: None,
             confirm_key: None,
             confirm_forget_pin: None,
+            confirm_recover_sharing: false,
             last_attempt: None,
             tx,
             rx,
@@ -252,6 +274,7 @@ impl SyncUi {
         self.confirm_cancel_invite = None;
         self.confirm_key = None;
         self.confirm_forget_pin = None;
+        self.confirm_recover_sharing = false;
         self.error = None;
         self.notice = None;
         self.offline = false;
@@ -386,14 +409,14 @@ impl Shell {
         let server_url = self.sync_ui.server_url.trim().to_string();
         let email = self.sync_ui.email.trim().to_string();
         let device_name = self.sync_ui.device_name.trim().to_string();
-        let account_password = std::mem::take(&mut self.sync_ui.account_password);
+        let account_password = Zeroizing::new(std::mem::take(&mut self.sync_ui.account_password));
         self.sync_ui.show_account_password = false;
         if email.is_empty() || account_password.is_empty() {
             self.sync_ui.error = Some("Enter your email and account password.".into());
             return;
         }
-        if register && account_password.chars().count() < 10 {
-            self.sync_ui.error = Some("Account password must be at least 10 characters.".into());
+        if register && account_password.chars().count() < 12 {
+            self.sync_ui.error = Some("Account password must be at least 12 characters.".into());
             return;
         }
         let baseline = vault.data.clone();
@@ -471,9 +494,13 @@ impl Shell {
         );
         self.sync_ui.last_attempt = Some(Instant::now());
         let tx = self.sync_ui.tx.clone();
+        let tx_code = tx.clone();
         runtime().spawn(async move {
             let outcome = snapshot
-                .sign_in_with_passkey(&server_url, &device_name, open_in_browser)
+                .sign_in_with_passkey(&server_url, &device_name, move |url, code| {
+                    let _ = tx_code.send(SyncTaskResult::PasskeyCode(code.to_string()));
+                    open_in_browser(url)
+                })
                 .await
                 .map_err(SyncFailure::from);
             let _ = tx.send(SyncTaskResult::SignIn {
@@ -505,9 +532,15 @@ impl Shell {
                 .into(),
         );
         let tx = self.sync_ui.tx.clone();
+        let tx_code = tx.clone();
         runtime().spawn(async move {
             let outcome = async {
-                snapshot.enroll_passkey(&label, open_in_browser).await?;
+                snapshot
+                    .enroll_passkey(&label, move |url, code| {
+                        let _ = tx_code.send(SyncTaskResult::PasskeyCode(code.to_string()));
+                        open_in_browser(url)
+                    })
+                    .await?;
                 let passkeys = snapshot.list_passkeys().await?;
                 Ok::<_, SyncError>((
                     passkeys,
@@ -610,7 +643,7 @@ impl Shell {
             self.sync_ui.error = Some("Sign in again before adopting the vault.".into());
             return;
         };
-        let master_password = std::mem::take(&mut self.sync_ui.master_password);
+        let master_password = Zeroizing::new(std::mem::take(&mut self.sync_ui.master_password));
         self.sync_ui.show_master_password = false;
         if master_password.is_empty() {
             self.sync_ui.error = Some(
@@ -863,6 +896,13 @@ impl Shell {
                         }
                         Err(failure) => self.handle_sync_failure(failure),
                     }
+                }
+                SyncTaskResult::PasskeyCode(code) => {
+                    // Ceremony still running in the browser.
+                    self.sync_ui.busy = true;
+                    self.sync_ui.notice = Some(format!(
+                        "Enter confirmation code {code} on the passkey page in your browser, then confirm there and return here."
+                    ));
                 }
                 SyncTaskResult::Passkeys { outcome } => match outcome {
                     Ok((passkeys, notice)) => {
@@ -1900,6 +1940,52 @@ impl Shell {
         );
     }
 
+    /// Re-wrap step 1: show the member's (recovered) key
+    /// fingerprint for confirmation before wrapping (#56).
+    pub fn team_rewrap_member(&mut self, vault_id: Uuid, account_id: Uuid) {
+        let kind = KeyConfirmKind::Rewrap {
+            vault_id,
+            account_id,
+        };
+        self.key_check_task(
+            "Checking member key",
+            kind,
+            move |mut snapshot| async move {
+                let outcome = snapshot
+                    .prepare_pin_member_key(vault_id, account_id)
+                    .await
+                    .map_err(SyncFailure::from);
+                (snapshot, outcome)
+            },
+        );
+    }
+
+    /// Sharing-key recovery (#56): replace the published sharing
+    /// key with a fresh identity. Team vaults stay locked until
+    /// an owner/admin of each re-wraps its key for the new
+    /// fingerprint shown in the notice.
+    pub fn team_recover_sharing(&mut self) {
+        self.sync_ui.confirm_recover_sharing = false;
+        self.team_task("Replacing sharing key", move |mut snapshot| async move {
+            let outcome = async {
+                let fingerprint = snapshot.recover_sharing_identity().await?;
+                // Push the new identity record to other devices;
+                // team vaults will report they cannot unwrap until
+                // re-wrapped, which is expected, not fatal here.
+                let _ = snapshot.sync_now().await;
+                Ok::<_, SyncError>(format!(
+                    "Sharing key replaced. New fingerprint: {fingerprint}. \
+                     Read it to an owner or admin of each team vault and ask \
+                     them to use Re-wrap key for you; vaults stay locked \
+                     until then."
+                ))
+            }
+            .await
+            .map_err(SyncFailure::from);
+            (snapshot, outcome)
+        });
+    }
+
     /// The user confirmed the fingerprint matches what the key
     /// owner read to them out-of-band: run the authorized action
     /// with exactly that fingerprint. The store re-fetches the key
@@ -1956,6 +2042,24 @@ impl Shell {
                         .pin_member_key(vault_id, account_id, &fingerprint)
                         .await
                         .map(|()| format!("Pinned {email}'s sharing key on this device."))
+                        .map_err(SyncFailure::from);
+                    (snapshot, outcome)
+                });
+            }
+            KeyConfirmKind::Rewrap {
+                vault_id,
+                account_id,
+            } => {
+                self.team_task("Re-wrapping team key", move |mut snapshot| async move {
+                    let outcome = snapshot
+                        .rewrap_member_key(vault_id, account_id, &fingerprint)
+                        .await
+                        .map(|()| {
+                            format!(
+                                "Team key re-wrapped for {email}'s recovered sharing \
+                                 key and pinned. They can sync this vault again."
+                            )
+                        })
                         .map_err(SyncFailure::from);
                     (snapshot, outcome)
                 });
@@ -2133,7 +2237,9 @@ impl Shell {
                      their X25519 sharing key. The server stores only ciphertext, \
                      member emails and roles — never the vault name, hosts or secrets. \
                      Owner and Admin manage members, Editor changes records, Viewer \
-                     is read-only (enforced here and on the server). Removing a member \
+                     is read-only (enforced here and on the server; every member \
+                     holds the same vault key, so read-only is an access rule, not \
+                     separate cryptography). Removing or demoting a member \
                      rotates the key and re-encrypts every record.",
                 ),
         );
@@ -2180,6 +2286,77 @@ impl Shell {
             );
         }
 
+        // Sharing-key recovery (issue #56).
+        if !self.sync_ui.confirm_recover_sharing {
+            card = card.child(
+                div().flex().child(
+                    action_button(
+                        "team-recover-sharing",
+                        IconName::KeyRound,
+                        "Lost your sharing secret? Replace sharing key…",
+                        ButtonVariant::Secondary,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.sync_ui.confirm_recover_sharing = true;
+                        cx.notify();
+                    })),
+                ),
+            );
+        } else {
+            card = card.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .p_3()
+                    .rounded(px(radius::CONTROL))
+                    .border_1()
+                    .border_color(tint(danger(), 0.55))
+                    .bg(tint(danger(), 0.08))
+                    .child(div().text_size(px(type_scale::META)).child(
+                        "Replace your sharing key with a fresh one? Only do this if \
+                         the old secret is lost. Every team vault stays locked \
+                         until an owner or admin re-wraps its key for your new \
+                         fingerprint. If the old secret may be compromised, ask \
+                         to be removed and re-invited instead — that rotates \
+                         every vault key.",
+                    ))
+                    .child(
+                        div()
+                            .flex()
+                            .gap_2()
+                            .child(
+                                action_button(
+                                    "team-recover-sharing-confirm",
+                                    IconName::KeyRound,
+                                    "Replace sharing key",
+                                    ButtonVariant::Danger,
+                                )
+                                .on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        this.team_recover_sharing();
+                                        cx.notify();
+                                    },
+                                )),
+                            )
+                            .child(
+                                action_button(
+                                    "team-recover-sharing-cancel",
+                                    IconName::X,
+                                    "Cancel",
+                                    ButtonVariant::Secondary,
+                                )
+                                .on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        this.sync_ui.confirm_recover_sharing = false;
+                                        cx.notify();
+                                    },
+                                )),
+                            ),
+                    ),
+            );
+        }
+
         // Fingerprint confirmation (issue #44): the gate before an
         // invite wraps the team key, an accept trusts the inviter,
         // or a member key is pinned. A changed key offers no
@@ -2201,6 +2378,10 @@ impl Shell {
                 KeyConfirmKind::PinMember { .. } => (
                     format!("Verify {}'s key before pinning", check.email),
                     "Fingerprint matches — pin key",
+                ),
+                KeyConfirmKind::Rewrap { .. } => (
+                    format!("Verify {}'s recovered key before re-wrapping", check.email),
+                    "Fingerprint matches — re-wrap and pin",
                 ),
             };
             let changed = matches!(check.pin_status, PinStatus::Changed { .. });
@@ -2850,6 +3031,20 @@ impl Shell {
                     );
                 }
             }
+            if !is_me && member.public_key_b64.is_some() && state.role.can_manage_members() {
+                row = row.child(
+                    action_button(
+                        ("team-member-rewrap", index),
+                        IconName::KeyRound,
+                        "Re-wrap key",
+                        ButtonVariant::Secondary,
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.team_rewrap_member(selected, account_id);
+                        cx.notify();
+                    })),
+                );
+            }
             // Role change buttons for every role the actor may
             // assign to this member (confirm before applying).
             if !is_me {
@@ -2995,7 +3190,13 @@ impl Shell {
                         "Change {target_email} from {} to {}?{}",
                         member.role.label(),
                         new_role.label(),
-                        if new_role == TeamRole::Viewer {
+                        if new_role < member.role
+                            && member.status == MemberStatus::Active
+                        {
+                            " The vault key will be rotated and every record \
+                             re-encrypted, so the key they hold now cannot \
+                             decrypt or change anything written after this."
+                        } else if new_role == TeamRole::Viewer {
                             " They keep read access and can still connect to shared \
                              hosts, but can no longer change records."
                         } else if new_role.can_manage_members() {

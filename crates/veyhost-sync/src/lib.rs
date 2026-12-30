@@ -30,6 +30,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use veyhost_vault::{EncryptedRecord, MemberWrappedKey, WrappedVaultKey};
+use zeroize::Zeroize;
 
 pub mod client;
 
@@ -216,6 +217,21 @@ pub struct AuthResponse {
     pub token: String,
 }
 
+// Issue #58: secret-bearing protocol types redact Debug and
+// zeroize on drop; a logged request/response must not leak the
+// account password, session token or passkey poll secret.
+impl Drop for Credentials {
+    fn drop(&mut self) {
+        self.password.zeroize();
+    }
+}
+
+impl Drop for AuthResponse {
+    fn drop(&mut self) {
+        self.token.zeroize();
+    }
+}
+
 /// Register (or re-bind) this device. `device_id` is sent when the
 /// device already has one so re-login does not mint a duplicate; the
 /// server rejects ids owned by another account or already revoked.
@@ -279,23 +295,31 @@ pub struct VaultListResponse {
 // WebAuthn runs in the user's browser on the sync server's own
 // origin (the desktop app has no WebAuthn API). The app asks the
 // server for a short-lived, single-use ticket, opens
-// `{server}/passkey?ticket=…` in the system browser, and polls with
-// a secret only the app knows. The browser page performs
+// `{server}/passkey#ticket=…` in the system browser, and polls with
+// a secret only the app knows. The ticket rides in the URL
+// fragment (never sent to the server, so never logged), and the
+// browser page additionally requires the confirmation code shown
+// in the app, so holding the link alone cannot complete or hijack
+// the ceremony (issue #54). The browser page performs
 // `navigator.credentials.create/get`; the server verifies the
 // attestation/assertion itself. Password login remains available.
 
 /// A passkey ceremony ticket handed to the desktop app. `browser_url`
 /// is a path on the sync server; the app opens `server + browser_url`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct PasskeyTicketResponse {
     pub ticket_id: Uuid,
     /// Secret the app presents when polling; never put in the URL.
     pub poll_secret: String,
     pub browser_url: String,
+    /// Six-digit code the app shows the user; the browser page must
+    /// enter it before options/verify. Never put in the URL.
+    #[serde(default)]
+    pub confirm_code: String,
     pub expires_in_secs: u64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct PasskeyPollRequest {
     pub poll_secret: String,
 }
@@ -304,13 +328,57 @@ pub struct PasskeyPollRequest {
 /// On a completed login ticket, `auth` + `email` carry the new
 /// session exactly like password login; the ticket is then deleted
 /// server-side, so the session is handed out exactly once.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct PasskeyStatusResponse {
     pub status: String,
     #[serde(default)]
     pub auth: Option<AuthResponse>,
     #[serde(default)]
     pub email: Option<String>,
+}
+
+impl std::fmt::Debug for PasskeyTicketResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PasskeyTicketResponse")
+            .field("ticket_id", &self.ticket_id)
+            .field("poll_secret", &"[redacted]")
+            .field("browser_url", &"[redacted]")
+            .field("confirm_code", &"[redacted]")
+            .field("expires_in_secs", &self.expires_in_secs)
+            .finish()
+    }
+}
+
+impl Drop for PasskeyTicketResponse {
+    fn drop(&mut self) {
+        self.poll_secret.zeroize();
+        self.browser_url.zeroize();
+        self.confirm_code.zeroize();
+    }
+}
+
+impl std::fmt::Debug for PasskeyPollRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PasskeyPollRequest")
+            .field("poll_secret", &"[redacted]")
+            .finish()
+    }
+}
+
+impl Drop for PasskeyPollRequest {
+    fn drop(&mut self) {
+        self.poll_secret.zeroize();
+    }
+}
+
+impl std::fmt::Debug for PasskeyStatusResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PasskeyStatusResponse")
+            .field("status", &self.status)
+            .field("auth", &self.auth)
+            .field("email", &self.email)
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -341,6 +409,18 @@ pub struct PasskeyListResponse {
 /// and data layer refuse edits a Viewer cannot make) and again on
 /// the server (a Viewer push is rejected even from a raw client),
 /// because the server is the only side every member must go through.
+///
+/// Trust model, honestly (issue #56): every active member holds the
+/// same symmetric team key, so read access is cryptographic but
+/// *write* restriction is not — a Viewer who extracts the key could
+/// forge record ciphertext that only the server's role check (and
+/// honest clients refusing to originate such edits) stops. There is
+/// no per-member record signing yet, so a malicious server colluding
+/// with a Viewer could inject forged records. Demoting an active
+/// member therefore rotates the key (see [`ChangeRoleRequest`]) so
+/// the demoted member's old-epoch key decrypts nothing new beyond
+/// what their new role is served, and removing a member rotates
+/// without re-wrapping for them at all.
 ///
 /// - `Owner`: everything, including inviting Admins and removing
 ///   anyone. Exactly one per vault; ownership transfer is not in
@@ -427,6 +507,15 @@ pub enum MemberStatus {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PublishSharingKeyRequest {
     pub public_key_b64: String,
+    /// Explicit recovery (issue #56): replace a different published
+    /// key even though memberships exist. Without this, a different
+    /// key is refused, so a fresh device that has not yet pulled
+    /// the synced sharing identity cannot silently clobber it.
+    /// Replacement alone grants nothing — every wrapped team key
+    /// still addresses the old key until an owner/admin re-wraps
+    /// for the new one after fingerprint verification.
+    #[serde(default)]
+    pub replace_existing: bool,
 }
 
 /// Result of looking an account up by email for an invite. Only the
@@ -437,6 +526,9 @@ pub struct SharingKeyResponse {
     pub account_id: Uuid,
     pub email: String,
     pub public_key_b64: String,
+    /// True when this publish replaced a different key (recovery).
+    #[serde(default)]
+    pub replaced: bool,
 }
 
 /// Create a team vault. `wrapped_key` is the new team vault key
@@ -504,9 +596,40 @@ pub struct InviteMemberRequest {
     pub wrapped_key: MemberWrappedKey,
 }
 
+/// Change a member's role. Demoting an *active* member must carry
+/// a key rotation (`rotation`, same payload as member removal but
+/// wrapping for every member including the demoted one): the
+/// demoted member already holds the current team key, so without
+/// rotation their old key would keep decrypting — and forging —
+/// at the old privilege level indefinitely (issue #56). The
+/// server refuses an active demotion without rotation, and
+/// refuses rotation on a promotion/invite change. Promotions and
+/// invited-member role changes need no rotation: no key was held
+/// at a higher privilege.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChangeRoleRequest {
     pub role: Role,
+    #[serde(default)]
+    pub rotation: Option<RemoveMemberRequest>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChangeRoleResponse {
+    pub info: TeamVaultInfo,
+    /// Present when the change was a demotion with rotation.
+    #[serde(default)]
+    pub rotation: Option<RemoveMemberResponse>,
+}
+
+/// Re-wrap the current team key for one member's (recovered)
+/// sharing key (issue #56). The caller must be an active
+/// owner/admin, must have verified the member's new fingerprint
+/// out-of-band, and wraps client-side; the server only stores the
+/// blob. This is for a *lost* sharing secret: if the old secret
+/// may be compromised, remove the member instead, which rotates.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RewrapMemberKeyRequest {
+    pub wrapped_key: MemberWrappedKey,
 }
 
 /// One remaining member's copy of the rotated vault key.
@@ -757,5 +880,33 @@ mod tests {
         assert!(!Role::Admin.can_remove(Role::Admin));
         assert!(!Role::Owner.can_remove(Role::Owner));
         assert!(!Role::Editor.can_remove(Role::Viewer));
+    }
+    #[test]
+    fn secret_debug_is_redacted() {
+        // Issue #58.
+        let creds = Credentials {
+            email: "a@example.com".into(),
+            password: "account-secret".into(),
+        };
+        assert!(!format!("{creds:?}").contains("account-secret"));
+        let auth = AuthResponse {
+            account_id: Uuid::new_v4(),
+            token: "bearer-secret".into(),
+        };
+        assert!(!format!("{auth:?}").contains("bearer-secret"));
+        let ticket = PasskeyTicketResponse {
+            ticket_id: Uuid::new_v4(),
+            poll_secret: "poll-secret".into(),
+            browser_url: "/passkey?ticket=abc".into(),
+            confirm_code: "123456".into(),
+            expires_in_secs: 60,
+        };
+        let shown = format!("{ticket:?}");
+        assert!(!shown.contains("poll-secret"), "{shown}");
+        assert!(!shown.contains("ticket=abc"), "{shown}");
+        let poll = PasskeyPollRequest {
+            poll_secret: "poll-secret".into(),
+        };
+        assert!(!format!("{poll:?}").contains("poll-secret"));
     }
 }

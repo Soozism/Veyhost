@@ -19,7 +19,7 @@ use ssh_key::PrivateKey;
 use ssh_key::private::{Ed25519Keypair, KeypairData};
 use veyhost_sftp::{
     ConflictDecision, ConflictResolver, Direction, SftpClient, SftpError, TransferControl,
-    TransferSpec, run_transfer,
+    TransferSpec, run_remote_transfer, run_transfer,
 };
 use veyhost_ssh::{ConnectParams, SshAuth, SshConnection, TrustAllKeys};
 use zeroize::Zeroizing;
@@ -844,4 +844,135 @@ async fn download_from_malicious_server_is_contained() {
         .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
         .collect();
     assert_eq!(names, ["good.txt"]);
+}
+
+/// Issue #124: server -> server transfer between two real
+/// (in-process) SFTP servers: recursive copy with checksum,
+/// conflict skip, and resume of a partial destination.
+#[tokio::test(flavor = "multi_thread")]
+async fn remote_to_remote_copy_skip_and_resume() {
+    let src_root = temp_dir("peer-src");
+    let dst_root = temp_dir("peer-dst");
+    std::fs::create_dir_all(src_root.join("tree/nested")).unwrap();
+    std::fs::create_dir_all(dst_root.join("inbox")).unwrap();
+    let big: Vec<u8> = (0..200_000u32).map(|i| (i % 241) as u8).collect();
+    std::fs::write(src_root.join("tree/big.bin"), &big).unwrap();
+    std::fs::write(src_root.join("tree/nested/hello.txt"), b"peer hello").unwrap();
+
+    let src = connect_client(start_server(src_root.clone()).await).await;
+    let dst = connect_client(start_server(dst_root.clone()).await).await;
+    let control = TransferControl::new();
+    let spec = TransferSpec {
+        direction: Direction::RemoteToRemote,
+        sources: vec!["/tree".into()],
+        dest_dir: "/inbox".into(),
+    };
+    let outcome = run_remote_transfer(
+        &src,
+        &dst,
+        &spec,
+        &control,
+        &mut |_| {},
+        &mut resolver(ConflictDecision::Overwrite),
+    )
+    .await
+    .unwrap();
+    assert_eq!(outcome.files_done, 2, "errors: {:?}", outcome.errors);
+    assert!(outcome.errors.is_empty());
+    assert_eq!(
+        checksum(&std::fs::read(dst_root.join("inbox/tree/big.bin")).unwrap()),
+        checksum(&big)
+    );
+    assert_eq!(
+        std::fs::read(dst_root.join("inbox/tree/nested/hello.txt")).unwrap(),
+        b"peer hello"
+    );
+    assert_eq!(
+        outcome.summary(Direction::RemoteToRemote).split(' ').next(),
+        Some("Transferred")
+    );
+
+    // Conflict + Skip leaves the destination untouched.
+    std::fs::write(src_root.join("tree/nested/hello.txt"), b"changed").unwrap();
+    let outcome = run_remote_transfer(
+        &src,
+        &dst,
+        &spec,
+        &control,
+        &mut |_| {},
+        &mut resolver(ConflictDecision::Skip),
+    )
+    .await
+    .unwrap();
+    assert_eq!(outcome.files_skipped, 2, "errors: {:?}", outcome.errors);
+    assert_eq!(
+        std::fs::read(dst_root.join("inbox/tree/nested/hello.txt")).unwrap(),
+        b"peer hello"
+    );
+
+    // Resume appends at the partial size instead of restarting.
+    let partial = &big[..50_000];
+    std::fs::write(dst_root.join("inbox/tree/big.bin"), partial).unwrap();
+    let outcome = run_remote_transfer(
+        &src,
+        &dst,
+        &TransferSpec {
+            direction: Direction::RemoteToRemote,
+            sources: vec!["/tree/big.bin".into()],
+            dest_dir: "/inbox/tree".into(),
+        },
+        &control,
+        &mut |_| {},
+        &mut resolver(ConflictDecision::Resume),
+    )
+    .await
+    .unwrap();
+    assert_eq!(outcome.files_done, 1, "errors: {:?}", outcome.errors);
+    assert_eq!(
+        checksum(&std::fs::read(dst_root.join("inbox/tree/big.bin")).unwrap()),
+        checksum(&big)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn editor_read_write_round_trip_and_guards() {
+    let root = temp_dir("editor-root");
+    std::fs::write(root.join("app.toml"), "port = 8080\n").unwrap();
+    std::fs::write(root.join("blob.bin"), [0u8, 1, 2, 0, 3]).unwrap();
+    let big = vec![b'x'; veyhost_sftp::editor::MAX_EDITOR_BYTES + 1];
+    std::fs::write(root.join("big.log"), &big).unwrap();
+    let port = start_server(root.clone()).await;
+    let client = connect_client(port).await;
+
+    // Open, edit, save back: the server file changes in place.
+    let text = client.read_editor_text("/app.toml").await.unwrap();
+    assert_eq!(text, "port = 8080\n");
+    client
+        .write_editor_text("/app.toml", "port = 9090\n")
+        .await
+        .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(root.join("app.toml")).unwrap(),
+        "port = 9090\n"
+    );
+
+    // Guards refuse binary and oversized files by name.
+    let err = client.read_editor_text("/blob.bin").await.unwrap_err();
+    assert!(err.user_message().contains("binary"), "{err:?}");
+    let err = client.read_editor_text("/big.log").await.unwrap_err();
+    assert!(err.user_message().contains("in-app editor"), "{err:?}");
+    // A save past the cap is refused before writing.
+    let err = client
+        .write_editor_text(
+            "/app.toml",
+            &"y".repeat(veyhost_sftp::editor::MAX_EDITOR_BYTES + 1),
+        )
+        .await
+        .unwrap_err();
+    assert!(err.user_message().contains("in-app editor"), "{err:?}");
+    assert_eq!(
+        std::fs::read_to_string(root.join("app.toml")).unwrap(),
+        "port = 9090\n",
+        "refused save left the file untouched"
+    );
 }

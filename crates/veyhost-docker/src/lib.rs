@@ -277,6 +277,99 @@ where
     Err(last_refusal.expect("at least one accessible candidate was tried"))
 }
 
+/// A client from [`discover_cached`], with where its socket came
+/// from so the caller can persist a newly discovered path.
+#[derive(Debug)]
+pub struct CachedDiscovery {
+    pub client: DockerClient,
+    /// The socket path that answered; persist this per host.
+    pub socket_path: String,
+    /// True when the cached path answered and the probe never ran.
+    pub from_cache: bool,
+}
+
+/// Why [`discover_cached`] failed, and what the caller should do
+/// with its persisted cache.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiscoveryFailure {
+    /// User-facing message, already classified.
+    pub message: String,
+    /// True when the probe ran and no socket answered: the cached
+    /// path is stale (daemon removed, socket moved, permissions
+    /// changed) and should be cleared from the host record. False
+    /// when the probe itself could not run (SSH hiccup, timeout):
+    /// that says nothing about the socket, so the cache is kept
+    /// and the next reconnect tries it first again.
+    pub clear_cached_path: bool,
+}
+
+/// Discover with a per-host cached socket path (issue #120).
+///
+/// Reconnecting used to re-run the whole search — an exec-channel
+/// probe plus a `GET /version` per candidate — which is slow on
+/// high-latency servers. With a cache, the common case is a single
+/// `GET /version` straight to the remembered socket (still verified
+/// every time: engine kind and API version are read fresh, never
+/// cached). The full probe (`probe`, supplied by the caller because
+/// running [`discovery_script`] needs its SSH connection) runs only
+/// when there is no cache or the cached socket no longer answers —
+/// daemon restarted elsewhere, socket moved, permissions changed —
+/// and the path it finds replaces the cache.
+///
+/// `cached_path` must already be shape-checked by the caller (see
+/// `veyhost_core::valid_docker_socket_path`); it is only ever used
+/// as a streamlocal target. `cache_timeout` bounds the cached
+/// attempt so a socket that accepts but never answers cannot stall
+/// the reconnect for a full request timeout before re-discovery.
+pub async fn discover_cached<F, P, PF>(
+    cached_path: Option<&str>,
+    cache_timeout: Duration,
+    make_factory: F,
+    probe: P,
+) -> std::result::Result<CachedDiscovery, DiscoveryFailure>
+where
+    F: Fn(&str) -> Arc<dyn StreamFactory>,
+    P: FnOnce() -> PF,
+    PF: Future<Output = std::result::Result<Vec<SocketCandidate>, String>>,
+{
+    if let Some(path) = cached_path {
+        let candidate = [SocketCandidate {
+            path: path.to_string(),
+            accessible: true,
+        }];
+        // A refused channel open fails fast; the timeout only
+        // guards a daemon that accepts and then hangs.
+        if let Ok(Ok(client)) =
+            tokio::time::timeout(cache_timeout, discover(&candidate, &make_factory)).await
+        {
+            return Ok(CachedDiscovery {
+                client,
+                socket_path: path.to_string(),
+                from_cache: true,
+            });
+        }
+        // Cached socket is gone or not answering: fall through to
+        // the full probe instead of failing the reconnect.
+    }
+    let candidates = probe().await.map_err(|message| DiscoveryFailure {
+        message,
+        clear_cached_path: false,
+    })?;
+    match discover(&candidates, &make_factory).await {
+        Ok(client) => Ok(CachedDiscovery {
+            socket_path: client.socket_path().to_string(),
+            client,
+            from_cache: false,
+        }),
+        Err(e) => Err(DiscoveryFailure {
+            message: e.user_message(),
+            // The probe ran and nothing answered: whatever was
+            // cached no longer describes this host.
+            clear_cached_path: true,
+        }),
+    }
+}
+
 // ---------- container model ----------
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -406,9 +499,19 @@ pub struct ContainerSummary {
     pub network_names: Vec<String>,
 }
 
+/// First 12 chars of a daemon-reported id (issue #60). Ids are
+/// hex in practice, but a hostile daemon can send multi-byte
+/// UTF-8; slicing at byte 12 would panic off a char boundary.
+pub(crate) fn short_id(id: &str) -> &str {
+    match id.char_indices().nth(12) {
+        Some((byte, _)) => &id[..byte],
+        None => id,
+    }
+}
+
 impl ContainerSummary {
     pub fn short_id(&self) -> &str {
-        &self.id[..self.id.len().min(12)]
+        short_id(&self.id)
     }
 
     /// Uptime/exit-age text derived from the daemon's status
@@ -825,6 +928,14 @@ impl ChunkedDecoder {
             match self.remaining {
                 None => {
                     let Some(end) = find_subslice(&self.buffer, b"\r\n") else {
+                        // No size line yet: cap the buffer so a
+                        // daemon streaming endless non-CRLF bytes
+                        // cannot grow it without bound (#60).
+                        if self.buffer.len() > 8192 {
+                            return Err(DockerError::Protocol(
+                                "chunk size line too large".into(),
+                            ));
+                        }
                         break;
                     };
                     let line = String::from_utf8_lossy(&self.buffer[..end]).into_owned();
@@ -1355,6 +1466,15 @@ impl LogDemuxer {
                     self.buffer[6],
                     self.buffer[7],
                 ]) as usize;
+                if length > 16 * 1024 * 1024 {
+                    // Implausible frame (#60): waiting for it
+                    // would buffer without bound. Surface what we
+                    // have as raw text and stop demuxing frames.
+                    self.mode = Some(false);
+                    let data = std::mem::take(&mut self.buffer);
+                    self.push_payload(LogStreamKind::Raw, &data, &mut lines);
+                    break;
+                }
                 if self.buffer.len() < 8 + length {
                     break;
                 }
@@ -1388,7 +1508,17 @@ impl LogDemuxer {
                     if !rest.is_empty() {
                         let mut line = self.take_partial(kind);
                         line.extend_from_slice(rest);
-                        self.partial.push((kind, line));
+                        // Cap a never-terminated line (#60): emit
+                        // it in bounded pieces instead of buffering
+                        // a hostile stream forever.
+                        if line.len() > 1024 * 1024 {
+                            lines.push(LogLine {
+                                stream: kind,
+                                text: String::from_utf8_lossy(&line).into_owned(),
+                            });
+                        } else {
+                            self.partial.push((kind, line));
+                        }
                     }
                     break;
                 }
@@ -1655,11 +1785,11 @@ fn parse_container_summary(value: &Value) -> ContainerSummary {
             ports
                 .iter()
                 .map(|port| PortMapping {
-                    private_port: u64_field(port, "PrivatePort") as u16,
+                    private_port: u16::try_from(u64_field(port, "PrivatePort")).unwrap_or(0),
                     public_port: port
                         .get("PublicPort")
                         .and_then(Value::as_u64)
-                        .filter(|p| *p > 0)
+                        .filter(|p| *p > 0 && *p <= u64::from(u16::MAX))
                         .map(|p| p as u16),
                     protocol: {
                         let proto = str_field(port, "Type");
@@ -2197,4 +2327,38 @@ mod tests {
             .contains("AllowStreamLocalForwarding")
         );
     }
+    #[test]
+    fn hostile_daemon_data_does_not_panic_or_buffer_forever() {
+        // Issue #60: multi-byte id slicing, port truncation,
+        // endless chunk-size line, oversized log frame/line.
+        assert_eq!(short_id("éééééééééééééé"), "éééééééééééé");
+        assert_eq!(short_id("abc"), "abc");
+        let containers = parse_container_list(&serde_json::json!([{
+            "Id": "éééééééééééééé",
+            "Names": ["/x"],
+            "Ports": [{"PrivatePort": 70000, "PublicPort": 99999, "Type": "tcp"}]
+        }]))
+        .unwrap();
+        assert_eq!(containers[0].short_id(), "éééééééééééé");
+        assert_eq!(containers[0].ports[0].private_port, 0);
+        assert_eq!(containers[0].ports[0].public_port, None);
+
+        let mut decoder = ChunkedDecoder::default();
+        assert!(decoder.feed(&vec![b'a'; 9000]).is_err());
+
+        // A frame claiming >16 MiB is surfaced as raw, not awaited.
+        let mut demuxer = LogDemuxer::default();
+        let mut frame = vec![1u8, 0, 0, 0];
+        frame.extend_from_slice(&(64u32 * 1024 * 1024).to_be_bytes());
+        frame.extend_from_slice(b"hello\n");
+        let lines = demuxer.feed(&frame);
+        assert!(!lines.is_empty());
+        // A never-terminated raw line is emitted in bounded pieces.
+        let mut demuxer = LogDemuxer::default();
+        let _ = demuxer.feed(b"12345678");
+        let lines = demuxer.feed(&vec![b'x'; 1024 * 1024 + 1]);
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].text.len() > 1024 * 1024);
+    }
+
 }

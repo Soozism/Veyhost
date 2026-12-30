@@ -3,6 +3,7 @@ name = "veyhost-store"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
 description = "Veyhost local encrypted vault store: vault file, host/group/tag/identity CRUD, SSH key generation"
 
 [dependencies]

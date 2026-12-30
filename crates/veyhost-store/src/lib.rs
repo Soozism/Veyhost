@@ -71,9 +71,12 @@ use zeroize::Zeroizing;
 pub const VAULT_FILE_NAME: &str = "vault.json";
 const FORMAT: &str = "veyhost-local-vault";
 const FORMAT_VERSION: u32 = 1;
-/// Minimum master-password length enforced at creation. Length is what
-/// matters against offline guessing of a stolen vault file; the UI says so.
-pub const MIN_MASTER_PASSWORD_LEN: usize = 8;
+/// Minimum master-password length enforced at creation (issue
+/// #59: raised from 8). Length is what matters against offline
+/// guessing of a stolen vault file; the UI says so. Existing
+/// vaults with shorter passwords still unlock — this gates
+/// creation only, never lockout.
+pub const MIN_MASTER_PASSWORD_LEN: usize = 12;
 
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
@@ -502,6 +505,13 @@ mod tests {
         let path = temp_vault_path("wrong-password");
         assert!(matches!(
             create_vault(&path, "short"),
+            Err(StoreError::WeakPassword)
+        ));
+        // Issue #59: 8-11 characters (the old minimum) is now
+        // too weak for a new vault; 12 is the floor.
+        assert_eq!(MIN_MASTER_PASSWORD_LEN, 12);
+        assert!(matches!(
+            create_vault(&path, "eleven-char"),
             Err(StoreError::WeakPassword)
         ));
         let (unlocked, _recovery) = create_vault(&path, "master-password-1").unwrap();

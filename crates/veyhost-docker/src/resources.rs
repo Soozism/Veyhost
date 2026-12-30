@@ -32,8 +32,8 @@ use tokio::io::AsyncReadExt;
 use super::{
     ACTION_TIMEOUT, BufferedStream, ChunkedDecoder, ContainerAction, ContainerState,
     ContainerSummary, DockerClient, DockerError, EnvVar, LogLine, LogOptions, MAX_BODY_BYTES,
-    REQUEST_TIMEOUT, Result, api_error, env_key_is_secret, read_body, str_field, string_list,
-    u64_field, url_query_value, url_segment,
+    REQUEST_TIMEOUT, Result, api_error, env_key_is_secret, read_body, short_id, str_field,
+    string_list, u64_field, url_query_value, url_segment,
 };
 
 /// Pulls can legitimately take minutes; the header wait keeps the
@@ -64,7 +64,7 @@ pub struct ImageSummary {
 impl ImageSummary {
     pub fn short_id(&self) -> &str {
         let id = self.id.strip_prefix("sha256:").unwrap_or(&self.id);
-        &id[..id.len().min(12)]
+        short_id(id)
     }
 
     pub fn dangling(&self) -> bool {
@@ -332,7 +332,7 @@ pub struct NetworkSummary {
 
 impl NetworkSummary {
     pub fn short_id(&self) -> &str {
-        &self.id[..self.id.len().min(12)]
+        short_id(&self.id)
     }
 
     /// bridge/host/none are the daemon's own; they cannot be

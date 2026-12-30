@@ -23,6 +23,7 @@
 //! Dev affordances for screenshot evaluation: `VEYHOST_TAB=monitor|
 //! terminal|docker|files|services|logs|network`,
 //! `VEYHOST_DOCKER_VIEW=containers|images|volumes|networks|compose`,
+//! `VEYHOST_FILES_VIEW=sftp|git|editor` (issue #124 sub-tabs),
 //! `VEYHOST_THEME=dark|light|system`,
 //! `VEYHOST_PRESET=fluent|midnight|sepia|contrast`,
 //! `VEYHOST_TERMINAL_SCHEME=one-dark|solarized-dark|gruvbox-dark|tokyo-night`,
@@ -71,8 +72,10 @@ mod crash;
 mod distro;
 mod docker;
 mod docker_resources;
+mod editor;
 mod files;
 mod forms;
+mod git_ui;
 mod hosts_page;
 mod inspector;
 mod monitor;
@@ -152,6 +155,7 @@ gpui_kit_assets::icon_assets!(
         Rewind,
         RotateCw,
         Rows2,
+        Save,
         ScrollText,
         Search,
         Server,
@@ -230,6 +234,28 @@ fn window_size() -> (f32, f32) {
 }
 
 fn main() {
+    // `--version` / `--help` before any GUI or vault work: the
+    // release pipeline smoke-tests every packaged binary with it
+    // (issue #68), and it must work headless. On Windows the GUI
+    // subsystem has no console, so only the exit code is visible.
+    if let Some(arg) = std::env::args().nth(1) {
+        match arg.as_str() {
+            "--version" | "-V" => {
+                println!("veyhost {}", env!("CARGO_PKG_VERSION"));
+                return;
+            }
+            "--help" | "-h" => {
+                println!(
+                    "veyhost {} — SSH client with agentless server operations\n\
+                     Usage: veyhost [--version|--help]\n\
+                     Without arguments, opens the desktop app.",
+                    env!("CARGO_PKG_VERSION")
+                );
+                return;
+            }
+            _ => {}
+        }
+    }
     // Crash log next to the vault file, installed before anything
     // can panic: a double-clicked GUI app has no terminal, so the
     // log file (and the next-launch banner) is the only evidence.
@@ -245,7 +271,10 @@ fn main() {
         // Keyboard is a first-class citizen: Tab order is explicit on every
         // interactive element, Ctrl+1..7 switch workspace tabs (Argus uses
         // Ctrl+1..9 for pages), Ctrl+K focuses search. Keyboard-initiated
-        // actions never animate.
+        // actions never animate. Tab/Shift-Tab are bound unconditionally;
+        // while the terminal captures the keyboard their handlers
+        // propagate instead of traversing, so the shell gets completion
+        // (issue #118, see `tab_key_action`).
         cx.bind_keys([
             KeyBinding::new("tab", FocusNext, None),
             KeyBinding::new("shift-tab", FocusPrev, None),

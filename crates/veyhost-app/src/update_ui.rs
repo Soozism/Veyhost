@@ -161,6 +161,7 @@ impl Shell {
         self.update_ui.notice = None;
         let tx = self.update_ui.tx.clone();
         let channel = settings.channel.clone();
+        let seen = settings.high_water();
         runtime().spawn(async move {
             let outcome = check(
                 &url,
@@ -169,6 +170,7 @@ impl Shell {
                 &current_platform(),
                 preferred_kind(),
                 &public_key,
+                seen.as_ref(),
             )
             .await
             .map_err(|e| e.to_string());
@@ -210,7 +212,7 @@ impl Shell {
         let UpdateState::Ready { update, staged } = &self.update_ui.state else {
             return;
         };
-        let (kind, staged) = (update.artifact.kind, staged.clone());
+        let (artifact, staged) = (update.artifact.clone(), staged.clone());
         let exe = match update_target_exe() {
             Ok(exe) => exe,
             Err(e) => {
@@ -218,7 +220,7 @@ impl Shell {
                 return;
             }
         };
-        match apply(&staged, kind, &exe) {
+        match apply(&staged, &artifact, &exe) {
             Ok(Applied::ReplacedExe { exe, .. }) => match restart(&exe) {
                 Ok(()) => cx.quit(),
                 Err(e) => {
@@ -245,10 +247,27 @@ impl Shell {
         while let Ok(result) = self.update_ui.rx.try_recv() {
             changed = true;
             match result {
-                UpdateTaskResult::Checked(Ok(CheckOutcome::UpToDate { latest, .. })) => {
+                UpdateTaskResult::Checked(Ok(CheckOutcome::UpToDate {
+                    latest,
+                    latest_released_at_unix,
+                    ..
+                })) => {
+                    // Freeze/rollback high-water mark (#62).
+                    let channel = self.update_ui.settings.channel.clone();
+                    self.update_ui
+                        .settings
+                        .record_seen(&channel, &latest, latest_released_at_unix);
+                    let _ = self.update_ui.settings.save(&self.update_ui.settings_file);
                     self.update_ui.state = UpdateState::UpToDate { latest };
                 }
                 UpdateTaskResult::Checked(Ok(CheckOutcome::Available(update))) => {
+                    let channel = self.update_ui.settings.channel.clone();
+                    self.update_ui.settings.record_seen(
+                        &channel,
+                        &update.version,
+                        update.released_at_unix,
+                    );
+                    let _ = self.update_ui.settings.save(&self.update_ui.settings_file);
                     self.status_message = Some(format!(
                         "Veyhost {} is available (Settings → Updates)",
                         update.version
