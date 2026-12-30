@@ -126,7 +126,7 @@ impl Shell {
                                     format!("Pulled {}", pull.label)
                                 }),
                         )
-                        .when(pull.busy, |el| el.child(chip("◐ Working…", info())))
+                        .when(pull.busy, |el| el.child(busy_chip("Working…")))
                         .child(div().flex_1())
                         .when_some(pull.percent, |el, percent| {
                             el.child(
@@ -137,7 +137,7 @@ impl Shell {
                                     .child(meter((percent / 100.0) as f32, accent(), px(180.)))
                                     .child(
                                         div()
-                                            .text_size(px(type_scale::META))
+                                            .text_size(px(scaled(type_scale::META)))
                                             .text_color(rgb(text_muted()))
                                             .child(format!("{percent:.0}%")),
                                     ),
@@ -519,7 +519,7 @@ impl Shell {
                     || image.id.to_lowercase().contains(&query)
             })
             .collect();
-        let wide = self.viewport_w >= 1400.0;
+        let wide = self.viewport_w >= breakpoints::WIDE;
         let mut cols: Vec<(&str, f32)> = vec![("Image", 0.), ("State", 170.), ("Size", 100.)];
         if wide {
             cols.push(("Created", 170.));
@@ -616,14 +616,14 @@ impl Shell {
                             )
                             .child(
                                 div()
-                                    .text_size(px(type_scale::CAPTION))
+                                    .text_size(px(scaled(type_scale::CAPTION)))
                                     .text_color(rgb(text_faint()))
                                     .child(image.short_id().to_string()),
                             ),
                     )
                     .child(
                         div()
-                            .text_size(px(type_scale::META))
+                            .text_size(px(scaled(type_scale::META)))
                             .text_color(rgb(text_muted()))
                             .truncate()
                             .child(if tags.len() > 1 {
@@ -713,7 +713,7 @@ impl Shell {
             .enumerate()
             .filter(|(_, volume)| query.is_empty() || volume.name.to_lowercase().contains(&query))
             .collect();
-        let wide = self.viewport_w >= 1400.0;
+        let wide = self.viewport_w >= breakpoints::WIDE;
         let mut cols: Vec<(&str, f32)> = vec![("Volume", 0.), ("Driver", 90.), ("In use", 190.)];
         if wide {
             cols.push(("Created", 120.));
@@ -782,7 +782,7 @@ impl Shell {
                         )
                         .child(
                             div()
-                                .text_size(px(type_scale::META))
+                                .text_size(px(scaled(type_scale::META)))
                                 .text_color(rgb(text_muted()))
                                 .truncate()
                                 .child(volume.mountpoint.clone()),
@@ -864,7 +864,7 @@ impl Shell {
                     || network.driver.to_lowercase().contains(&query)
             })
             .collect();
-        let wide = self.viewport_w >= 1400.0;
+        let wide = self.viewport_w >= breakpoints::WIDE;
         let mut cols: Vec<(&str, f32)> = vec![
             ("Network", 0.),
             ("Driver", 90.),
@@ -945,7 +945,7 @@ impl Shell {
                         )
                         .child(
                             div()
-                                .text_size(px(type_scale::META))
+                                .text_size(px(scaled(type_scale::META)))
                                 .text_color(rgb(text_muted()))
                                 .truncate()
                                 .child(format!("{} · {}", network.scope, network.driver)),
@@ -1144,7 +1144,7 @@ impl Shell {
                         div()
                             .flex_1()
                             .min_w(px(0.))
-                            .text_size(px(type_scale::META))
+                            .text_size(px(scaled(type_scale::META)))
                             .text_color(rgb(text_muted()))
                             .child(
                                 "Projects are discovered from container labels. Up starts existing containers; creating containers from a compose file needs Compose tooling and is not done via the Engine API. Down removes containers and project networks — volumes are kept.",
@@ -1245,7 +1245,7 @@ impl Shell {
                             )
                             .child(
                                 div()
-                                    .text_size(px(type_scale::META))
+                                    .text_size(px(scaled(type_scale::META)))
                                     .text_color(rgb(text_muted()))
                                     .truncate()
                                     .child(format!(
@@ -1371,7 +1371,7 @@ impl Shell {
                             )
                             .child(
                                 div()
-                                    .text_size(px(type_scale::META))
+                                    .text_size(px(scaled(type_scale::META)))
                                     .text_color(rgb(text_muted()))
                                     .truncate()
                                     .child(service.image().to_string()),
@@ -1665,7 +1665,7 @@ impl Shell {
             None => {
                 card = card.child(
                     div()
-                        .text_size(px(type_scale::BODY))
+                        .text_size(px(scaled(type_scale::BODY)))
                         .text_color(rgb(text_muted()))
                         .child("Resources are still loading — the preview appears once the daemon answers. Nothing is pruned without a preview."),
                 );
@@ -1673,7 +1673,7 @@ impl Shell {
             Some(preview) if preview.items.is_empty() => {
                 card = card.child(
                     div()
-                        .text_size(px(type_scale::BODY))
+                        .text_size(px(scaled(type_scale::BODY)))
                         .text_color(rgb(text_muted()))
                         .child(format!(
                             "Nothing to prune: no unused {} right now. In-use {} are never pruned.",
@@ -1685,7 +1685,7 @@ impl Shell {
             Some(preview) => {
                 card = card.child(
                     div()
-                        .text_size(px(type_scale::BODY))
+                        .text_size(px(scaled(type_scale::BODY)))
                         .text_color(rgb(text_secondary()))
                         .child(format!(
                             "Exactly these {} {} will be permanently deleted{}:",
@@ -1721,7 +1721,7 @@ impl Shell {
                                     .child(div().truncate().child(item.name.clone()))
                                     .child(
                                         div()
-                                            .text_size(px(type_scale::META))
+                                            .text_size(px(scaled(type_scale::META)))
                                             .text_color(rgb(text_muted()))
                                             .truncate()
                                             .child(item.detail.clone()),
@@ -1744,7 +1744,7 @@ impl Shell {
                 if dialog.kind == PruneKind::Volumes {
                     card = card.child(
                         div()
-                            .text_size(px(type_scale::META))
+                            .text_size(px(scaled(type_scale::META)))
                             .text_color(rgb(warning()))
                             .child("Volume data is deleted with the volume. This includes named volumes that no container mounts."),
                     );

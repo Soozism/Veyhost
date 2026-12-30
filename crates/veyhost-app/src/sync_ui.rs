@@ -1017,7 +1017,7 @@ impl Shell {
         let Some(vault) = &self.vault else {
             return card.child(
                 div()
-                    .text_size(px(type_scale::META))
+                    .text_size(px(scaled(type_scale::META)))
                     .text_color(rgb(text_muted()))
                     .child("Unlock your vault to manage sync."),
             );
@@ -1035,7 +1035,7 @@ impl Shell {
                     .child(dot(status_color, 8.))
                     .child(
                         div()
-                            .text_size(px(type_scale::BODY))
+                            .text_size(px(scaled(type_scale::BODY)))
                             .font_weight(FontWeight::SEMIBOLD)
                             .child(status_label),
                     )
@@ -1045,7 +1045,7 @@ impl Shell {
             )
             .child(
                 div()
-                    .text_size(px(type_scale::META))
+                    .text_size(px(scaled(type_scale::META)))
                     .text_color(rgb(text_muted()))
                     .child(
                         "Hosts, identities, snippets, known hosts and settings sync \
@@ -1066,7 +1066,7 @@ impl Shell {
                     .py_2()
                     .rounded(px(radius::CONTROL))
                     .bg(tint(danger(), 0.14))
-                    .text_size(px(type_scale::META))
+                    .text_size(px(scaled(type_scale::META)))
                     .text_color(rgb(danger()))
                     .child(icon(IconName::CircleAlert, 14., danger()))
                     .child(error.clone()),
@@ -1082,7 +1082,7 @@ impl Shell {
                     .py_2()
                     .rounded(px(radius::CONTROL))
                     .bg(tint(success(), 0.12))
-                    .text_size(px(type_scale::META))
+                    .text_size(px(scaled(type_scale::META)))
                     .text_color(rgb(text_secondary()))
                     .child(icon(IconName::Check, 14., success()))
                     .child(notice.clone()),
@@ -1137,7 +1137,7 @@ impl Shell {
                 ))
                 .child(
                     div()
-                        .text_size(px(type_scale::META))
+                        .text_size(px(scaled(type_scale::META)))
                         .text_color(rgb(text_muted()))
                         .child(
                             "Default is the hosted server. Point this at your own \
@@ -1235,7 +1235,7 @@ impl Shell {
                             div()
                                 .flex_1()
                                 .min_w(px(0.))
-                                .text_size(px(type_scale::META))
+                                .text_size(px(scaled(type_scale::META)))
                                 .text_color(rgb(text_muted()))
                                 .child(
                                     "Opens your browser on the sync server to confirm with                                      fingerprint, face, PIN or a security key. Needs an https                                      server (or localhost) and a passkey enrolled for this                                      account; password sign-in stays available.",
@@ -1296,7 +1296,7 @@ impl Shell {
             )
             .child(
                 div()
-                    .text_size(px(type_scale::META))
+                    .text_size(px(scaled(type_scale::META)))
                     .text_color(rgb(text_muted()))
                     .child(format!(
                         "Server {} · device {} · revision {} · {} pending{}",
@@ -1331,13 +1331,13 @@ impl Shell {
                 .bg(tint(warning(), 0.08))
                 .child(
                     div()
-                        .text_size(px(type_scale::BODY))
+                        .text_size(px(scaled(type_scale::BODY)))
                         .font_weight(FontWeight::SEMIBOLD)
                         .child("This account already syncs a vault"),
                 )
                 .child(
                     div()
-                        .text_size(px(type_scale::META))
+                        .text_size(px(scaled(type_scale::META)))
                         .text_color(rgb(text_secondary()))
                         .child(
                             "Download that vault to this device instead of syncing the \
@@ -1453,14 +1453,14 @@ impl Shell {
                         .child(icon(IconName::TriangleAlert, 15., warning()))
                         .child(
                             div()
-                                .text_size(px(type_scale::BODY))
+                                .text_size(px(scaled(type_scale::BODY)))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .child(format!("Sync conflict — {}", conflict.label)),
                         ),
                 )
                 .child(
                     div()
-                        .text_size(px(type_scale::META))
+                        .text_size(px(scaled(type_scale::META)))
                         .text_color(rgb(text_secondary()))
                         .child(
                             "Changed on this device and another device. Other fields \
@@ -1478,13 +1478,13 @@ impl Shell {
                         .rounded(px(radius::CONTROL))
                         .bg(rgb(inset()))
                         .child(caption(&field.field))
-                        .child(div().text_size(px(type_scale::META)).child(format!(
+                        .child(div().text_size(px(scaled(type_scale::META))).child(format!(
                             "Mine: {}",
                             conflict_value_text(&field.field, &field.local)
                         )))
                         .child(
                             div()
-                                .text_size(px(type_scale::META))
+                                .text_size(px(scaled(type_scale::META)))
                                 .text_color(rgb(text_secondary()))
                                 .child(format!(
                                     "Theirs: {}",
@@ -1549,13 +1549,13 @@ impl Shell {
                             .flex_col()
                             .child(
                                 div()
-                                    .text_size(px(type_scale::BODY))
+                                    .text_size(px(scaled(type_scale::BODY)))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .child(device.name.clone()),
                             )
                             .child(
                                 div()
-                                    .text_size(px(type_scale::META))
+                                    .text_size(px(scaled(type_scale::META)))
                                     .text_color(rgb(text_muted()))
                                     .child(format!(
                                         "Added {}{}",
@@ -1597,7 +1597,7 @@ impl Shell {
                     row = row
                         .child(
                             div()
-                                .text_size(px(type_scale::META))
+                                .text_size(px(scaled(type_scale::META)))
                                 .text_color(rgb(danger()))
                                 .child(if is_self {
                                     "Revoke this device? It will be signed out."
@@ -1641,7 +1641,7 @@ impl Shell {
             .child(caption("Passkeys"))
             .child(
                 div()
-                    .text_size(px(type_scale::META))
+                    .text_size(px(scaled(type_scale::META)))
                     .text_color(rgb(text_muted()))
                     .child(
                         "Sign in to sync without the account password. Enrollment and                          sign-in run in your browser on the sync server (https or                          localhost); the master password is never involved.",
@@ -1667,7 +1667,7 @@ impl Shell {
                         .flex_col()
                         .child(
                             div()
-                                .text_size(px(type_scale::BODY))
+                                .text_size(px(scaled(type_scale::BODY)))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .child(if passkey.label.is_empty() {
                                     "Passkey".to_string()
@@ -1677,7 +1677,7 @@ impl Shell {
                         )
                         .child(
                             div()
-                                .text_size(px(type_scale::META))
+                                .text_size(px(scaled(type_scale::META)))
                                 .text_color(rgb(text_muted()))
                                 .child(format!(
                                     "Added {}{}",
@@ -1700,7 +1700,7 @@ impl Shell {
                 row = row
                     .child(
                         div()
-                            .text_size(px(type_scale::META))
+                            .text_size(px(scaled(type_scale::META)))
                             .text_color(rgb(danger()))
                             .child("Delete this passkey? It will no longer sign in."),
                     )
@@ -2221,7 +2221,7 @@ impl Shell {
         let Some(vault) = &self.vault else {
             return card.child(
                 div()
-                    .text_size(px(type_scale::META))
+                    .text_size(px(scaled(type_scale::META)))
                     .text_color(rgb(text_muted()))
                     .child("Unlock your vault to manage team vaults."),
             );
@@ -2229,7 +2229,7 @@ impl Shell {
         let data = &vault.data;
         card = card.child(
             div()
-                .text_size(px(type_scale::META))
+                .text_size(px(scaled(type_scale::META)))
                 .text_color(rgb(text_muted()))
                 .child(
                     "Share hosts and identities with a team, still end-to-end encrypted: \
@@ -2246,7 +2246,7 @@ impl Shell {
         if !data.sync.signed_in() {
             return card.child(
                 div()
-                    .text_size(px(type_scale::META))
+                    .text_size(px(scaled(type_scale::META)))
                     .text_color(rgb(text_secondary()))
                     .child(
                         "Sign in to sync above first. Signing in publishes your sharing \
@@ -2270,13 +2270,13 @@ impl Shell {
                     .child(
                         div()
                             .font_family(MONO_FONT)
-                            .text_size(px(type_scale::META))
+                            .text_size(px(scaled(type_scale::META)))
                             .text_color(rgb(text_secondary()))
                             .child(fingerprint),
                     )
                     .child(
                         div()
-                            .text_size(px(type_scale::META))
+                            .text_size(px(scaled(type_scale::META)))
                             .text_color(rgb(text_muted()))
                             .child(
                                 "Read this to a teammate when they invite you; they \
@@ -2313,7 +2313,7 @@ impl Shell {
                     .border_1()
                     .border_color(tint(danger(), 0.55))
                     .bg(tint(danger(), 0.08))
-                    .child(div().text_size(px(type_scale::META)).child(
+                    .child(div().text_size(px(scaled(type_scale::META))).child(
                         "Replace your sharing key with a fresh one? Only do this if \
                          the old secret is lost. Every team vault stays locked \
                          until an owner or admin re-wraps its key for your new \
@@ -2396,18 +2396,18 @@ impl Shell {
                 .bg(tint(if changed { danger() } else { warning() }, 0.08))
                 .child(
                     div()
-                        .text_size(px(type_scale::BODY))
+                        .text_size(px(scaled(type_scale::BODY)))
                         .font_weight(FontWeight::SEMIBOLD)
                         .child(title),
                 )
                 .child(
                     div()
                         .font_family(MONO_FONT)
-                        .text_size(px(type_scale::META))
+                        .text_size(px(scaled(type_scale::META)))
                         .child(check.fingerprint.clone()),
                 );
             confirm = match &check.pin_status {
-                PinStatus::New => confirm.child(div().text_size(px(type_scale::META)).child(
+                PinStatus::New => confirm.child(div().text_size(px(scaled(type_scale::META))).child(
                     "First time this device sees this key. Ask the owner to read \
                      their fingerprint to you through a channel the sync server \
                      does not control (in person, a call, another messenger) and \
@@ -2415,13 +2415,13 @@ impl Shell {
                      confirming a substituted key would hand it the vault key.",
                 )),
                 PinStatus::Pinned => {
-                    confirm.child(div().text_size(px(type_scale::META)).child(
+                    confirm.child(div().text_size(px(scaled(type_scale::META))).child(
                         "This matches the key already pinned on this device for this account.",
                     ))
                 }
                 PinStatus::Changed { pinned_fingerprint } => confirm.child(
                     div()
-                        .text_size(px(type_scale::META))
+                        .text_size(px(scaled(type_scale::META)))
                         .text_color(rgb(danger()))
                         .child(format!(
                             "Key changed — blocked. This device pinned \
@@ -2482,7 +2482,7 @@ impl Shell {
                         div()
                             .flex_1()
                             .min_w(px(0.))
-                            .text_size(px(type_scale::BODY))
+                            .text_size(px(scaled(type_scale::BODY)))
                             .child(format!(
                                 "Invitation{} to a team vault as {}. The vault name and \
                                  contents stay encrypted until you accept.",
@@ -2567,7 +2567,7 @@ impl Shell {
         if data.team_vaults.is_empty() {
             return card.child(
                 div()
-                    .text_size(px(type_scale::META))
+                    .text_size(px(scaled(type_scale::META)))
                     .text_color(rgb(text_muted()))
                     .child(
                         "No team vaults yet. Create one, share a host into it, and invite \
@@ -2643,7 +2643,7 @@ impl Shell {
         let my_account = data.sync.account_id;
         card = card.child(
             div()
-                .text_size(px(type_scale::META))
+                .text_size(px(scaled(type_scale::META)))
                 .text_color(rgb(text_muted()))
                 .child(format!(
                     "You are {} · key epoch {} · {} shared host{}",
@@ -2667,7 +2667,7 @@ impl Shell {
                     .py_2()
                     .rounded(px(radius::CONTROL))
                     .bg(tint(warning(), 0.14))
-                    .text_size(px(type_scale::META))
+                    .text_size(px(scaled(type_scale::META)))
                     .text_color(rgb(text_secondary()))
                     .child(icon(IconName::TriangleAlert, 14., warning()))
                     .child(blocked.clone()),
@@ -2688,13 +2688,13 @@ impl Shell {
                 .bg(tint(warning(), 0.08))
                 .child(
                     div()
-                        .text_size(px(type_scale::BODY))
+                        .text_size(px(scaled(type_scale::BODY)))
                         .font_weight(FontWeight::SEMIBOLD)
                         .child(format!("Sync conflict — {}", conflict.label)),
                 )
                 .child(
                     div()
-                        .text_size(px(type_scale::META))
+                        .text_size(px(scaled(type_scale::META)))
                         .text_color(rgb(text_secondary()))
                         .child(
                             "Changed by you and another member. Other fields already \
@@ -2712,13 +2712,13 @@ impl Shell {
                         .rounded(px(radius::CONTROL))
                         .bg(rgb(inset()))
                         .child(caption(&field.field))
-                        .child(div().text_size(px(type_scale::META)).child(format!(
+                        .child(div().text_size(px(scaled(type_scale::META))).child(format!(
                             "Mine: {}",
                             conflict_value_text(&field.field, &field.local)
                         )))
                         .child(
                             div()
-                                .text_size(px(type_scale::META))
+                                .text_size(px(scaled(type_scale::META)))
                                 .text_color(rgb(text_secondary()))
                                 .child(format!(
                                     "Theirs: {}",
@@ -2765,7 +2765,7 @@ impl Shell {
         if team_hosts.is_empty() {
             card = card.child(
                 div()
-                    .text_size(px(type_scale::META))
+                    .text_size(px(scaled(type_scale::META)))
                     .text_color(rgb(text_muted()))
                     .child("No hosts shared into this vault yet."),
             );
@@ -2789,13 +2789,13 @@ impl Shell {
                             .flex_col()
                             .child(
                                 div()
-                                    .text_size(px(type_scale::BODY))
+                                    .text_size(px(scaled(type_scale::BODY)))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .child(host.name.clone()),
                             )
                             .child(
                                 div()
-                                    .text_size(px(type_scale::META))
+                                    .text_size(px(scaled(type_scale::META)))
                                     .text_color(rgb(text_muted()))
                                     .child(format!(
                                         "{}:{} · connect from the Hosts page{}",
@@ -2824,7 +2824,7 @@ impl Shell {
             if personal_hosts.is_empty() {
                 card = card.child(
                     div()
-                        .text_size(px(type_scale::META))
+                        .text_size(px(scaled(type_scale::META)))
                         .text_color(rgb(text_muted()))
                         .child("Add a host to your personal vault first, then share a copy here."),
                 );
@@ -2881,7 +2881,7 @@ impl Shell {
                                     .border_1()
                                     .border_color(tint(warning(), 0.55))
                                     .bg(tint(warning(), 0.08))
-                                    .child(div().text_size(px(type_scale::META)).child(format!(
+                                    .child(div().text_size(px(scaled(type_scale::META))).child(format!(
                                         "Copy “{host_name}” with its identity into “{}”? Every \
                                      member will be able to connect with that identity, \
                                      including Viewers. Your personal original stays \
@@ -2965,7 +2965,7 @@ impl Shell {
                     div()
                         .flex_1()
                         .min_w(px(0.))
-                        .text_size(px(type_scale::BODY))
+                        .text_size(px(scaled(type_scale::BODY)))
                         .font_weight(FontWeight::SEMIBOLD)
                         .child(if is_me {
                             format!("{email} (you)")
@@ -3116,7 +3116,7 @@ impl Shell {
                     div()
                         .px_3()
                         .font_family(MONO_FONT)
-                        .text_size(px(type_scale::META))
+                        .text_size(px(scaled(type_scale::META)))
                         .text_color(rgb(text_muted()))
                         .child(format!("{email} key {fingerprint}")),
                 );
@@ -3135,7 +3135,7 @@ impl Shell {
                         .border_1()
                         .border_color(tint(danger(), 0.55))
                         .bg(tint(danger(), 0.08))
-                        .child(div().text_size(px(type_scale::META)).child(format!(
+                        .child(div().text_size(px(scaled(type_scale::META))).child(format!(
                             "Forget the pinned key for {target_email}? Only do this \
                              after verifying their new fingerprint out-of-band — \
                              afterwards this device will trust the next key you \
@@ -3347,7 +3347,7 @@ impl Shell {
                 )
                 .child(
                     div()
-                        .text_size(px(type_scale::META))
+                        .text_size(px(scaled(type_scale::META)))
                         .text_color(rgb(text_muted()))
                         .child(
                             "They must have a sync account on this server and have signed \
@@ -3359,7 +3359,7 @@ impl Shell {
         } else {
             card = card.child(
                 div()
-                    .text_size(px(type_scale::META))
+                    .text_size(px(scaled(type_scale::META)))
                     .text_color(rgb(text_muted()))
                     .child("Only the Owner and Admins can invite members or change roles."),
             );
@@ -3386,7 +3386,7 @@ fn confirm_box(
         .border_1()
         .border_color(tint(warning(), 0.55))
         .bg(tint(warning(), 0.08))
-        .child(div().text_size(px(type_scale::META)).child(text))
+        .child(div().text_size(px(scaled(type_scale::META))).child(text))
         .child(div().flex().gap_2().child(confirm).child(
             action_button(cancel_id, IconName::X, "Cancel", ButtonVariant::Secondary).on_click(
                 cx.listener(|this, _, _, cx| {

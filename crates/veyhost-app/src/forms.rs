@@ -294,7 +294,7 @@ pub(crate) fn form_field(
                 } else {
                     stroke()
                 })
-                .text_size(px(type_scale::BODY))
+                .text_size(px(scaled(type_scale::BODY)))
                 .cursor_text()
                 .child(div().flex_1().min_w(px(0.)).child(display)),
         )
@@ -345,7 +345,7 @@ fn error_line(error: &Option<String>) -> Option<Div> {
             .py_2()
             .rounded(px(radius::CONTROL))
             .bg(tint(danger(), 0.14))
-            .text_size(px(type_scale::META))
+            .text_size(px(scaled(type_scale::META)))
             .text_color(rgb(danger()))
             .child(icon(IconName::CircleAlert, 14., danger()))
             .child(message.clone())
@@ -445,7 +445,7 @@ impl Shell {
                             )
                             .child(
                                 div()
-                                    .text_size(px(type_scale::META))
+                                    .text_size(px(scaled(type_scale::META)))
                                     .text_color(rgb(text_muted()))
                                     .child(
                                         "Hosts and keys are encrypted on this device. The master password never leaves it.",
@@ -459,7 +459,7 @@ impl Shell {
             card = card
                 .child(
                     div()
-                        .text_size(px(type_scale::BODY))
+                        .text_size(px(scaled(type_scale::BODY)))
                         .text_color(rgb(text_secondary()))
                         .child(
                             "Save this recovery key somewhere safe. It is the only way back in if you forget the master password, and it will not be shown again.",
@@ -571,7 +571,7 @@ impl Shell {
                 .children(error_line(&self.gate_error))
                 .child(
                     div().flex().items_center().justify_end().pt_1().child(
-                        action_button(
+                        action_button_busy(
                             "gate-create-vault",
                             IconName::ShieldCheck,
                             if self.gate_busy {
@@ -580,6 +580,7 @@ impl Shell {
                                 "Create vault"
                             },
                             ButtonVariant::Primary,
+                            self.gate_busy,
                         )
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.submit_gate(window, cx);
@@ -619,7 +620,7 @@ impl Shell {
                 .children(error_line(&self.gate_error))
                 .child(
                     div()
-                        .text_size(px(type_scale::META))
+                        .text_size(px(scaled(type_scale::META)))
                         .text_color(rgb(text_muted()))
                         .child(
                             "After unlocking with the recovery key, your master password stays the same. Keep the recovery key safe.",
@@ -645,7 +646,7 @@ impl Shell {
                             })),
                         )
                         .child(
-                            action_button("gate-unlock-recovery", 
+                            action_button_busy("gate-unlock-recovery", 
                                 IconName::LockOpen,
                                 if self.gate_busy {
                                     "Unlocking…"
@@ -653,6 +654,7 @@ impl Shell {
                                     "Unlock"
                                 },
                                 ButtonVariant::Primary,
+                                self.gate_busy,
                             )
                             .on_click(cx.listener(
                                 |this, _, window, cx| {
@@ -714,7 +716,7 @@ impl Shell {
                             })),
                         )
                         .child(
-                            action_button(
+                            action_button_busy(
                                 "gate-unlock",
                                 IconName::LockOpen,
                                 if self.gate_busy {
@@ -723,6 +725,7 @@ impl Shell {
                                     "Unlock"
                                 },
                                 ButtonVariant::Primary,
+                                self.gate_busy,
                             )
                             .on_click(cx.listener(
                                 |this, _, window, cx| {
@@ -770,7 +773,7 @@ impl Shell {
             .child(card)
             .child(
                 div()
-                    .text_size(px(type_scale::CAPTION))
+                    .text_size(px(scaled(type_scale::CAPTION)))
                     .text_color(rgb(text_faint()))
                     .child(format!("Vault file: {}", self.vault_path.display())),
             )
@@ -796,7 +799,7 @@ impl Shell {
                 )
                 .child(
                     div()
-                        .text_size(px(type_scale::BODY))
+                        .text_size(px(scaled(type_scale::BODY)))
                         .text_color(rgb(text_muted()))
                         .child(
                             "The private key is stored in your encrypted vault. The server will accept it once this public key is in the login user's authorized_keys.",
@@ -931,7 +934,7 @@ impl Shell {
                 .pt_1()
                 .child(
                     div()
-                        .text_size(px(type_scale::CAPTION))
+                        .text_size(px(scaled(type_scale::CAPTION)))
                         .text_color(rgb(text_faint()))
                         .child("Enter moves to the next field. Stored encrypted in your vault."),
                 )
@@ -1144,7 +1147,7 @@ impl Shell {
         if let Some(identity) = current {
             section = section.child(
                 div()
-                    .text_size(px(type_scale::META))
+                    .text_size(px(scaled(type_scale::META)))
                     .text_color(rgb(text_muted()))
                     .child(format!(
                         "Current: {} · identity “{}” ({}){}",
@@ -1203,7 +1206,7 @@ impl Shell {
                             .bg(tint(info(), 0.12))
                             .border_1()
                             .border_color(tint(info(), 0.4))
-                            .text_size(px(type_scale::META))
+                            .text_size(px(scaled(type_scale::META)))
                             .child(div().child(format!(
                                 "Same login as identity \u{201c}{}\u{201d} (used by {used_by} host{}). Reuse it instead of storing it twice?",
                                 reuse.name,
@@ -1229,7 +1232,7 @@ impl Shell {
                 }
                 body.child(
                     div()
-                        .text_size(px(type_scale::META))
+                        .text_size(px(scaled(type_scale::META)))
                         .text_color(rgb(text_muted()))
                         .child(
                             "Stored encrypted in your vault and attached to this host — no need to create an identity under Keys first.",
@@ -1321,7 +1324,7 @@ impl Shell {
                         ))
                         .child(
                             div()
-                                .text_size(px(type_scale::META))
+                                .text_size(px(scaled(type_scale::META)))
                                 .text_color(rgb(text_muted()))
                                 .child(
                                     "The key is imported into the encrypted vault; the file on disk is not referenced afterwards.",
@@ -1369,7 +1372,7 @@ impl Shell {
                         ))
                         .child(
                             div()
-                                .text_size(px(type_scale::META))
+                                .text_size(px(scaled(type_scale::META)))
                                 .text_color(rgb(text_muted()))
                                 .child(
                                     "A new Ed25519 keypair is generated on save. The private key goes into the vault; you copy the public key to the server.",
@@ -1424,7 +1427,7 @@ impl Shell {
                     .flex_col()
                     .gap_2()
                     .child(chips)
-                    .child(div().text_size(px(type_scale::META)).text_color(rgb(text_muted())).child(
+                    .child(div().text_size(px(scaled(type_scale::META))).text_color(rgb(text_muted())).child(
                         if any {
                             "The login user comes from the chosen identity."
                         } else {
@@ -1433,7 +1436,7 @@ impl Shell {
                     ))
             }
             HostAuthMode::None => div()
-                .text_size(px(type_scale::META))
+                .text_size(px(scaled(type_scale::META)))
                 .text_color(rgb(text_muted()))
                 .child(if current.is_some() {
                     "Saving detaches the current credential from this host (the identity stays under Keys). You will be asked for a password when connecting."
@@ -1446,7 +1449,7 @@ impl Shell {
                 .flex()
                 .items_center()
                 .gap_2()
-                .text_size(px(type_scale::CAPTION))
+                .text_size(px(scaled(type_scale::CAPTION)))
                 .text_color(rgb(text_faint()))
                 .child(icon(IconName::Info, 12., text_faint()))
                 .child("Certificate and FIDO2 security-key logins: add them under Keys, then pick the saved identity here. Passkey sign-in for sync lives in Settings."),
@@ -1469,7 +1472,7 @@ impl Shell {
             )
             .child(
                 div()
-                    .text_size(px(type_scale::BODY))
+                    .text_size(px(scaled(type_scale::BODY)))
                     .text_color(rgb(text_muted()))
                     .child(
                         "This host has no stored credential. Enter the SSH login to connect now.",
@@ -1548,7 +1551,7 @@ impl Shell {
                     .items_center()
                     .gap_2()
                     .cursor_pointer()
-                    .text_size(px(type_scale::BODY))
+                    .text_size(px(scaled(type_scale::BODY)))
                     .when(prompt.active == 2, |el| {
                         el.border_1().border_color(rgb(focus_ring_color()))
                     })
@@ -1686,7 +1689,7 @@ impl Shell {
                 ))
                 .child(
                     div()
-                        .text_size(px(type_scale::META))
+                        .text_size(px(scaled(type_scale::META)))
                         .text_color(rgb(text_muted()))
                         .child(
                             "The key is imported into the encrypted vault; the file on disk is not referenced afterwards.",
@@ -1708,7 +1711,7 @@ impl Shell {
                 ))
                 .child(
                     div()
-                        .text_size(px(type_scale::META))
+                        .text_size(px(scaled(type_scale::META)))
                         .text_color(rgb(text_muted()))
                         .child(
                             "OpenSSH user certificate: key, certificate and passphrase are                              imported into the encrypted vault. The certificate must belong                              to the key and be inside its validity window; its key ID,                              principals and validity are shown under Keys.",
@@ -1735,7 +1738,7 @@ impl Shell {
                 ))
                 .child(
                     div()
-                        .text_size(px(type_scale::META))
+                        .text_size(px(scaled(type_scale::META)))
                         .text_color(rgb(warning()))
                         .child(
                             "FIDO2 (sk-ssh-ed25519 / sk-ecdsa): the private key stays on the                              authenticator. Signing goes through your local ssh-agent — load                              the key with ssh-add and touch the device when it blinks.                              Hardware sign-in is pending verification on a real authenticator.",
@@ -1751,7 +1754,7 @@ impl Shell {
                 ))
                 .child(
                     div()
-                        .text_size(px(type_scale::META))
+                        .text_size(px(scaled(type_scale::META)))
                         .text_color(rgb(text_muted()))
                         .child(
                             "A new Ed25519 keypair is generated here. The private key goes into the vault; you copy the public key to the server.",
@@ -1936,13 +1939,13 @@ impl Shell {
                             .flex_col()
                             .child(
                                 div()
-                                    .text_size(px(type_scale::TITLE))
+                                    .text_size(px(scaled(type_scale::TITLE)))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .child("Keys"),
                             )
                             .child(
                                 div()
-                                    .text_size(px(type_scale::META))
+                                    .text_size(px(scaled(type_scale::META)))
                                     .text_color(rgb(text_muted()))
                                     .child(
                                         "Reusable SSH identities, stored only inside your encrypted vault.",
@@ -1961,7 +1964,7 @@ impl Shell {
         let Some(vault) = &self.vault else {
             return page.child(
                 div()
-                    .text_size(px(type_scale::BODY))
+                    .text_size(px(scaled(type_scale::BODY)))
                     .text_color(rgb(text_muted()))
                     .child("Unlock your vault to see identities."),
             );
@@ -1983,7 +1986,7 @@ impl Shell {
                     )
                     .child(
                         div()
-                            .text_size(px(type_scale::BODY))
+                            .text_size(px(scaled(type_scale::BODY)))
                             .text_color(rgb(text_muted()))
                             .child(
                                 "Add a password, import a private key or certificate, use a FIDO2 security key, or generate an Ed25519 keypair.",
@@ -2027,7 +2030,7 @@ impl Shell {
                                 .gap_2()
                                 .child(
                                     div()
-                                        .text_size(px(type_scale::BODY_STRONG))
+                                        .text_size(px(scaled(type_scale::BODY_STRONG)))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .child(identity.name.clone()),
                                 )

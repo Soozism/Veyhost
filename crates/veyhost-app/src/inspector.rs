@@ -1,11 +1,10 @@
 //! Inspector pane and status bar.
 
-use gpui::{Context, Div, FontWeight, SharedString, div, prelude::*, px, rgb};
+use gpui::{Context, Div, FontWeight, Role, SharedString, div, prelude::*, px, rgb};
 use gpui_kit_assets::IconName;
 
-use crate::charts;
 use crate::components::*;
-use crate::distro::{distro_label, distro_tile};
+use crate::distro::distro_label;
 use crate::shell::{Confirm, Shell, Tab};
 use crate::theme::*;
 
@@ -13,21 +12,20 @@ impl Shell {
     // ---------- inspector ----------
 
     pub(crate) fn inspector(&self, cx: &mut Context<Self>) -> Div {
-        // Issue 3: on the real Docker tab the inspector is
-        // narrower and starts closed (shell decides visibility);
-        // other tabs keep the established 296px pane.
-        let docker_real = self.tab == Tab::Docker;
+        // Issue #71: one compact 272px pane on every tab,
+        // closed by default (shell decides visibility).
         // Frame: fixed width, full height, chrome. Content:
         // padding/gap, laid out at natural height so its cards
         // overflow and scroll instead of shrinking (issue #121).
         let frame = div()
             .min_h(px(0.))
             .max_h_full()
-            .w(px(if docker_real { 272. } else { 296. }))
+            .w(px(scaled(272.)))
             .flex_shrink_0()
             .h_full()
             .bg(sidebar_bg())
-            .border_l_1()
+            .when(self.rtl(), |el| el.border_r_1())
+            .when(!self.rtl(), |el| el.border_l_1())
             .border_color(stroke());
         let base = div().flex().flex_col().p_4().gap_3();
 
@@ -96,8 +94,6 @@ impl Shell {
                         ),
                         ("Threads", format!("{}", p.threads)),
                         ("Parent PID", format!("{}", p.ppid)),
-                        ("User", format!("{} (uid {})", p.user, p.uid)),
-                        ("Host", host.name.clone()),
                         ("Sample", age),
                         ("Command", p.command.clone()),
                     ],
@@ -107,16 +103,6 @@ impl Shell {
                 host.name.clone(),
                 format!("{}:{}", host.address, host.port),
                 vec![
-                    ("Address", host.address.clone()),
-                    ("Port", host.port.to_string()),
-                    (
-                        "User",
-                        if host.username.is_empty() {
-                            "—".into()
-                        } else {
-                            host.username.clone()
-                        },
-                    ),
                     (
                         "Identity",
                         host.identity_name.clone().unwrap_or_else(|| "None".into()),
@@ -134,15 +120,6 @@ impl Shell {
                         } else {
                             host.tags.join(", ")
                         },
-                    ),
-                    (
-                        "State",
-                        self.term_sessions
-                            .iter()
-                            .rev()
-                            .find(|t| Some(t.host_id) == host.id)
-                            .map(|t| t.state.label().to_string())
-                            .unwrap_or_else(|| "Not connected".into()),
                     ),
                     (
                         "Host key",
@@ -166,109 +143,63 @@ impl Shell {
                 .flex()
                 .items_center()
                 .justify_between()
-                .child(caption("Inspector"))
-                .when(docker_real, |el| {
-                    el.child(
-                        row_action(
-                            "inspector-close-docker",
-                            IconName::X,
-                            "Hide details (I)",
-                            false,
-                        )
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.docker_inspector_open = false;
-                            cx.notify();
-                        })),
+                .child(caption(self.t("Inspector")))
+                .child(
+                    row_action(
+                        "inspector-close",
+                        IconName::X,
+                        "Hide inspector",
+                        false,
                     )
-                })
-                .when(!docker_real, |el| {
-                    el.child(icon(IconName::PanelRight, 15., text_muted()))
-                }),
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.toggle_inspector();
+                        cx.notify();
+                    })),
+                ),
         );
-        if docker_real {
-            // Compact identity block: the big centered hero was
-            // part of the crowding (issue 3); details start
-            // immediately under one title row.
-            panel = panel.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_3()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .size(px(38.))
-                            .flex_shrink_0()
-                            .rounded(px(10.))
-                            .bg(tint(accent(), 0.16))
-                            .border_1()
-                            .border_color(tint(accent(), 0.35))
-                            .child(icon(hero_icon, 19., accent())),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(0.))
-                            .flex()
-                            .flex_col()
-                            .child(
-                                div()
-                                    .text_size(px(14.))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .truncate()
-                                    .child(title),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(12.))
-                                    .text_color(rgb(text_muted()))
-                                    .truncate()
-                                    .child(subtitle),
-                            ),
-                    ),
-            );
-        } else {
-            panel = panel.child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .gap_2()
-                    .py_2()
-                    .child(if matches!(self.tab, Tab::Docker | Tab::Monitor) {
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .size(px(56.))
-                            .rounded(px(16.))
-                            .bg(tint(accent(), 0.16))
-                            .border_1()
-                            .border_color(tint(accent(), 0.35))
-                            .child(icon(hero_icon, 27., accent()))
-                    } else {
-                        // Host context: the distro tile is the
-                        // identity (issue #35).
-                        distro_tile(host.distro.as_ref(), 56.)
-                    })
-                    .child(
-                        div()
-                            .text_size(px(15.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_center()
-                            .child(title),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(12.))
-                            .text_color(rgb(text_muted()))
-                            .text_center()
-                            .child(subtitle),
-                    ),
-            );
-        }
+        // Compact identity block on every tab (issue #71): the
+        // big centered hero repeated the workspace header and
+        // pushed the actual details below the fold.
+        panel = panel.child(
+            div()
+                .flex()
+                .items_center()
+                .gap_3()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .size(px(38.))
+                        .flex_shrink_0()
+                        .rounded(px(10.))
+                        .bg(tint(accent(), 0.16))
+                        .border_1()
+                        .border_color(tint(accent(), 0.35))
+                        .child(icon(hero_icon, 19., accent())),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .flex()
+                        .flex_col()
+                        .child(
+                            div()
+                                .text_size(px(14.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .truncate()
+                                .child(title),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(rgb(text_muted()))
+                                .truncate()
+                                .child(subtitle),
+                        ),
+                ),
+        );
 
         let mut meta = card().flex().flex_col().py_1().flex_shrink_0();
         let has_rows = !rows.is_empty();
@@ -296,60 +227,6 @@ impl Shell {
             panel = panel.child(docker_panel);
         }
 
-        // Live CPU mini chart for a connected real host, from the
-        // collector history; stale data is labelled, never smoothed over.
-        if self.tab != Tab::Docker
-            && let Some(monitor) = self.monitor_for(host.id)
-            && let Some(snapshot) = &monitor.snapshot
-        {
-            let now = self.epoch.elapsed().as_secs_f64();
-            let series = monitor.history.series(
-                veyhost_monitor::Metric::Cpu,
-                now,
-                180.0,
-                72,
-                self.reduced_motion,
-            );
-            let stale = monitor.is_stale(std::time::Instant::now());
-            panel = panel.child(
-                card()
-                    .flex()
-                    .flex_col()
-                    .overflow_hidden()
-                    .child(
-                        div()
-                            .flex()
-                            .items_baseline()
-                            .gap_2()
-                            .px_3()
-                            .pt_3()
-                            .child(
-                                div()
-                                    .text_size(px(12.5))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child("CPU"),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(18.))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(if stale { text_muted() } else { cpu() }))
-                                    .child(
-                                        snapshot
-                                            .cpu_percent
-                                            .map(|p| format!("{p:.0}%"))
-                                            .unwrap_or_else(|| "—".into()),
-                                    ),
-                            )
-                            .when(stale, |el| el.child(chip("Stale", warning()))),
-                    )
-                    .child(charts::flow_chart(
-                        series,
-                        if stale { text_faint() } else { cpu() },
-                        56.,
-                    )),
-            );
-        }
         // Actions sit directly under the content they act on.
         if let Some(host_id) = host.id {
             panel = panel.child(
@@ -360,7 +237,7 @@ impl Shell {
                         action_button(
                             "inspector-edit-host",
                             IconName::Pencil,
-                            "Edit host",
+                            self.t("Edit host"),
                             ButtonVariant::Secondary,
                         )
                         .on_click(cx.listener(move |this, _, _, cx| {
@@ -372,7 +249,7 @@ impl Shell {
                         action_button(
                             "inspector-delete-host",
                             IconName::Trash,
-                            "Delete host",
+                            self.t("Delete host"),
                             ButtonVariant::Danger,
                         )
                         .on_click(cx.listener(move |this, _, _, cx| {
@@ -430,7 +307,7 @@ impl Shell {
                             }
                             None => format!("{} · not connected", h.name),
                         },
-                        None => "Not connected".into(),
+                        None => self.t("Not connected").into(),
                     }),
             )
             .child(status_item(
@@ -440,9 +317,9 @@ impl Shell {
                     IconName::Lock
                 },
                 if self.vault_unlocked() {
-                    "Vault unlocked"
+                    self.t("Vault unlocked")
                 } else {
-                    "Vault locked"
+                    self.t("Vault locked")
                 },
             ))
             .child({
@@ -466,6 +343,8 @@ impl Shell {
                 el.child(
                     div()
                         .id("status-message")
+                        .role(Role::Status)
+                        .aria_label(SharedString::from(msg.clone()))
                         .flex()
                         .items_center()
                         .gap_1()

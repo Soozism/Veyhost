@@ -783,7 +783,7 @@ fn ops_not_connected(
         .child(
             div()
                 .max_w(px(540.))
-                .text_size(px(type_scale::BODY))
+                .text_size(px(scaled(type_scale::BODY)))
                 .text_color(rgb(text_muted()))
                 .text_center()
                 .child(body),
@@ -830,7 +830,7 @@ fn ops_state_card(
         .child(
             div()
                 .max_w(px(560.))
-                .text_size(px(type_scale::BODY))
+                .text_size(px(scaled(type_scale::BODY)))
                 .text_color(rgb(text_muted()))
                 .text_center()
                 .child(body),
@@ -865,7 +865,7 @@ fn banner(message: String, color: u32) -> Div {
         .bg(tint(color, 0.12))
         .border_1()
         .border_color(tint(color, 0.4))
-        .text_size(px(type_scale::BODY))
+        .text_size(px(scaled(type_scale::BODY)))
         .text_color(rgb(text()))
         .child(icon(IconName::TriangleAlert, 15., color))
         .child(div().flex_1().min_w(px(0.)).child(message))
@@ -973,7 +973,7 @@ impl Shell {
             );
         }
         if loading {
-            toolbar = toolbar.child(chip("◐ Loading…", info()));
+            toolbar = toolbar.child(busy_chip("Loading…"));
         } else if following && paused {
             let buffered = page.map(|p| p.paused_buffer.len()).unwrap_or(0);
             toolbar = toolbar.child(chip(format!("⏸ Paused · {buffered} buffered"), warning()));
@@ -993,7 +993,7 @@ impl Shell {
             .child(
                 div()
                     .w(px(62.))
-                    .text_size(px(type_scale::META))
+                    .text_size(px(scaled(type_scale::META)))
                     .text_color(rgb(text_muted()))
                     .child("Priority"),
             )
@@ -1027,7 +1027,7 @@ impl Shell {
         let mut since_row = div().flex().items_center().flex_wrap().gap_1().child(
             div()
                 .w(px(62.))
-                .text_size(px(type_scale::META))
+                .text_size(px(scaled(type_scale::META)))
                 .text_color(rgb(text_muted()))
                 .child("Since"),
         );
@@ -1048,7 +1048,7 @@ impl Shell {
         since_row = since_row.child(
             div()
                 .pl_3()
-                .text_size(px(type_scale::META))
+                .text_size(px(scaled(type_scale::META)))
                 .text_color(rgb(text_muted()))
                 .child("Lines"),
         );
@@ -1156,14 +1156,14 @@ impl Shell {
                     .px_5()
                     .child(
                         div()
-                            .text_size(px(type_scale::BODY_STRONG))
+                            .text_size(px(scaled(type_scale::BODY_STRONG)))
                             .font_weight(FontWeight::SEMIBOLD)
                             .child(title),
                     )
                     .child(
                         div()
                             .max_w(px(520.))
-                            .text_size(px(type_scale::BODY))
+                            .text_size(px(scaled(type_scale::BODY)))
                             .text_color(rgb(text_muted()))
                             .text_center()
                             .child(body),
@@ -1240,7 +1240,7 @@ impl Shell {
                 .py_2()
                 .border_t_1()
                 .border_color(stroke())
-                .text_size(px(type_scale::META))
+                .text_size(px(scaled(type_scale::META)))
                 .text_color(rgb(text_muted()))
                 .child(footer),
         );
@@ -1344,7 +1344,7 @@ fn firewall_card(status: &FirewallStatus) -> Div {
                 .child(
                     div()
                         .flex_1()
-                        .text_size(px(type_scale::BODY_STRONG))
+                        .text_size(px(scaled(type_scale::BODY_STRONG)))
                         .font_weight(FontWeight::SEMIBOLD)
                         .child(title),
                 )
@@ -1363,7 +1363,7 @@ fn firewall_card(status: &FirewallStatus) -> Div {
     if details.len() > 8 {
         card = card.child(
             div()
-                .text_size(px(type_scale::META))
+                .text_size(px(scaled(type_scale::META)))
                 .text_color(rgb(text_muted()))
                 .child(format!("… and {} more lines", details.len() - 8)),
         );
@@ -1380,7 +1380,7 @@ fn section_title(title: &str, count: usize) -> Div {
         .pt_2()
         .child(
             div()
-                .text_size(px(type_scale::SECTION))
+                .text_size(px(scaled(type_scale::SECTION)))
                 .font_weight(FontWeight::SEMIBOLD)
                 .child(title.to_string()),
         )
@@ -1456,7 +1456,7 @@ impl Shell {
                 ),
             );
         if page.is_some_and(|p| p.loading) {
-            toolbar = toolbar.child(chip("◐ Updating…", info()));
+            toolbar = toolbar.child(busy_chip("Updating…"));
         }
         if !connected {
             toolbar = toolbar.child(chip("○ Disconnected — last snapshot", warning()));
@@ -1486,7 +1486,7 @@ impl Shell {
                     .bg(tint(warning(), 0.12))
                     .border_1()
                     .border_color(tint(warning(), 0.4))
-                    .text_size(px(type_scale::BODY))
+                    .text_size(px(scaled(type_scale::BODY)))
                     .child(icon(IconName::TriangleAlert, 15., warning()))
                     .child(format!(
                         "{}: {}",
@@ -1868,10 +1868,10 @@ impl Shell {
                 info(),
             ));
         if page.is_some_and(|p| p.loading) {
-            toolbar = toolbar.child(chip("◐ Updating…", info()));
+            toolbar = toolbar.child(busy_chip("Updating…"));
         }
         if let Some(busy) = page.and_then(|p| p.action_busy.clone()) {
-            toolbar = toolbar.child(chip(format!("◐ Acting on {busy}…"), info()));
+            toolbar = toolbar.child(busy_chip(format!("Acting on {busy}…")));
         }
         if !connected {
             toolbar = toolbar.child(chip("○ Disconnected — last snapshot", warning()));
@@ -1961,7 +1961,7 @@ impl Shell {
                         .child(icon(IconName::Timer, 15., accent()))
                         .child(
                             div()
-                                .text_size(px(type_scale::BODY_STRONG))
+                                .text_size(px(scaled(type_scale::BODY_STRONG)))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .child("Timers"),
                         )
@@ -2059,7 +2059,7 @@ impl Shell {
             .w(px(168.))
             .flex_shrink_0();
         if busy {
-            actions = actions.child(chip("◐ Working…", info()));
+            actions = actions.child(busy_chip("Working…"));
         } else if connected {
             for (action_index, (action, ic, label, destructive)) in [
                 (ServiceAction::Start, IconName::Play, "Start", false),
@@ -2103,7 +2103,7 @@ impl Shell {
         } else {
             actions = actions.child(
                 div()
-                    .text_size(px(type_scale::META))
+                    .text_size(px(scaled(type_scale::META)))
                     .text_color(rgb(text_faint()))
                     .child("Connect to act"),
             );
@@ -2159,7 +2159,7 @@ fn empty_row(message: String) -> Div {
         .justify_center()
         .py_5()
         .px_4()
-        .text_size(px(type_scale::BODY))
+        .text_size(px(scaled(type_scale::BODY)))
         .text_color(rgb(text_muted()))
         .child(message)
 }

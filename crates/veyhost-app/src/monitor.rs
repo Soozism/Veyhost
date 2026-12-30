@@ -521,7 +521,7 @@ impl Shell {
                 .bg(tint(color, 0.12))
                 .border_1()
                 .border_color(tint(color, 0.4))
-                .text_size(px(type_scale::BODY))
+                .text_size(px(scaled(type_scale::BODY)))
                 .text_color(rgb(text()))
                 .child(div().flex_shrink_0().pt(px(1.)).child(icon(
                     IconName::TriangleAlert,
@@ -571,7 +571,7 @@ impl Shell {
             .flex_shrink_0()
             .items_center()
             .gap_2()
-            .text_size(px(type_scale::CAPTION))
+            .text_size(px(scaled(type_scale::CAPTION)))
             .text_color(rgb(text_faint()))
             .child(icon(IconName::Activity, 12., text_faint()))
             .child(format!(
@@ -673,7 +673,7 @@ impl Shell {
                     .w_full()
                     .max_w(px(520.))
                     .min_w(px(0.))
-                    .text_size(px(type_scale::BODY))
+                    .text_size(px(scaled(type_scale::BODY)))
                     .text_color(rgb(text_muted()))
                     .child(message_lines(&body, true)),
             );
@@ -856,7 +856,7 @@ impl Shell {
                     )
                     .child(
                         div()
-                            .text_size(px(if self.viewport_w < 1180.0 {
+                            .text_size(px(if self.viewport_w < breakpoints::COMPACT {
                                 24.
                             } else {
                                 type_scale::DISPLAY
@@ -893,7 +893,7 @@ impl Shell {
                     .child(icon(ic, 15., color))
                     .child(
                         div()
-                            .text_size(px(type_scale::BODY_STRONG))
+                            .text_size(px(scaled(type_scale::BODY_STRONG)))
                             .font_weight(FontWeight::SEMIBOLD)
                             .child(title.to_string()),
                     ),
@@ -905,7 +905,7 @@ impl Shell {
             .flex()
             .items_center()
             .gap_2()
-            .text_size(px(type_scale::META))
+            .text_size(px(scaled(type_scale::META)))
             .child(
                 div()
                     .w(px(76.))
@@ -934,7 +934,7 @@ impl Shell {
         if snapshot.per_core_percent.is_empty() {
             cores = cores.child(
                 div()
-                    .text_size(px(type_scale::META))
+                    .text_size(px(scaled(type_scale::META)))
                     .text_color(rgb(text_muted()))
                     .child("Per-core data unavailable."),
             );
@@ -954,7 +954,7 @@ impl Shell {
         if !snapshot.host.cpu_model.is_empty() {
             cores = cores.child(
                 div()
-                    .text_size(px(type_scale::CAPTION))
+                    .text_size(px(scaled(type_scale::CAPTION)))
                     .text_color(rgb(text_faint()))
                     .truncate()
                     .child(snapshot.host.cpu_model.clone()),
@@ -992,7 +992,7 @@ impl Shell {
         if snapshot.filesystems.is_empty() && snapshot.disk.is_empty() {
             disks = disks.child(
                 div()
-                    .text_size(px(type_scale::META))
+                    .text_size(px(scaled(type_scale::META)))
                     .text_color(rgb(text_muted()))
                     .child("Collecting disk data…"),
             );
@@ -1083,7 +1083,7 @@ impl Shell {
             self.proc_sort_desc,
         );
         let total = rows.len();
-        let narrow = self.viewport_w < 1180.0;
+        let narrow = self.viewport_w < breakpoints::COMPACT;
 
         // Fixed-height card with its own row scroll: the page scroll
         // then has predictable sections and the table never collapses
@@ -1209,7 +1209,7 @@ impl Shell {
             .bg(rgb(inset()))
             .border_y_1()
             .border_color(stroke())
-            .text_size(px(type_scale::CAPTION))
+            .text_size(px(scaled(type_scale::CAPTION)))
             .font_weight(FontWeight::SEMIBOLD)
             .child(header_cell("PID", ProcSort::Pid, 70., 0, cx))
             .child(header_cell("Process", ProcSort::Name, 0., 1, cx));
@@ -1231,7 +1231,7 @@ impl Shell {
                 div()
                     .px_4()
                     .py_4()
-                    .text_size(px(type_scale::BODY))
+                    .text_size(px(scaled(type_scale::BODY)))
                     .text_color(rgb(text_muted()))
                     .child(if self.process_query.is_empty() {
                         "No processes reported.".to_string()
@@ -1353,7 +1353,7 @@ impl Shell {
                     .py_2()
                     .border_t_1()
                     .border_color(stroke())
-                    .text_size(px(type_scale::CAPTION))
+                    .text_size(px(scaled(type_scale::CAPTION)))
                     .text_color(rgb(text_faint()))
                     .child(format!(
                         "Showing {} of {} processes · sorted by {}{}",

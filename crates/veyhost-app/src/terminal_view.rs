@@ -30,8 +30,16 @@ use crate::session::{SessionState, TermSession};
 use crate::shell::Shell;
 use crate::theme::*;
 
+/// Default terminal font size; the live value comes from
+/// Settings (issue #77, `theme::terminal_font_size`).
 pub(crate) const TERM_FONT_SIZE: f32 = 13.0;
 pub(crate) const TERM_LINE_HEIGHT: f32 = 18.0;
+
+/// Line height for a font size: 18px at the 13px default,
+/// scaling proportionally.
+pub(crate) fn term_line_height(font_size: f32) -> f32 {
+    (font_size * TERM_LINE_HEIGHT / TERM_FONT_SIZE).round().max(12.0)
+}
 /// Padding inside the terminal surface.
 const TERM_PADDING: f32 = 10.0;
 
@@ -67,11 +75,16 @@ impl TermGeometry {
 /// — window resize, entering focus mode, leaving it — so it is a
 /// pure function with tests pinning that a focus-mode surface
 /// yields strictly more columns and rows than the normal one.
-pub(crate) fn terminal_grid(width: f32, height: f32, cell_w: f32) -> (usize, usize) {
+pub(crate) fn terminal_grid(
+    width: f32,
+    height: f32,
+    cell_w: f32,
+    cell_h: f32,
+) -> (usize, usize) {
     let avail_w = width - TERM_PADDING * 2.0;
     let avail_h = height - TERM_PADDING * 2.0;
     let cols = ((avail_w / cell_w.max(1.0)).floor() as usize).clamp(2, 1000);
-    let rows = ((avail_h / TERM_LINE_HEIGHT).floor() as usize).clamp(1, 500);
+    let rows = ((avail_h / cell_h.max(1.0)).floor() as usize).clamp(1, 500);
     (cols, rows)
 }
 
@@ -138,7 +151,7 @@ fn cell_colors(cell: &CellSnapshot) -> (u32, u32) {
 
 fn term_font(bold: bool, italic: bool) -> Font {
     Font {
-        family: SharedString::from(MONO_FONT),
+        family: SharedString::from(terminal_font_family()),
         weight: if bold {
             FontWeight::BOLD
         } else {
@@ -166,7 +179,7 @@ fn paint_terminal(
     // Measure the mono advance once per frame (shaping is cached).
     let probe = window.text_system().shape_line(
         SharedString::from("MMMMMMMMMM"),
-        px(TERM_FONT_SIZE),
+        px(terminal_font_size()),
         &[TextRun {
             len: 10,
             font: term_font(false, false),
@@ -178,11 +191,12 @@ fn paint_terminal(
         None,
     );
     let cell_w = (probe.width.as_f32() / 10.0).max(1.0);
-    let cell_h = TERM_LINE_HEIGHT;
+    let cell_h = term_line_height(terminal_font_size());
     let (cols, rows) = terminal_grid(
         bounds.size.width.as_f32(),
         bounds.size.height.as_f32(),
         cell_w,
+        cell_h,
     );
     *geometry.borrow_mut() = Some(TermGeometry {
         origin_x: bounds.origin.x.as_f32(),
@@ -258,8 +272,17 @@ fn paint_terminal(
         }
     }
 
-    // Cursor (hollow when the terminal is not focused).
+    // Cursor (hollow when the terminal is not focused). A
+    // Settings shape override (issue #77) wins over the remote
+    // program's shape; hidden stays hidden (no snapshot cursor).
     if let Some((col, row, kind)) = snapshot.cursor {
+        let kind = match terminal_cursor_pref() {
+            TerminalCursor::Auto => kind,
+            TerminalCursor::Block => CursorKind::Block,
+            TerminalCursor::Beam => CursorKind::Beam,
+            TerminalCursor::Underline => CursorKind::Underline,
+            TerminalCursor::HollowBlock => CursorKind::HollowBlock,
+        };
         let rect = cell_rect(col, row, 1);
         let cursor_color = rgb(terminal_cursor());
         match (kind, focused) {
@@ -351,7 +374,7 @@ fn paint_terminal(
             };
             let line = window.text_system().shape_line(
                 SharedString::from(text),
-                px(TERM_FONT_SIZE),
+                px(terminal_font_size()),
                 &[run],
                 None,
             );
@@ -388,7 +411,7 @@ fn paint_terminal(
         };
         let line = window.text_system().shape_line(
             SharedString::from(glyph),
-            px(TERM_FONT_SIZE),
+            px(terminal_font_size()),
             &[run],
             None,
         );
@@ -634,7 +657,7 @@ impl Shell {
                     )
             })
             .child(div().flex_1())
-            .when(self.viewport_w >= 1180.0, |el| {
+            .when(self.viewport_w >= breakpoints::COMPACT, |el| {
                 el.child(
                     div()
                         .text_size(px(11.))
@@ -684,28 +707,39 @@ impl Shell {
 
 #[cfg(test)]
 mod tests {
-    use super::terminal_grid;
+    use super::{TERM_LINE_HEIGHT, term_line_height, terminal_grid};
 
     #[test]
     fn grid_follows_surface_size() {
         // Normal chrome at 1460×900: sidebar + inspector + header
         // leave roughly 800×560 for the terminal surface.
-        let (cols, rows) = terminal_grid(810.0, 560.0, 7.8);
+        let (cols, rows) = terminal_grid(810.0, 560.0, 7.8, TERM_LINE_HEIGHT);
         assert_eq!((cols, rows), (101, 30));
         // Focus mode at the same window: slim bar only, roughly
         // 1444×844 — strictly more columns and rows, which is
         // what the PTY resize must report.
-        let (fcols, frows) = terminal_grid(1444.0, 844.0, 7.8);
+        let (fcols, frows) = terminal_grid(1444.0, 844.0, 7.8, TERM_LINE_HEIGHT);
         assert_eq!((fcols, frows), (182, 45));
         assert!(fcols > cols && frows > rows);
         // Shrinking back restores the smaller grid exactly.
-        assert_eq!(terminal_grid(810.0, 560.0, 7.8), (cols, rows));
+        assert_eq!(terminal_grid(810.0, 560.0, 7.8, TERM_LINE_HEIGHT), (cols, rows));
+    }
+
+    #[test]
+    fn line_height_scales_with_font_size() {
+        assert_eq!(term_line_height(13.0), 18.0);
+        assert!(term_line_height(16.0) > term_line_height(13.0));
+        assert!(term_line_height(11.0) < term_line_height(13.0));
+        // Bigger font = fewer rows on the same surface.
+        let (_, small) = terminal_grid(810.0, 560.0, 7.8, term_line_height(11.0));
+        let (_, big) = terminal_grid(810.0, 560.0, 7.8, term_line_height(16.0));
+        assert!(big < small);
     }
 
     #[test]
     fn grid_clamps_tiny_and_huge_surfaces() {
-        assert_eq!(terminal_grid(10.0, 10.0, 7.8), (2, 1));
-        let (cols, rows) = terminal_grid(100_000.0, 100_000.0, 7.8);
+        assert_eq!(terminal_grid(10.0, 10.0, 7.8, TERM_LINE_HEIGHT), (2, 1));
+        let (cols, rows) = terminal_grid(100_000.0, 100_000.0, 7.8, TERM_LINE_HEIGHT);
         assert_eq!((cols, rows), (1000, 500));
     }
 }

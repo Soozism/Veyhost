@@ -27,7 +27,8 @@
 //! `VEYHOST_THEME=dark|light|system`,
 //! `VEYHOST_PRESET=fluent|midnight|sepia|contrast`,
 //! `VEYHOST_TERMINAL_SCHEME=one-dark|solarized-dark|gruvbox-dark|tokyo-night`,
-//! `VEYHOST_GLASS=1|0`, `VEYHOST_SIZE=1460x900`,
+//! `VEYHOST_GLASS=1|0`, `VEYHOST_LANG=en|fa` (Persian = RTL chrome),
+//! `VEYHOST_SIZE=1460x900`,
 //! `VEYHOST_REDUCED_MOTION=1`, `VEYHOST_DATA_DIR=<dir>` (vault location),
 //! `VEYHOST_DEV_UNLOCK_PASSWORD=<pw>` (unlock a throwaway vault),
 //! `VEYHOST_NAV=keys|settings|snippets|tunnels` (snippets opens the
@@ -77,12 +78,14 @@ mod files;
 mod forms;
 mod git_ui;
 mod hosts_page;
+mod i18n;
 mod inspector;
 mod monitor;
 mod ops;
 mod session;
 mod settings;
 mod shell;
+mod shortcuts;
 mod snippets;
 mod sync_ui;
 mod terminal_view;
@@ -93,7 +96,7 @@ mod workspace;
 
 use gpui::{
     App, Bounds, KeyBinding, TitlebarOptions, WindowBounds, WindowDecorations, WindowOptions,
-    actions, prelude::*, px, size,
+    actions, point, prelude::*, px, size,
 };
 use gpui_platform::application;
 
@@ -104,7 +107,6 @@ gpui_kit_assets::icon_assets!(
         Archive,
         ArrowDown,
         ArrowUp,
-        Bell,
         Box,
         Boxes,
         Check,
@@ -298,18 +300,37 @@ fn main() {
             KeyBinding::new("ctrl-q", Quit, None),
         ]);
 
-        let (w, h) = window_size();
-        let bounds = Bounds::centered(None, size(px(w), px(h)), cx);
-        // Glass material (issue #37) must be set at window creation
-        // for the backdrop to exist from the first frame; the shell
-        // re-applies it live when the Settings toggle changes.
+        // Persisted appearance, loaded once: glass must be set at
+        // window creation for the backdrop to exist from the
+        // first frame (issue #37), and the window geometry is
+        // restored from the last run (issue #74).
+        // `VEYHOST_SIZE` (screenshot affordance) wins over the
+        // saved geometry and centers as before.
+        let appearance = veyhost_store::vault_path()
+            .parent()
+            .map(|dir| settings::AppearanceSettings::load(&settings::settings_path(dir)))
+            .unwrap_or_default();
         let glass = match std::env::var("VEYHOST_GLASS").as_deref() {
             Ok("1") => true,
             Ok("0") => false,
-            _ => veyhost_store::vault_path()
-                .parent()
-                .map(|dir| settings::AppearanceSettings::load(&settings::settings_path(dir)).glass)
-                .unwrap_or(false),
+            _ => appearance.glass,
+        };
+        let window_bounds = if std::env::var("VEYHOST_SIZE").is_ok() {
+            let (w, h) = window_size();
+            WindowBounds::Windowed(Bounds::centered(None, size(px(w), px(h)), cx))
+        } else if let Some(saved) = appearance.window {
+            let bounds = Bounds::new(
+                point(px(saved.x), px(saved.y)),
+                size(px(saved.width), px(saved.height)),
+            );
+            if saved.maximized {
+                WindowBounds::Maximized(bounds)
+            } else {
+                WindowBounds::Windowed(bounds)
+            }
+        } else {
+            let (w, h) = window_size();
+            WindowBounds::Windowed(Bounds::centered(None, size(px(w), px(h)), cx))
         };
         cx.open_window(
             WindowOptions {
@@ -323,7 +344,7 @@ fn main() {
                 // Wayland), the shell draws its own controls.
                 window_decorations: Some(WindowDecorations::Server),
                 window_background: theme::glass_background_appearance(glass),
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                window_bounds: Some(window_bounds),
                 // Regions have minimums; below ~960px the inspector
                 // collapses instead of crushing the workspace.
                 window_min_size: Some(size(px(880.), px(560.))),

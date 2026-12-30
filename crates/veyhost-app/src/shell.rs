@@ -33,7 +33,8 @@ use crate::forms::{
 };
 use crate::monitor::{HostMonitor, MonitorState, ProcSort};
 use crate::session::{SessionEvent, SessionState, TermSession, spawn_session};
-use crate::settings::{AppearanceSettings, ThemePref, settings_path};
+use crate::i18n::{Language, tr};
+use crate::settings::{AppearanceSettings, ThemePref, WindowState, settings_path};
 use crate::terminal_workspace::{
     BroadcastSet, DividerDrag, GeometryCache, MAX_PANES, PaneNode, Recordings, SnapshotCache,
     SplitDir,
@@ -198,6 +199,9 @@ pub(crate) fn distro_from_facts(facts: &veyhost_monitor::HostFacts) -> veyhost_c
 /// dialog that names exactly what will happen.
 #[derive(Clone)]
 pub(crate) enum Confirm {
+    /// Quit/close with live sessions (issue #74): payload is
+    /// the live-session count named in the dialog.
+    QuitWithSessions(usize),
     ForgetHostKey(String, u16),
     DeleteHost(Uuid, String),
     DeleteIdentity(Uuid, String),
@@ -256,6 +260,17 @@ pub(crate) enum Confirm {
     },
 }
 
+/// Does a host match the global search query (already
+/// lowercased)? Empty query matches everything.
+pub(crate) fn host_matches_query(host: &HostInfo, query: &str) -> bool {
+    query.is_empty()
+        || host.name.to_lowercase().contains(query)
+        || host.address.to_lowercase().contains(query)
+        || host.group.to_lowercase().contains(query)
+        || host.username.to_lowercase().contains(query)
+        || host.tags.iter().any(|t| t.to_lowercase().contains(query))
+}
+
 pub(crate) struct Shell {
     pub tab: Tab,
     pub nav: usize,
@@ -276,6 +291,18 @@ pub(crate) struct Shell {
     pub preset: ThemePreset,
     pub terminal_scheme: TerminalScheme,
     pub glass: bool,
+    pub language: Language,
+    /// Last window geometry seen in render + when it last
+    /// changed; the ticker persists it after a short debounce
+    /// (issue #74). `allow_close` is set once the user confirms
+    /// quitting with live sessions.
+    pub window_state: Option<WindowState>,
+    pub window_state_dirty_at: Option<Instant>,
+    pub terminal_font: TerminalFont,
+    pub terminal_font_size: u8,
+    pub terminal_cursor: TerminalCursor,
+    pub ui_scale: u8,
+    pub allow_close: bool,
     pub preview_preset: Option<ThemePreset>,
     pub preview_terminal: Option<TerminalScheme>,
     /// Last glass value pushed to the window backdrop, so render
@@ -319,8 +346,6 @@ pub(crate) struct Shell {
     pub pending_open: Option<String>,
     pub palette_query: String,
     pub palette_cursor: usize,
-    pub host_query: String,
-    pub host_cursor: usize,
     /// Which search/filter input currently holds keyboard
     /// focus (by field key), tracked through focus
     /// subscriptions so its caret renders only while focused.
@@ -345,7 +370,6 @@ pub(crate) struct Shell {
     pub process_query: String,
     pub process_cursor: usize,
     pub confirm: Option<Confirm>,
-    pub notifications_open: bool,
     /// Focus mode (issue 2, extended to all four workspace
     /// views): sidebars, inspector, workspace header, sub-tabs
     /// and status bar collapse so the current Terminal / Monitor
@@ -414,7 +438,10 @@ pub(crate) struct Shell {
     pub docker_inspector_open: bool,
     /// Inspector panel visibility outside the real Docker tab
     /// (which keeps its own default-closed state above). Toggled
-    /// from the workspace-header Inspector button; starts open.
+    /// from the workspace-header Inspector button; starts
+    /// CLOSED on every tab (issue #71: it ate workspace width
+    /// by default with information the header already shows).
+    /// `VEYHOST_INSPECTOR=1` opens it for screenshots.
     pub inspector_open: bool,
     /// Inspector on the ops tabs (Services/Logs/Network) also
     /// starts closed: their tables are the focal point and need
@@ -514,6 +541,18 @@ pub(crate) struct Shell {
     pub inspector_toggle_focus: FocusHandle,
     pub snippets_close_focus: FocusHandle,
     pub theme_focus: FocusHandle,
+    /// Title-bar controls that used to be mouse-only (issue
+    /// #72): lock, window controls, new-tab buttons and the
+    /// session tab strip (pool by rendered index, issue #33).
+    pub lock_focus: FocusHandle,
+    pub shortcuts_focus: FocusHandle,
+    pub window_minimize_focus: FocusHandle,
+    pub window_maximize_focus: FocusHandle,
+    pub window_close_focus: FocusHandle,
+    pub new_tab_button_focus_title: FocusHandle,
+    pub new_tab_button_focus_focusbar: FocusHandle,
+    pub session_tab_focus: Vec<FocusHandle>,
+    pub session_close_focus: Vec<FocusHandle>,
     /// Focus-mode toggle/exit, terminal copy and paste buttons.
     /// EVERY rendered instance owns its own handle (issue #33):
     /// GPUI's a11y layer calls `set_focus` once per element that
@@ -549,7 +588,6 @@ pub(crate) struct Shell {
     pub sidebar_toggle_focus_expanded: FocusHandle,
     pub sidebar_toggle_focus_collapsed: FocusHandle,
     pub add_focus: FocusHandle,
-    pub host_search_focus: FocusHandle,
     pub host_focus: Vec<FocusHandle>,
     pub tab_focus: Vec<FocusHandle>,
     pub git_commit_focus: FocusHandle,
@@ -631,6 +669,13 @@ impl Shell {
                     // Sync results from the Tokio runtime; periodic
                     // delta sync while signed in (offline-first: a
                     // failure only updates the status, never blocks).
+                    if this
+                        .window_state_dirty_at
+                        .is_some_and(|at| at.elapsed() >= Duration::from_millis(600))
+                    {
+                        this.window_state_dirty_at = None;
+                        this.save_appearance();
+                    }
                     let sync_changed = this.sync_drain_results();
                     let update_changed = this.update_drain();
                     if this.vault.is_some()
@@ -835,6 +880,32 @@ impl Shell {
             Ok("0") => appearance.glass = false,
             _ => {}
         }
+        if let Ok(id) = std::env::var("VEYHOST_TERMINAL_FONT")
+            && let Some(font) = TerminalFont::from_id(&id)
+        {
+            appearance.terminal_font = font;
+        }
+        if let Ok(size) = std::env::var("VEYHOST_TERMINAL_FONT_SIZE")
+            && let Ok(size) = size.parse::<u8>()
+        {
+            appearance.terminal_font_size = size.clamp(10, 20);
+        }
+        if let Ok(id) = std::env::var("VEYHOST_TERMINAL_CURSOR")
+            && let Some(cursor) = TerminalCursor::from_id(&id)
+        {
+            appearance.terminal_cursor = cursor;
+        }
+        if let Ok(scale) = std::env::var("VEYHOST_UI_SCALE")
+            && let Ok(scale) = scale.parse::<u8>()
+            && [90, 100, 110, 125].contains(&scale)
+        {
+            appearance.ui_scale = scale;
+        }
+        if let Ok(id) = std::env::var("VEYHOST_LANG")
+            && let Some(language) = Language::from_id(&id)
+        {
+            appearance.language = language;
+        }
         // Snippets is not a nav page: VEYHOST_NAV=snippets opens
         // the top-bar panel over the hosts landing instead.
         let snippets_open = std::env::var("VEYHOST_NAV").as_deref() == Ok("snippets");
@@ -869,6 +940,14 @@ impl Shell {
             preset: appearance.preset,
             terminal_scheme: appearance.terminal_scheme,
             glass: appearance.glass,
+            language: appearance.language,
+            window_state: appearance.window,
+            terminal_font: appearance.terminal_font,
+            terminal_font_size: appearance.terminal_font_size,
+            terminal_cursor: appearance.terminal_cursor,
+            ui_scale: appearance.ui_scale,
+            window_state_dirty_at: None,
+            allow_close: false,
             preview_preset: None,
             preview_terminal: None,
             glass_applied: None,
@@ -877,8 +956,6 @@ impl Shell {
             sessions: Vec::new(),
             palette_query: String::new(),
             palette_cursor: 0,
-            host_query: String::new(),
-            host_cursor: 0,
             focused_input: None,
             // Dev/screenshot affordances:
             // VEYHOST_VIEW=new-tab|hosts|workspace. A real vault
@@ -908,7 +985,6 @@ impl Shell {
             process_query: String::new(),
             process_cursor: 0,
             confirm: None,
-            notifications_open: false,
             vault: None,
             vault_path,
             vault_exists,
@@ -945,6 +1021,19 @@ impl Shell {
             inspector_toggle_focus: cx.focus_handle().tab_index(49).tab_stop(true),
             snippets_close_focus: cx.focus_handle().tab_index(98).tab_stop(true),
             theme_focus: cx.focus_handle().tab_index(3).tab_stop(true),
+            lock_focus: cx.focus_handle().tab_index(9).tab_stop(true),
+            shortcuts_focus: cx.focus_handle().tab_index(8).tab_stop(true),
+            window_minimize_focus: cx.focus_handle().tab_index(110).tab_stop(true),
+            window_maximize_focus: cx.focus_handle().tab_index(111).tab_stop(true),
+            window_close_focus: cx.focus_handle().tab_index(112).tab_stop(true),
+            new_tab_button_focus_title: cx.focus_handle().tab_index(1).tab_stop(true),
+            new_tab_button_focus_focusbar: cx.focus_handle().tab_index(1).tab_stop(true),
+            session_tab_focus: (0..32)
+                .map(|_| cx.focus_handle().tab_index(1).tab_stop(true))
+                .collect(),
+            session_close_focus: (0..32)
+                .map(|_| cx.focus_handle().tab_index(1).tab_stop(true))
+                .collect(),
             focus_mode_focus_workspace: cx.focus_handle().tab_index(4).tab_stop(true),
             term_copy_focus_terminal: cx.focus_handle().tab_index(5).tab_stop(true),
             term_paste_focus_terminal: cx.focus_handle().tab_index(6).tab_stop(true),
@@ -970,7 +1059,6 @@ impl Shell {
             sidebar_toggle_focus_expanded: cx.focus_handle().tab_index(25).tab_stop(true),
             sidebar_toggle_focus_collapsed: cx.focus_handle().tab_index(25).tab_stop(true),
             add_focus: cx.focus_handle().tab_index(20).tab_stop(true),
-            host_search_focus: cx.focus_handle().tab_index(21).tab_stop(true),
             // Sidebar host rows: one handle per row from this pool.
             // Rows past the pool render without a focus ring rather
             // than sharing the last handle (issue #33).
@@ -1039,7 +1127,7 @@ impl Shell {
                 _ => crate::docker::DockerSubview::Containers,
             },
             docker_inspector_open: std::env::var("VEYHOST_DOCKER_INSPECTOR").as_deref() == Ok("1"),
-            inspector_open: std::env::var("VEYHOST_INSPECTOR").as_deref() != Ok("0"),
+            inspector_open: std::env::var("VEYHOST_INSPECTOR").as_deref() == Ok("1"),
             ops_inspector_open: std::env::var("VEYHOST_OPS_INSPECTOR").as_deref() == Ok("1"),
             docker_logs_open: std::env::var("VEYHOST_DOCKER_LOGS").as_deref() == Ok("1"),
             docker_logs_resume: false,
@@ -1114,6 +1202,23 @@ impl Shell {
         });
         subs.extend([on_grid_focus, on_grid_blur, on_activation]);
         shell._term_focus_subs = subs;
+        // Closing with live sessions asks first (issue #74);
+        // otherwise the geometry is saved and the close proceeds.
+        let weak = cx.weak_entity();
+        window.on_window_should_close(cx, move |_, cx| {
+            weak.update(cx, |this, cx| {
+                let live = this.live_session_count();
+                if this.allow_close || live == 0 {
+                    this.save_appearance();
+                    true
+                } else {
+                    this.confirm = Some(Confirm::QuitWithSessions(live));
+                    cx.notify();
+                    false
+                }
+            })
+            .unwrap_or(true)
+        });
         // Dev/screenshot affordance only: unlock a throwaway vault without
         // typing. Never set this for a real vault; the password is read
         // from the environment the user themselves launched with.
@@ -1138,6 +1243,30 @@ impl Shell {
         }
     }
 
+    /// Translate a chrome string (issue #73).
+    /// The one theme toggle (issue #76): title-bar button,
+    /// keyboard activation and Ctrl+Shift+L all land here, so
+    /// they cannot drift — flip from the *effective* kind
+    /// (System resolves through the window), return to the
+    /// Fluent preset, drop any preview, persist.
+    pub fn toggle_theme(&mut self, window: &Window) {
+        self.theme_pref = match self.theme_kind(window) {
+            ThemeKind::Dark => ThemePref::Light,
+            ThemeKind::Light => ThemePref::Dark,
+        };
+        self.preset = ThemePreset::Fluent;
+        self.preview_preset = None;
+        self.save_appearance();
+    }
+
+    pub fn t(&self, key: &'static str) -> &'static str {
+        tr(self.language, key)
+    }
+
+    pub fn rtl(&self) -> bool {
+        self.language.is_rtl()
+    }
+
     /// The preset rendering should use: the Settings preview while
     /// one is active, otherwise the applied preset (issue #36).
     pub fn effective_preset(&self) -> ThemePreset {
@@ -1156,6 +1285,12 @@ impl Shell {
             preset: self.preset,
             terminal_scheme: self.terminal_scheme,
             glass: self.glass,
+            language: self.language,
+            window: self.window_state,
+            terminal_font: self.terminal_font,
+            terminal_font_size: self.terminal_font_size,
+            terminal_cursor: self.terminal_cursor,
+            ui_scale: self.ui_scale,
         };
         if let Err(error) = settings.save(&self.appearance_path) {
             self.status_message = Some(format!("Could not save appearance settings: {error}"));
@@ -1298,8 +1433,7 @@ impl Shell {
         self.focus_mode = !self.focus_mode;
         self.last_escape_at = None;
         if self.focus_mode {
-            self.notifications_open = false;
-            // The Snippets panel renders above the focus view
+                        // The Snippets panel renders above the focus view
             // too (its toggle is in the focus bar), so entering
             // focus mode leaves it as it is.
         }
@@ -1360,8 +1494,7 @@ impl Shell {
     pub fn toggle_snippets(&mut self) {
         self.snippets_open = !self.snippets_open;
         if self.snippets_open {
-            self.notifications_open = false;
-        }
+                    }
     }
 
     /// Whether the Inspector panel is switched on for the
@@ -1445,8 +1578,39 @@ impl Shell {
         }
     }
 
-    fn apply_confirm(&mut self) {
+    pub fn live_session_count(&self) -> usize {
+        self.term_sessions.iter().filter(|s| s.is_live()).count()
+    }
+
+    /// Quit/close entry point (Ctrl+Q, window close button):
+    /// confirm first while sessions are live (issue #74).
+    pub fn request_quit(&mut self, cx: &mut Context<Self>) {
+        let live = self.live_session_count();
+        if live > 0 && !self.allow_close {
+            self.confirm = Some(Confirm::QuitWithSessions(live));
+            cx.notify();
+        } else {
+            self.allow_close = true;
+            self.save_appearance();
+            cx.quit();
+        }
+    }
+
+    /// Open Settings at the shortcuts card (issue #75).
+    pub fn open_shortcuts(&mut self, cx: &mut Context<Self>) {
+        self.nav = 3;
+        self.main_view = MainView::Workspace;
+        self.focus_mode = false;
+                cx.notify();
+    }
+
+    fn apply_confirm(&mut self, cx: &mut Context<Self>) {
         match self.confirm.take() {
+            Some(Confirm::QuitWithSessions(_)) => {
+                self.allow_close = true;
+                self.save_appearance();
+                cx.quit();
+            }
             Some(Confirm::ForgetHostKey(hostname, port)) => {
                 if let Some(vault) = &mut self.vault
                     && vault.data.forget_host_key(&hostname, port)
@@ -1595,8 +1759,7 @@ impl Shell {
 
     pub fn lock_vault(&mut self) {
         self.snippets_open = false;
-        self.notifications_open = false;
-        self.close_all_sessions();
+                self.close_all_sessions();
         self.vault = None;
         self.host_form = None;
         self.connect_prompt = None;
@@ -3597,7 +3760,6 @@ impl Shell {
             return true;
         }
         let other_focused = self.palette_focused(window)
-            || self.host_search_focus.is_focused(window)
             || self.process_search_focused(window)
             || self.docker_search_focused(window)
             || self.docker_log_search_focus.is_focused(window)
@@ -4124,6 +4286,14 @@ impl Shell {
             cx.notify();
             return;
         }
+        if !modal_open
+            && mods.control
+            && key == "/"
+            && !self.terminal_capture(window)
+        {
+            self.open_shortcuts(cx);
+            return;
+        }
         if !modal_open && key == "escape" && self.snippets_open && !self.terminal_capture(window) {
             self.snippets_open = false;
             cx.notify();
@@ -4369,14 +4539,12 @@ impl Shell {
             }
         }
 
-        // Text inputs: palette, host filter, process search,
+        // Text inputs: palette, process search,
         // docker/ops/snippet filters — each with its cursor. Git
         // fields bind to the shown host's per-host Git state.
         let git_host = self.files_host_id();
         let input: Option<(&mut String, &mut usize)> = if self.palette_focused(window) {
             Some((&mut self.palette_query, &mut self.palette_cursor))
-        } else if self.host_search_focus.is_focused(window) {
-            Some((&mut self.host_query, &mut self.host_cursor))
         } else if self.process_search_focused(window) {
             Some((&mut self.process_query, &mut self.process_cursor))
         } else if self.docker_search_focused(window) {
@@ -4555,7 +4723,7 @@ impl Shell {
 
         if self.confirm.is_some() {
             match key {
-                "enter" => self.apply_confirm(),
+                "enter" => self.apply_confirm(cx),
                 "escape" => self.confirm = None,
                 _ => {}
             }
@@ -4885,11 +5053,49 @@ impl Shell {
                     || self.sidebar_toggle_focus_collapsed.is_focused(window)
                 {
                     self.toggle_sidebar();
+                } else if self.shortcuts_focus.is_focused(window) {
+                    self.open_shortcuts(cx);
+                    return;
+                } else if self.lock_focus.is_focused(window) {
+                    self.lock_vault();
+                    self.status_message = Some("Vault locked".into());
+                } else if self.new_tab_button_focus_title.is_focused(window)
+                    || self.new_tab_button_focus_focusbar.is_focused(window)
+                {
+                    self.open_new_tab(window, cx);
+                    return;
+                } else if self.window_minimize_focus.is_focused(window) {
+                    window.minimize_window();
+                } else if self.window_maximize_focus.is_focused(window) {
+                    window.zoom_window();
+                } else if self.window_close_focus.is_focused(window) {
+                    self.request_quit(cx);
+                    return;
+                } else if let Some(i) = self
+                    .session_close_focus
+                    .iter()
+                    .position(|h| h.is_focused(window))
+                    && let Some(session) = self.term_sessions.get(i)
+                {
+                    let id = session.id;
+                    self.close_session(id);
+                } else if let Some(i) = self
+                    .session_tab_focus
+                    .iter()
+                    .position(|h| h.is_focused(window))
+                    && let Some(session) = self.term_sessions.get(i)
+                {
+                    let (id, host_id) = (session.id, session.host_id);
+                    self.show_session(id);
+                    self.nav = 0;
+                    self.tab = Tab::Terminal;
+                    self.main_view = MainView::Workspace;
+                    if let Some(h) = self.hosts().iter().position(|h| h.id == Some(host_id)) {
+                        self.host = h;
+                    }
+                    self.focus_view_keyboard(window, cx);
                 } else if self.theme_focus.is_focused(window) {
-                    self.theme_pref = match self.theme_pref {
-                        ThemePref::Dark => ThemePref::Light,
-                        _ => ThemePref::Dark,
-                    };
+                    self.toggle_theme(window);
                 } else if self.add_focus.is_focused(window)
                     || self.add_rail_focus.is_focused(window)
                 {
@@ -4992,8 +5198,7 @@ impl Shell {
                 if self.focus_active() {
                     self.exit_focus_mode(window, cx);
                 }
-                self.notifications_open = false;
-                cx.notify();
+                                cx.notify();
             }
             _ => {}
         }
@@ -5024,14 +5229,25 @@ impl Shell {
     /// this same strip as a "New tab" pseudo-tab while open;
     /// Add host lives in the sidebar, the hosts page and the
     /// new-tab page itself.
-    fn session_tabs(&self, cx: &mut Context<Self>, focus: bool) -> Option<Div> {
+    fn session_tabs(&self, cx: &mut Context<Self>, focus: bool) -> Option<gpui::Stateful<Div>> {
         let hosts = self.hosts();
         let new_tab_open = self.main_view == MainView::NewTab;
-        let mut sessions = div().flex().items_center().gap_1().ml_2();
+        let mut sessions = div()
+            .id(if focus { "focus-session-tabs" } else { "title-session-tabs" })
+            .role(Role::TabList)
+            .aria_label("Sessions")
+            .flex()
+            .items_center()
+            .gap_1()
+            .ml_2()
+            .overflow_x_scroll()
+            .max_w(px((self.viewport_w
+                - if focus { 560. } else { 700. })
+            .max(220.)));
         // Session tabs: real SSH sessions; before any session
         // exists, the selected host shows as a tab chip.
         if !self.term_sessions.is_empty() {
-            for session in &self.term_sessions {
+            for (tab_index, session) in self.term_sessions.iter().enumerate() {
                 let id = session.id;
                 let host_id = session.host_id;
                 let active = !new_tab_open && self.active_session == Some(id);
@@ -5045,16 +5261,17 @@ impl Shell {
                     .title
                     .clone()
                     .unwrap_or_else(|| session.host_name.clone());
-                sessions = sessions.child(
-                    div()
+                let tab_el = div()
                         .id(("term-session", id as usize))
                         .role(Role::Tab)
+                        .aria_selected(active)
                         .aria_label(SharedString::from(format!(
                             "Session {} ({})",
                             session.host_name,
                             session.state.label()
                         )))
                         .flex()
+                        .flex_shrink_0()
                         .items_center()
                         .gap_2()
                         .px(px(10.))
@@ -5108,6 +5325,11 @@ impl Shell {
                                 div()
                                     .id(("term-session-broadcast", id as usize))
                                     .role(Role::Button)
+                                    .aria_toggled(if marked {
+                                        gpui::Toggled::True
+                                    } else {
+                                        gpui::Toggled::False
+                                    })
                                     .aria_label(SharedString::from(format!(
                                         "{} {} in broadcast input",
                                         if marked { "Exclude" } else { "Include" },
@@ -5143,8 +5365,29 @@ impl Shell {
                                     .child(if marked { "on" } else { "off" }),
                             )
                         })
-                        .child(
-                            div()
+                        .child(match self.session_close_focus.get(tab_index) {
+                            Some(handle) => focus_ring(
+                                div()
+                                    .id(("term-session-close", id as usize))
+                                .role(Role::Button)
+                                .aria_label(SharedString::from(format!(
+                                    "Close session {}",
+                                    session.host_name
+                                )))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .size(px(18.))
+                                .rounded(px(5.))
+                                .hover(|el| el.bg(pressed()))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.close_session(id);
+                                    cx.notify();
+                                }))
+                                    .child(icon(IconName::X, 12., text_faint())),
+                                handle,
+                            ),
+                            None => div()
                                 .id(("term-session-close", id as usize))
                                 .role(Role::Button)
                                 .aria_label(SharedString::from(format!(
@@ -5162,8 +5405,11 @@ impl Shell {
                                     cx.notify();
                                 }))
                                 .child(icon(IconName::X, 12., text_faint())),
-                        ),
-                );
+                        });
+                sessions = sessions.child(match self.session_tab_focus.get(tab_index) {
+                    Some(handle) => focus_ring(tab_el, handle),
+                    None => tab_el,
+                });
             }
         } else if !hosts.is_empty() {
             for &i in &self.sessions {
@@ -5173,8 +5419,10 @@ impl Shell {
                     div()
                         .id(("session", i))
                         .role(Role::Tab)
+                        .aria_selected(active)
                         .aria_label(SharedString::from(format!("Session {}", host.name)))
                         .flex()
+                        .flex_shrink_0()
                         .items_center()
                         .gap_2()
                         .px(px(10.))
@@ -5223,6 +5471,7 @@ impl Shell {
                 div()
                     .id("new-tab-chip")
                     .role(Role::Tab)
+                    .aria_selected(true)
                     .aria_label("New tab")
                     .flex()
                     .items_center()
@@ -5261,7 +5510,7 @@ impl Shell {
                     ),
             );
         }
-        sessions = sessions.child(
+        sessions = sessions.child(focus_ring(
             icon_button(
                 if focus {
                     "focus-bar-new-tab"
@@ -5272,10 +5521,16 @@ impl Shell {
                 "New tab (Ctrl+T)",
                 26.,
             )
+            .aria_keyshortcuts("Ctrl+T")
             .on_click(cx.listener(|this, _, window, cx| {
                 this.open_new_tab(window, cx);
             })),
-        );
+            if focus {
+                &self.new_tab_button_focus_focusbar
+            } else {
+                &self.new_tab_button_focus_title
+            },
+        ));
         Some(sessions)
     }
 
@@ -5289,6 +5544,7 @@ impl Shell {
     fn focus_bar(&self, cx: &mut Context<Self>) -> Div {
         let mut bar = div()
             .flex()
+            .when(self.rtl(), |el| el.flex_row_reverse())
             .items_center()
             .gap_2()
             .h(px(40.))
@@ -5332,6 +5588,7 @@ impl Shell {
                 div()
                     .id(("focus-view", i))
                     .role(Role::Tab)
+                    .aria_selected(active)
                     .aria_label(SharedString::from(format!("{label} view")))
                     .flex()
                     .items_center()
@@ -5358,7 +5615,7 @@ impl Shell {
                         this.switch_focus_view(tab, window, cx);
                     }))
                     .child(icon(ic, 15., if active { accent() } else { text_muted() }))
-                    .child(label),
+                    .child(self.t(label)),
                 &self.focus_view_focus[i],
             ));
         }
@@ -5367,8 +5624,8 @@ impl Shell {
             "palette-focus-bar",
             &self.palette_focus_focusbar,
             &self.palette_query,
-            "Search hosts\u{2026}",
-            if self.viewport_w < 1180.0 { 160. } else { 240. },
+            self.t("Search hosts…"),
+            if self.viewport_w < breakpoints::COMPACT { 160. } else { 240. },
             false,
             self.input_caret("palette", &self.palette_query, self.palette_cursor),
         ));
@@ -5434,8 +5691,9 @@ impl Shell {
             div()
                 .id(id)
                 .role(Role::Button)
-                .aria_label("Snippets")
-                .tooltip(tooltip_view(SharedString::from("Snippets")))
+                .aria_expanded(self.snippets_open)
+                .aria_label(self.t("Snippets"))
+                .tooltip(tooltip_view(SharedString::from(self.t("Snippets"))))
                 .relative()
                 .flex()
                 .items_center()
@@ -5489,11 +5747,12 @@ impl Shell {
             .flex()
             .items_center()
             .gap_1()
-            .child(
+            .child(focus_ring(
                 icon_button("window-minimize", IconName::Minus, "Minimize", 30.)
                     .on_click(cx.listener(|_, _, window, _| window.minimize_window())),
-            )
-            .child(
+                &self.window_minimize_focus,
+            ))
+            .child(focus_ring(
                 icon_button(
                     "window-maximize",
                     IconName::Square,
@@ -5501,19 +5760,22 @@ impl Shell {
                     30.,
                 )
                 .on_click(cx.listener(|_, _, window, _| window.zoom_window())),
-            )
-            .child(
+                &self.window_maximize_focus,
+            ))
+            .child(focus_ring(
                 icon_button("window-close", IconName::X, "Close", 30.)
-                    .on_click(cx.listener(|_, _, window, _| window.remove_window())),
-            )
+                    .on_click(cx.listener(|this, _, _, cx| this.request_quit(cx))),
+                &self.window_close_focus,
+            ))
     }
 
     fn title_bar(&self, window: &Window, cx: &mut Context<Self>) -> Div {
         let mut bar = div()
             .flex()
+            .when(self.rtl(), |el| el.flex_row_reverse())
             .items_center()
             .gap_3()
-            .h(px(48.))
+            .h(px(scaled(48.)))
             .px_3()
             .bg(sidebar_bg())
             .border_b_1()
@@ -5554,9 +5816,9 @@ impl Shell {
                 "palette-title",
                 &self.palette_focus_title,
                 &self.palette_query,
-                "Search hosts, run a command…",
-                if self.viewport_w < 1180.0 { 220. } else { 360. },
-                self.viewport_w >= 1180.0,
+                self.t("Search hosts, run a command…"),
+                if self.viewport_w < breakpoints::COMPACT { 220. } else { 360. },
+                self.viewport_w >= breakpoints::COMPACT,
                 self.input_caret("palette", &self.palette_query, self.palette_cursor),
             ))
             .child(div().flex_1())
@@ -5564,43 +5826,47 @@ impl Shell {
             // next to the day/night theme toggle; Snippets is no
             // longer a left-sidebar page. The focus bar carries
             // its own copy (own id/handle).
+            .child(focus_ring(
+                icon_button(
+                    "title-shortcuts",
+                    IconName::Command,
+                    "Keyboard shortcuts (Ctrl+/)",
+                    30.,
+                )
+                .aria_keyshortcuts("Ctrl+/")
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.open_shortcuts(cx);
+                })),
+                &self.shortcuts_focus,
+            ))
             .child(self.snippets_button(cx, "title-snippets", &self.snippets_focus))
             .child(focus_ring(
                 icon_button(
                     "title-theme",
-                    match self.theme_pref {
-                        ThemePref::Light => IconName::Moon,
-                        _ => IconName::Sun,
+                    match self.theme_kind(window) {
+                        ThemeKind::Light => IconName::Moon,
+                        ThemeKind::Dark => IconName::Sun,
                     },
                     "Toggle light and dark theme (Ctrl+Shift+L)",
                     30.,
                 )
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.theme_pref = match this.theme_pref {
-                        ThemePref::Dark => ThemePref::Light,
-                        _ => ThemePref::Dark,
-                    };
+                .aria_keyshortcuts("Ctrl+Shift+L")
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.toggle_theme(window);
                     cx.notify();
                 })),
                 &self.theme_focus,
             ))
-            .child(
-                icon_button("title-notifications", IconName::Bell, "Notifications", 30.).on_click(
-                    cx.listener(|this, _, _, cx| {
-                        this.notifications_open = !this.notifications_open;
-                        cx.notify();
-                    }),
-                ),
-            )
-            .child(
-                icon_button("title-lock", IconName::Lock, "Lock vault (Ctrl+L)", 30.).on_click(
-                    cx.listener(|this, _, _, cx| {
+            .child(focus_ring(
+                icon_button("title-lock", IconName::Lock, self.t("Lock vault (Ctrl+L)"), 30.)
+                    .aria_keyshortcuts("Ctrl+L")
+                    .on_click(cx.listener(|this, _, _, cx| {
                         this.lock_vault();
                         this.status_message = Some("Vault locked".into());
                         cx.notify();
-                    }),
-                ),
-            )
+                    })),
+                &self.lock_focus,
+            ))
             .when(Self::client_decorations(window), |el| {
                 el.child(self.window_controls(cx))
             })
@@ -5621,21 +5887,16 @@ impl Shell {
         }
     }
 
-    /// Hosts matching the sidebar filter, with their index in
-    /// `hosts()` (the selection identity both sidebar forms use).
+    /// Hosts matching the one global search (title-bar palette,
+    /// issue #70 — there is no second sidebar filter field), with
+    /// their index in `hosts()` (the selection identity both
+    /// sidebar forms use).
     fn sidebar_visible_hosts<'a>(&self, hosts: &'a [HostInfo]) -> Vec<(usize, &'a HostInfo)> {
-        let query = self.host_query.to_lowercase();
+        let query = self.palette_query.trim().to_lowercase();
         hosts
             .iter()
             .enumerate()
-            .filter(|(_, h)| {
-                query.is_empty()
-                    || h.name.to_lowercase().contains(&query)
-                    || h.address.to_lowercase().contains(&query)
-                    || h.group.to_lowercase().contains(&query)
-                    || h.username.to_lowercase().contains(&query)
-                    || h.tags.iter().any(|t| t.to_lowercase().contains(&query))
-            })
+            .filter(|(_, h)| host_matches_query(h, &query))
             .collect()
     }
 
@@ -5659,6 +5920,8 @@ impl Shell {
                     "sidebar-collapse-toggle"
                 })
                 .role(Role::Button)
+                .aria_expanded(!collapsed)
+                .aria_keyshortcuts("Ctrl+B")
                 .aria_label(label)
                 .tooltip(tooltip_view(SharedString::from(label)))
                 .flex()
@@ -5668,7 +5931,7 @@ impl Shell {
                 .py(px(7.))
                 .rounded(px(radius::CONTROL))
                 .cursor_pointer()
-                .text_size(px(type_scale::BODY))
+                .text_size(px(scaled(type_scale::BODY)))
                 .text_color(rgb(text_secondary()))
                 .when(collapsed, |el| el.justify_center().px(px(0.)).size(px(38.)))
                 .hover(|el| el.bg(hover()))
@@ -5677,7 +5940,7 @@ impl Shell {
                     cx.notify();
                 }))
                 .child(icon(IconName::PanelLeft, 17., text_muted()))
-                .when(!collapsed, |el| el.child("Collapse")),
+                .when(!collapsed, |el| el.child(self.t("Collapse"))),
             if collapsed {
                 &self.sidebar_toggle_focus_collapsed
             } else {
@@ -5696,11 +5959,12 @@ impl Shell {
             .flex()
             .flex_col()
             .items_center()
-            .w(px(52.))
+            .w(px(scaled(52.)))
             .flex_shrink_0()
             .h_full()
             .bg(sidebar_bg())
-            .border_r_1()
+            .when(self.rtl(), |el| el.border_l_1())
+            .when(!self.rtl(), |el| el.border_r_1())
             .border_color(stroke())
             .py_2()
             .gap_1();
@@ -5711,8 +5975,9 @@ impl Shell {
                 div()
                     .id(("nav-rail", i))
                     .role(Role::Button)
-                    .aria_label(*label)
-                    .tooltip(tooltip_view(SharedString::from(*label)))
+                    .aria_selected(active)
+                    .aria_label(self.t(label))
+                    .tooltip(tooltip_view(SharedString::from(self.t(label))))
                     .relative()
                     .flex()
                     .items_center()
@@ -5749,7 +6014,7 @@ impl Shell {
             div()
                 .id("add-host-rail")
                 .role(Role::Button)
-                .aria_label("Add host")
+                .aria_label(self.t("Add host"))
                 .tooltip(tooltip_view(SharedString::from("Add host")))
                 .flex()
                 .items_center()
@@ -5767,6 +6032,9 @@ impl Shell {
             &self.add_rail_focus,
         ));
 
+        if self.main_view == MainView::Hosts {
+            return rail.child(div().flex_1()).child(self.sidebar_toggle(cx));
+        }
         let hosts = self.hosts();
         let visible = self.sidebar_visible_hosts(&hosts);
         let mut list = div()
@@ -5789,6 +6057,7 @@ impl Shell {
                 div()
                     .id(("host-rail", i))
                     .role(Role::ListItem)
+                    .aria_selected(active)
                     .aria_label(SharedString::from(label.clone()))
                     .tooltip(tooltip_view(SharedString::from(label)))
                     .relative()
@@ -5849,11 +6118,12 @@ impl Shell {
         let mut side = div()
             .flex()
             .flex_col()
-            .w(px(264.))
+            .w(px(scaled(264.)))
             .flex_shrink_0()
             .h_full()
             .bg(sidebar_bg())
-            .border_r_1()
+            .when(self.rtl(), |el| el.border_l_1())
+            .when(!self.rtl(), |el| el.border_r_1())
             .border_color(stroke())
             .p_2()
             .gap_1();
@@ -5864,7 +6134,8 @@ impl Shell {
                 div()
                     .id(("nav", i))
                     .role(Role::Button)
-                    .aria_label(*label)
+                    .aria_selected(active)
+                    .aria_label(self.t(label))
                     .relative()
                     .flex()
                     .items_center()
@@ -5873,7 +6144,7 @@ impl Shell {
                     .py(px(7.))
                     .rounded(px(radius::CONTROL))
                     .cursor_pointer()
-                    .text_size(px(type_scale::BODY))
+                    .text_size(px(scaled(type_scale::BODY)))
                     .text_color(rgb(if active { text() } else { text_secondary() }))
                     .when(active, |el| el.bg(selection()))
                     .hover(|el| el.bg(hover()))
@@ -5894,7 +6165,7 @@ impl Shell {
                         )
                     })
                     .child(icon(*ic, 17., if active { accent() } else { text_muted() }))
-                    .child(*label),
+                    .child(self.t(label)),
                 &self.nav_focus[i],
             ));
         }
@@ -5905,14 +6176,13 @@ impl Shell {
             div()
                 .flex()
                 .items_center()
-                .justify_between()
+                .justify_end()
                 .px_2()
-                .child(caption("Hosts"))
                 .child(focus_ring(
                     div()
                         .id("add-host")
                         .role(Role::Button)
-                        .aria_label("Add host")
+                        .aria_label(self.t("Add host"))
                         .flex()
                         .items_center()
                         .gap_1()
@@ -5930,21 +6200,18 @@ impl Shell {
                             cx.notify();
                         }))
                         .child(icon(IconName::Plus, 12., accent()))
-                        .child("Add host"),
+                        .child(self.t("Add host")),
                     &self.add_focus,
                 )),
         );
 
-        side = side.child(div().mx_1().mt_1().mb_2().child(search_field(
-            "host-filter",
-            &self.host_search_focus,
-            &self.host_query,
-            "Filter hosts",
-            240.,
-            false,
-            self.input_caret("host-filter", &self.host_query, self.host_cursor),
-        )));
-
+        // On the Hosts page the grid/list in the main area IS the
+        // host list; repeating it in the sidebar was the
+        // duplication issue #70 removes. The sidebar keeps nav +
+        // Add host there and the list returns in the workspace.
+        if self.main_view == MainView::Hosts {
+            return side.child(div().flex_1()).child(self.sidebar_toggle(cx));
+        }
         let hosts = self.hosts();
         let visible = self.sidebar_visible_hosts(&hosts);
 
@@ -5954,12 +6221,12 @@ impl Shell {
                     div()
                         .px_3()
                         .py_4()
-                        .text_size(px(type_scale::META))
+                        .text_size(px(scaled(type_scale::META)))
                         .text_color(rgb(text_muted()))
                         .child(if hosts.is_empty() {
                             "No hosts yet. Add one to get started."
                         } else {
-                            "No hosts match the filter."
+                            "No hosts match the search."
                         }),
                 )
                 .child(div().flex_1())
@@ -6023,6 +6290,7 @@ impl Shell {
             let row = div()
                 .id(("host", i))
                 .role(Role::ListItem)
+                .aria_selected(active)
                 .aria_label(SharedString::from(format!(
                     "{} {}",
                     host.name,
@@ -6079,7 +6347,7 @@ impl Shell {
                         .child(
                             div()
                                 .flex_1()
-                                .text_size(px(type_scale::BODY_STRONG))
+                                .text_size(px(scaled(type_scale::BODY_STRONG)))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(rgb(text()))
                                 .child(host.name.clone()),
@@ -6203,7 +6471,7 @@ impl Shell {
         let (title, body, issue) = (
             "Tunnels",
             "Local, remote and dynamic port forwarding with live state.",
-            "Arrives with issue #7",
+            "Not available yet",
         );
         div()
             .flex_1()
@@ -6222,7 +6490,7 @@ impl Shell {
             )
             .child(
                 div()
-                    .text_size(px(type_scale::BODY))
+                    .text_size(px(scaled(type_scale::BODY)))
                     .text_color(rgb(text_muted()))
                     .child(body),
             )
@@ -6236,6 +6504,7 @@ impl Shell {
             div()
                 .id(("settings-theme", pref as usize))
                 .role(Role::Button)
+                .aria_selected(active)
                 .aria_label(label)
                 .px(px(12.))
                 .py(px(6.))
@@ -6251,8 +6520,11 @@ impl Shell {
                         .border_1()
                         .border_color(stroke())
                         .text_color(rgb(text_secondary()))
+                        .hover(|el| el.bg(rgb(raised())))
                 })
-                .hover(|el| el.bg(rgb(raised())))
+                .when(active, |el| {
+                    el.hover(|el| el.bg(rgb(accent_hover())))
+                })
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.theme_pref = pref;
                     this.save_appearance();
@@ -6268,6 +6540,11 @@ impl Shell {
             div()
                 .id(id)
                 .role(Role::Switch)
+                .aria_toggled(if on {
+                    gpui::Toggled::True
+                } else {
+                    gpui::Toggled::False
+                })
                 .aria_label(label)
                 .flex()
                 .items_center()
@@ -6291,7 +6568,7 @@ impl Shell {
                         })
                         .child(div().size(px(16.)).rounded_full().bg(rgb(on_accent()))),
                 )
-                .child(div().text_size(px(type_scale::BODY)).child(label))
+                .child(div().text_size(px(scaled(type_scale::BODY))).child(label))
         };
 
         // Theme preset cards (issue #36): each card previews its own
@@ -6310,6 +6587,7 @@ impl Shell {
                 div()
                     .id(("settings-preset", index))
                     .role(Role::Button)
+                    .aria_selected(previewing || (applied && self.preview_preset.is_none()))
                     .aria_label(SharedString::from(format!(
                         "Preview {} theme{}",
                         preset.label(),
@@ -6391,7 +6669,7 @@ impl Shell {
                             .gap_2()
                             .child(
                                 div()
-                                    .text_size(px(type_scale::BODY))
+                                    .text_size(px(scaled(type_scale::BODY)))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .child(preset.label()),
                             )
@@ -6414,6 +6692,7 @@ impl Shell {
                 div()
                     .id(("settings-terminal-scheme", index))
                     .role(Role::Button)
+                    .aria_selected(previewing || (applied && self.preview_terminal.is_none()))
                     .aria_label(SharedString::from(format!(
                         "Preview {} terminal scheme{}",
                         scheme.label(),
@@ -6444,7 +6723,7 @@ impl Shell {
                         div()
                             .w(px(130.))
                             .flex_shrink_0()
-                            .text_size(px(type_scale::BODY))
+                            .text_size(px(scaled(type_scale::BODY)))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(palette.text))
                             .child(scheme.label()),
@@ -6520,13 +6799,13 @@ impl Shell {
                 .flex_shrink_0()
                 .child(
                     div()
-                        .text_size(px(type_scale::BODY))
+                        .text_size(px(scaled(type_scale::BODY)))
                         .font_weight(FontWeight::SEMIBOLD)
                         .child(label),
                 )
                 .child(
                     div()
-                        .text_size(px(type_scale::META))
+                        .text_size(px(scaled(type_scale::META)))
                         .text_color(rgb(text_muted()))
                         .child(hint),
                 )
@@ -6540,9 +6819,9 @@ impl Shell {
             .p_6()
             .child(
                 div()
-                    .text_size(px(type_scale::TITLE))
+                    .text_size(px(scaled(type_scale::TITLE)))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .child("Settings"),
+                    .child(self.t("Settings")),
             )
             .child(
                 card()
@@ -6551,23 +6830,23 @@ impl Shell {
                     .gap_4()
                     .p_5()
                     .max_w(px(820.))
-                    .child(caption("Appearance"))
+                    .child(caption(self.t("Appearance")))
                     .child(
                         div()
                             .flex()
                             .items_center()
                             .gap_4()
                             .child(row(
-                                "Mode",
+                                self.t("Mode"),
                                 "Fluent preset follows this. Ctrl+Shift+L toggles.",
                             ))
                             .child(
                                 div()
                                     .flex()
                                     .gap_2()
-                                    .child(theme_btn("Dark", ThemePref::Dark, cx))
-                                    .child(theme_btn("Light", ThemePref::Light, cx))
-                                    .child(theme_btn("System", ThemePref::System, cx)),
+                                    .child(theme_btn(self.t("Dark"), ThemePref::Dark, cx))
+                                    .child(theme_btn(self.t("Light"), ThemePref::Light, cx))
+                                    .child(theme_btn(self.t("System"), ThemePref::System, cx)),
                             ),
                     )
                     .child(divider())
@@ -6576,7 +6855,7 @@ impl Shell {
                             .flex()
                             .flex_col()
                             .gap_2()
-                            .child(caption("Theme"))
+                            .child(caption(self.t("Theme")))
                             .child(preset_cards),
                     )
                     .child(
@@ -6584,8 +6863,143 @@ impl Shell {
                             .flex()
                             .flex_col()
                             .gap_2()
-                            .child(caption("Terminal colors"))
+                            .child(caption(self.t("Terminal colors")))
                             .child(scheme_rows),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_4()
+                            .child(row(
+                                self.t("Terminal font"),
+                                "Falls back if the family is not installed.",
+                            ))
+                            .child(div().flex().flex_wrap().gap_2().children(
+                                TerminalFont::ALL.into_iter().enumerate().map(|(index, font)| {
+                                    let active = self.terminal_font == font;
+                                    div()
+                                        .id(("settings-terminal-font", index))
+                                        .role(Role::Button)
+                                        .aria_selected(active)
+                                        .aria_label(font.label())
+                                        .px(px(10.))
+                                        .py(px(5.))
+                                        .rounded(px(radius::CONTROL))
+                                        .cursor_pointer()
+                                        .font_family(font.family())
+                                        .text_size(px(12.))
+                                        .when(active, |el| {
+                                            el.bg(rgb(accent_deep())).text_color(rgb(on_accent()))
+                                        })
+                                        .when(!active, |el| {
+                                            el.bg(rgb(surface()))
+                                                .border_1()
+                                                .border_color(stroke())
+                                                .text_color(rgb(text_secondary()))
+                                                .hover(|el| el.bg(rgb(raised())))
+                                        })
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.terminal_font = font;
+                                            this.save_appearance();
+                                            cx.notify();
+                                        }))
+                                        .child(font.label())
+                                }),
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_4()
+                            .child(row(
+                                self.t("Terminal font size"),
+                                "10–20 px; the PTY grid follows.",
+                            ))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        icon_button(
+                                            "settings-terminal-size-down",
+                                            IconName::Minus,
+                                            "Decrease terminal font size",
+                                            28.,
+                                        )
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.terminal_font_size =
+                                                this.terminal_font_size.saturating_sub(1).max(10);
+                                            this.save_appearance();
+                                            cx.notify();
+                                        })),
+                                    )
+                                    .child(
+                                        div()
+                                            .w(px(44.))
+                                            .text_center()
+                                            .text_size(px(scaled(type_scale::BODY)))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .child(format!("{} px", self.terminal_font_size)),
+                                    )
+                                    .child(
+                                        icon_button(
+                                            "settings-terminal-size-up",
+                                            IconName::Plus,
+                                            "Increase terminal font size",
+                                            28.,
+                                        )
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.terminal_font_size =
+                                                (this.terminal_font_size + 1).min(20);
+                                            this.save_appearance();
+                                            cx.notify();
+                                        })),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_4()
+                            .child(row(
+                                self.t("Terminal cursor"),
+                                "Auto follows the remote program.",
+                            ))
+                            .child(div().flex().gap_2().children(
+                                TerminalCursor::ALL.into_iter().enumerate().map(|(index, cursor)| {
+                                    let active = self.terminal_cursor == cursor;
+                                    div()
+                                        .id(("settings-terminal-cursor", index))
+                                        .role(Role::Button)
+                                        .aria_selected(active)
+                                        .aria_label(cursor.label())
+                                        .px(px(10.))
+                                        .py(px(5.))
+                                        .rounded(px(radius::CONTROL))
+                                        .cursor_pointer()
+                                        .text_size(px(12.))
+                                        .when(active, |el| {
+                                            el.bg(rgb(accent_deep())).text_color(rgb(on_accent()))
+                                        })
+                                        .when(!active, |el| {
+                                            el.bg(rgb(surface()))
+                                                .border_1()
+                                                .border_color(stroke())
+                                                .text_color(rgb(text_secondary()))
+                                                .hover(|el| el.bg(rgb(raised())))
+                                        })
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.terminal_cursor = cursor;
+                                            this.save_appearance();
+                                            cx.notify();
+                                        }))
+                                        .child(cursor.label())
+                                }),
+                            )),
                     )
                     .child(divider())
                     .child(
@@ -6594,7 +7008,7 @@ impl Shell {
                             .items_center()
                             .gap_4()
                             .child(row(
-                                "Glass",
+                                self.t("Glass"),
                                 "Translucent chrome over a blurred backdrop (acrylic on Windows).",
                             ))
                             .child(switch(
@@ -6614,7 +7028,52 @@ impl Shell {
                             .items_center()
                             .gap_4()
                             .child(row(
-                                "Reduce motion",
+                                self.t("UI scale"),
+                                "Scales text and chrome; terminal has its own size.",
+                            ))
+                            .child(div().flex().gap_2().children(
+                                [90_u8, 100, 110, 125].into_iter().enumerate().map(
+                                    |(index, scale)| {
+                                        let active = self.ui_scale == scale;
+                                        div()
+                                            .id(("settings-ui-scale", index))
+                                            .role(Role::Button)
+                                            .aria_selected(active)
+                                            .aria_label(format!("UI scale {scale} percent"))
+                                            .px(px(12.))
+                                            .py(px(6.))
+                                            .rounded(px(radius::CONTROL))
+                                            .cursor_pointer()
+                                            .text_size(px(12.5))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .when(active, |el| {
+                                                el.bg(rgb(accent_deep()))
+                                                    .text_color(rgb(on_accent()))
+                                            })
+                                            .when(!active, |el| {
+                                                el.bg(rgb(surface()))
+                                                    .border_1()
+                                                    .border_color(stroke())
+                                                    .text_color(rgb(text_secondary()))
+                                                    .hover(|el| el.bg(rgb(raised())))
+                                            })
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.ui_scale = scale;
+                                                this.save_appearance();
+                                                cx.notify();
+                                            }))
+                                            .child(format!("{scale}%"))
+                                    },
+                                ),
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_4()
+                            .child(row(
+                                self.t("Reduce motion"),
                                 "Stops chart flow; values still update.",
                             ))
                             .child(switch(
@@ -6630,11 +7089,54 @@ impl Shell {
                         div()
                             .flex()
                             .items_center()
+                            .gap_4()
+                            .child(row(
+                                self.t("Language"),
+                                "Persian mirrors the chrome right-to-left; terminal and host data stay LTR.",
+                            ))
+                            .child(div().flex().gap_2().children(
+                                Language::ALL.into_iter().enumerate().map(|(index, lang)| {
+                                    let active = self.language == lang;
+                                    div()
+                                        .id(("settings-language", index))
+                                        .role(Role::Button)
+                                        .aria_selected(active)
+                                        .aria_label(lang.label())
+                                        .px(px(12.))
+                                        .py(px(6.))
+                                        .rounded(px(radius::CONTROL))
+                                        .cursor_pointer()
+                                        .text_size(px(12.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .when(active, |el| {
+                                            el.bg(rgb(accent_deep())).text_color(rgb(on_accent()))
+                                        })
+                                        .when(!active, |el| {
+                                            el.bg(rgb(surface()))
+                                                .border_1()
+                                                .border_color(stroke())
+                                                .text_color(rgb(text_secondary()))
+                                                .hover(|el| el.bg(rgb(raised())))
+                                        })
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.language = lang;
+                                            this.save_appearance();
+                                            cx.notify();
+                                        }))
+                                        .child(lang.label())
+                                }),
+                            )),
+                    )
+                    .child(divider())
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
                             .justify_between()
                             .gap_4()
                             .child(
                                 div()
-                                    .text_size(px(type_scale::META))
+                                    .text_size(px(scaled(type_scale::META)))
                                     .text_color(rgb(text_muted()))
                                     .child(if previewing {
                                         "Previewing — apply to save, cancel to restore."
@@ -6645,6 +7147,7 @@ impl Shell {
                             .when(previewing, |el| el.child(preview_actions(cx))),
                     ),
             )
+            .child(self.shortcuts_card())
             .child(self.vault_settings_card(cx))
             .child(self.update_settings_card(cx))
             .child(self.sync_settings_card(cx))
@@ -6654,6 +7157,63 @@ impl Shell {
             div().flex_1().min_h(px(0.)).bg(canvas_bg()),
             page,
         )
+    }
+
+    /// Keyboard shortcuts page (issue #75), rendered from the
+    /// single registry in `shortcuts.rs`.
+    fn shortcuts_card(&self) -> Div {
+        let mut card = card()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .p_5()
+            .max_w(px(820.))
+            .child(caption(self.t("Keyboard shortcuts")))
+            .child(
+                div()
+                    .text_size(px(scaled(type_scale::META)))
+                    .text_color(rgb(text_muted()))
+                    .child("Ctrl+/ opens this list from anywhere outside the terminal."),
+            );
+        let mut last_category = "";
+        for (category, keys, action) in crate::shortcuts::SHORTCUTS {
+            if *category != last_category {
+                last_category = category;
+                card = card.child(div().pt_2().child(caption(category)));
+            }
+            card = card.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_4()
+                    .py(px(3.))
+                    .child(
+                        div()
+                            .w(px(220.))
+                            .flex_shrink_0()
+                            .child(
+                                div()
+                                    .flex()
+                                    .px(px(8.))
+                                    .py(px(2.))
+                                    .rounded(px(6.))
+                                    .bg(rgb(inset()))
+                                    .border_1()
+                                    .border_color(stroke())
+                                    .font_family(MONO_FONT)
+                                    .text_size(px(11.5))
+                                    .child(*keys),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(scaled(type_scale::BODY)))
+                            .text_color(rgb(text_secondary()))
+                            .child(*action),
+                    ),
+            );
+        }
+        card
     }
 
     fn vault_settings_card(&self, cx: &mut Context<Self>) -> Div {
@@ -6666,7 +7226,7 @@ impl Shell {
         let Some(vault) = &self.vault else {
             return card.child(
                 div()
-                    .text_size(px(type_scale::META))
+                    .text_size(px(scaled(type_scale::META)))
                     .text_color(rgb(text_muted()))
                     .child("Vault is locked."),
             );
@@ -6686,6 +7246,7 @@ impl Shell {
                 div()
                     .id(("settings-auto-lock", index))
                     .role(Role::Button)
+                    .aria_selected(active)
                     .aria_label(SharedString::from(format!("Auto-lock {label}")))
                     .px(px(12.))
                     .py(px(6.))
@@ -6701,8 +7262,9 @@ impl Shell {
                             .border_1()
                             .border_color(stroke())
                             .text_color(rgb(text_secondary()))
+                            .hover(|el| el.bg(rgb(raised())))
                     })
-                    .hover(|el| el.bg(rgb(raised())))
+                    .when(active, |el| el.hover(|el| el.bg(rgb(accent_hover()))))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if let Some(vault) = &mut this.vault {
                             vault.data.settings.auto_lock_minutes = value;
@@ -6723,13 +7285,13 @@ impl Shell {
         card = card
             .child(
                 div()
-                    .text_size(px(type_scale::BODY))
+                    .text_size(px(scaled(type_scale::BODY)))
                     .child("Auto-lock after inactivity"),
             )
             .child(chips)
             .child(
                 div()
-                    .text_size(px(type_scale::META))
+                    .text_size(px(scaled(type_scale::META)))
                     .text_color(rgb(text_muted()))
                     .child(format!(
                         "Encrypted vault file: {}. Ctrl+L locks immediately.",
@@ -6754,7 +7316,7 @@ impl Shell {
         card
     }
 
-    // ---------- overlays: confirm, notifications ----------
+    // ---------- overlays: confirm ----------
 
     /// TOFU prompt / changed-key hard warning. A changed key blocks the
     /// connection: disconnect is the safe default, replacing the pin is
@@ -6824,7 +7386,7 @@ impl Shell {
             )
             .child(
                 div()
-                    .text_size(px(type_scale::BODY))
+                    .text_size(px(scaled(type_scale::BODY)))
                     .text_color(rgb(text_secondary()))
                     .child(if changed {
                         format!(
@@ -6937,6 +7499,13 @@ impl Shell {
 
     fn confirm_dialog(&self, cx: &mut Context<Self>) -> Option<Div> {
         let (title, body, action_label) = match &self.confirm {
+            Some(Confirm::QuitWithSessions(count)) => (
+                "Quit Veyhost".to_string(),
+                format!(
+                    "{count} session(s) are still connected. Quitting disconnects them; anything running in those shells keeps running on the server, but unsaved terminal state is lost."
+                ),
+                "Quit anyway",
+            ),
             Some(Confirm::ForgetHostKey(hostname, port)) => (
                 "Forget host key".to_string(),
                 format!(
@@ -7264,7 +7833,7 @@ impl Shell {
                         )
                         .child(
                             div()
-                                .text_size(px(type_scale::BODY))
+                                .text_size(px(scaled(type_scale::BODY)))
                                 .text_color(rgb(text_secondary()))
                                 .child(body),
                         )
@@ -7297,7 +7866,7 @@ impl Shell {
                                     )
                                     .on_click(cx.listener(
                                         |this, _, _, cx| {
-                                            this.apply_confirm();
+                                            this.apply_confirm(cx);
                                             cx.notify();
                                         },
                                     )),
@@ -7342,7 +7911,7 @@ impl Shell {
                 )
                 .child(
                     div()
-                        .text_size(px(type_scale::META))
+                        .text_size(px(scaled(type_scale::META)))
                         .text_color(rgb(text_secondary()))
                         .child(format!(
                             "Details were written to {}. Please send that file with your report; it contains no vault secrets.",
@@ -7394,33 +7963,7 @@ impl Shell {
                 ),
         )
     }
-    fn notifications_popover(&self) -> Option<Div> {
-        if !self.notifications_open {
-            return None;
-        }
-        Some(
-            div()
-                .absolute()
-                .top(px(54.))
-                .right(px(12.))
-                .flex()
-                .flex_col()
-                .gap_2()
-                .w(px(320.))
-                .p_4()
-                .rounded(px(radius::PANEL))
-                .bg(rgb(popover()))
-                .border_1()
-                .border_color(stroke_strong())
-                .child(caption("Notifications"))
-                .child(
-                    div()
-                        .text_size(px(type_scale::BODY))
-                        .text_color(rgb(text_muted()))
-                        .child("No notifications. Threshold alerts will appear here."),
-                ),
-        )
-    }
+
 }
 
 impl Render for Shell {
@@ -7431,6 +7974,12 @@ impl Render for Shell {
             self.effective_terminal(),
             self.glass,
         );
+        set_terminal_prefs(
+            self.terminal_font,
+            self.terminal_font_size as f32,
+            self.terminal_cursor,
+        );
+        set_ui_scale(self.ui_scale as f32 / 100.0);
         if self.glass_applied != Some(self.glass) {
             window.set_background_appearance(glass_background_appearance(self.glass));
             self.glass_applied = Some(self.glass);
@@ -7448,8 +7997,6 @@ impl Render for Shell {
             Some("term-search")
         } else if self.palette_focused(window) {
             Some("palette")
-        } else if self.host_search_focus.is_focused(window) {
-            Some("host-filter")
         } else if self.process_search_focus_monitor.is_focused(window) {
             Some("process")
         } else if self.docker_search_focused(window) {
@@ -7499,15 +8046,42 @@ impl Render for Shell {
         } else {
             None
         };
+        // Window geometry persistence (issue #74): note changes
+        // here, persist debounced from the ticker.
+        {
+            let (bounds, maximized) = match window.window_bounds() {
+                gpui::WindowBounds::Windowed(bounds) => (bounds, false),
+                gpui::WindowBounds::Maximized(bounds) => (bounds, true),
+                gpui::WindowBounds::Fullscreen(bounds) => (bounds, false),
+            };
+            let state = WindowState {
+                x: bounds.origin.x.as_f32(),
+                y: bounds.origin.y.as_f32(),
+                width: bounds.size.width.as_f32(),
+                height: bounds.size.height.as_f32(),
+                maximized,
+            }
+            .clamped();
+            let changed = self.window_state.is_none_or(|old| {
+                (old.x - state.x).abs() > 1.0
+                    || (old.y - state.y).abs() > 1.0
+                    || (old.width - state.width).abs() > 1.0
+                    || (old.height - state.height).abs() > 1.0
+                    || old.maximized != state.maximized
+            });
+            if changed {
+                self.window_state = Some(state);
+                self.window_state_dirty_at = Some(Instant::now());
+            }
+        }
         let width = window.viewport_size().width.as_f32();
         self.viewport_w = width;
         self.viewport_h = window.viewport_size().height.as_f32();
         // Inspector collapses below the width where it would crush the
         // workspace; it also hides when there is nothing to inspect.
-        // On the real Docker tab it additionally starts closed
-        // (issue 3): the container table is the focal point and
-        // details open from the toolbar "Details" toggle or key I.
-        // Monitor/Files/Terminal keep the always-on inspector.
+        // It starts closed on every tab (issue #71) and opens from
+        // the workspace-header Inspector toggle (Docker: toolbar
+        // "Details" or key I).
         let focus = self.focus_active();
         // An explicit Docker "Details" open wins over the
         // narrow auto-collapse (the toggle must never be a
@@ -7524,11 +8098,11 @@ impl Render for Shell {
                 .active_session()
                 .is_some_and(|session| session.is_local())
             && self.nav == 0
-            && ((width >= 1180.0
+            && ((width >= breakpoints::COMPACT
                 && (self.inspector_open || docker_details || ops_details)
                 && (self.tab != Tab::Docker || self.docker_inspector_open)
                 && (!ops_tab || self.ops_inspector_open))
-                || ((docker_details || ops_details) && width >= 900.0));
+                || ((docker_details || ops_details) && width >= breakpoints::INSPECTOR_MIN));
         let gate = self.gate_visible();
 
         div()
@@ -7636,20 +8210,14 @@ impl Render for Shell {
                 this.open_tab(Tab::Network);
                 cx.notify();
             }))
-            .on_action(cx.listener(|this, _: &ToggleTheme, _, cx| {
-                this.theme_pref = match this.theme_pref {
-                    ThemePref::Dark => ThemePref::Light,
-                    _ => ThemePref::Dark,
-                };
-                this.preset = ThemePreset::Fluent;
-                this.preview_preset = None;
-                this.save_appearance();
+            .on_action(cx.listener(|this, _: &ToggleTheme, window, cx| {
+                this.toggle_theme(window);
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &Quit, _, cx| {
                 // Ctrl+Q is XON in the terminal.
                 if !this.term_focused {
-                    cx.quit();
+                    this.request_quit(cx);
                 }
             }))
             .on_key_down(cx.listener(Self::on_key))
@@ -7667,7 +8235,8 @@ impl Render for Shell {
             // single-layer and the backdrop actually shows.
             .when(!glass(), |el| el.bg(canvas_bg()))
             .text_color(rgb(text()))
-            .font_family(UI_FONT)
+            .font_family(if self.rtl() { FA_FONT } else { UI_FONT })
+            .when(self.rtl(), |el| el.text_right())
             .when(gate, |el| {
                 el.when(Self::client_decorations(window), |el| {
                     el.child(
@@ -7711,6 +8280,7 @@ impl Render for Shell {
                         div()
                             .flex()
                             .flex_row()
+                            .when(self.rtl(), |el| el.flex_row_reverse())
                             .flex_1()
                             .min_h(px(0.))
                             .child(self.sidebar(cx))
@@ -7741,7 +8311,6 @@ impl Render for Shell {
             })
             .children(self.crash_banner(cx))
             .children(self.snippets_panel(cx))
-            .children(self.notifications_popover())
             .children(self.host_key_dialog(cx))
             .children(self.confirm_dialog(cx))
             .children(self.host_form_dialog(cx))
@@ -7823,8 +8392,8 @@ fn expand_home(path: &str) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::{
-        DOUBLE_ESCAPE_WINDOW, FOCUS_TABS, Tab, TabKeyAction, cycle_index, escape_exits_focus,
-        is_focus_tab, tab_key_action,
+        DOUBLE_ESCAPE_WINDOW, FOCUS_TABS, HostInfo, Tab, TabKeyAction, cycle_index,
+        escape_exits_focus, host_matches_query, is_focus_tab, tab_key_action,
     };
     use std::time::{Duration, Instant};
 
@@ -7874,6 +8443,34 @@ mod tests {
         // Everywhere else Tab order is unchanged.
         assert_eq!(tab_key_action(false, false), TabKeyAction::FocusNext);
         assert_eq!(tab_key_action(false, true), TabKeyAction::FocusPrev);
+    }
+
+    #[test]
+    fn global_search_matches_host_fields() {
+        // Issue #70: the title-bar search is the one host filter;
+        // it matches name/address/group/user/tags, case-folded
+        // by the caller, and an empty query shows everything.
+        let host = HostInfo {
+            id: None,
+            name: "Prod DB".into(),
+            address: "db.example.com".into(),
+            port: 22,
+            username: "deploy".into(),
+            group: "Production".into(),
+            tags: vec!["postgres".into()],
+            identity_name: None,
+            online: false,
+            last_connected_at: None,
+            distro: None,
+            team_badge: None,
+            can_edit: true,
+        };
+        assert!(host_matches_query(&host, ""));
+        assert!(host_matches_query(&host, "prod"));
+        assert!(host_matches_query(&host, "example"));
+        assert!(host_matches_query(&host, "deploy"));
+        assert!(host_matches_query(&host, "postgres"));
+        assert!(!host_matches_query(&host, "staging"));
     }
 
     #[test]

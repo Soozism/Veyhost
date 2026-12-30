@@ -1581,7 +1581,7 @@ impl Shell {
                 .child(
                     div()
                         .max_w(px(520.))
-                        .text_size(px(type_scale::BODY))
+                        .text_size(px(scaled(type_scale::BODY)))
                         .text_color(rgb(text_muted()))
                         .text_center()
                         .child(
@@ -1633,7 +1633,7 @@ impl Shell {
                     .child(
                         div()
                             .max_w(px(560.))
-                            .text_size(px(type_scale::BODY))
+                            .text_size(px(scaled(type_scale::BODY)))
                             .text_color(rgb(text_muted()))
                             .text_center()
                             .child(error.clone()),
@@ -1673,8 +1673,8 @@ impl Shell {
                     || c.state.label().contains(&query)
             })
             .collect();
-        let wide = self.viewport_w >= 1560.0;
-        let medium = self.viewport_w >= 1320.0;
+        let wide = self.viewport_w >= breakpoints::XL;
+        let medium = self.viewport_w >= breakpoints::MEDIUM;
 
         // Issue 3 calm hierarchy: no summary cards. Counts live
         // on the sub-view pills; daemon version/running/socket
@@ -1709,7 +1709,7 @@ impl Shell {
                     }),
                 ),
             )
-            .when(docker.loading, |el| el.child(chip("◐ Updating…", info())))
+            .when(docker.loading, |el| el.child(busy_chip("Updating…")))
             .when(!connected, |el| {
                 el.child(chip("○ Disconnected — last snapshot", warning()))
             })
@@ -1852,7 +1852,8 @@ impl Shell {
             row = row.child(
                 div()
                     .id(("docker-subview", index))
-                    .role(Role::Button)
+                    .role(Role::Tab)
+                    .aria_selected(selected)
                     .aria_label(SharedString::from(format!(
                         "Docker {} view",
                         subview.label()
@@ -1860,29 +1861,21 @@ impl Shell {
                     .flex()
                     .items_center()
                     .gap_2()
-                    .px(px(12.))
-                    .py(px(6.))
+                    .px(px(9.))
+                    .py(px(4.))
                     .rounded(px(radius::CONTROL))
                     .cursor_pointer()
-                    .text_size(px(12.5))
+                    .text_size(px(12.))
                     .font_weight(if selected {
                         FontWeight::SEMIBOLD
                     } else {
                         FontWeight::NORMAL
                     })
                     .when(selected, |el| {
-                        el.bg(tint(accent(), 0.14))
-                            .border_1()
-                            .border_color(tint(accent(), 0.45))
-                            .text_color(rgb(text()))
+                        el.bg(tint(accent(), 0.14)).text_color(rgb(text()))
                     })
-                    .when(!selected, |el| {
-                        el.bg(rgb(surface()))
-                            .border_1()
-                            .border_color(stroke())
-                            .text_color(rgb(text_secondary()))
-                    })
-                    .hover(|el| el.bg(rgb(raised())))
+                    .when(!selected, |el| el.text_color(rgb(text_secondary())))
+                    .hover(|el| el.bg(hover()))
                     .child(label)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.docker_set_subview(host_id, subview);
@@ -1891,10 +1884,10 @@ impl Shell {
             );
         }
         if docker.resources_loading {
-            row = row.child(chip("◐ Loading resources…", info()));
+            row = row.child(busy_chip("Loading resources…"));
         }
         if let Some(busy) = &docker.resource_busy {
-            row = row.child(chip(format!("◐ {busy}"), info()));
+            row = row.child(busy_chip(busy.clone()));
         }
         // Slim daemon line (issue 3): what the four summary
         // cards said, in one muted line — engine + version,
@@ -1936,7 +1929,7 @@ impl Shell {
                     .items_center()
                     .gap_2()
                     .min_w(px(0.))
-                    .text_size(px(type_scale::META))
+                    .text_size(px(scaled(type_scale::META)))
                     .text_color(rgb(text_muted()))
                     .tooltip(tooltip_view(SharedString::from(detail)))
                     .child(icon(IconName::Container, 13., text_faint()))
@@ -2020,15 +2013,15 @@ impl Shell {
                             )
                             .child(
                                 div()
-                                    .text_size(px(type_scale::CAPTION))
+                                    .text_size(px(scaled(type_scale::CAPTION)))
                                     .text_color(rgb(text_faint()))
                                     .child(container.short_id().to_string()),
                             )
-                            .when(busy, |el| el.child(chip("◐ Working…", info()))),
+                            .when(busy, |el| el.child(busy_chip("Working…"))),
                     )
                     .child(
                         div()
-                            .text_size(px(type_scale::META))
+                            .text_size(px(scaled(type_scale::META)))
                             .text_color(rgb(text_muted()))
                             .truncate()
                             .child(container.image.clone()),

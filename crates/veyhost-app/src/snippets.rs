@@ -603,7 +603,7 @@ fn error_line(error: &Option<String>) -> Option<Div> {
             .py_2()
             .rounded(px(radius::CONTROL))
             .bg(tint(danger(), 0.14))
-            .text_size(px(type_scale::META))
+            .text_size(px(scaled(type_scale::META)))
             .text_color(rgb(danger()))
             .child(icon(IconName::CircleAlert, 14., danger()))
             .child(message.clone())
@@ -644,7 +644,7 @@ fn output_block(state: &ScrollState, label: &'static str, text: &str) -> Div {
     if text.lines().count() > 200 {
         block = block.child(
             div()
-                .text_size(px(type_scale::META))
+                .text_size(px(scaled(type_scale::META)))
                 .text_color(rgb(text_muted()))
                 .child(format!("… {} lines total", text.lines().count())),
         );
@@ -693,7 +693,7 @@ impl Shell {
                     .child(icon(IconName::Zap, 28., text_faint()))
                     .child(
                         div()
-                            .text_size(px(type_scale::BODY_STRONG))
+                            .text_size(px(scaled(type_scale::BODY_STRONG)))
                             .font_weight(FontWeight::SEMIBOLD)
                             .child(if total == 0 {
                                 "No snippets yet"
@@ -703,7 +703,7 @@ impl Shell {
                     )
                     .child(
                         div()
-                            .text_size(px(type_scale::BODY))
+                            .text_size(px(scaled(type_scale::BODY)))
                             .text_color(rgb(text_muted()))
                             .text_center()
                             .child(if total == 0 {
@@ -765,7 +765,7 @@ impl Shell {
                         .when(!snippet.description.is_empty(), |el| {
                             el.child(
                                 div()
-                                    .text_size(px(type_scale::META))
+                                    .text_size(px(scaled(type_scale::META)))
                                     .text_color(rgb(text_muted()))
                                     .truncate()
                                     .child(snippet.description.clone()),
@@ -927,12 +927,12 @@ impl Shell {
         result: &SnippetResult,
     ) -> Div {
         let (state_chip, detail): (Div, Option<Div>) = match &result.state {
-            SnippetResultState::Running => (chip("◐ Running…", info()), None),
+            SnippetResultState::Running => (busy_chip("Running…"), None),
             SnippetResultState::NotConnected => (
                 chip("○ Not connected", warning()),
                 Some(
                     div()
-                        .text_size(px(type_scale::META))
+                        .text_size(px(scaled(type_scale::META)))
                         .text_color(rgb(text_muted()))
                         .child(
                             "Not run: this host has no live session. Connect to it first — snippets never auto-connect.",
@@ -943,7 +943,7 @@ impl Shell {
                 chip("✕ Failed", danger()),
                 Some(
                     div()
-                        .text_size(px(type_scale::META))
+                        .text_size(px(scaled(type_scale::META)))
                         .text_color(rgb(danger()))
                         .child(message.clone()),
                 ),
@@ -968,7 +968,7 @@ impl Shell {
                 if *timed_out {
                     detail = detail.child(
                         div()
-                            .text_size(px(type_scale::META))
+                            .text_size(px(scaled(type_scale::META)))
                             .text_color(rgb(warning()))
                             .child("Stopped after 60 seconds; partial output below."),
                     );
@@ -976,7 +976,7 @@ impl Shell {
                 if *truncated {
                     detail = detail.child(
                         div()
-                            .text_size(px(type_scale::META))
+                            .text_size(px(scaled(type_scale::META)))
                             .text_color(rgb(warning()))
                             .child("Output truncated at 256 KiB per stream."),
                     );
@@ -1102,7 +1102,7 @@ impl Shell {
         body = body
             .child(
                 div()
-                    .text_size(px(type_scale::META))
+                    .text_size(px(scaled(type_scale::META)))
                     .text_color(rgb(text_muted()))
                     .child(
                         "Variables: {{name}} is prompted at run time, {{name=default}} prefills the default. Built-ins {{host}}, {{hostname}}, {{port}}, {{user}}, {{date}} and {{time}} resolve per target host and are never prompted.",
@@ -1166,7 +1166,7 @@ impl Shell {
         if run.vars.is_empty() {
             body = body.child(
                 div()
-                    .text_size(px(type_scale::BODY))
+                    .text_size(px(scaled(type_scale::BODY)))
                     .text_color(rgb(text_muted()))
                     .child("No variables to fill in."),
             );
@@ -1217,7 +1217,7 @@ impl Shell {
                 .when(run.command.contains("{{host") || run.command.contains("{{hostname"), |el| {
                     el.child(
                         div()
-                            .text_size(px(type_scale::META))
+                            .text_size(px(scaled(type_scale::META)))
                             .text_color(rgb(text_muted()))
                             .child(
                                 "Built-ins are previewed for the current host and resolve per target host when running on several.",
@@ -1306,7 +1306,7 @@ impl Shell {
                 };
                 body = body.child(
                     div()
-                        .text_size(px(type_scale::META))
+                        .text_size(px(scaled(type_scale::META)))
                         .text_color(rgb(text_muted()))
                         .child(label),
                 );
@@ -1326,7 +1326,7 @@ impl Shell {
                 };
                 body = body.child(
                     div()
-                        .text_size(px(type_scale::META))
+                        .text_size(px(scaled(type_scale::META)))
                         .text_color(rgb(text_muted()))
                         .child(label),
                 );
@@ -1336,7 +1336,7 @@ impl Shell {
                 if hosts.is_empty() {
                     host_rows = host_rows.child(
                         div()
-                            .text_size(px(type_scale::BODY))
+                            .text_size(px(scaled(type_scale::BODY)))
                             .text_color(rgb(text_muted()))
                             .child("No hosts in your vault yet."),
                     );
@@ -1411,7 +1411,7 @@ impl Shell {
                     ))
                     .child(
                         div()
-                            .text_size(px(type_scale::META))
+                            .text_size(px(scaled(type_scale::META)))
                             .text_color(rgb(text_muted()))
                             .child(
                                 "Hosts without a live session are reported as not connected in the results — never skipped, never auto-connected.",

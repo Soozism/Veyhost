@@ -9,7 +9,8 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::theme::{TerminalScheme, ThemePreset};
+use crate::i18n::Language;
+use crate::theme::{TerminalCursor, TerminalFont, TerminalScheme, ThemePreset};
 
 /// Dark/light/system preference for the Fluent preset. Kept as its
 /// own type so this module does not depend on the shell.
@@ -39,12 +40,39 @@ impl ThemePref {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+/// Persisted window geometry (issue #74). Position may be
+/// negative (multi-monitor); size is clamped on restore.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct WindowState {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+    pub maximized: bool,
+}
+
+impl WindowState {
+    pub fn clamped(self) -> Self {
+        Self {
+            width: self.width.clamp(880.0, 3840.0),
+            height: self.height.clamp(560.0, 2160.0),
+            ..self
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
 pub struct AppearanceSettings {
     pub theme_pref: ThemePref,
     pub preset: ThemePreset,
     pub terminal_scheme: TerminalScheme,
     pub glass: bool,
+    pub language: Language,
+    pub window: Option<WindowState>,
+    pub terminal_font: TerminalFont,
+    pub terminal_font_size: u8,
+    pub terminal_cursor: TerminalCursor,
+    pub ui_scale: u8,
 }
 
 impl Default for AppearanceSettings {
@@ -54,13 +82,20 @@ impl Default for AppearanceSettings {
             preset: ThemePreset::Fluent,
             terminal_scheme: TerminalScheme::OneDark,
             glass: false,
-        }
+            language: Language::English,
+            window: None,
+            terminal_font: TerminalFont::Default,
+            terminal_font_size: 13,
+            terminal_cursor: TerminalCursor::Auto,
+            ui_scale: 100,
+}
     }
 }
 
 impl AppearanceSettings {
     pub fn parse(text: &str) -> Self {
         let mut settings = Self::default();
+        let (mut wx, mut wy, mut ww, mut wh, mut wmax) = (None, None, None, None, false);
         for line in text.lines() {
             let line = line.trim();
             if line.is_empty() || line.starts_with('#') {
@@ -86,29 +121,94 @@ impl AppearanceSettings {
                         settings.terminal_scheme = scheme;
                     }
                 }
+                "language" => {
+                    if let Some(language) = Language::from_id(value) {
+                        settings.language = language;
+                    }
+                }
                 "glass" => match value {
                     "on" | "true" | "1" => settings.glass = true,
                     "off" | "false" | "0" => settings.glass = false,
                     _ => {}
                 },
+                "terminal_font" => {
+                    if let Some(font) = TerminalFont::from_id(value) {
+                        settings.terminal_font = font;
+                    }
+                }
+                "terminal_font_size" => {
+                    if let Ok(size) = value.parse::<u8>() {
+                        settings.terminal_font_size = size.clamp(10, 20);
+                    }
+                }
+                "terminal_cursor" => {
+                    if let Some(cursor) = TerminalCursor::from_id(value) {
+                        settings.terminal_cursor = cursor;
+                    }
+                }
+                "ui_scale" => {
+                    if let Ok(scale) = value.parse::<u8>()
+                        && [90, 100, 110, 125].contains(&scale)
+                    {
+                        settings.ui_scale = scale;
+                    }
+                }
+                "window_x" => wx = value.parse().ok(),
+                "window_y" => wy = value.parse().ok(),
+                "window_w" => ww = value.parse().ok(),
+                "window_h" => wh = value.parse().ok(),
+                "window_maximized" => wmax = matches!(value, "on" | "true" | "1"),
                 _ => {}
             }
+        }
+        if let (Some(x), Some(y), Some(width), Some(height)) = (wx, wy, ww, wh) {
+            settings.window = Some(
+                WindowState {
+                    x,
+                    y,
+                    width,
+                    height,
+                    maximized: wmax,
+                }
+                .clamped(),
+            );
         }
         settings
     }
 
     pub fn serialize(&self) -> String {
+        let window = match self.window {
+            Some(w) => format!(
+                "window_x={}\nwindow_y={}\nwindow_w={}\nwindow_h={}\nwindow_maximized={}\n",
+                w.x,
+                w.y,
+                w.width,
+                w.height,
+                if w.maximized { "on" } else { "off" }
+            ),
+            None => String::new(),
+        };
         format!(
             "# Veyhost appearance settings (issues #36/#37). Safe to hand-edit;\n\
              # unknown keys are ignored.\n\
              theme_pref={}\n\
              preset={}\n\
              terminal_scheme={}\n\
-             glass={}\n",
+             glass={}\n\
+             language={}\n\
+             terminal_font={}\n\
+             terminal_font_size={}\n\
+             terminal_cursor={}\n\
+             ui_scale={}\n{window}",
             self.theme_pref.id(),
             self.preset.id(),
             self.terminal_scheme.id(),
             if self.glass { "on" } else { "off" },
+            self.language.id(),
+            self.terminal_font.id(),
+            self.terminal_font_size,
+            self.terminal_cursor.id(),
+            self.ui_scale,
         )
     }
 
@@ -148,6 +248,18 @@ mod tests {
             preset: ThemePreset::Midnight,
             terminal_scheme: TerminalScheme::TokyoNight,
             glass: true,
+            language: Language::Persian,
+            terminal_font: TerminalFont::JetBrainsMono,
+            terminal_font_size: 15,
+            terminal_cursor: TerminalCursor::Beam,
+            ui_scale: 125,
+            window: Some(WindowState {
+                x: -100.0,
+                y: 50.0,
+                width: 1600.0,
+                height: 1000.0,
+                maximized: true,
+            }),
         };
         assert_eq!(AppearanceSettings::parse(&settings.serialize()), settings);
     }

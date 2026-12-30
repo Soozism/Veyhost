@@ -59,7 +59,7 @@ impl Render for TooltipView {
             .bg(rgb(popover()))
             .border_1()
             .border_color(stroke_strong())
-            .text_size(px(type_scale::META))
+            .text_size(px(scaled(type_scale::META)))
             .text_color(rgb(text()))
             .child(body)
     }
@@ -89,18 +89,47 @@ pub(crate) fn action_button(
     label: &str,
     variant: ButtonVariant,
 ) -> Stateful<Div> {
+    action_button_state(id, ic, label, variant, false)
+}
+
+/// Busy variant (issue #78): same button, visibly working —
+/// dimmed, no pointer cursor, label announced as busy. The
+/// caller keeps its click handler; the handler must no-op
+/// while busy (the gate does).
+pub(crate) fn action_button_busy(
+    id: impl Into<ElementId>,
+    ic: IconName,
+    label: &str,
+    variant: ButtonVariant,
+    busy: bool,
+) -> Stateful<Div> {
+    action_button_state(id, ic, label, variant, busy)
+}
+
+fn action_button_state(
+    id: impl Into<ElementId>,
+    ic: IconName,
+    label: &str,
+    variant: ButtonVariant,
+    busy: bool,
+) -> Stateful<Div> {
     div()
         .id(id)
         .role(Role::Button)
-        .aria_label(SharedString::from(label.to_string()))
+        .aria_label(SharedString::from(if busy {
+            format!("{label} (busy)")
+        } else {
+            label.to_string()
+        }))
         .flex()
         .items_center()
         .gap_2()
-        .px(px(12.))
-        .py(px(7.))
+        .px(px(scaled(12.)))
+        .py(px(scaled(7.)))
         .rounded(px(radius::CONTROL))
-        .cursor_pointer()
-        .text_size(px(12.5))
+        .when(busy, |el| el.opacity(0.6).cursor_default())
+        .when(!busy, |el| el.cursor_pointer())
+        .text_size(px(scaled(12.5)))
         .font_weight(FontWeight::SEMIBOLD)
         .when(variant == ButtonVariant::Primary, |el| {
             el.bg(rgb(accent_deep())).text_color(rgb(on_accent()))
@@ -117,11 +146,24 @@ pub(crate) fn action_button(
                 .border_color(tint(danger(), 0.45))
                 .text_color(rgb(danger()))
         })
-        .hover(|el| el.bg(rgb(raised())))
-        .active(|el| el.bg(pressed()))
+        // Hover/pressed are per-variant (issue #76): Primary
+        // deepens its accent fill instead of swapping to the
+        // generic raised surface under a white label.
+        .when(!busy && variant == ButtonVariant::Primary, |el| {
+            el.hover(|el| el.bg(rgb(accent_hover())))
+                .active(|el| el.bg(rgb(accent_pressed())))
+        })
+        .when(!busy && variant == ButtonVariant::Secondary, |el| {
+            el.hover(|el| el.bg(rgb(raised())))
+                .active(|el| el.bg(pressed()))
+        })
+        .when(!busy && variant == ButtonVariant::Danger, |el| {
+            el.hover(|el| el.bg(tint(danger(), 0.24)))
+                .active(|el| el.bg(tint(danger(), 0.32)))
+        })
         .child(icon(
             ic,
-            15.,
+            scaled(15.),
             match variant {
                 ButtonVariant::Primary => on_accent(),
                 ButtonVariant::Secondary => text_secondary(),
@@ -129,6 +171,13 @@ pub(crate) fn action_button(
             },
         ))
         .child(label.to_string())
+}
+
+/// The one busy/loading chip (issue #78): every loading state
+/// reads the same way instead of hand-rolled `◐ …` chips.
+pub(crate) fn busy_chip(label: impl Into<SharedString>) -> Div {
+    let label = label.into();
+    chip(format!("◐ {label}"), info())
 }
 
 /// Icon-only button: always carries an accessible name and a tooltip.
@@ -147,7 +196,7 @@ pub(crate) fn icon_button(
         .flex()
         .items_center()
         .justify_center()
-        .size(px(size))
+        .size(px(scaled(size)))
         .rounded(px(radius::CONTROL))
         .cursor_pointer()
         .hover(|el| el.bg(rgb(surface())))
@@ -206,7 +255,7 @@ pub(crate) fn tool_button(id: impl Into<ElementId>, ic: IconName, label: &str) -
         .bg(rgb(surface()))
         .border_1()
         .border_color(stroke())
-        .text_size(px(type_scale::META))
+        .text_size(px(scaled(type_scale::META)))
         .text_color(rgb(text_secondary()))
         .hover(|el| el.bg(rgb(raised())))
         .active(|el| el.bg(pressed()))
@@ -406,8 +455,10 @@ pub(crate) fn search_field(
     focus_ring(
         div()
             .id(id)
-            .role(Role::TextInput)
+            .role(Role::SearchInput)
             .aria_label(placeholder_text)
+            .aria_value(SharedString::from(query.to_string()))
+            .aria_placeholder(placeholder_text)
             .flex()
             .items_center()
             .gap_2()
@@ -453,7 +504,7 @@ pub(crate) fn table_header(cols: &[(&str, f32)]) -> Div {
         .bg(rgb(inset()))
         .border_y_1()
         .border_color(stroke())
-        .text_size(px(type_scale::CAPTION))
+        .text_size(px(scaled(type_scale::CAPTION)))
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(rgb(text_faint()));
     for (label, w) in cols {

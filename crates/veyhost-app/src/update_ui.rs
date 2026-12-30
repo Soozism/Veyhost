@@ -353,7 +353,7 @@ impl Shell {
                     .gap_2()
                     .child(
                         div()
-                            .text_size(px(type_scale::BODY))
+                            .text_size(px(scaled(type_scale::BODY)))
                             .font_weight(FontWeight::SEMIBOLD)
                             .child(format!("Veyhost {version}")),
                     )
@@ -362,7 +362,7 @@ impl Shell {
             )
             .child(
                 div()
-                    .text_size(px(type_scale::META))
+                    .text_size(px(scaled(type_scale::META)))
                     .text_color(rgb(text_muted()))
                     .child(
                         "Updates come from a signed manifest: the signature is verified \
@@ -435,7 +435,7 @@ impl Shell {
                     .py_2()
                     .rounded(px(radius::CONTROL))
                     .bg(tint(danger(), 0.14))
-                    .text_size(px(type_scale::META))
+                    .text_size(px(scaled(type_scale::META)))
                     .text_color(rgb(danger()))
                     .child(icon(IconName::CircleAlert, 14., danger()))
                     .child(message.clone()),
@@ -502,6 +502,7 @@ impl Shell {
                 div()
                     .id(("update-channel", index))
                     .role(gpui::Role::Button)
+                    .aria_selected(active)
                     .aria_label(SharedString::from(format!("Update channel {label}")))
                     .px(px(12.))
                     .py(px(6.))
@@ -532,7 +533,7 @@ impl Shell {
                     .flex()
                     .items_center()
                     .gap_3()
-                    .child(div().text_size(px(type_scale::BODY)).child("Channel"))
+                    .child(div().text_size(px(scaled(type_scale::BODY))).child("Channel"))
                     .child(channel_btn("Stable", "stable", 0, cx))
                     .child(channel_btn("Beta", "beta", 1, cx)),
             )
@@ -541,6 +542,11 @@ impl Shell {
                     div()
                         .id("update-auto-check")
                         .role(gpui::Role::Switch)
+                        .aria_toggled(if self.update_ui.settings.auto_check {
+                            gpui::Toggled::True
+                        } else {
+                            gpui::Toggled::False
+                        })
                         .aria_label("Check for updates on launch")
                         .flex()
                         .items_center()
@@ -570,7 +576,7 @@ impl Shell {
                         )
                         .child(
                             div()
-                                .text_size(px(type_scale::BODY))
+                                .text_size(px(scaled(type_scale::BODY)))
                                 .child("Check on launch (never installs by itself)"),
                         ),
                 ),
@@ -582,7 +588,7 @@ impl Shell {
             ))
             .child(
                 div()
-                    .text_size(px(type_scale::META))
+                    .text_size(px(scaled(type_scale::META)))
                     .text_color(rgb(text_muted()))
                     .child(format!(
                         "Settings file: {}. Data directory: {}{}",
@@ -608,5 +614,5 @@ fn status_line(color: u32, text: String) -> Div {
         .items_center()
         .gap_2()
         .child(dot(color, 8.))
-        .child(div().text_size(px(type_scale::BODY)).child(text))
+        .child(div().text_size(px(scaled(type_scale::BODY))).child(text))
 }

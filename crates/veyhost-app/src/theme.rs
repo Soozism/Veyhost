@@ -103,6 +103,8 @@ pub enum TerminalScheme {
     SolarizedDark,
     GruvboxDark,
     TokyoNight,
+    SolarizedLight,
+    OneLight,
 }
 
 pub struct TerminalPalette {
@@ -122,12 +124,18 @@ pub struct TerminalPalette {
 }
 
 impl TerminalScheme {
-    pub const ALL: [TerminalScheme; 4] = [
+    pub const ALL: [TerminalScheme; 6] = [
         TerminalScheme::OneDark,
         TerminalScheme::SolarizedDark,
         TerminalScheme::GruvboxDark,
         TerminalScheme::TokyoNight,
+        TerminalScheme::SolarizedLight,
+        TerminalScheme::OneLight,
     ];
+
+    pub fn is_light(self) -> bool {
+        matches!(self, TerminalScheme::SolarizedLight | TerminalScheme::OneLight)
+    }
 
     pub fn id(self) -> &'static str {
         match self {
@@ -135,6 +143,8 @@ impl TerminalScheme {
             TerminalScheme::SolarizedDark => "solarized-dark",
             TerminalScheme::GruvboxDark => "gruvbox-dark",
             TerminalScheme::TokyoNight => "tokyo-night",
+            TerminalScheme::SolarizedLight => "solarized-light",
+            TerminalScheme::OneLight => "one-light",
         }
     }
 
@@ -148,6 +158,8 @@ impl TerminalScheme {
             TerminalScheme::SolarizedDark => "Solarized Dark",
             TerminalScheme::GruvboxDark => "Gruvbox Dark",
             TerminalScheme::TokyoNight => "Tokyo Night",
+            TerminalScheme::SolarizedLight => "Solarized Light",
+            TerminalScheme::OneLight => "One Light",
         }
     }
 
@@ -157,6 +169,8 @@ impl TerminalScheme {
             TerminalScheme::SolarizedDark => &SOLARIZED_DARK,
             TerminalScheme::GruvboxDark => &GRUVBOX_DARK,
             TerminalScheme::TokyoNight => &TOKYO_NIGHT,
+            TerminalScheme::SolarizedLight => &SOLARIZED_LIGHT,
+            TerminalScheme::OneLight => &ONE_LIGHT,
         }
     }
 }
@@ -185,6 +199,12 @@ pub struct Theme {
     // Accent: selection, primary action, focus ring. Nowhere else.
     pub accent: u32,
     pub accent_deep: u32,
+    /// Primary-button hover/pressed fills (issue #76): the
+    /// generic `raised` hover used to replace the accent fill
+    /// and strand white label text on a light surface.
+    /// `on_accent` clears 4.5:1 on all three (tested).
+    pub accent_hover: u32,
+    pub accent_pressed: u32,
     pub on_accent: u32,
     pub focus_ring: u32,
     // Status (each also used at 14% alpha as its subtle background).
@@ -229,6 +249,8 @@ const BASE_DARK: Theme = Theme {
     disabled: 0x6e6e6e,
     accent: 0x4cc2ff,
     accent_deep: 0x1f6fb8,
+    accent_hover: 0x2473b5,
+    accent_pressed: 0x1a5f9e,
     on_accent: 0xffffff,
     focus_ring: 0x4cc2ff,
     success: 0x6ccb5f,
@@ -264,6 +286,8 @@ const BASE_LIGHT: Theme = Theme {
     disabled: 0xa3a3a3,
     accent: 0x0067c0,
     accent_deep: 0x0067c0,
+    accent_hover: 0x005a9e,
+    accent_pressed: 0x004e8a,
     on_accent: 0xffffff,
     focus_ring: 0x0067c0,
     success: 0x0e6b0e,
@@ -301,6 +325,8 @@ pub static MIDNIGHT: Theme = Theme {
     placeholder: 0x93a5c0,
     accent: 0x38bdf8,
     accent_deep: 0x0369a1,
+    accent_hover: 0x0470ad,
+    accent_pressed: 0x075985,
     focus_ring: 0x38bdf8,
     info: 0x38bdf8,
     ..BASE_DARK
@@ -322,6 +348,8 @@ pub static SEPIA: Theme = Theme {
     placeholder: 0x75604c,
     accent: 0x9a3412,
     accent_deep: 0x9a3412,
+    accent_hover: 0x84300f,
+    accent_pressed: 0x6d280d,
     focus_ring: 0x9a3412,
     success: 0x166534,
     warning: 0x92400e,
@@ -347,6 +375,8 @@ pub static CONTRAST: Theme = Theme {
     placeholder: 0xbdbdbd,
     accent: 0xffd60a,
     accent_deep: 0xffd60a,
+    accent_hover: 0xf5c400,
+    accent_pressed: 0xd9ae00,
     on_accent: 0x000000,
     focus_ring: 0xffd60a,
     success: 0x00e676,
@@ -419,6 +449,143 @@ pub static TOKYO_NIGHT: TerminalPalette = TerminalPalette {
     search_current: 0xff9e648c,
 };
 
+/// Light terminal schemes (issue #77): the terminal no longer
+/// has to stay dark. Text/muted clear 4.5:1; chromatic ANSI
+/// clears 3:1 except the background-adjacent white slots.
+pub static SOLARIZED_LIGHT: TerminalPalette = TerminalPalette {
+    background: 0xfdf6e3,
+    text: 0x586e75,
+    muted: 0x586e75,
+    accent: 0x718500,
+    ansi: [
+        0x073642, 0xdc322f, 0x718500, 0xa67c00, 0x268bd2, 0xd33682, 0x207a70, 0x93a1a1, 0x586e75,
+        0xcb4b16, 0x718500, 0xa67c00, 0x268bd2, 0x6c71c4, 0x207a70, 0x002b36,
+    ],
+    cursor: 0x586e75,
+    selection: 0x268bd259,
+    search_match: 0xa67c0066,
+    search_current: 0xcb4b168c,
+};
+
+pub static ONE_LIGHT: TerminalPalette = TerminalPalette {
+    background: 0xfafafa,
+    text: 0x383a42,
+    muted: 0x696c77,
+    accent: 0x50a14f,
+    ansi: [
+        0x383a42, 0xe45649, 0x50a14f, 0xc18401, 0x4078f2, 0xa626a4, 0x0184bc, 0xa0a1a7, 0x4f525e,
+        0xe45649, 0x50a14f, 0xc18401, 0x4078f2, 0xa626a4, 0x0184bc, 0xffffff,
+    ],
+    cursor: 0x4078f2,
+    selection: 0x4078f259,
+    search_match: 0xc1840166,
+    search_current: 0xe456498c,
+};
+
+/// Terminal font choice (issue #77). `Default` is the platform
+/// mono font; named families fall back through GPUI font
+/// matching when not installed.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum TerminalFont {
+    #[default]
+    Default,
+    CascadiaCode,
+    Consolas,
+    JetBrainsMono,
+    FiraCode,
+    DejaVuSansMono,
+}
+
+impl TerminalFont {
+    pub const ALL: [TerminalFont; 6] = [
+        TerminalFont::Default,
+        TerminalFont::CascadiaCode,
+        TerminalFont::Consolas,
+        TerminalFont::JetBrainsMono,
+        TerminalFont::FiraCode,
+        TerminalFont::DejaVuSansMono,
+    ];
+
+    pub fn id(self) -> &'static str {
+        match self {
+            TerminalFont::Default => "default",
+            TerminalFont::CascadiaCode => "cascadia-code",
+            TerminalFont::Consolas => "consolas",
+            TerminalFont::JetBrainsMono => "jetbrains-mono",
+            TerminalFont::FiraCode => "fira-code",
+            TerminalFont::DejaVuSansMono => "dejavu-sans-mono",
+        }
+    }
+
+    pub fn from_id(id: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|font| font.id() == id)
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            TerminalFont::Default => "Default",
+            TerminalFont::CascadiaCode => "Cascadia Code",
+            TerminalFont::Consolas => "Consolas",
+            TerminalFont::JetBrainsMono => "JetBrains Mono",
+            TerminalFont::FiraCode => "Fira Code",
+            TerminalFont::DejaVuSansMono => "DejaVu Sans Mono",
+        }
+    }
+
+    pub fn family(self) -> &'static str {
+        match self {
+            TerminalFont::Default => MONO_FONT,
+            _ => self.label(),
+        }
+    }
+}
+
+/// Terminal cursor shape override (issue #77). `Auto` follows
+/// the remote program's DECSCUSR shape.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum TerminalCursor {
+    #[default]
+    Auto,
+    Block,
+    Beam,
+    Underline,
+    HollowBlock,
+}
+
+impl TerminalCursor {
+    pub const ALL: [TerminalCursor; 5] = [
+        TerminalCursor::Auto,
+        TerminalCursor::Block,
+        TerminalCursor::Beam,
+        TerminalCursor::Underline,
+        TerminalCursor::HollowBlock,
+    ];
+
+    pub fn id(self) -> &'static str {
+        match self {
+            TerminalCursor::Auto => "auto",
+            TerminalCursor::Block => "block",
+            TerminalCursor::Beam => "beam",
+            TerminalCursor::Underline => "underline",
+            TerminalCursor::HollowBlock => "hollow-block",
+        }
+    }
+
+    pub fn from_id(id: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|cursor| cursor.id() == id)
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            TerminalCursor::Auto => "Auto",
+            TerminalCursor::Block => "Block",
+            TerminalCursor::Beam => "Beam",
+            TerminalCursor::Underline => "Underline",
+            TerminalCursor::HollowBlock => "Hollow",
+        }
+    }
+}
+
 thread_local! {
     /// The UI thread is thread-affine in GPUI; the active appearance
     /// lives here so component builders can read tokens without
@@ -430,6 +597,46 @@ thread_local! {
     static CURRENT_TERMINAL: Cell<TerminalScheme> =
         const { Cell::new(TerminalScheme::OneDark) };
     static GLASS: Cell<bool> = const { Cell::new(false) };
+    static TERM_FONT: Cell<TerminalFont> = const { Cell::new(TerminalFont::Default) };
+    static TERM_FONT_SIZE: Cell<f32> = const { Cell::new(13.0) };
+    static TERM_CURSOR: Cell<TerminalCursor> = const { Cell::new(TerminalCursor::Auto) };
+    static UI_SCALE: Cell<f32> = const { Cell::new(1.0) };
+}
+
+/// UI scale (issue #78): 0.9 / 1.0 / 1.1 / 1.25 from Settings.
+/// Applied through `scaled()` on type sizes and key chrome
+/// dimensions — deliberately not `window.set_scale_factor`,
+/// which fights platform DPI handling.
+pub fn set_ui_scale(scale: f32) {
+    UI_SCALE.with(|c| c.set(scale.clamp(0.8, 1.5)));
+}
+
+pub fn ui_scale() -> f32 {
+    UI_SCALE.with(|c| c.get())
+}
+
+pub fn scaled(value: f32) -> f32 {
+    value * ui_scale()
+}
+
+/// Terminal customization for this frame (issue #77), set by
+/// `Shell::render` alongside `set_appearance`.
+pub fn set_terminal_prefs(font: TerminalFont, font_size: f32, cursor: TerminalCursor) {
+    TERM_FONT.with(|c| c.set(font));
+    TERM_FONT_SIZE.with(|c| c.set(font_size.clamp(10.0, 20.0)));
+    TERM_CURSOR.with(|c| c.set(cursor));
+}
+
+pub fn terminal_font_family() -> &'static str {
+    TERM_FONT.with(|c| c.get()).family()
+}
+
+pub fn terminal_font_size() -> f32 {
+    TERM_FONT_SIZE.with(|c| c.get())
+}
+
+pub fn terminal_cursor_pref() -> TerminalCursor {
+    TERM_CURSOR.with(|c| c.get())
 }
 
 /// Set the full active appearance for this frame (issues #36/#37).
@@ -478,27 +685,33 @@ pub fn glass_background_appearance(glass_on: bool) -> WindowBackgroundAppearance
 /// alpha is exactly the value here (stacking 0.78 over 0.72 gave
 /// ~0.94 effective and glass looked opaque). Content surfaces
 /// (cards 0.82, popovers/terminal opaque) stay readable.
+/// Glass alphas (issue #76): high enough that body and
+/// secondary text clear 4.5:1 over ANY backdrop — pure white
+/// and pure black wallpaper included (tested below). The old
+/// 0.55/0.45 chrome fell to ~1.7:1 on a bright wallpaper.
+/// The high-contrast preset never goes translucent.
+fn glass_alpha(alpha: f32) -> Option<f32> {
+    (glass() && CURRENT_PRESET.with(|c| c.get()) != ThemePreset::Contrast).then_some(alpha)
+}
+
 pub fn canvas_bg() -> Rgba {
-    if glass() {
-        rgb(canvas()).opacity(0.55)
-    } else {
-        rgb(canvas())
+    match glass_alpha(0.85) {
+        Some(alpha) => rgb(canvas()).opacity(alpha),
+        None => rgb(canvas()),
     }
 }
 
 pub fn sidebar_bg() -> Rgba {
-    if glass() {
-        rgb(sidebar()).opacity(0.45)
-    } else {
-        rgb(sidebar())
+    match glass_alpha(0.80) {
+        Some(alpha) => rgb(sidebar()).opacity(alpha),
+        None => rgb(sidebar()),
     }
 }
 
 pub fn surface_bg() -> Rgba {
-    if glass() {
-        rgb(surface()).opacity(0.82)
-    } else {
-        rgb(surface())
+    match glass_alpha(0.92) {
+        Some(alpha) => rgb(surface()).opacity(alpha),
+        None => rgb(surface()),
     }
 }
 
@@ -573,6 +786,12 @@ pub fn accent() -> u32 {
 }
 pub fn accent_deep() -> u32 {
     current().accent_deep
+}
+pub fn accent_hover() -> u32 {
+    current().accent_hover
+}
+pub fn accent_pressed() -> u32 {
+    current().accent_pressed
 }
 pub fn on_accent() -> u32 {
     current().on_accent
@@ -659,6 +878,20 @@ pub fn tint(color: u32, alpha: f32) -> Rgba {
     rgb(color).opacity(alpha)
 }
 
+/// Layout breakpoints (px, issue #74): one scale instead of
+/// scattered literals. NARROW: dual panes stack. COMPACT:
+/// inspector/search tighten. MEDIUM: full table columns and
+/// workspace tab labels. WIDE/XL: extra columns appear.
+pub mod breakpoints {
+    pub const NARROW: f32 = 1100.0;
+    pub const COMPACT: f32 = 1180.0;
+    pub const MEDIUM: f32 = 1320.0;
+    pub const WIDE: f32 = 1400.0;
+    pub const XL: f32 = 1560.0;
+    /// Explicitly-opened inspector may show down to here.
+    pub const INSPECTOR_MIN: f32 = 900.0;
+}
+
 /// Spacing scale (px). Gaps express relationship: related < group < section.
 #[allow(dead_code)] // documented scale contract; not every step is used yet
 pub mod space {
@@ -707,6 +940,13 @@ pub const UI_FONT: &str = "Segoe UI Variable Text";
 #[cfg(not(target_os = "windows"))]
 pub const UI_FONT: &str = "Noto Sans";
 
+/// Persian UI font (issue #73): Segoe UI carries Arabic script
+/// on Windows; Noto Naskh Arabic is the Linux counterpart.
+#[cfg(target_os = "windows")]
+pub const FA_FONT: &str = "Segoe UI";
+#[cfg(not(target_os = "windows"))]
+pub const FA_FONT: &str = "Noto Naskh Arabic";
+
 #[cfg(target_os = "windows")]
 pub const MONO_FONT: &str = "Cascadia Code";
 #[cfg(not(target_os = "windows"))]
@@ -742,7 +982,7 @@ pub fn chip(label: impl Into<gpui::SharedString>, color: u32) -> Div {
         .py(px(2.))
         .rounded_full()
         .bg(tint(color, 0.14))
-        .text_size(px(type_scale::CAPTION))
+        .text_size(px(scaled(type_scale::CAPTION)))
         .font_weight(gpui::FontWeight::SEMIBOLD)
         .text_color(rgb(color))
         .child(label.into())
@@ -777,7 +1017,7 @@ pub fn meter(fraction: f32, color: u32, width: Pixels) -> Div {
 /// tell and Fluent/Argus do not use them.
 pub fn caption(label: &str) -> Div {
     div()
-        .text_size(px(type_scale::CAPTION))
+        .text_size(px(scaled(type_scale::CAPTION)))
         .font_weight(gpui::FontWeight::SEMIBOLD)
         .text_color(rgb(text_faint()))
         .child(label.to_string())
@@ -909,14 +1149,77 @@ mod tests {
                 scheme.label()
             );
             // Chromatic ANSI colors (skip black/bright-black, which are
-            // background-adjacent by design): 3:1 for terminal glyphs.
+            // background-adjacent by design; light schemes also
+            // skip the white slots 7/15): 3:1 for terminal glyphs.
             for index in (1..=7).chain(9..=15) {
+                if scheme.is_light() && matches!(index, 7 | 15) {
+                    continue;
+                }
                 assert!(
                     contrast_ratio(palette.ansi[index], palette.background) >= 3.0,
                     "{} ansi[{index}] is {:.2}:1",
                     scheme.label(),
                     contrast_ratio(palette.ansi[index], palette.background)
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn ui_scale_multiplies_and_clamps() {
+        set_ui_scale(1.25);
+        assert_eq!(scaled(16.0), 20.0);
+        set_ui_scale(9.0);
+        assert_eq!(ui_scale(), 1.5);
+        set_ui_scale(1.0);
+        assert_eq!(scaled(16.0), 16.0);
+    }
+
+    #[test]
+    fn primary_hover_and_pressed_keep_label_contrast() {
+        for (name, theme) in all_preset_themes() {
+            for fill in [theme.accent_deep, theme.accent_hover, theme.accent_pressed] {
+                assert!(
+                    contrast_ratio(theme.on_accent, fill) >= 4.5,
+                    "{name}: on_accent on {fill:#08x} is {:.2}:1",
+                    contrast_ratio(theme.on_accent, fill)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn glass_text_clears_aa_over_any_wallpaper() {
+        // Issue #76: glass chrome over a pure-white or
+        // pure-black backdrop is the worst case; body and
+        // secondary text must still clear 4.5:1.
+        fn blend(fg: u32, bg: u32, alpha: f64) -> u32 {
+            let mix = |shift: u32| {
+                let f = ((fg >> shift) & 0xff) as f64;
+                let b = ((bg >> shift) & 0xff) as f64;
+                (f * alpha + b * (1.0 - alpha)).round() as u32
+            };
+            (mix(16) << 16) | (mix(8) << 8) | mix(0)
+        }
+        for (name, theme) in all_preset_themes() {
+            if name == "contrast" {
+                continue; // never translucent
+            }
+            for (surface, alpha) in [
+                (theme.canvas, 0.85),
+                (theme.sidebar, 0.80),
+                (theme.surface, 0.92),
+            ] {
+                for backdrop in [0xffffff, 0x000000] {
+                    let bg = blend(surface, backdrop, alpha);
+                    for text in [theme.text, theme.text_secondary] {
+                        assert!(
+                            contrast_ratio(text, bg) >= 4.5,
+                            "{name}: glass text {text:#08x} on {bg:#08x} is {:.2}:1",
+                            contrast_ratio(text, bg)
+                        );
+                    }
+                }
             }
         }
     }

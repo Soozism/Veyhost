@@ -90,8 +90,7 @@ impl Shell {
         self.new_tab_query.clear();
         self.new_tab_cursor = 0;
         self.new_tab_selected = 0;
-        self.notifications_open = false;
-        let handle = self.new_tab_focus.clone();
+                let handle = self.new_tab_focus.clone();
         window.focus(&handle, cx);
         cx.notify();
     }
@@ -245,13 +244,13 @@ impl Shell {
                     .gap_3()
                     .child(
                         div()
-                            .text_size(px(type_scale::TITLE))
+                            .text_size(px(scaled(type_scale::TITLE)))
                             .font_weight(FontWeight::SEMIBOLD)
                             .child("New tab"),
                     )
                     .child(
                         div()
-                            .text_size(px(type_scale::META))
+                            .text_size(px(scaled(type_scale::META)))
                             .text_color(rgb(text_muted()))
                             .child("Search hosts or open tabs, Enter connects"),
                     ),
@@ -331,13 +330,13 @@ impl Shell {
                         .gap(px(1.))
                         .child(
                             div()
-                                .text_size(px(type_scale::BODY_STRONG))
+                                .text_size(px(scaled(type_scale::BODY_STRONG)))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .child("Local terminal"),
                         )
                         .child(
                             div()
-                                .text_size(px(type_scale::BODY))
+                                .text_size(px(scaled(type_scale::BODY)))
                                 .text_color(rgb(text_muted()))
                                 .child("System shell on this computer (Ctrl+Shift+T)"),
                         ),
@@ -356,13 +355,13 @@ impl Shell {
                     .child(icon(IconName::Server, 28., text_faint()))
                     .child(
                         div()
-                            .text_size(px(type_scale::BODY_STRONG))
+                            .text_size(px(scaled(type_scale::BODY_STRONG)))
                             .font_weight(FontWeight::SEMIBOLD)
                             .child("No hosts yet"),
                     )
                     .child(
                         div()
-                            .text_size(px(type_scale::BODY))
+                            .text_size(px(scaled(type_scale::BODY)))
                             .text_color(rgb(text_muted()))
                             .text_center()
                             .child(
@@ -375,7 +374,7 @@ impl Shell {
                 div()
                     .px_2()
                     .py_4()
-                    .text_size(px(type_scale::BODY))
+                    .text_size(px(scaled(type_scale::BODY)))
                     .text_color(rgb(text_muted()))
                     .child(format!(
                         "No hosts or open tabs match “{}”.",
@@ -460,7 +459,7 @@ impl Shell {
                                         .gap_2()
                                         .child(
                                             div()
-                                                .text_size(px(type_scale::BODY_STRONG))
+                                                .text_size(px(scaled(type_scale::BODY_STRONG)))
                                                 .font_weight(FontWeight::SEMIBOLD)
                                                 .truncate()
                                                 .child(row.name.clone()),
@@ -531,7 +530,7 @@ impl Shell {
                     )
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.status_message =
-                            Some("ssh config import arrives with issue #2".into());
+                            Some("SSH config import is not available yet".into());
                         cx.notify();
                     })),
                 )
@@ -744,6 +743,7 @@ impl Shell {
                 div()
                     .id(id)
                     .role(Role::Button)
+                    .aria_selected(active)
                     .aria_label(SharedString::from(format!("{label} view")))
                     .flex()
                     .items_center()
@@ -848,7 +848,7 @@ impl Shell {
                                 .gap_2()
                                 .child(
                                     div()
-                                        .text_size(px(type_scale::BODY_STRONG))
+                                        .text_size(px(scaled(type_scale::BODY_STRONG)))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .truncate()
                                         .child(host.name.clone()),
@@ -991,7 +991,7 @@ impl Shell {
                                     div()
                                         .flex_1()
                                         .min_w(px(0.))
-                                        .text_size(px(type_scale::BODY_STRONG))
+                                        .text_size(px(scaled(type_scale::BODY_STRONG)))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .truncate()
                                         .child(host.name.clone()),
@@ -1152,15 +1152,15 @@ impl Shell {
                                         .gap_2()
                                         .child(
                                             div()
-                                                .text_size(px(type_scale::TITLE))
+                                                .text_size(px(scaled(type_scale::TITLE)))
                                                 .font_weight(FontWeight::SEMIBOLD)
-                                                .child("Hosts"),
+                                                .child(self.t("Hosts")),
                                         )
                                         .child(chip(format!("{total}"), info())),
                                 )
                                 .child(
                                     div()
-                                        .text_size(px(type_scale::META))
+                                        .text_size(px(scaled(type_scale::META)))
                                         .text_color(rgb(text_muted()))
                                         .child("Click selects · double-click or Enter connects"),
                                 ),
@@ -1171,11 +1171,11 @@ impl Shell {
                             tool_button(
                                 "hosts-serial-issue",
                                 IconName::EthernetPort,
-                                "Serial (#31)",
+                                "Serial",
                             )
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.status_message =
-                                    Some("Serial console arrives with issue #31".into());
+                                    Some("Serial console is not available yet".into());
                                 cx.notify();
                             })),
                         )
@@ -1247,7 +1247,7 @@ impl Shell {
                             .flex()
                             .items_center()
                             .gap_2()
-                            .text_size(px(type_scale::META))
+                            .text_size(px(scaled(type_scale::META)))
                             .text_color(rgb(danger()))
                             .child(icon(IconName::TriangleAlert, 14., danger()))
                             .child(error),
@@ -1259,7 +1259,7 @@ impl Shell {
                             .flex()
                             .items_center()
                             .gap_2()
-                            .text_size(px(type_scale::META))
+                            .text_size(px(scaled(type_scale::META)))
                             .text_color(rgb(text_muted()))
                             .child(icon(IconName::Info, 14., info()))
                             .child(hint),
@@ -1279,13 +1279,13 @@ impl Shell {
                 .child(icon(IconName::Server, 32., text_faint()))
                 .child(
                     div()
-                        .text_size(px(type_scale::BODY_STRONG))
+                        .text_size(px(scaled(type_scale::BODY_STRONG)))
                         .font_weight(FontWeight::SEMIBOLD)
                         .child("No hosts yet"),
                 )
                 .child(
                     div()
-                        .text_size(px(type_scale::BODY))
+                        .text_size(px(scaled(type_scale::BODY)))
                         .text_color(rgb(text_muted()))
                         .text_center()
                         .child(
@@ -1318,7 +1318,7 @@ impl Shell {
                             )
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.status_message = Some(
-                                    "ssh config import arrives with issue #2".into(),
+                                    "SSH config import is not available yet".into(),
                                 );
                                 cx.notify();
                             })),
@@ -1328,7 +1328,7 @@ impl Shell {
             div()
                 .px_5()
                 .py_4()
-                .text_size(px(type_scale::BODY))
+                .text_size(px(scaled(type_scale::BODY)))
                 .text_color(rgb(text_muted()))
                 .child(format!(
                     "No hosts match “{}”. Press Enter to quick-connect to it as a new host.",
@@ -1339,7 +1339,7 @@ impl Shell {
                 div()
                     .id("hosts-grid")
                     .role(Role::List)
-                    .aria_label("Hosts")
+                    .aria_label(self.t("Hosts"))
                     .flex()
                     .gap_3()
                     .px_5()

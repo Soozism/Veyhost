@@ -492,7 +492,7 @@ impl Shell {
             .flex_wrap()
             .items_center()
             .gap_2()
-            .text_size(px(type_scale::BODY))
+            .text_size(px(scaled(type_scale::BODY)))
             .text_color(rgb(text_secondary()))
             .child("Repository folder:")
             .child(
@@ -557,7 +557,7 @@ impl Shell {
                     .child(
                         div()
                             .max_w(px(540.))
-                            .text_size(px(type_scale::BODY))
+                            .text_size(px(scaled(type_scale::BODY)))
                             .text_color(rgb(text_muted()))
                             .text_center()
                             .child(
@@ -1449,7 +1449,7 @@ fn git_panel(icon_name: IconName, title: &str) -> Div {
 
 fn muted_text(text: &str) -> Div {
     div()
-        .text_size(px(type_scale::BODY))
+        .text_size(px(scaled(type_scale::BODY)))
         .text_color(rgb(text_muted()))
         .child(text.to_string())
 }
@@ -1465,7 +1465,7 @@ fn banner(color: u32, message: &str) -> Div {
         .bg(tint(color, 0.12))
         .border_1()
         .border_color(tint(color, 0.4))
-        .text_size(px(type_scale::BODY))
+        .text_size(px(scaled(type_scale::BODY)))
         .text_color(rgb(text()))
         .child(icon(IconName::TriangleAlert, 14., color))
         .child(message.to_string())

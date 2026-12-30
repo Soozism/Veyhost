@@ -1876,33 +1876,26 @@ impl Shell {
                 div()
                     .id(("files-subtab", index))
                     .role(Role::Tab)
+                    .aria_selected(selected)
                     .aria_label(SharedString::from(format!("Files {} tab", tab.label())))
                     .flex()
                     .items_center()
                     .gap_2()
-                    .px(px(12.))
-                    .py(px(6.))
+                    .px(px(9.))
+                    .py(px(4.))
                     .rounded(px(radius::CONTROL))
                     .cursor_pointer()
-                    .text_size(px(12.5))
+                    .text_size(px(12.))
                     .font_weight(if selected {
                         FontWeight::SEMIBOLD
                     } else {
                         FontWeight::NORMAL
                     })
                     .when(selected, |el| {
-                        el.bg(tint(accent(), 0.14))
-                            .border_1()
-                            .border_color(tint(accent(), 0.45))
-                            .text_color(rgb(text()))
+                        el.bg(tint(accent(), 0.14)).text_color(rgb(text()))
                     })
-                    .when(!selected, |el| {
-                        el.bg(rgb(surface()))
-                            .border_1()
-                            .border_color(stroke())
-                            .text_color(rgb(text_secondary()))
-                    })
-                    .hover(|el| el.bg(rgb(raised())))
+                    .when(!selected, |el| el.text_color(rgb(text_secondary())))
+                    .hover(|el| el.bg(hover()))
                     .child(icon(
                         tab.icon(),
                         14.,
@@ -2010,7 +2003,7 @@ impl Shell {
                     .bg(tint(info(), 0.14))
                     .border_1()
                     .border_color(tint(info(), 0.4))
-                    .text_size(px(type_scale::META))
+                    .text_size(px(scaled(type_scale::META)))
                     .text_color(rgb(text()))
                     .child(icon(IconName::PencilLine, 13., info()))
                     .child(format!("Editing {name} — saves upload"))
@@ -2560,8 +2553,8 @@ impl Shell {
         // Column headers (click to sort). Modified/Permissions
         // columns yield to the name column on narrower windows —
         // a truncated-to-nothing name is worse than a hidden date.
-        let show_modified = self.viewport_w >= 1300.0;
-        let show_permissions = self.viewport_w >= 1520.0;
+        let show_modified = self.viewport_w >= breakpoints::MEDIUM;
+        let show_permissions = self.viewport_w >= breakpoints::XL;
         let (sort, sort_desc) = pane
             .map(|p| (p.sort, p.sort_desc))
             .unwrap_or((SortKey::Name, false));
@@ -2701,7 +2694,7 @@ impl Shell {
                         }
                         _ => IconName::ArrowRight,
                     },
-                    match (side, kind, peer_host.is_some(), self.viewport_w < 1100.0) {
+                    match (side, kind, peer_host.is_some(), self.viewport_w < breakpoints::NARROW) {
                         (PaneSide::Local, PaneKind::LocalFs, _, false) => "Upload selected",
                         (PaneSide::Local, PaneKind::LocalFs, _, true) => "Upload",
                         (PaneSide::Remote, _, false, false) => "Download selected",
@@ -2769,7 +2762,7 @@ impl Shell {
                         div()
                             .max_w(px(340.))
                             .text_center()
-                            .text_size(px(type_scale::BODY))
+                            .text_size(px(scaled(type_scale::BODY)))
                             .text_color(rgb(text_muted()))
                             .child(match side {
                                 PaneSide::Remote => {
@@ -2810,7 +2803,7 @@ impl Shell {
                     div()
                         .max_w(px(380.))
                         .text_center()
-                        .text_size(px(type_scale::BODY))
+                        .text_size(px(scaled(type_scale::BODY)))
                         .text_color(rgb(text_secondary()))
                         .child(error),
                 )
@@ -2851,7 +2844,7 @@ impl Shell {
                 ))
                 .child(
                     div()
-                        .text_size(px(type_scale::BODY))
+                        .text_size(px(scaled(type_scale::BODY)))
                         .text_color(rgb(text_muted()))
                         .child(if loading {
                             "Loading…"
@@ -2880,7 +2873,7 @@ impl Shell {
                     .bg(tint(warning(), 0.12))
                     .border_1()
                     .border_color(tint(warning(), 0.4))
-                    .text_size(px(type_scale::META))
+                    .text_size(px(scaled(type_scale::META)))
                     .text_color(rgb(text()))
                     .child(icon(IconName::TriangleAlert, 14., warning()))
                     .child(
@@ -3107,7 +3100,7 @@ impl Shell {
                 .bg(rgb(surface()))
                 .border_1()
                 .border_color(stroke())
-                .text_size(px(type_scale::META))
+                .text_size(px(scaled(type_scale::META)))
                 .text_color(rgb(text_faint()))
                 .child(icon(IconName::ListChecks, 14., text_faint()))
                 .child(
@@ -3393,7 +3386,7 @@ impl Shell {
                     .gap_2()
                     .child(
                         div()
-                            .text_size(px(type_scale::BODY))
+                            .text_size(px(scaled(type_scale::BODY)))
                             .text_color(rgb(text_secondary()))
                             .child(match side {
                                 PaneSide::Local => {
@@ -3414,7 +3407,7 @@ impl Shell {
                     .when_some(error.clone(), |el, error| {
                         el.child(
                             div()
-                                .text_size(px(type_scale::META))
+                                .text_size(px(scaled(type_scale::META)))
                                 .text_color(rgb(danger()))
                                 .child(error),
                         )
@@ -3469,7 +3462,7 @@ impl Shell {
                     .when_some(error.clone(), |el, error| {
                         el.child(
                             div()
-                                .text_size(px(type_scale::META))
+                                .text_size(px(scaled(type_scale::META)))
                                 .text_color(rgb(danger()))
                                 .child(error),
                         )
@@ -3529,7 +3522,7 @@ impl Shell {
                     .gap_2()
                     .child(
                         div()
-                            .text_size(px(type_scale::BODY))
+                            .text_size(px(scaled(type_scale::BODY)))
                             .text_color(rgb(text_secondary()))
                             .child(format!(
                                 "Permissions for {name} ({}). Octal, e.g. 755 for a folder, 644 for a file.",
@@ -3545,7 +3538,7 @@ impl Shell {
                     ))
                     .child(
                         div()
-                            .text_size(px(type_scale::META))
+                            .text_size(px(scaled(type_scale::META)))
                             .font_family(MONO_FONT)
                             .text_color(rgb(text_muted()))
                             .child(preview),
@@ -3553,7 +3546,7 @@ impl Shell {
                     .when_some(error.clone(), |el, error| {
                         el.child(
                             div()
-                                .text_size(px(type_scale::META))
+                                .text_size(px(scaled(type_scale::META)))
                                 .text_color(rgb(danger()))
                                 .child(error),
                         )
@@ -3618,7 +3611,7 @@ impl Shell {
                 if targets.len() > 8 {
                     list = list.child(
                         div()
-                            .text_size(px(type_scale::META))
+                            .text_size(px(scaled(type_scale::META)))
                             .text_color(rgb(text_muted()))
                             .child(format!("…and {} more", targets.len() - 8)),
                     );
@@ -3629,7 +3622,7 @@ impl Shell {
                     .gap_3()
                     .child(
                         div()
-                            .text_size(px(type_scale::BODY))
+                            .text_size(px(scaled(type_scale::BODY)))
                             .text_color(rgb(text_secondary()))
                             .child(format!(
                                 "Permanently delete {} item{} from {where_text}? Folders are deleted with everything inside them. This cannot be undone.",
@@ -3901,7 +3894,7 @@ impl Shell {
             .gap_3()
             .child(
                 div()
-                    .text_size(px(type_scale::BODY))
+                    .text_size(px(scaled(type_scale::BODY)))
                     .text_color(rgb(text_secondary()))
                     .child(format!(
                         "{} already exists at the destination ({} there, {} to transfer). What should happen?",
@@ -3912,7 +3905,7 @@ impl Shell {
             )
             .child(
                 div()
-                    .text_size(px(type_scale::META))
+                    .text_size(px(scaled(type_scale::META)))
                     .font_family(MONO_FONT)
                     .text_color(rgb(text_muted()))
                     .child(info.dest_path.clone()),
@@ -3928,7 +3921,7 @@ impl Shell {
                 ))
                 .child(
                     div()
-                        .text_size(px(type_scale::META))
+                        .text_size(px(scaled(type_scale::META)))
                         .text_color(rgb(text_muted()))
                         .child("Enter to transfer under this name · Esc back"),
                 );
@@ -3942,6 +3935,11 @@ impl Shell {
                         div()
                             .id("conflict-apply-all")
                             .role(Role::CheckBox)
+                            .aria_toggled(if pending.apply_all {
+                                gpui::Toggled::True
+                            } else {
+                                gpui::Toggled::False
+                            })
                             .aria_label("Apply to all remaining conflicts in this transfer")
                             .flex()
                             .items_center()
@@ -3967,7 +3965,7 @@ impl Shell {
                     )
                     .child(
                         div()
-                            .text_size(px(type_scale::META))
+                            .text_size(px(scaled(type_scale::META)))
                             .text_color(rgb(text_secondary()))
                             .child("Apply to all remaining conflicts in this transfer"),
                     ),

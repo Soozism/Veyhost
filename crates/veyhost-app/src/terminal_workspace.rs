@@ -1061,7 +1061,7 @@ impl Shell {
                         .bg(tint(color, 0.12))
                         .border_1()
                         .border_color(tint(color, 0.4))
-                        .text_size(px(type_scale::BODY))
+                        .text_size(px(scaled(type_scale::BODY)))
                         .text_color(rgb(text()))
                         .child(icon(IconName::TriangleAlert, 15., color))
                         .child(message),
@@ -1346,7 +1346,7 @@ impl Shell {
                     .w_full()
                     .text_center()
                     .truncate()
-                    .text_size(px(type_scale::TITLE))
+                    .text_size(px(scaled(type_scale::TITLE)))
                     .font_weight(gpui::FontWeight::SEMIBOLD)
                     .text_color(rgb(text()))
                     .child(session.host_name.clone()),
@@ -1357,13 +1357,13 @@ impl Shell {
                     .text_center()
                     .truncate()
                     .font_family(MONO_FONT)
-                    .text_size(px(type_scale::META))
+                    .text_size(px(scaled(type_scale::META)))
                     .text_color(rgb(text_muted()))
                     .child(session.address_label.clone()),
             )
             .child(
                 div()
-                    .text_size(px(type_scale::BODY))
+                    .text_size(px(scaled(type_scale::BODY)))
                     .text_color(rgb(if failed { danger() } else { text_secondary() }))
                     .child(if failed {
                         "Connection failed".to_string()
@@ -1406,7 +1406,7 @@ impl Shell {
                     .bg(tint(danger(), 0.10))
                     .border_1()
                     .border_color(tint(danger(), 0.35))
-                    .text_size(px(type_scale::BODY))
+                    .text_size(px(scaled(type_scale::BODY)))
                     .text_color(rgb(text()))
                     .text_center()
                     .child(message),
@@ -1628,7 +1628,7 @@ impl Shell {
             .bg(tint(danger(), 0.14))
             .border_1()
             .border_color(tint(danger(), 0.5))
-            .text_size(px(type_scale::BODY))
+            .text_size(px(scaled(type_scale::BODY)))
             .text_color(rgb(text()))
             .child(icon(IconName::Radio, 16., danger()))
             .child(format!(

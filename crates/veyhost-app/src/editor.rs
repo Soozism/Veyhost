@@ -700,7 +700,7 @@ impl Shell {
                         div()
                             .flex_1()
                             .min_w(px(0.))
-                            .text_size(px(type_scale::BODY))
+                            .text_size(px(scaled(type_scale::BODY)))
                             .child(format!("Unsaved changes will be lost if you {what}.")),
                     )
                     .child(
@@ -757,7 +757,7 @@ impl Shell {
                         div()
                             .flex_1()
                             .min_w(px(0.))
-                            .text_size(px(type_scale::BODY))
+                            .text_size(px(scaled(type_scale::BODY)))
                             .child(error),
                     )
                     .when(open_path.is_some() && !has_buffer, |el| {
@@ -783,7 +783,7 @@ impl Shell {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .text_size(px(type_scale::BODY))
+                    .text_size(px(scaled(type_scale::BODY)))
                     .text_color(rgb(text_muted()))
                     .child("Downloading over SFTP…"),
             );
@@ -847,7 +847,7 @@ impl Shell {
             .child(
                 div()
                     .max_w(px(560.))
-                    .text_size(px(type_scale::BODY))
+                    .text_size(px(scaled(type_scale::BODY)))
                     .text_color(rgb(text_muted()))
                     .child(
                         "Open a remote file here to edit it in the app and save it back over SFTP, \
@@ -862,7 +862,7 @@ impl Shell {
                     .flex()
                     .items_center()
                     .gap_2()
-                    .text_size(px(type_scale::BODY))
+                    .text_size(px(scaled(type_scale::BODY)))
                     .text_color(rgb(text_secondary()))
                     .child("Last opened in system editor:")
                     .child(
