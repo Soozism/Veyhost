@@ -17,16 +17,24 @@
 # those two caps were rebased once to a little above the merged
 # sizes (shell.rs still shrank by the shell_types extraction).
 # From here they only ratchet down again.
+#
+# Audit 2026-12-30: dev had grown nine files past their caps
+# (forms/ssh over budget; ops/session/shell/sync_ui/server and
+# store data/sync over cap). Each shrank by extraction instead
+# of a cap raise — form_fields, x11, drafts, sync_adopt,
+# session_transfer, team_ui, ops_actions, shell_render and
+# server auth modules — and the shell/sync_ui caps below
+# ratchet down to a little above their new sizes.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
 budget=2000
 # path:cap — caps ratchet down as slices move out.
 caps="
-crates/veyhost-app/src/shell.rs:7450
+crates/veyhost-app/src/shell.rs:6200
 crates/veyhost-app/src/files.rs:3450
 crates/veyhost-app/src/session.rs:3450
-crates/veyhost-app/src/sync_ui.rs:3470
+crates/veyhost-app/src/sync_ui.rs:2200
 crates/veyhost-server/src/lib.rs:3440
 crates/veyhost-store/src/sync.rs:2900
 crates/veyhost-app/src/docker.rs:2890
