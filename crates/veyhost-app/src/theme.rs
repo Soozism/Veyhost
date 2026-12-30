@@ -763,12 +763,6 @@ pub fn popover() -> u32 {
 pub fn terminal() -> u32 {
     current_terminal().background
 }
-pub fn terminal_text() -> u32 {
-    current_terminal().text
-}
-pub fn terminal_muted() -> u32 {
-    current_terminal().muted
-}
 pub fn text() -> u32 {
     current().text
 }
@@ -848,26 +842,6 @@ pub fn scrim() -> Rgba {
 }
 
 /// ANSI palette color by index 0..=15.
-pub fn terminal_ansi(index: u8) -> u32 {
-    current_terminal().ansi[(index % 16) as usize]
-}
-
-pub fn terminal_cursor() -> u32 {
-    current_terminal().cursor
-}
-
-pub fn terminal_selection() -> Rgba {
-    rgba(current_terminal().selection)
-}
-
-pub fn terminal_search_match() -> Rgba {
-    rgba(current_terminal().search_match)
-}
-
-pub fn terminal_search_current() -> Rgba {
-    rgba(current_terminal().search_current)
-}
-
 pub fn pressed() -> Rgba {
     rgba(current().pressed)
 }

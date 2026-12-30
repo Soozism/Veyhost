@@ -580,6 +580,9 @@ pub struct EditorBuffer {
     saved: String,
     cursor: usize,
     crlf: bool,
+    /// Cached newline count: `line_count`/`save_len` are asked
+    /// every render frame and used to rescan the whole document.
+    newlines: usize,
 }
 
 impl EditorBuffer {
@@ -588,11 +591,13 @@ impl EditorBuffer {
     pub fn new(raw: &str) -> Self {
         let crlf = raw.contains("\r\n");
         let text = raw.replace("\r\n", "\n");
+        let newlines = text.bytes().filter(|b| *b == b'\n').count();
         Self {
             saved: text.clone(),
             text,
             cursor: 0,
             crlf,
+            newlines,
         }
     }
 
@@ -633,7 +638,7 @@ impl EditorBuffer {
     /// (the status strip shows it every frame).
     pub fn save_len(&self) -> usize {
         if self.crlf {
-            self.text.len() + self.text.bytes().filter(|b| *b == b'\n').count()
+            self.text.len() + self.newlines
         } else {
             self.text.len()
         }
@@ -650,7 +655,7 @@ impl EditorBuffer {
     }
 
     pub fn line_count(&self) -> usize {
-        self.text.bytes().filter(|b| *b == b'\n').count() + 1
+        self.newlines + 1
     }
 
     /// 1-based (line, column in chars) of the cursor.
@@ -708,6 +713,7 @@ impl EditorBuffer {
         if cleaned.is_empty() {
             return;
         }
+        self.newlines += cleaned.bytes().filter(|b| *b == b'\n').count();
         self.text.insert_str(self.cursor, &cleaned);
         self.cursor += cleaned.len();
     }
@@ -763,6 +769,9 @@ impl EditorBuffer {
             .next_back()
             .map(|(i, _)| i)
             .unwrap_or(0);
+        if self.text[start..self.cursor].starts_with('\n') {
+            self.newlines -= 1;
+        }
         self.text.replace_range(start..self.cursor, "");
         self.cursor = start;
     }
@@ -776,6 +785,9 @@ impl EditorBuffer {
                 .chars()
                 .next()
                 .map_or(0, |c| c.len_utf8());
+        if self.text[self.cursor..end].starts_with('\n') {
+            self.newlines -= 1;
+        }
         self.text.replace_range(self.cursor..end, "");
     }
 
@@ -967,6 +979,24 @@ mod tests {
         buf.move_doc_end();
         buf.insert("a\r\nb\0c");
         assert!(buf.text().ends_with("a\nbc"));
+    }
+
+    #[test]
+    fn buffer_line_count_tracks_edits() {
+        let mut buf = EditorBuffer::new("a\r\nb\r\n");
+        assert_eq!(buf.line_count(), 3);
+        assert_eq!(buf.save_len(), 6);
+        buf.move_doc_end();
+        buf.insert("c\nd");
+        assert_eq!(buf.line_count(), 4);
+        buf.backspace();
+        buf.backspace(); // removes the newline
+        assert_eq!(buf.line_count(), 3);
+        buf.move_doc_start();
+        buf.delete(); // 'a'
+        buf.delete(); // newline
+        assert_eq!(buf.line_count(), 2);
+        assert_eq!(buf.text(), "b\nc");
     }
 
     #[test]

@@ -1343,7 +1343,10 @@ pub fn spawn_local_session(
             Box::new(std::io::empty()) as Box<dyn std::io::Read + Send>,
         );
         std::thread::spawn(move || {
-            let mut buf = [0u8; 8192];
+            // 64 KiB: an 8 KiB buffer turned output floods into
+            // 8x the channel messages, queue copies and emulator
+            // feed calls for no latency benefit.
+            let mut buf = vec![0u8; 64 * 1024];
             loop {
                 match reader.read(&mut buf) {
                     Ok(0) | Err(_) => break,
@@ -1464,7 +1467,7 @@ async fn start_collector_kind(
     windows: bool,
 ) -> Result<MonitorChannel, String> {
     let command = if windows {
-        veyhost_monitor::windows_collector_command()
+        veyhost_monitor::windows_collector_command_with_interval(interval_secs)
     } else {
         COLLECTOR_COMMAND.to_string()
     };

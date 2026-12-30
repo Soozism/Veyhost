@@ -70,12 +70,20 @@ pub(crate) const MAX_RATIO: f32 = 0.88;
 
 impl PaneNode {
     pub fn leaves(&self) -> Vec<u64> {
+        let mut leaves = Vec::new();
+        self.leaves_into(&mut leaves);
+        leaves
+    }
+
+    /// Leaf ids in order, appended to `out` without the
+    /// per-node Vec allocations of a recursive collect (this
+    /// runs in the ticker and every render).
+    pub fn leaves_into(&self, out: &mut Vec<u64>) {
         match self {
-            PaneNode::Leaf(id) => vec![*id],
+            PaneNode::Leaf(id) => out.push(*id),
             PaneNode::Split { first, second, .. } => {
-                let mut leaves = first.leaves();
-                leaves.extend(second.leaves());
-                leaves
+                first.leaves_into(out);
+                second.leaves_into(out);
             }
         }
     }
@@ -277,9 +285,11 @@ impl Shell {
     /// other path — tab click, cycle, docker exec — activated a
     /// hidden session). Runs every render; cheap at pane scale.
     pub fn reconcile_layout(&mut self) {
+        // Runs every render: leaves on the stack, no Vec alloc.
         if let Some(layout) = self.term_layout.take() {
+            let (leaves, leaf_count) = crate::shell_idle::collect_leaves::<MAX_PANES>(&layout);
             let mut layout = Some(layout);
-            for leaf in layout.as_ref().map(|l| l.leaves()).unwrap_or_default() {
+            for leaf in leaves[..leaf_count].iter().copied() {
                 if !self.term_sessions.iter().any(|s| s.id == leaf) {
                     layout = layout.and_then(|l| l.remove(leaf));
                 }
@@ -299,7 +309,7 @@ impl Shell {
                     let target = self
                         .term_layout_focus
                         .filter(|id| layout.contains(*id))
-                        .unwrap_or_else(|| layout.leaves()[0]);
+                        .unwrap_or_else(|| crate::shell_idle::first_leaf(layout));
                     layout.replace(target, active);
                 }
             }
@@ -321,13 +331,15 @@ impl Shell {
             self.broadcast_on = false;
             self.broadcast_targets.clear();
         }
-        let leaves: HashSet<u64> = self.layout_leaves().into_iter().collect();
+        // Pane-scale caches: tree walk per entry, no HashSet.
+        let layout = &self.term_layout;
+        let in_layout = |id: &u64| layout.as_ref().is_some_and(|l| l.contains(*id));
         self.term_geometries
             .borrow_mut()
-            .retain(|id, _| leaves.contains(id));
+            .retain(|id, _| in_layout(id));
         self.term_snapshots
             .borrow_mut()
-            .retain(|id, _| leaves.contains(id));
+            .retain(|id, _| in_layout(id));
     }
 
     /// Focus handle of the focused pane (pool index = leaf order).
@@ -1047,7 +1059,8 @@ impl Shell {
 // Keep the geometry/snapshot cache types named in one place for the
 // shell fields.
 pub(crate) type GeometryCache = RefCell<HashMap<u64, Rc<RefCell<Option<TermGeometry>>>>>;
-pub(crate) type SnapshotCache = RefCell<HashMap<u64, Option<Rc<veyhost_terminal::Snapshot>>>>;
+pub(crate) type SnapshotCache =
+    RefCell<HashMap<u64, Rc<RefCell<crate::terminal_view::PaneSnapshot>>>>;
 pub(crate) type BroadcastSet = HashSet<u64>;
 pub(crate) type Recordings = HashMap<u64, ActiveRecording>;
 

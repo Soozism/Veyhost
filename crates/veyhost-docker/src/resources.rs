@@ -23,7 +23,8 @@
 //!   compose CLI on the server. A project whose containers were
 //!   removed disappears from discovery until Compose recreates it.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::{Value, json};
@@ -31,9 +32,9 @@ use tokio::io::AsyncReadExt;
 
 use super::{
     ACTION_TIMEOUT, BufferedStream, ChunkedDecoder, ContainerAction, ContainerState,
-    ContainerSummary, DockerClient, DockerError, EnvVar, LogLine, LogOptions, MAX_BODY_BYTES,
-    REQUEST_TIMEOUT, Result, api_error, env_key_is_secret, read_body, short_id, str_field,
-    string_list, u64_field, url_query_value, url_segment,
+    ContainerSummary, DockerClient, DockerError, EnvVar, LineBuffer, LogLine, LogOptions,
+    MAX_BODY_BYTES, REQUEST_TIMEOUT, Result, api_error, env_key_is_secret, read_body, short_id,
+    str_field, string_list, u64_field, url_query_value, url_segment,
 };
 
 /// Pulls can legitimately take minutes; the header wait keeps the
@@ -89,15 +90,35 @@ impl ImageSummary {
 /// image whose id matches its `ImageID` (falling back to the tag
 /// string when the daemon omits ids, e.g. some Podman versions).
 pub fn mark_image_usage(images: &mut [ImageSummary], containers: &[ContainerSummary]) {
+    // Index containers once: the old per-image scan of every
+    // container was O(images x containers) on every resources
+    // refresh (15 s poll). Indices keep names in container order.
+    let mut by_id: HashMap<&str, Vec<usize>> = HashMap::new();
+    let mut by_tag: HashMap<&str, Vec<usize>> = HashMap::new();
+    for (index, container) in containers.iter().enumerate() {
+        if container.image_id.is_empty() {
+            by_tag.entry(&container.image).or_default().push(index);
+        } else {
+            by_id.entry(&container.image_id).or_default().push(index);
+        }
+    }
     for image in images.iter_mut() {
-        image.in_use_by = containers
+        let mut indices: Vec<usize> = by_id.get(image.id.as_str()).cloned().unwrap_or_default();
+        // Tag fallback (daemon omitted ids): a container counts
+        // once even if the image lists its tag twice.
+        indices.extend(
+            image
+                .repo_tags
+                .iter()
+                .filter_map(|tag| by_tag.get(tag.as_str()))
+                .flatten()
+                .copied(),
+        );
+        indices.sort_unstable();
+        indices.dedup();
+        image.in_use_by = indices
             .iter()
-            .filter(|container| {
-                (!container.image_id.is_empty() && container.image_id == image.id)
-                    || (container.image_id.is_empty()
-                        && image.repo_tags.iter().any(|tag| tag == &container.image))
-            })
-            .map(|container| container.name.clone())
+            .map(|&i| containers[i].name.clone())
             .collect();
     }
 }
@@ -189,44 +210,48 @@ pub fn split_image_reference(reference: &str) -> (String, Option<String>) {
 pub struct PullReader {
     stream: BufferedStream,
     chunked: Option<ChunkedDecoder>,
-    buffer: Vec<u8>,
+    buffer: LineBuffer,
+    read_buf: Box<[u8]>,
     eof: bool,
 }
 
 impl PullReader {
     pub async fn next_progress(&mut self) -> Option<PullProgress> {
         loop {
-            if let Some(pos) = self.buffer.iter().position(|b| *b == b'\n') {
-                let line: Vec<u8> = self.buffer.drain(..=pos).collect();
-                if let Some(progress) = parse_pull_line(&line) {
+            if let Some(end) = self.buffer.line_end() {
+                let progress = parse_pull_line(&self.buffer.buf[self.buffer.pos..end]);
+                self.buffer.consume(end);
+                if let Some(progress) = progress {
                     return Some(progress);
                 }
                 continue;
             }
             if self.eof {
-                if self.buffer.iter().all(|b| b.is_ascii_whitespace()) {
+                if self.buffer.pending_is_blank() {
                     return None;
                 }
-                let line = std::mem::take(&mut self.buffer);
+                let line = self.buffer.take_pending();
                 return parse_pull_line(&line);
             }
-            let mut buf = [0u8; 8192];
-            match self.stream.read(&mut buf).await {
+            match self.stream.read(&mut self.read_buf).await {
                 Ok(0) | Err(_) => self.eof = true,
                 Ok(n) => match &mut self.chunked {
-                    Some(decoder) => match decoder.feed(&buf[..n]) {
+                    Some(decoder) => match decoder.feed(&self.read_buf[..n]) {
                         Ok(decoded) => {
-                            self.buffer.extend(decoded);
+                            self.buffer.extend(&decoded);
                             if decoder.done {
                                 self.eof = true;
                             }
                         }
                         Err(_) => self.eof = true,
                     },
-                    None => self.buffer.extend_from_slice(&buf[..n]),
+                    None => {
+                        let (buffer, read_buf) = (&mut self.buffer, &self.read_buf);
+                        buffer.extend(&read_buf[..n]);
+                    }
                 },
             }
-            if self.buffer.len() > MAX_BODY_BYTES {
+            if self.buffer.pending_len() > MAX_BODY_BYTES {
                 self.eof = true;
             }
         }
@@ -235,7 +260,7 @@ impl PullReader {
 
 pub fn parse_pull_line(line: &[u8]) -> Option<PullProgress> {
     let value: Value = serde_json::from_slice(line).ok()?;
-    let detail = value.get("progressDetail").cloned().unwrap_or(Value::Null);
+    let detail = value.get("progressDetail");
     let error = value
         .get("error")
         .and_then(Value::as_str)
@@ -256,8 +281,10 @@ pub fn parse_pull_line(line: &[u8]) -> Option<PullProgress> {
             .and_then(Value::as_str)
             .filter(|id| !id.is_empty())
             .map(str::to_string),
-        current: detail.get("current").and_then(Value::as_u64),
-        total: detail.get("total").and_then(Value::as_u64),
+        current: detail
+            .and_then(|d| d.get("current"))
+            .and_then(Value::as_u64),
+        total: detail.and_then(|d| d.get("total")).and_then(Value::as_u64),
         error,
     })
 }
@@ -300,12 +327,23 @@ impl VolumeSummary {
 }
 
 pub fn mark_volume_usage(volumes: &mut [VolumeSummary], containers: &[ContainerSummary]) {
+    let mut by_name: HashMap<&str, Vec<&str>> = HashMap::new();
+    for container in containers {
+        // A container counts once per volume even if it mounts
+        // it twice.
+        let mut seen: Vec<&str> = Vec::new();
+        for name in &container.mount_names {
+            if !seen.contains(&name.as_str()) {
+                seen.push(name);
+                by_name.entry(name).or_default().push(&container.name);
+            }
+        }
+    }
     for volume in volumes.iter_mut() {
-        volume.in_use_by = containers
-            .iter()
-            .filter(|c| c.mount_names.iter().any(|name| name == &volume.name))
-            .map(|c| c.name.clone())
-            .collect();
+        volume.in_use_by = by_name
+            .get(volume.name.as_str())
+            .map(|names| names.iter().map(|name| name.to_string()).collect())
+            .unwrap_or_default();
     }
 }
 
@@ -349,12 +387,21 @@ impl NetworkSummary {
 }
 
 pub fn mark_network_usage(networks: &mut [NetworkSummary], containers: &[ContainerSummary]) {
+    let mut by_name: HashMap<&str, Vec<&str>> = HashMap::new();
+    for container in containers {
+        let mut seen: Vec<&str> = Vec::new();
+        for name in &container.network_names {
+            if !seen.contains(&name.as_str()) {
+                seen.push(name);
+                by_name.entry(name).or_default().push(&container.name);
+            }
+        }
+    }
     for network in networks.iter_mut() {
-        network.in_use_by = containers
-            .iter()
-            .filter(|c| c.network_names.iter().any(|name| name == &network.name))
-            .map(|c| c.name.clone())
-            .collect();
+        network.in_use_by = by_name
+            .get(network.name.as_str())
+            .map(|names| names.iter().map(|name| name.to_string()).collect())
+            .unwrap_or_default();
     }
 }
 
@@ -583,16 +630,25 @@ pub fn group_compose_projects(containers: &[ContainerSummary]) -> Vec<ComposePro
         let service_name = container
             .labels
             .get("com.docker.compose.service")
-            .cloned()
-            .unwrap_or_else(|| container.name.clone());
+            .map(String::as_str)
+            .unwrap_or(&container.name);
+        // Look up by &str first: `entry(project_name.clone())`
+        // cloned the project name for every container on every
+        // 5 s snapshot, hit or miss.
+        if !projects.contains_key(project_name.as_str()) {
+            projects.insert(
+                project_name.clone(),
+                ComposeProject {
+                    name: project_name.clone(),
+                    working_dir: None,
+                    config_files: Vec::new(),
+                    services: Vec::new(),
+                },
+            );
+        }
         let project = projects
-            .entry(project_name.clone())
-            .or_insert_with(|| ComposeProject {
-                name: project_name.clone(),
-                working_dir: None,
-                config_files: Vec::new(),
-                services: Vec::new(),
-            });
+            .get_mut(project_name.as_str())
+            .expect("just inserted");
         if project.working_dir.is_none() {
             project.working_dir = container
                 .labels
@@ -613,7 +669,7 @@ pub fn group_compose_projects(containers: &[ContainerSummary]) -> Vec<ComposePro
         match project.services.iter_mut().find(|s| s.name == service_name) {
             Some(service) => service.containers.push(container.clone()),
             None => project.services.push(ComposeService {
-                name: service_name,
+                name: service_name.to_string(),
                 containers: vec![container.clone()],
             }),
         }
@@ -635,39 +691,58 @@ pub fn group_compose_projects(containers: &[ContainerSummary]) -> Vec<ComposePro
 /// first. Cycles / missing labels fall back to name order — the
 /// daemon still starts everything, just without a guarantee.
 pub fn compose_start_order(containers: &[ContainerSummary]) -> Vec<ContainerSummary> {
-    let service_of = |c: &ContainerSummary| {
-        c.labels
-            .get("com.docker.compose.service")
-            .cloned()
-            .unwrap_or_else(|| c.name.clone())
-    };
-    let mut remaining: Vec<ContainerSummary> = containers.to_vec();
-    remaining.sort_by(|a, b| a.name.cmp(&b.name));
-    let mut ordered: Vec<ContainerSummary> = Vec::new();
-    let mut placed_services: Vec<String> = Vec::new();
-    while !remaining.is_empty() {
-        let next = remaining.iter().position(|container| {
-            let depends = container
-                .labels
+    // Precompute each container's service and dependency list
+    // once. The old loop re-derived (and cloned) the service
+    // name and depends_on label for every remaining container on
+    // every placement round.
+    let service_of: Vec<&str> = containers
+        .iter()
+        .map(|c| {
+            c.labels
+                .get("com.docker.compose.service")
+                .map(String::as_str)
+                .unwrap_or(&c.name)
+        })
+        .collect();
+    let deps_of: Vec<Vec<&str>> = containers
+        .iter()
+        .map(|c| {
+            c.labels
                 .get("com.docker.compose.depends_on")
-                .cloned()
-                .unwrap_or_default();
-            depends
-                .split(',')
-                .filter_map(|entry| entry.split(':').next())
-                .map(str::trim)
-                .filter(|dep| !dep.is_empty())
+                .map(|depends| {
+                    depends
+                        .split(',')
+                        .filter_map(|entry| entry.split(':').next())
+                        .map(str::trim)
+                        .filter(|dep| !dep.is_empty())
+                        .collect()
+                })
+                .unwrap_or_default()
+        })
+        .collect();
+    // Name order is the tiebreak / cycle fallback.
+    let mut remaining: Vec<usize> = (0..containers.len()).collect();
+    remaining.sort_by(|&a, &b| containers[a].name.cmp(&containers[b].name));
+    let mut ordered: Vec<ContainerSummary> = Vec::with_capacity(containers.len());
+    let mut placed_services: HashSet<&str> = HashSet::new();
+    let mut remaining_counts: HashMap<&str, usize> = HashMap::new();
+    for &i in &remaining {
+        *remaining_counts.entry(service_of[i]).or_default() += 1;
+    }
+    while !remaining.is_empty() {
+        let next = remaining.iter().position(|&i| {
+            deps_of[i].iter().all(|dep| {
                 // Only wait for dependencies inside this set.
-                .filter(|dep| remaining.iter().any(|c| service_of(c) == *dep))
-                .all(|dep| placed_services.iter().any(|placed| placed == dep))
+                remaining_counts.get(dep).copied().unwrap_or(0) == 0
+                    || placed_services.contains(dep)
+            })
         });
-        let index = next.unwrap_or(0); // cycle: name order wins
-        let container = remaining.remove(index);
-        let service = service_of(&container);
-        if !placed_services.contains(&service) {
-            placed_services.push(service);
+        let index = remaining.remove(next.unwrap_or(0)); // cycle: name order wins
+        if let Some(count) = remaining_counts.get_mut(service_of[index]) {
+            *count -= 1;
         }
-        ordered.push(container);
+        placed_services.insert(service_of[index]);
+        ordered.push(containers[index].clone());
     }
     ordered
 }
@@ -708,7 +783,9 @@ pub struct ComposeActionResult {
 /// One aggregated compose log line with its service prefix.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PrefixedLogLine {
-    pub prefix: String,
+    /// Shared per target: cloning a String prefix for every log
+    /// line was one allocation per line at flood rates.
+    pub prefix: Arc<str>,
     pub line: LogLine,
 }
 
@@ -717,7 +794,7 @@ pub struct PrefixedLogLine {
 /// each carrying its service prefix. Dropping the reader aborts
 /// the per-container streams.
 pub struct ComposeLogReader {
-    rx: tokio::sync::mpsc::UnboundedReceiver<PrefixedLogLine>,
+    rx: tokio::sync::mpsc::Receiver<PrefixedLogLine>,
     tasks: Vec<tokio::task::JoinHandle<()>>,
 }
 
@@ -741,11 +818,7 @@ impl DockerClient {
     pub async fn list_images(&self) -> Result<Vec<ImageSummary>> {
         let value: Value = self.request_json("GET", "/images/json?all=0", None).await?;
         let mut images = parse_image_list(&value)?;
-        images.sort_by(|a, b| {
-            a.dangling()
-                .cmp(&b.dangling())
-                .then_with(|| a.display_name().cmp(&b.display_name()))
-        });
+        images.sort_by_cached_key(|image| (image.dangling(), image.display_name()));
         Ok(images)
     }
 
@@ -775,14 +848,21 @@ impl DockerClient {
         Ok(PullReader {
             chunked: response.is_chunked().then(ChunkedDecoder::default),
             stream: BufferedStream::new(response.stream, response.rest),
-            buffer: Vec::new(),
+            buffer: LineBuffer::default(),
+            read_buf: vec![0u8; 8192].into_boxed_slice(),
             eof: false,
         })
     }
 
-    /// Pull to completion, forwarding every progress line. A
-    /// daemon `error` line inside the stream is a failure even
-    /// though the HTTP status was 200.
+    /// Pull to completion, forwarding progress. A daemon
+    /// `error` line inside the stream is a failure even though
+    /// the HTTP status was 200. Same-layer progress repeats are
+    /// coalesced to ~10/s: the daemon emits them far faster
+    /// than any UI can paint, and each one used to become a
+    /// channel event + repaint. Status/layer changes and errors
+    /// always forward immediately; the caller reports completion
+    /// itself, so a coalesced final percent is never the last
+    /// word.
     pub async fn pull_image_to_completion(
         &self,
         reference: &str,
@@ -790,11 +870,20 @@ impl DockerClient {
     ) -> Result<()> {
         let mut reader = self.pull_image(reference).await?;
         let mut failure: Option<String> = None;
+        let mut last_sent: Option<std::time::Instant> = None;
+        let mut last_key: Option<(String, Option<String>)> = None;
         while let Some(progress) = reader.next_progress().await {
             if let Some(error) = &progress.error {
                 failure = Some(error.clone());
             }
-            on_progress(progress);
+            let key = (progress.status.clone(), progress.id.clone());
+            let changed = last_key.as_ref() != Some(&key);
+            let due = last_sent.is_none_or(|at| at.elapsed() >= Duration::from_millis(100));
+            if progress.error.is_some() || changed || due {
+                last_sent = Some(std::time::Instant::now());
+                last_key = Some(key);
+                on_progress(progress);
+            }
         }
         match failure {
             Some(message) => Err(DockerError::Api {
@@ -1003,9 +1092,10 @@ impl DockerClient {
         containers: &[ContainerSummary],
         mut on_progress: impl FnMut(String, PullProgress),
     ) -> Vec<ComposeActionResult> {
+        let mut seen: HashSet<&str> = HashSet::new();
         let mut images: Vec<String> = Vec::new();
         for container in containers {
-            if !images.contains(&container.image) {
+            if seen.insert(&container.image) {
                 images.push(container.image.clone());
             }
         }
@@ -1044,12 +1134,15 @@ impl DockerClient {
         targets: &[(String, String)],
         options: LogOptions,
     ) -> ComposeLogReader {
-        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        // Bounded: a flooding container must backpressure the
+        // daemon stream, not grow an unbounded queue in memory
+        // while the UI is busy. 1024 lines is several screens.
+        let (tx, rx) = tokio::sync::mpsc::channel(1024);
         let mut tasks = Vec::new();
         for (container_id, prefix) in targets {
             let client = self.clone();
             let container_id = container_id.clone();
-            let prefix = prefix.clone();
+            let prefix: Arc<str> = Arc::from(prefix.as_str());
             let tx = tx.clone();
             tasks.push(tokio::spawn(async move {
                 match client.logs(&container_id, options).await {
@@ -1057,9 +1150,10 @@ impl DockerClient {
                         while let Some(line) = reader.next_line().await {
                             if tx
                                 .send(PrefixedLogLine {
-                                    prefix: prefix.clone(),
+                                    prefix: Arc::clone(&prefix),
                                     line,
                                 })
+                                .await
                                 .is_err()
                             {
                                 return;
@@ -1067,13 +1161,15 @@ impl DockerClient {
                         }
                     }
                     Err(error) => {
-                        let _ = tx.send(PrefixedLogLine {
-                            prefix,
-                            line: LogLine {
-                                stream: super::LogStreamKind::Stderr,
-                                text: format!("log stream failed: {}", error.user_message()),
-                            },
-                        });
+                        let _ = tx
+                            .send(PrefixedLogLine {
+                                prefix,
+                                line: LogLine {
+                                    stream: super::LogStreamKind::Stderr,
+                                    text: format!("log stream failed: {}", error.user_message()),
+                                },
+                            })
+                            .await;
                     }
                 }
             }));
@@ -1361,6 +1457,53 @@ mod tests {
         assert_eq!(images[0].in_use_by, vec!["api".to_string()]);
         assert!(images[0].in_use());
         assert!(!images[1].in_use());
+    }
+
+    #[test]
+    fn mark_usage_dedupes_and_keeps_container_order() {
+        // Duplicate mounts/networks/tags count a container once;
+        // id-matched and tag-matched image users interleave in
+        // container order.
+        let mut first = container("first", &[]);
+        first.image = "app:1".into(); // no image_id: tag fallback
+        first.mount_names = vec!["data".into(), "data".into()];
+        first.network_names = vec!["net".into(), "net".into()];
+        let mut second = container("second", &[]);
+        second.image_id = "sha256:aaa".into();
+        second.mount_names = vec!["data".into()];
+        let containers = vec![first, second];
+        let mut images = parse_image_list(
+            &serde_json::from_str::<Value>(
+                r#"[{"Id":"sha256:aaa","RepoTags":["app:1","app:1"],"Size":1,"Containers":-1}]"#,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        mark_image_usage(&mut images, &containers);
+        assert_eq!(
+            images[0].in_use_by,
+            vec!["first".to_string(), "second".to_string()]
+        );
+        let mut volumes = parse_volume_list(
+            &serde_json::from_str::<Value>(
+                r#"{"Volumes":[{"Name":"data","Driver":"local","Mountpoint":"/data"}]}"#,
+            )
+            .unwrap(),
+        );
+        mark_volume_usage(&mut volumes, &containers);
+        assert_eq!(
+            volumes[0].in_use_by,
+            vec!["first".to_string(), "second".to_string()]
+        );
+        let mut networks = parse_network_list(
+            &serde_json::from_str::<Value>(
+                r#"[{"Id":"n1","Name":"net","Driver":"bridge","Scope":"local"}]"#,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        mark_network_usage(&mut networks, &containers);
+        assert_eq!(networks[0].in_use_by, vec!["first".to_string()]);
     }
 
     #[test]

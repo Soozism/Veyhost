@@ -149,3 +149,28 @@ split-per-ABI APKs like mobile CI already did; Android
 minify/shrink-resources were already on. Binary-size delta not
 measured locally (fat-LTO dist build); the 48 MiB gate reports
 it in CI.
+
+## Deep audit 2026-12-30 (dev)
+
+Three branch-per-group passes merged to dev: terminal/monitor,
+docker/files, shell/idle. Repeatable harnesses:
+`veyhost-terminal/examples/perf.rs`, `veyhost-monitor/examples/perf.rs`,
+`veyhost-docker/examples/docker_perf.rs`, `veyhost-sftp/examples/sftp_perf.rs`.
+
+Headline before -> after (allocation counts reliable; wall time on a
+contended 1.5-CPU VM indicative):
+- Terminal snapshot 182x45 reused: 47 allocs -> 0; skipped entirely
+  when generation unchanged. `strip_escapes` 64KiB: ~719ms quadratic
+  -> 0.8ms. OSC133 scan 64KiB 773->99us, 0 allocs. Flood 6.9->10.6 MiB/s.
+- Monitor parse+derive 2000 procs 35->8.5ms; downsample 10k
+  21840 allocs -> 1; fleet log search 50k 50002 allocs -> 2;
+  collector.sh first sample median 207->99ms.
+- Docker usage marking 2000x2000: 414/510ms -> 21/34ms; log demux
+  26-38 -> 40-45 MiB/s; pull progress coalesced; resources fetched
+  concurrently; render caps 200 rows.
+- Idle (Xvfb software GL): fresh 1.07% -> 0.60% core; seeded big
+  vault+fleet RSS 220.1 -> 196.9 MiB. Ticker deadline-driven:
+  quiet terminal 100ms -> 5s, Docker/Files 250ms -> 1s, inactive
+  1s -> 5s. Hosts filter ~12x faster, allocation-free.
+- Remaining steady idle CPU under Xvfb is GPUI/X11 platform loop,
+  not the shell ticker. Windows retest required for real GPU/Mica.

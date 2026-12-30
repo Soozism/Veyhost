@@ -54,29 +54,68 @@ impl SftpClient {
     /// points and navigate into link-to-directory entries; a
     /// broken link stays listed as a link with no target kind.
     pub async fn list(&self, path: &str) -> Result<Vec<FileEntry>> {
+        self.list_inner(path, true).await
+    }
+
+    /// Listing without symlink resolution, for callers that only
+    /// need kind/path (recursive delete): resolving every link
+    /// there cost two extra round-trips per symlink for data
+    /// that was thrown away.
+    pub(crate) async fn list_raw(&self, path: &str) -> Result<Vec<FileEntry>> {
+        self.list_inner(path, false).await
+    }
+
+    async fn list_inner(&self, path: &str, resolve_links: bool) -> Result<Vec<FileEntry>> {
         let read_dir = self
             .inner
             .read_dir(path.to_string())
             .await
             .map_err(|e| SftpError::from_proto("list directory", path, e))?;
-        let mut entries = Vec::new();
-        for entry in read_dir {
-            let name = entry.file_name().to_string();
-            let attrs = entry.metadata();
-            let full = join_remote(path, &name);
-            let mut file_entry = entry_from_attrs(name, full.clone(), &attrs);
-            if file_entry.kind == EntryKind::Symlink {
-                if let Ok(target) = self.inner.read_link(full.clone()).await {
-                    file_entry.link_target = Some(target.to_string());
+        let mut entries: Vec<FileEntry> = read_dir
+            .into_iter()
+            .map(|entry| {
+                let name = entry.file_name().to_string();
+                let attrs = entry.metadata();
+                let full = join_remote(path, &name);
+                entry_from_attrs(name, full, &attrs)
+            })
+            .collect();
+        if resolve_links {
+            // Resolve symlinks concurrently (bounded): each one
+            // was two sequential round-trips, so a directory of
+            // links (node_modules/.bin, /etc/alternatives) took
+            // 2 x links RTTs to list. Order is preserved.
+            let semaphore = Arc::new(tokio::sync::Semaphore::new(16));
+            let mut tasks = tokio::task::JoinSet::new();
+            for (index, entry) in entries.iter().enumerate() {
+                if entry.kind != EntryKind::Symlink {
+                    continue;
                 }
-                if let Ok(target_attrs) = self.inner.metadata(full.clone()).await {
-                    file_entry.link_to_dir = target_attrs.is_dir();
-                    if file_entry.size == 0 {
-                        file_entry.size = target_attrs.len();
+                let inner = Arc::clone(&self.inner);
+                let full = entry.path.clone();
+                let semaphore = Arc::clone(&semaphore);
+                tasks.spawn(async move {
+                    let _permit = semaphore.acquire().await;
+                    let target = inner.read_link(full.clone()).await.ok();
+                    let target_attrs = inner.metadata(full).await.ok();
+                    (index, target, target_attrs)
+                });
+            }
+            while let Some(joined) = tasks.join_next().await {
+                if let Ok((index, target, target_attrs)) = joined
+                    && let Some(entry) = entries.get_mut(index)
+                {
+                    if let Some(target) = target {
+                        entry.link_target = Some(target.to_string());
+                    }
+                    if let Some(target_attrs) = target_attrs {
+                        entry.link_to_dir = target_attrs.is_dir();
+                        if entry.size == 0 {
+                            entry.size = target_attrs.len();
+                        }
                     }
                 }
             }
-            entries.push(file_entry);
         }
         Ok(entries)
     }
@@ -116,13 +155,32 @@ impl SftpClient {
 
     /// `Ok(Some(entry))` if the path exists (lstat), `Ok(None)` if
     /// it definitively does not; other errors (permission) stay
-    /// errors so a conflict check never guesses.
+    /// errors so a conflict check never guesses. Deliberately
+    /// lighter than [`Self::lstat`]: no readlink round-trip —
+    /// this runs per destination file in a transfer. A symlink
+    /// still gets one stat-follow so `is_dir`/`size` describe
+    /// the target a conflict decision is about.
     pub async fn exists(&self, path: &str) -> Result<Option<FileEntry>> {
-        match self.lstat(path).await {
-            Ok(entry) => Ok(Some(entry)),
-            Err(SftpError::NoSuchFile { .. }) => Ok(None),
-            Err(e) => Err(e),
+        let attrs = match self.inner.symlink_metadata(path.to_string()).await {
+            Ok(attrs) => attrs,
+            Err(e) => {
+                let error = SftpError::from_proto("stat", path, e);
+                return match error {
+                    SftpError::NoSuchFile { .. } => Ok(None),
+                    other => Err(other),
+                };
+            }
+        };
+        let mut entry = entry_from_attrs(crate::base_name_remote(path), path.to_string(), &attrs);
+        if entry.kind == EntryKind::Symlink
+            && let Ok(target_attrs) = self.inner.metadata(path.to_string()).await
+        {
+            entry.link_to_dir = target_attrs.is_dir();
+            if entry.size == 0 {
+                entry.size = target_attrs.len();
+            }
         }
+        Ok(Some(entry))
     }
 
     pub async fn mkdir(&self, path: &str) -> Result<()> {
@@ -173,17 +231,32 @@ impl SftpClient {
     /// the caller refreshing the listing afterwards. Symlinks are
     /// unlinked, never followed into their target tree.
     pub async fn remove_recursive(&self, path: &str) -> Result<usize> {
+        // Root needs one lstat (its kind is unknown); children
+        // come from the listing with kinds attached, so the walk
+        // costs one list per directory + one remove per entry —
+        // not an extra lstat (plus readlink/stat for links) per
+        // child.
         let entry = self.lstat(path).await?;
-        if entry.kind != EntryKind::Dir {
-            self.remove_file(path).await?;
-            return Ok(1);
-        }
-        let mut removed = 0;
-        for child in self.list(path).await? {
-            removed += Box::pin(self.remove_recursive(&child.path)).await?;
-        }
-        self.remove_dir(path).await?;
-        Ok(removed + 1)
+        self.remove_entry(path, entry.kind).await
+    }
+
+    fn remove_entry<'a>(
+        &'a self,
+        path: &'a str,
+        kind: EntryKind,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<usize>> + Send + 'a>> {
+        Box::pin(async move {
+            if kind != EntryKind::Dir {
+                self.remove_file(path).await?;
+                return Ok(1);
+            }
+            let mut removed = 0;
+            for child in self.list_raw(path).await? {
+                removed += self.remove_entry(&child.path, child.kind).await?;
+            }
+            self.remove_dir(path).await?;
+            Ok(removed + 1)
+        })
     }
 
     /// Change permission bits (chmod). Only the permission field is
@@ -212,6 +285,28 @@ impl SftpClient {
             .set_metadata(path.to_string(), attrs)
             .await
             .map_err(|e| SftpError::from_proto("set modification time", path, e))
+    }
+
+    /// Mode + mtime in one setstat (transfer finish): two
+    /// sequential round-trips per file became one. Callers fall
+    /// back to the individual calls if a server refuses the
+    /// combined form.
+    pub(crate) async fn set_mode_mtime(
+        &self,
+        path: &str,
+        mode: Option<u32>,
+        mtime_unix: Option<i64>,
+    ) -> Result<()> {
+        let attrs = FileAttributes {
+            permissions: mode.map(|mode| mode & 0o7777),
+            mtime: mtime_unix.map(|t| t.clamp(0, i64::from(u32::MAX)) as u32),
+            atime: mtime_unix.map(|t| t.clamp(0, i64::from(u32::MAX)) as u32),
+            ..Default::default()
+        };
+        self.inner
+            .set_metadata(path.to_string(), attrs)
+            .await
+            .map_err(|e| SftpError::from_proto("set permissions/time", path, e))
     }
 
     /// Open a remote file for reading (transfer/edit download).
@@ -258,7 +353,8 @@ impl SftpClient {
             detail,
         })?;
         let file = self.open_read(path).await?;
-        let mut bytes = Vec::new();
+        let mut bytes =
+            Vec::with_capacity((entry.size as usize).min(crate::editor::MAX_EDITOR_BYTES + 1));
         file.take((crate::editor::MAX_EDITOR_BYTES + 1) as u64)
             .read_to_end(&mut bytes)
             .await

@@ -110,7 +110,7 @@ impl Shell {
         } else {
             None
         };
-        {
+        if self.ops.values().any(|ops| ops.logs.following) {
             let host_ids: Vec<Uuid> = self
                 .ops
                 .iter()
@@ -122,14 +122,21 @@ impl Shell {
                 changed = true;
             }
         }
-        if matches!(self.tab, Tab::Services | Tab::Logs | Tab::Network)
+        // Ensure-fetches are a backstop for tab/host switches
+        // (which ensure directly); while the window is inactive
+        // they would only spend SSH exec channels on a page
+        // nobody sees. Scheduled runs in ops_center_tick above
+        // still fire while inactive.
+        if self.window_active
+            && matches!(self.tab, Tab::Services | Tab::Logs | Tab::Network)
             && self.main_view == crate::shell::MainView::Workspace
             && self.nav == 0
             && let Some(host_id) = self.ops_host_id()
         {
             changed |= self.ensure_ops(host_id);
         }
-        if self.tab == Tab::Ops
+        if self.window_active
+            && self.tab == Tab::Ops
             && self.main_view == crate::shell::MainView::Workspace
             && self.nav == 0
             && let Some(host_id) = self.ops_host_id()

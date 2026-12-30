@@ -505,7 +505,9 @@ pub(crate) enum FilesDialog {
 pub(crate) struct DraggedFiles {
     pub host_id: Uuid,
     pub side: PaneSide,
-    pub paths: Vec<String>,
+    /// Rc: rows build a drag payload per render; cloning the
+    /// multi-selection's paths per row was O(rows x selected).
+    pub paths: Rc<Vec<String>>,
     pub label: String,
 }
 
@@ -1725,18 +1727,20 @@ fn file_row(
     active: bool,
     is_selected: bool,
     selected: &HashSet<String>,
-    selected_paths: &[String],
+    selected_paths: &Rc<Vec<String>>,
     show_modified: bool,
     show_permissions: bool,
     weak: gpui::WeakEntity<Shell>,
 ) -> gpui::Stateful<Div> {
     let (entry_ic, entry_color) = entry_icon(entry);
-    let entry_clone = entry.clone();
-    let entry_menu = entry.clone();
-    let drag_paths: Vec<String> = if is_selected && selected.len() > 1 {
-        selected_paths.to_vec()
+    // Capture only what handlers need, not whole-entry clones
+    // twice per visible row per render.
+    let click_path = entry.path.clone();
+    let menu_entry = (entry.path.clone(), entry.name.clone(), entry.is_dir());
+    let drag_paths: Rc<Vec<String>> = if is_selected && selected.len() > 1 {
+        Rc::clone(selected_paths)
     } else {
-        vec![entry.path.clone()]
+        Rc::new(vec![entry.path.clone()])
     };
     let drag_label = if drag_paths.len() == 1 {
         entry.name.clone()
@@ -1772,21 +1776,21 @@ fn file_row(
         .when(!is_cursor, |el| el.border_1().border_color(rgb(surface())))
         .hover(|el| el.bg(hover()))
         .on_click(move |event: &gpui::ClickEvent, _, cx| {
-            let entry = entry_clone.clone();
+            let entry_path = click_path.clone();
             let _ = weak_click.update(cx, |this, cx| {
                 if let Some(files) = this.files.get_mut(&host_id) {
                     files.active = side;
                     let show_hidden = files.show_hidden;
                     let pane = files.pane_mut(side);
                     let visible = pane.visible(show_hidden);
-                    let Some(index) = visible.iter().position(|e| e.path == entry.path) else {
+                    let Some(index) = visible.iter().position(|e| e.path == entry_path) else {
                         return;
                     };
                     pane.cursor = index;
                     let mods = event.modifiers();
                     if mods.control || mods.platform {
-                        if !pane.selected.remove(&entry.path) {
-                            pane.selected.insert(entry.path.clone());
+                        if !pane.selected.remove(&entry_path) {
+                            pane.selected.insert(entry_path.clone());
                         }
                         pane.anchor = Some(index);
                     } else if mods.shift {
@@ -1800,21 +1804,23 @@ fn file_row(
                     } else {
                         pane.anchor = Some(index);
                         pane.selected.clear();
-                        pane.selected.insert(entry.path.clone());
+                        pane.selected.insert(entry_path.clone());
                     }
                 }
-                if event.click_count() >= 2 {
+                if event.click_count() >= 2
+                    && let Some(entry) = this
+                        .files
+                        .get(&host_id)
+                        .map(|files| files.pane(side).visible(files.show_hidden))
+                        .and_then(|visible| visible.iter().find(|e| e.path == entry_path).cloned())
+                {
                     this.files_open_entry(host_id, side, &entry);
                 }
                 cx.notify();
             });
         })
         .on_mouse_down(MouseButton::Right, move |event: &MouseDownEvent, _, cx| {
-            let (path, name, is_dir) = (
-                entry_menu.path.clone(),
-                entry_menu.name.clone(),
-                entry_menu.is_dir(),
-            );
+            let (path, name, is_dir) = menu_entry.clone();
             let (x, y) = (event.position.x.as_f32(), event.position.y.as_f32());
             let _ = weak_menu.update(cx, |this, cx| {
                 if let Some(files) = this.files.get_mut(&host_id) {
@@ -1951,13 +1957,13 @@ fn entry_icon(entry: &FileEntry) -> (IconName, u32) {
         }
         EntryKind::Other => (IconName::FileCog, text_faint()),
         EntryKind::File => {
-            let ext = entry
-                .name
-                .rsplit('.')
-                .next()
-                .unwrap_or_default()
-                .to_ascii_lowercase();
-            match ext.as_str() {
+            let ext = entry.name.rsplit('.').next().unwrap_or_default();
+            let ext: std::borrow::Cow<'_, str> = if ext.bytes().any(|b| b.is_ascii_uppercase()) {
+                std::borrow::Cow::Owned(ext.to_ascii_lowercase())
+            } else {
+                std::borrow::Cow::Borrowed(ext)
+            };
+            match ext.as_ref() {
                 "png" | "jpg" | "jpeg" | "gif" | "webp" | "svg" | "bmp" | "ico" => {
                     (IconName::FileImage, memory())
                 }
@@ -2554,7 +2560,7 @@ impl Shell {
             })
             .on_drop(cx.listener(move |this, dragged: &DraggedFiles, _, cx| {
                 let dragged = dragged.clone();
-                this.files_transfer(host_id, dragged.side, dragged.paths);
+                this.files_transfer(host_id, dragged.side, (*dragged.paths).clone());
                 cx.notify();
             }));
 
@@ -2861,20 +2867,27 @@ impl Shell {
         pane_el = pane_el.child(body);
 
         // Footer: selection summary + transfer action.
-        let (total, selected_count, selected_bytes) = pane
+        let (total, selected_count, selected_bytes, cursor_permissions) = pane
             .map(|p| {
                 let visible = p.visible(show_hidden);
-                let selected: Vec<&FileEntry> = visible
-                    .iter()
-                    .filter(|e| p.selected.contains(&e.path))
-                    .collect();
+                let (mut count, mut bytes) = (0usize, 0u64);
+                for entry in visible.iter() {
+                    if p.selected.contains(&entry.path) {
+                        count += 1;
+                        bytes += entry.size;
+                    }
+                }
                 (
                     visible.len(),
-                    selected.len(),
-                    selected.iter().map(|e| e.size).sum::<u64>(),
+                    count,
+                    bytes,
+                    visible
+                        .get(p.cursor)
+                        .map(|e| format!(" · {}", e.permissions_string()))
+                        .unwrap_or_default(),
                 )
             })
-            .unwrap_or((0, 0, 0));
+            .unwrap_or((0, 0, 0, String::new()));
         let footer = div()
             .flex()
             .items_center()
@@ -2895,9 +2908,7 @@ impl Shell {
                 } else {
                     String::new()
                 },
-                pane.and_then(|p| p.cursor_entry(show_hidden))
-                    .map(|e| format!(" · {}", e.permissions_string()))
-                    .unwrap_or_default()
+                cursor_permissions
             ))
             .child(div().flex_1())
             .child(

@@ -20,7 +20,7 @@ use std::rc::Rc;
 use gpui::{
     Bounds, Context, Div, Font, FontStyle, FontWeight, Hsla, MouseButton, Pixels, Role,
     SharedString, Stateful, StrikethroughStyle, TextAlign, TextRun, UnderlineStyle, Window, canvas,
-    div, fill, point, prelude::*, px, rgb, size,
+    div, fill, point, prelude::*, px, rgb, rgba, size,
 };
 use gpui_kit_assets::IconName;
 use veyhost_terminal::{CellSnapshot, CursorKind, Snapshot, TermColor};
@@ -71,6 +71,33 @@ impl TermGeometry {
     }
 }
 
+/// Per-pane snapshot buffer plus the generation it was filled
+/// at and the paint-time color scratch. Held in an
+/// `Rc<RefCell<..>>` shared between the shell cache and the
+/// canvas closure: the previous `Rc<Snapshot>` cache could
+/// almost never reuse its buffer, because the previous frame's
+/// canvas still held a clone when the next render tried
+/// `Rc::get_mut`, so every frame allocated a fresh grid. Now
+/// the buffer is refilled in place, and only when the
+/// terminal's generation actually changed.
+#[derive(Default)]
+pub(crate) struct PaneSnapshot {
+    pub buffer: Snapshot,
+    pub generation: Option<u64>,
+    pub colors: Vec<(u32, u32)>,
+}
+
+impl PaneSnapshot {
+    /// Refill from `term` if its generation moved since the
+    /// last fill; an unrelated repaint costs one comparison.
+    pub fn refresh(&mut self, term: &veyhost_terminal::Terminal) {
+        if self.generation != Some(term.generation()) {
+            term.snapshot_into(&mut self.buffer);
+            self.generation = Some(term.generation());
+        }
+    }
+}
+
 /// Grid size for a terminal surface of `width`×`height` px with
 /// the given mono cell advance. This is the size the PTY is told
 /// (via the shell's geometry watcher) whenever the surface changes
@@ -85,22 +112,22 @@ pub(crate) fn terminal_grid(width: f32, height: f32, cell_w: f32, cell_h: f32) -
     (cols, rows)
 }
 
-fn resolve(color: TermColor) -> u32 {
+fn resolve(color: TermColor, palette: &TerminalPalette) -> u32 {
     match color {
-        TermColor::Foreground => terminal_text(),
-        TermColor::Background => terminal(),
-        TermColor::Cursor => terminal_cursor(),
-        TermColor::Ansi(index) => terminal_ansi(index),
-        TermColor::Indexed(index) => indexed_color(index),
+        TermColor::Foreground => palette.text,
+        TermColor::Background => palette.background,
+        TermColor::Cursor => palette.cursor,
+        TermColor::Ansi(index) => palette.ansi[(index % 16) as usize],
+        TermColor::Indexed(index) => indexed_color(index, palette),
         TermColor::Rgb(r, g, b) => ((r as u32) << 16) | ((g as u32) << 8) | b as u32,
     }
 }
 
 /// xterm 256-color palette beyond the first 16: 6×6×6 cube + grays.
 /// Computed, not a raw palette table.
-fn indexed_color(index: u8) -> u32 {
+fn indexed_color(index: u8, palette: &TerminalPalette) -> u32 {
     match index {
-        0..=15 => terminal_ansi(index),
+        0..=15 => palette.ansi[index as usize],
         16..=231 => {
             let n = index - 16;
             let level = |v: u8| -> u32 { if v == 0 { 0 } else { 55 + 40 * v as u32 } };
@@ -114,8 +141,7 @@ fn indexed_color(index: u8) -> u32 {
 }
 
 /// Blend a color toward the terminal background (dim attribute).
-fn dimmed(color: u32) -> u32 {
-    let bg = terminal();
+fn dimmed(color: u32, bg: u32) -> u32 {
     let mix = |shift: u32| {
         let c = (color >> shift) & 0xff;
         let b = (bg >> shift) & 0xff;
@@ -125,17 +151,20 @@ fn dimmed(color: u32) -> u32 {
 }
 
 /// Effective (fg, bg) for a cell after inverse/dim/hidden.
-fn cell_colors(cell: &CellSnapshot) -> (u32, u32) {
-    let mut fg = resolve(cell.fg);
-    let mut bg = resolve(cell.bg);
+/// The palette is resolved once per frame by the caller: the
+/// theme accessors go through thread-locals and must not run
+/// per cell.
+fn cell_colors(cell: &CellSnapshot, palette: &TerminalPalette) -> (u32, u32) {
+    let mut fg = resolve(cell.fg, palette);
+    let mut bg = resolve(cell.bg, palette);
     if cell.bold && matches!(cell.fg, TermColor::Ansi(0..=7)) {
         // Bold brightens normal ANSI colors, terminal convention.
         if let TermColor::Ansi(index) = cell.fg {
-            fg = terminal_ansi(index + 8);
+            fg = palette.ansi[(index + 8) as usize];
         }
     }
     if cell.dim {
-        fg = dimmed(fg);
+        fg = dimmed(fg, palette.background);
     }
     if cell.inverse {
         std::mem::swap(&mut fg, &mut bg);
@@ -146,9 +175,9 @@ fn cell_colors(cell: &CellSnapshot) -> (u32, u32) {
     (fg, bg)
 }
 
-fn term_font(bold: bool, italic: bool) -> Font {
+fn term_font(bold: bool, italic: bool, family: &SharedString) -> Font {
     Font {
-        family: SharedString::from(terminal_font_family()),
+        family: family.clone(),
         weight: if bold {
             FontWeight::BOLD
         } else {
@@ -166,21 +195,26 @@ fn term_font(bold: bool, italic: bool) -> Font {
 fn paint_terminal(
     bounds: Bounds<Pixels>,
     snapshot: &Snapshot,
+    colors: &mut Vec<(u32, u32)>,
     focused: bool,
     geometry: &Rc<RefCell<Option<TermGeometry>>>,
     window: &mut Window,
     cx: &mut gpui::App,
 ) {
-    window.paint_quad(fill(bounds, rgb(terminal())));
+    // Theme tokens are resolved once per frame, never per cell.
+    let palette = current_terminal();
+    let font_size = terminal_font_size();
+    let family = SharedString::from(terminal_font_family());
+    window.paint_quad(fill(bounds, rgb(palette.background)));
 
     // Measure the mono advance once per frame (shaping is cached).
     let probe = window.text_system().shape_line(
         SharedString::from("MMMMMMMMMM"),
-        px(terminal_font_size()),
+        px(font_size),
         &[TextRun {
             len: 10,
-            font: term_font(false, false),
-            color: rgb(terminal_text()).into(),
+            font: term_font(false, false, &family),
+            color: rgb(palette.text).into(),
             background_color: None,
             underline: None,
             strikethrough: None,
@@ -188,7 +222,7 @@ fn paint_terminal(
         None,
     );
     let cell_w = (probe.width.as_f32() / 10.0).max(1.0);
-    let cell_h = term_line_height(terminal_font_size());
+    let cell_h = term_line_height(font_size);
     let (cols, rows) = terminal_grid(
         bounds.size.width.as_f32(),
         bounds.size.height.as_f32(),
@@ -218,25 +252,31 @@ fn paint_terminal(
         )
     };
 
-    // Resolve every cell's colors once per frame (issue #38:
-    // the span/run grouping below used to recompute them per
-    // comparison).
-    let colors: Vec<Vec<(u32, u32)>> = snapshot
-        .rows
-        .iter()
-        .map(|row| row.iter().map(cell_colors).collect())
-        .collect();
+    // Resolve every cell's colors once per frame into the
+    // reused flat scratch (issue #38: the span/run grouping
+    // below used to recompute them per comparison, then a
+    // Vec<Vec<..>> of them was allocated per frame).
+    let grid_cols = snapshot.rows.first().map_or(0, |row| row.len());
+    colors.clear();
+    colors.reserve(snapshot.rows.len() * grid_cols);
+    for row in &snapshot.rows {
+        colors.extend(row.iter().map(|cell| cell_colors(cell, palette)));
+    }
+    let selection_color = rgba(palette.selection);
+    let search_color = rgba(palette.search_match);
+    let search_current_color = rgba(palette.search_current);
 
     // Backgrounds + selection.
     for (row_index, row) in snapshot.rows.iter().enumerate() {
+        let base = row_index * grid_cols;
         let mut col = 0;
         while col < row.len() {
             let cell = &row[col];
-            let bg = colors[row_index][col].1;
+            let bg = colors[base + col].1;
             let mut span = 1;
             while col + span < row.len() {
                 let next = &row[col + span];
-                if colors[row_index][col + span].1 == bg
+                if colors[base + col + span].1 == bg
                     && next.selected == cell.selected
                     && next.search_match == cell.search_match
                     && next.search_current == cell.search_current
@@ -246,24 +286,18 @@ fn paint_terminal(
                     break;
                 }
             }
-            if bg != terminal() {
+            if bg != palette.background {
                 window.paint_quad(fill(cell_rect(col, row_index, span), rgb(bg)));
             }
             if cell.selected {
-                window.paint_quad(fill(cell_rect(col, row_index, span), terminal_selection()));
+                window.paint_quad(fill(cell_rect(col, row_index, span), selection_color));
             }
             // Scrollback-search highlights (issue #5): every match
             // amber, the current one stronger orange.
             if cell.search_current {
-                window.paint_quad(fill(
-                    cell_rect(col, row_index, span),
-                    terminal_search_current(),
-                ));
+                window.paint_quad(fill(cell_rect(col, row_index, span), search_current_color));
             } else if cell.search_match {
-                window.paint_quad(fill(
-                    cell_rect(col, row_index, span),
-                    terminal_search_match(),
-                ));
+                window.paint_quad(fill(cell_rect(col, row_index, span), search_color));
             }
             col += span;
         }
@@ -281,7 +315,7 @@ fn paint_terminal(
             TerminalCursor::HollowBlock => CursorKind::HollowBlock,
         };
         let rect = cell_rect(col, row, 1);
-        let cursor_color = rgb(terminal_cursor());
+        let cursor_color = rgb(palette.cursor);
         match (kind, focused) {
             (CursorKind::Block, true) => window.paint_quad(fill(rect, cursor_color)),
             (CursorKind::Beam, _) => window.paint_quad(fill(
@@ -310,8 +344,12 @@ fn paint_terminal(
         }
     }
 
-    // Text runs grouped by style.
+    // Text runs grouped by style. The run extent is scanned
+    // first: all-blank runs (trailing space, empty rows) are
+    // skipped without building a string to trim-check, and the
+    // string is allocated once at its final capacity.
     for (row_index, row) in snapshot.rows.iter().enumerate() {
+        let base = row_index * grid_cols;
         let mut col = 0;
         while col < row.len() {
             let cell = &row[col];
@@ -320,22 +358,23 @@ fn paint_terminal(
                 continue;
             }
             let style = (
-                colors[row_index][col].0,
+                colors[base + col].0,
                 cell.bold,
                 cell.italic,
                 cell.underline,
                 cell.strikeout,
             );
             let start = col;
-            let mut text = String::new();
-            while col < row.len() {
-                let c = &row[col];
+            let mut end = col;
+            let mut last_text_end = col;
+            while end < row.len() {
+                let c = &row[end];
                 if c.spacer {
-                    col += 1;
+                    end += 1;
                     continue;
                 }
                 let s = (
-                    colors[row_index][col].0,
+                    colors[base + end].0,
                     c.bold,
                     c.italic,
                     c.underline,
@@ -344,19 +383,36 @@ fn paint_terminal(
                 if s != style {
                     break;
                 }
+                end += 1;
+                if c.ch != ' ' || c.zerowidth.is_some() {
+                    last_text_end = end;
+                }
+            }
+            col = end;
+            if last_text_end == start {
+                continue; // blank run: nothing to shape
+            }
+            // Trailing blanks need no shaping unless an
+            // underline/strikeout would paint through them.
+            let text_end = if style.3 || style.4 {
+                end
+            } else {
+                last_text_end
+            };
+            let mut text = String::with_capacity(text_end - start);
+            for c in &row[start..text_end] {
+                if c.spacer {
+                    continue;
+                }
                 text.push(c.ch);
                 if let Some(zerowidth) = &c.zerowidth {
                     text.push_str(zerowidth);
                 }
-                col += 1;
-            }
-            if text.trim().is_empty() {
-                continue;
             }
             let (fg, bold, italic, underline, strikeout) = style;
             let run = TextRun {
                 len: text.len(),
-                font: term_font(bold, italic),
+                font: term_font(bold, italic, &family),
                 color: Hsla::from(rgb(fg)),
                 background_color: None,
                 underline: underline.then_some(UnderlineStyle {
@@ -371,7 +427,7 @@ fn paint_terminal(
             };
             let line = window.text_system().shape_line(
                 SharedString::from(text),
-                px(terminal_font_size()),
+                px(font_size),
                 &[run],
                 None,
             );
@@ -400,18 +456,16 @@ fn paint_terminal(
             .collect();
         let run = TextRun {
             len: glyph.len(),
-            font: term_font(cell.bold, cell.italic),
-            color: Hsla::from(rgb(terminal())),
+            font: term_font(cell.bold, cell.italic, &family),
+            color: Hsla::from(rgb(palette.background)),
             background_color: None,
             underline: None,
             strikethrough: None,
         };
-        let line = window.text_system().shape_line(
-            SharedString::from(glyph),
-            px(terminal_font_size()),
-            &[run],
-            None,
-        );
+        let line =
+            window
+                .text_system()
+                .shape_line(SharedString::from(glyph), px(font_size), &[run], None);
         let _ = line.paint(
             point(
                 px(origin_x + col as f32 * cell_w),
@@ -446,7 +500,7 @@ fn paint_terminal(
                 ),
                 size(px(3.), px(thumb_h)),
             ),
-            rgb(terminal_muted()).opacity(0.55),
+            rgb(palette.muted).opacity(0.55),
         ));
     }
 }
@@ -477,18 +531,12 @@ impl Shell {
         let session_id = session.id;
         let snapshot = {
             let mut cache = self.term_snapshots.borrow_mut();
-            let entry = cache.entry(session_id).or_insert(None);
-            let mut rc = entry.take().unwrap_or_default();
-            match Rc::get_mut(&mut rc) {
-                Some(buffer) => session.term.snapshot_into(buffer),
-                None => {
-                    let mut fresh = Snapshot::default();
-                    session.term.snapshot_into(&mut fresh);
-                    rc = Rc::new(fresh);
-                }
-            }
-            *entry = Some(rc.clone());
-            rc
+            let pane = cache
+                .entry(session_id)
+                .or_insert_with(|| Rc::new(RefCell::new(PaneSnapshot::default())))
+                .clone();
+            pane.borrow_mut().refresh(&session.term);
+            pane
         };
         let geometry = self.pane_geometry_cell(session_id);
         let broadcast_target = self.broadcast_on && self.broadcast_targets.contains(&session_id);
@@ -556,7 +604,9 @@ impl Shell {
                 canvas(
                     |_, _, _| (),
                     move |bounds, _, window, cx| {
-                        paint_terminal(bounds, &snapshot, focused, &geometry, window, cx);
+                        let mut pane = snapshot.borrow_mut();
+                        let PaneSnapshot { buffer, colors, .. } = &mut *pane;
+                        paint_terminal(bounds, buffer, colors, focused, &geometry, window, cx);
                     },
                 )
                 .flex_1()
@@ -576,12 +626,13 @@ impl Shell {
     /// Replay canvas: the cast player's terminal, painted exactly
     /// like a live pane (no input — replay is read-only).
     pub(crate) fn replay_canvas(&self) -> Div {
-        let snapshot = self
-            .replay
-            .as_ref()
-            .map(|player| Rc::new(player.term().snapshot()))
-            .unwrap_or_default();
-        let geometry = Rc::new(RefCell::new(None));
+        // Reused buffer + geometry, refilled only when the
+        // player's terminal generation moved (advance/seek).
+        let snapshot = self.replay_snapshot.clone();
+        if let Some(player) = &self.replay {
+            snapshot.borrow_mut().refresh(player.term());
+        }
+        let geometry = self.replay_geometry.clone();
         div()
             .relative()
             .flex()
@@ -598,7 +649,9 @@ impl Shell {
                 canvas(
                     |_, _, _| (),
                     move |bounds, _, window, cx| {
-                        paint_terminal(bounds, &snapshot, false, &geometry, window, cx);
+                        let mut pane = snapshot.borrow_mut();
+                        let PaneSnapshot { buffer, colors, .. } = &mut *pane;
+                        paint_terminal(bounds, buffer, colors, false, &geometry, window, cx);
                     },
                 )
                 .flex_1()

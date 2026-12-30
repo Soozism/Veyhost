@@ -75,12 +75,25 @@ impl Shell {
     /// clone-sort-lookup rebuild it gates; any change to a
     /// displayed field changes the fingerprint.
     fn hosts_fingerprint(&self) -> u64 {
+        // Word-at-a-time FNV-1a variant: the fingerprint runs on
+        // every hosts() call (several per frame), so it must stay
+        // far cheaper than the rebuild it gates. Chunking keeps
+        // the same sensitivity — any byte change in any field
+        // still changes the hash — at an eighth of the multiplies.
         fn mix(hash: &mut u64, bytes: &[u8]) {
-            for &byte in bytes {
-                *hash ^= u64::from(byte);
+            let mut chunks = bytes.chunks_exact(8);
+            for chunk in &mut chunks {
+                *hash ^= u64::from_le_bytes(chunk.try_into().expect("8-byte chunk"));
                 *hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
             }
-            *hash ^= 0xff;
+            let tail = chunks.remainder();
+            if !tail.is_empty() {
+                let mut last = [0u8; 8];
+                last[..tail.len()].copy_from_slice(tail);
+                *hash ^= u64::from_le_bytes(last) ^ (tail.len() as u64) << 56;
+                *hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+            *hash ^= 0xff ^ (bytes.len() as u64) << 8;
             *hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
         }
         fn mix_opt(hash: &mut u64, value: Option<&[u8]>) {
@@ -159,9 +172,11 @@ impl Shell {
                 .iter()
                 .any(|t| t.host_id == host.id && t.state == SessionState::Connected);
             mix(&mut hash, &[u8::from(online)]);
-            match self
-                .monitors
-                .get(&host.id)
+            // No monitors (the common idle case) means no snapshot
+            // facts: skip a hash lookup per host per fingerprint.
+            match (!self.monitors.is_empty())
+                .then(|| self.monitors.get(&host.id))
+                .flatten()
                 .and_then(|m| m.snapshot.as_ref())
             {
                 Some(snapshot) => {
@@ -255,17 +270,13 @@ impl Shell {
         }
     }
 
-    /// Selected host's id without building a `HostInfo` (let alone
-    /// one per host): the ticker, chart refresh and render hot
-    /// paths ask this every frame, and `host()` used to clone
-    /// every host's strings to answer it.
+    /// Selected host's id from the cached host list: the ticker,
+    /// chart refresh and render hot paths ask this every frame.
+    /// It used to call `search_hosts("")` per ask — a fresh Vec,
+    /// a sort, and two lowercased Strings per host — even though
+    /// `hosts()` already caches exactly that ordering.
     pub fn selected_host_id(&self) -> Option<Uuid> {
-        self.vault
-            .as_ref()?
-            .data
-            .search_hosts("")
-            .get(self.host)
-            .map(|h| h.id)
+        self.hosts().get(self.host).and_then(|h| h.id)
     }
 
     pub fn vault_unlocked(&self) -> bool {
@@ -279,14 +290,10 @@ impl Shell {
     }
 
     pub fn host(&self) -> Option<HostInfo> {
-        // Only the selected host is materialized; building the
-        // whole list to take one element cloned every host's
-        // strings on every render/tick that asked.
-        let vault = self.vault.as_ref()?;
-        vault
-            .data
-            .search_hosts("")
-            .get(self.host)
-            .map(|h| self.host_info(h))
+        // Clone the selected entry out of the cached list. This
+        // used to re-run `search_hosts("")` (Vec + sort + two
+        // lowercased Strings per host) and rebuild the HostInfo
+        // (identity/group/tag lookups) on every render that asked.
+        self.hosts().get(self.host).cloned()
     }
 }

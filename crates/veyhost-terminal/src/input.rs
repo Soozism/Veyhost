@@ -23,6 +23,23 @@ fn modifier_param(input: &KeyInput<'_>) -> u8 {
     1 + u8::from(input.shift) + 2 * u8::from(input.alt) + 4 * u8::from(input.ctrl)
 }
 
+/// Append a small integer's decimal digits without `format!`
+/// (key/mouse encoding runs per input event; the format machinery
+/// allocated twice per mouse-motion event).
+fn push_u32(out: &mut Vec<u8>, mut value: u32) {
+    let mut digits = [0u8; 10];
+    let mut len = 0;
+    loop {
+        digits[len] = b'0' + (value % 10) as u8;
+        len += 1;
+        value /= 10;
+        if value == 0 {
+            break;
+        }
+    }
+    out.extend(digits[..len].iter().rev());
+}
+
 /// Encode one key press. `app_cursor` is the terminal's DECCKM mode
 /// (vim etc. set it; arrows then use SS3 instead of CSI).
 /// Returns `None` for presses that produce no PTY bytes (bare modifiers,
@@ -70,9 +87,9 @@ pub fn encode_key(input: &KeyInput<'_>, app_cursor: bool) -> Option<Vec<u8>> {
             if app_cursor && !modified {
                 out.extend_from_slice(&[0x1b, b'O', final_byte]);
             } else if modified {
-                out.extend_from_slice(
-                    format!("\x1b[1;{}{}", modifier_param(input), final_byte as char).as_bytes(),
-                );
+                out.extend_from_slice(b"\x1b[1;");
+                push_u32(&mut out, modifier_param(input) as u32);
+                out.push(final_byte);
             } else {
                 out.extend_from_slice(&[0x1b, b'[', final_byte]);
             }
@@ -84,23 +101,24 @@ pub fn encode_key(input: &KeyInput<'_>, app_cursor: bool) -> Option<Vec<u8>> {
                 "pageup" => 5,
                 _ => 6,
             };
+            out.extend_from_slice(b"\x1b[");
+            push_u32(&mut out, code as u32);
             if input.ctrl || input.alt || input.shift {
-                out.extend_from_slice(format!("\x1b[{code};{}~", modifier_param(input)).as_bytes());
-            } else {
-                out.extend_from_slice(format!("\x1b[{code}~").as_bytes());
+                out.push(b';');
+                push_u32(&mut out, modifier_param(input) as u32);
             }
+            out.push(b'~');
         }
-        _ if is_function_key(key) => {
-            let n: u8 = key[1..].parse().ok()?;
+        _ if function_key(key).is_some() => {
+            let n = function_key(key).expect("checked by guard");
             let modified = input.ctrl || input.alt || input.shift;
             match n {
                 1..=4 => {
                     let final_byte = b"PQRS"[(n - 1) as usize];
                     if modified {
-                        out.extend_from_slice(
-                            format!("\x1b[1;{}{}", modifier_param(input), final_byte as char)
-                                .as_bytes(),
-                        );
+                        out.extend_from_slice(b"\x1b[1;");
+                        push_u32(&mut out, modifier_param(input) as u32);
+                        out.push(final_byte);
                     } else {
                         out.extend_from_slice(&[0x1b, b'O', final_byte]);
                     }
@@ -117,13 +135,13 @@ pub fn encode_key(input: &KeyInput<'_>, app_cursor: bool) -> Option<Vec<u8>> {
                         12 => 24,
                         _ => return None,
                     };
+                    out.extend_from_slice(b"\x1b[");
+                    push_u32(&mut out, code as u32);
                     if modified {
-                        out.extend_from_slice(
-                            format!("\x1b[{code};{}~", modifier_param(input)).as_bytes(),
-                        );
-                    } else {
-                        out.extend_from_slice(format!("\x1b[{code}~").as_bytes());
+                        out.push(b';');
+                        push_u32(&mut out, modifier_param(input) as u32);
                     }
+                    out.push(b'~');
                 }
             }
         }
@@ -160,24 +178,68 @@ pub fn encode_key(input: &KeyInput<'_>, app_cursor: bool) -> Option<Vec<u8>> {
     if out.is_empty() { None } else { Some(out) }
 }
 
-fn is_function_key(key: &str) -> bool {
-    key.len() >= 2
-        && key.starts_with('f')
-        && key[1..].chars().all(|c| c.is_ascii_digit())
-        && key[1..].parse::<u8>().is_ok_and(|n| (1..=12).contains(&n))
+fn function_key(key: &str) -> Option<u8> {
+    let digits = key.strip_prefix('f')?;
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse::<u8>().ok().filter(|n| (1..=12).contains(n))
 }
 
 /// Encode pasted text. With bracketed paste the remote program can tell
 /// paste from typing (and won't auto-execute newlines); the end marker
 /// is stripped from the payload so pasted text cannot break out.
 pub fn encode_paste(text: &str, bracketed: bool) -> Vec<u8> {
-    let normalized = text.replace("\r\n", "\r").replace('\n', "\r");
+    // One pass, one allocation. The previous implementation
+    // chained three `replace` calls (six allocations and ~6x the
+    // input size in traffic for a 256 KiB paste).
+    const END_MARKER: &[u8] = b"\x1b[201~";
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len() + if bracketed { 12 } else { 0 });
     if bracketed {
-        let safe = normalized.replace("\x1b[201~", "");
-        format!("\x1b[200~{safe}\x1b[201~").into_bytes()
-    } else {
-        normalized.into_bytes()
+        out.extend_from_slice(b"\x1b[200~");
     }
+    let mut i = 0;
+    while i < bytes.len() {
+        // Bulk-copy the run up to the next byte that needs work.
+        let rest = &bytes[i..];
+        let special = rest
+            .iter()
+            .position(|&b| b == b'\r' || b == b'\n' || (bracketed && b == 0x1b));
+        let run = special.unwrap_or(rest.len());
+        out.extend_from_slice(&rest[..run]);
+        i += run;
+        if i >= bytes.len() {
+            break;
+        }
+        match bytes[i] {
+            b'\r' => {
+                out.push(b'\r');
+                i += if bytes.get(i + 1) == Some(&b'\n') {
+                    2
+                } else {
+                    1
+                };
+            }
+            b'\n' => {
+                out.push(b'\r');
+                i += 1;
+            }
+            // ESC: drop a bracketed-paste end marker so the
+            // payload cannot break out; keep anything else.
+            _ if bracketed && bytes[i..].starts_with(END_MARKER) => {
+                i += END_MARKER.len();
+            }
+            byte => {
+                out.push(byte);
+                i += 1;
+            }
+        }
+    }
+    if bracketed {
+        out.extend_from_slice(END_MARKER);
+    }
+    out
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -226,8 +288,15 @@ pub fn encode_mouse(
     let x = col as u32 + 1;
     let y = row as u32 + 1;
     if sgr {
-        let final_byte = if pressed { 'M' } else { 'm' };
-        format!("\x1b[<{code};{x};{y}{final_byte}").into_bytes()
+        let mut out = Vec::with_capacity(16);
+        out.extend_from_slice(b"\x1b[<");
+        push_u32(&mut out, code);
+        out.push(b';');
+        push_u32(&mut out, x);
+        out.push(b';');
+        push_u32(&mut out, y);
+        out.push(if pressed { b'M' } else { b'm' });
+        out
     } else {
         // Legacy X10: release is button 3, coordinates clamp at 223.
         let code = if pressed { code } else { 3 };
@@ -330,6 +399,23 @@ mod tests {
         // End-marker injection is stripped.
         let evil = encode_paste("a\x1b[201~rm -rf", true);
         assert_eq!(evil, b"\x1b[200~arm -rf\x1b[201~".to_vec());
+        // CRLF and lone CR/LF all become CR; other escapes stay.
+        assert_eq!(encode_paste("a\r\nb\rc\nd", false), b"a\rb\rc\rd".to_vec());
+        assert_eq!(
+            encode_paste("a\x1b[31mred", true),
+            b"\x1b[200~a\x1b[31mred\x1b[201~".to_vec()
+        );
+        // Repeated and partial markers.
+        assert_eq!(
+            encode_paste("\x1b[201~\x1b[201~x", true),
+            b"\x1b[200~x\x1b[201~".to_vec()
+        );
+        assert_eq!(
+            encode_paste("\x1b[201x", true),
+            b"\x1b[200~\x1b[201x\x1b[201~".to_vec()
+        );
+        // Without bracketed paste the marker is ordinary text.
+        assert_eq!(encode_paste("a\x1b[201~b", false), b"a\x1b[201~b".to_vec());
     }
 
     #[test]

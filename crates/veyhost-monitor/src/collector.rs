@@ -93,9 +93,25 @@ pub const COLLECTOR_COMMAND: &str = "exec sh";
 /// and nothing is written on the server.
 pub const WINDOWS_COLLECTOR_SCRIPT: &str = include_str!("collector.ps1");
 
-/// Exec command that runs the Windows collector.
+/// Exec command that runs the Windows collector at the live
+/// cadence. Prefer [`windows_collector_command_with_interval`]:
+/// the collector must slow down with the same cadence policy as
+/// Linux instead of polling CIM every 2 s forever.
 pub fn windows_collector_command() -> String {
-    let utf16: Vec<u8> = WINDOWS_COLLECTOR_SCRIPT
+    windows_collector_command_with_interval(2)
+}
+
+/// Exec command that runs the Windows collector at a sample
+/// cadence. Values outside [`SAMPLE_INTERVALS_SECS`] fall back
+/// to 2 s, matching the Linux script's allowlist.
+pub fn windows_collector_command_with_interval(secs: u64) -> String {
+    let secs = if SAMPLE_INTERVALS_SECS.contains(&secs) {
+        secs
+    } else {
+        2
+    };
+    let script = format!("$veyhostInterval = {secs}\n{WINDOWS_COLLECTOR_SCRIPT}");
+    let utf16: Vec<u8> = script
         .encode_utf16()
         .flat_map(|unit| unit.to_le_bytes())
         .collect();
@@ -473,7 +489,7 @@ const PSEUDO_SOURCES: &[&str] = &[
 ];
 
 fn derive_filesystems(fs: &[FsKb]) -> Vec<FilesystemUsage> {
-    let mut rows: Vec<FilesystemUsage> = Vec::new();
+    let mut rows: Vec<FilesystemUsage> = Vec::with_capacity(fs.len());
     for row in fs {
         if row.total_kb == 0 || PSEUDO_SOURCES.contains(&row.filesystem.as_str()) {
             continue;
@@ -561,15 +577,12 @@ pub fn derive(prev: Option<&Sample>, cur: &Sample, elapsed: Duration) -> Snapsho
             * 100.0
     };
 
-    let mut net = Vec::new();
+    let mut net = Vec::with_capacity(if have_prev { cur.net.len() } else { 0 });
     let (mut total_rx, mut total_tx) = (0.0_f64, 0.0_f64);
     if have_prev {
-        let before: HashMap<&str, &NetInterface> = prev
-            .unwrap()
-            .net
-            .iter()
-            .map(|n| (n.name.as_str(), n))
-            .collect();
+        let prev_net = &prev.unwrap().net;
+        let mut before: HashMap<&str, &NetInterface> = HashMap::with_capacity(prev_net.len());
+        before.extend(prev_net.iter().map(|n| (n.name.as_str(), n)));
         for iface in &cur.net {
             let (rx, tx) = match before.get(iface.name.as_str()) {
                 Some(old) => (
@@ -599,14 +612,11 @@ pub fn derive(prev: Option<&Sample>, cur: &Sample, elapsed: Duration) -> Snapsho
         });
     }
 
-    let mut disk = Vec::new();
+    let mut disk = Vec::with_capacity(if have_prev { cur.disk.len() } else { 0 });
     if have_prev {
-        let before: HashMap<&str, &DiskCounters> = prev
-            .unwrap()
-            .disk
-            .iter()
-            .map(|d| (d.name.as_str(), d))
-            .collect();
+        let prev_disk = &prev.unwrap().disk;
+        let mut before: HashMap<&str, &DiskCounters> = HashMap::with_capacity(prev_disk.len());
+        before.extend(prev_disk.iter().map(|d| (d.name.as_str(), d)));
         for dev in &cur.disk {
             let (read, write, util) = match before.get(dev.name.as_str()) {
                 Some(old) => (
@@ -640,7 +650,10 @@ pub fn derive(prev: Option<&Sample>, cur: &Sample, elapsed: Duration) -> Snapsho
     temperatures.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
 
     let prev_procs: HashMap<u32, &ProcSample> = if have_prev {
-        prev.unwrap().procs.iter().map(|p| (p.pid, p)).collect()
+        let prev_procs = &prev.unwrap().procs;
+        let mut map = HashMap::with_capacity(prev_procs.len());
+        map.extend(prev_procs.iter().map(|p| (p.pid, p)));
+        map
     } else {
         HashMap::new()
     };
@@ -828,9 +841,12 @@ impl History {
 
     /// Peak network throughput in the window, for chart scaling.
     pub fn network_peak_bps(&self, now: f64, window_s: f64) -> f64 {
+        // Points are time-ordered: scan from the newest and stop
+        // at the window edge instead of filtering the whole deque.
         self.points
             .iter()
-            .filter(|p| p.t >= now - window_s)
+            .rev()
+            .take_while(|p| p.t >= now - window_s)
             .filter_map(|p| p.network_bps)
             .fold(0.0, f64::max)
     }
@@ -848,50 +864,75 @@ impl History {
         count: usize,
         reduced_motion: bool,
     ) -> Vec<Option<f32>> {
+        let mut out = Vec::new();
+        self.series_into(metric, now, window_s, count, reduced_motion, &mut out);
+        out
+    }
+
+    /// [`History::series`] into a reused buffer: the chart flow
+    /// resamples five series at frame cadence, so the buffer
+    /// must not allocate per frame. One sweep over the points —
+    /// the previous version re-scanned the deque from the back
+    /// for every output value, O(count x history).
+    pub fn series_into(
+        &self,
+        metric: Metric,
+        now: f64,
+        window_s: f64,
+        count: usize,
+        reduced_motion: bool,
+        out: &mut Vec<Option<f32>>,
+    ) {
+        out.clear();
         if count == 0 {
-            return Vec::new();
+            return;
         }
+        out.reserve(count);
         let end = if reduced_motion {
             self.last_time().unwrap_or(now)
         } else {
             now
         };
         let start = end - window_s;
-        (0..count)
-            .map(|i| {
-                let t = if count == 1 {
-                    end
+        // Cursor: index of the last point at or before the
+        // current query time; query times ascend with i.
+        let mut cursor: Option<usize> = None;
+        let mut previous_t = f64::NEG_INFINITY;
+        for i in 0..count {
+            let t = if count == 1 {
+                end
+            } else {
+                start + window_s * i as f64 / (count - 1) as f64
+            };
+            if t < previous_t {
+                // Negative window: query times descend, the
+                // sweep cursor must restart.
+                cursor = None;
+            }
+            previous_t = t;
+            while let Some(next) = self.points.get(cursor.map_or(0, |c| c + 1)) {
+                if next.t <= t {
+                    cursor = Some(cursor.map_or(0, |c| c + 1));
                 } else {
-                    start + window_s * i as f64 / (count - 1) as f64
-                };
-                self.value_at(metric, t).map(|v| v as f32)
-            })
-            .collect()
-    }
-
-    fn value_at(&self, metric: Metric, t: f64) -> Option<f64> {
-        let first = self.points.front()?;
-        if t < first.t {
-            return None;
-        }
-        // Find the bracketing pair (history is small; linear scan from
-        // the back hits the common recent case first).
-        let mut after: Option<&HistoryPoint> = None;
-        for point in self.points.iter().rev() {
-            if point.t <= t {
-                let (Some(v0), after) = (point.value(metric), after) else {
-                    return point.value(metric);
-                };
-                return match after.and_then(|a| a.value(metric).map(|v1| (a.t, v1))) {
+                    break;
+                }
+            }
+            let value = cursor.and_then(|index| {
+                let point = &self.points[index];
+                let v0 = point.value(metric)?;
+                match self
+                    .points
+                    .get(index + 1)
+                    .and_then(|after| after.value(metric).map(|v1| (after.t, v1)))
+                {
                     Some((t1, v1)) if t1 > point.t => {
                         Some(v0 + (v1 - v0) * (t - point.t) / (t1 - point.t))
                     }
                     _ => Some(v0),
-                };
-            }
-            after = Some(point);
+                }
+            });
+            out.push(value.map(|v| v as f32));
         }
-        None
     }
 }
 
@@ -990,6 +1031,13 @@ mod tests {
         let command = windows_collector_command();
         assert!(command.starts_with("powershell -NoProfile -NonInteractive -EncodedCommand "));
         assert!(!command.contains('\n'));
+        // Cadence is embedded; outside the allowlist falls back
+        // to the 2 s command, never a busy loop.
+        assert_ne!(windows_collector_command_with_interval(10), command);
+        assert_ne!(windows_collector_command_with_interval(15), command);
+        assert_eq!(windows_collector_command_with_interval(0), command);
+        assert_eq!(windows_collector_command_with_interval(60), command);
+        assert!(WINDOWS_COLLECTOR_SCRIPT.contains("Start-Sleep -Seconds $veyhostInterval"));
     }
 
     #[test]
@@ -1116,6 +1164,15 @@ mod tests {
             history.push(point(104.0 + i as f64, 0.5));
         }
         assert_eq!(history.len(), 10);
+        // series_into reuses the buffer and matches series().
+        let mut buffer = Vec::with_capacity(72);
+        history.series_into(Metric::Cpu, 130.0, 60.0, 72, false, &mut buffer);
+        assert_eq!(buffer, history.series(Metric::Cpu, 130.0, 60.0, 72, false));
+        let capacity = buffer.capacity();
+        history.series_into(Metric::Memory, 130.0, 60.0, 72, false, &mut buffer);
+        assert_eq!(buffer.capacity(), capacity, "no realloc on reuse");
+        history.series_into(Metric::Cpu, 130.0, 60.0, 0, false, &mut buffer);
+        assert!(buffer.is_empty());
     }
 
     #[test]

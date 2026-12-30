@@ -56,13 +56,18 @@ pub struct TelnetFilter {
 
 /// Escape outgoing data for Telnet (0xFF doubled).
 pub fn telnet_escape(data: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(data.len());
-    for &byte in data {
-        out.push(byte);
-        if byte == IAC {
-            out.push(IAC);
-        }
+    // Keystrokes almost never contain 0xFF: one scan + memcpy.
+    if crate::scan::find_byte(data, IAC).is_none() {
+        return data.to_vec();
     }
+    let mut out = Vec::with_capacity(data.len() + 8);
+    let mut rest = data;
+    while let Some(at) = crate::scan::find_byte(rest, IAC) {
+        out.extend_from_slice(&rest[..=at]);
+        out.push(IAC);
+        rest = &rest[at + 1..];
+    }
+    out.extend_from_slice(rest);
     out
 }
 
@@ -95,27 +100,47 @@ impl TelnetFilter {
     }
 
     pub fn feed(&mut self, bytes: &[u8]) -> TelnetOutput {
-        let mut out = TelnetOutput::default();
-        for &byte in bytes {
+        // Data can never exceed the input; reserving once avoids
+        // the growth reallocations of a byte-at-a-time push loop
+        // (15 allocations per 64 KiB chunk measured).
+        let mut out = TelnetOutput {
+            data: Vec::with_capacity(bytes.len()),
+            replies: Vec::new(),
+        };
+        let mut i = 0;
+        while i < bytes.len() {
             match self.state {
                 State::Data => {
-                    if byte == IAC {
-                        self.state = State::Iac;
-                    } else {
-                        out.data.push(byte);
+                    // Bulk-copy plain runs between IAC bytes.
+                    match crate::scan::find_byte(&bytes[i..], IAC) {
+                        Some(offset) => {
+                            out.data.extend_from_slice(&bytes[i..i + offset]);
+                            i += offset + 1;
+                            self.state = State::Iac;
+                        }
+                        None => {
+                            out.data.extend_from_slice(&bytes[i..]);
+                            break;
+                        }
                     }
                 }
-                State::Iac => match byte {
-                    IAC => {
-                        out.data.push(IAC);
-                        self.state = State::Data;
+                State::Iac => {
+                    let byte = bytes[i];
+                    i += 1;
+                    match byte {
+                        IAC => {
+                            out.data.push(IAC);
+                            self.state = State::Data;
+                        }
+                        WILL | WONT | DO | DONT => self.state = State::Option(byte),
+                        SB => self.state = State::Subnegotiation,
+                        // NOP/GA/BRK/etc.: single-byte commands, drop.
+                        _ => self.state = State::Data,
                     }
-                    WILL | WONT | DO | DONT => self.state = State::Option(byte),
-                    SB => self.state = State::Subnegotiation,
-                    // NOP/GA/BRK/etc.: single-byte commands, drop.
-                    _ => self.state = State::Data,
-                },
+                }
                 State::Option(command) => {
+                    let byte = bytes[i];
+                    i += 1;
                     match command {
                         // Server offers to enable an option: accept
                         // only ECHO/SGA, refuse the rest.
@@ -145,11 +170,18 @@ impl TelnetFilter {
                     self.state = State::Data;
                 }
                 State::Subnegotiation => {
-                    if byte == IAC {
-                        self.state = State::SubnegotiationIac;
+                    // Discard the payload in bulk up to IAC.
+                    match crate::scan::find_byte(&bytes[i..], IAC) {
+                        Some(offset) => {
+                            i += offset + 1;
+                            self.state = State::SubnegotiationIac;
+                        }
+                        None => break,
                     }
                 }
                 State::SubnegotiationIac => {
+                    let byte = bytes[i];
+                    i += 1;
                     self.state = match byte {
                         SE => State::Data,
                         IAC => State::Subnegotiation,

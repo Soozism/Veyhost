@@ -103,7 +103,7 @@ impl UpdateUi {
         (&mut self.url_input, &mut self.cursors[index])
     }
 
-    fn busy(&self) -> bool {
+    pub(crate) fn busy(&self) -> bool {
         matches!(
             self.state,
             UpdateState::Checking | UpdateState::Downloading { .. }

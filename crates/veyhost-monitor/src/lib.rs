@@ -19,6 +19,7 @@ pub use collector::{
     SAMPLE_INTERVALS_SECS, Sample, Snapshot, TempReading, WINDOWS_COLLECTOR_SCRIPT,
     collector_script_bytes, collector_script_bytes_with_interval, derive,
     normalize_script_line_endings, parse_sample_line, windows_collector_command,
+    windows_collector_command_with_interval,
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -112,12 +113,16 @@ impl CpuTimes {
 
     /// Busy percentage between two samples. Returns 0 when no time passed.
     pub fn usage_percent(&self, later: &CpuTimes) -> f64 {
-        let total_delta = later.total().saturating_sub(self.total());
+        let (total, later_total) = (self.total(), later.total());
+        let total_delta = later_total.saturating_sub(total);
         if total_delta == 0 {
             return 0.0;
         }
-        let busy_delta = later.busy().saturating_sub(self.busy());
-        (busy_delta as f64 / total_delta as f64) * 100.0
+        let busy = total.saturating_sub(self.idle).saturating_sub(self.iowait);
+        let later_busy = later_total
+            .saturating_sub(later.idle)
+            .saturating_sub(later.iowait);
+        (later_busy.saturating_sub(busy) as f64 / total_delta as f64) * 100.0
     }
 }
 
@@ -128,23 +133,22 @@ pub struct ProcStat {
     pub cores: Vec<CpuTimes>,
 }
 
-fn parse_cpu_line(parts: &[&str]) -> Result<CpuTimes> {
-    // parts[0] is the label ("cpu" / "cpu0"); counters follow.
-    let get = |i: usize| -> Result<u64> {
-        match parts.get(i + 1) {
-            Some(v) => parse_u64("cpu", v),
-            None => Ok(0),
-        }
-    };
+fn parse_cpu_line<'a>(fields: impl Iterator<Item = &'a str>) -> Result<CpuTimes> {
+    // Counters after the label; missing trailing counters are 0
+    // (older kernels report fewer).
+    let mut values = [0u64; 8];
+    for (slot, field) in values.iter_mut().zip(fields) {
+        *slot = parse_u64("cpu", field)?;
+    }
     Ok(CpuTimes {
-        user: get(0)?,
-        nice: get(1)?,
-        system: get(2)?,
-        idle: get(3)?,
-        iowait: get(4)?,
-        irq: get(5)?,
-        softirq: get(6)?,
-        steal: get(7)?,
+        user: values[0],
+        nice: values[1],
+        system: values[2],
+        idle: values[3],
+        iowait: values[4],
+        irq: values[5],
+        softirq: values[6],
+        steal: values[7],
     })
 }
 
@@ -152,16 +156,19 @@ pub fn parse_proc_stat(input: &str) -> Result<ProcStat> {
     let mut stat = ProcStat::default();
     let mut seen_total = false;
     for line in input.lines() {
-        let parts: Vec<&str> = line.split_whitespace().collect();
-        let Some(label) = parts.first() else { continue };
-        if *label == "cpu" {
-            stat.total = parse_cpu_line(&parts)?;
+        // Only the label is read for non-cpu lines: the `intr`
+        // line carries thousands of counters on many-core hosts
+        // and must not be split just to be skipped.
+        let mut fields = line.split_whitespace();
+        let Some(label) = fields.next() else { continue };
+        if label == "cpu" {
+            stat.total = parse_cpu_line(fields)?;
             seen_total = true;
         } else if label.starts_with("cpu")
-            && label[3..].chars().all(|c| c.is_ascii_digit())
             && label.len() > 3
+            && label[3..].bytes().all(|c| c.is_ascii_digit())
         {
-            stat.cores.push(parse_cpu_line(&parts)?);
+            stat.cores.push(parse_cpu_line(fields)?);
         }
     }
     if !seen_total {
@@ -202,23 +209,25 @@ pub fn parse_meminfo(input: &str) -> Result<MemInfo> {
         let Some((key, rest)) = line.split_once(':') else {
             continue;
         };
-        let mut fields = rest.split_whitespace();
-        let Some(value) = fields.next() else { continue };
-        let kib = parse_u64("meminfo", value)?;
-        let bytes = kib.saturating_mul(1024);
-        match key {
+        // Only the seven keys we keep are parsed; the other ~40
+        // lines of meminfo are skipped by name alone.
+        let slot = match key {
             "MemTotal" => {
-                mem.total_bytes = bytes;
                 seen_total = true;
+                &mut mem.total_bytes
             }
-            "MemFree" => mem.free_bytes = bytes,
-            "MemAvailable" => mem.available_bytes = bytes,
-            "Buffers" => mem.buffers_bytes = bytes,
-            "Cached" => mem.cached_bytes = bytes,
-            "SwapTotal" => mem.swap_total_bytes = bytes,
-            "SwapFree" => mem.swap_free_bytes = bytes,
-            _ => {}
-        }
+            "MemFree" => &mut mem.free_bytes,
+            "MemAvailable" => &mut mem.available_bytes,
+            "Buffers" => &mut mem.buffers_bytes,
+            "Cached" => &mut mem.cached_bytes,
+            "SwapTotal" => &mut mem.swap_total_bytes,
+            "SwapFree" => &mut mem.swap_free_bytes,
+            _ => continue,
+        };
+        let Some(value) = rest.split_whitespace().next() else {
+            continue;
+        };
+        *slot = parse_u64("meminfo", value)?.saturating_mul(1024);
     }
     if !seen_total {
         return Err(ParseError::MissingField("MemTotal"));
@@ -244,11 +253,13 @@ pub struct LoadAvg {
 }
 
 pub fn parse_loadavg(input: &str) -> Result<LoadAvg> {
-    let parts: Vec<&str> = input.split_whitespace().collect();
-    if parts.len() < 4 {
+    let mut fields = input.split_whitespace();
+    let (Some(one), Some(five), Some(fifteen), Some(running_total)) =
+        (fields.next(), fields.next(), fields.next(), fields.next())
+    else {
         return Err(ParseError::MissingField("loadavg"));
-    }
-    let (running, total_threads) = match parts[3].split_once('/') {
+    };
+    let (running, total_threads) = match running_total.split_once('/') {
         Some((r, t)) => (
             parse_u64("loadavg.running", r)?,
             parse_u64("loadavg.total", t)?,
@@ -256,9 +267,9 @@ pub fn parse_loadavg(input: &str) -> Result<LoadAvg> {
         None => (0, 0),
     };
     Ok(LoadAvg {
-        one: parse_f64("loadavg.1", parts[0])?,
-        five: parse_f64("loadavg.5", parts[1])?,
-        fifteen: parse_f64("loadavg.15", parts[2])?,
+        one: parse_f64("loadavg.1", one)?,
+        five: parse_f64("loadavg.5", five)?,
+        fifteen: parse_f64("loadavg.15", fifteen)?,
         running,
         total_threads,
     })
@@ -286,18 +297,34 @@ pub fn parse_net_dev(input: &str) -> Result<Vec<NetInterface>> {
         if name.is_empty() || name == "Inter-|" {
             continue;
         }
-        let fields: Vec<&str> = rest.split_whitespace().collect();
-        if fields.len() < 16 {
+        // Pick the six counters we keep without collecting all
+        // sixteen fields into a Vec per interface.
+        let (mut rx_bytes, mut rx_packets, mut rx_errors) = (None, None, None);
+        let (mut tx_bytes, mut tx_packets, mut tx_errors) = (None, None, None);
+        let mut count = 0;
+        for (index, field) in rest.split_whitespace().enumerate() {
+            count = index + 1;
+            match index {
+                0 => rx_bytes = Some(field),
+                1 => rx_packets = Some(field),
+                2 => rx_errors = Some(field),
+                8 => tx_bytes = Some(field),
+                9 => tx_packets = Some(field),
+                10 => tx_errors = Some(field),
+                _ => {}
+            }
+        }
+        if count < 16 {
             continue;
         }
         interfaces.push(NetInterface {
             name: name.to_string(),
-            rx_bytes: parse_u64("net.rx_bytes", fields[0])?,
-            rx_packets: parse_u64("net.rx_packets", fields[1])?,
-            rx_errors: parse_u64("net.rx_errors", fields[2])?,
-            tx_bytes: parse_u64("net.tx_bytes", fields[8])?,
-            tx_packets: parse_u64("net.tx_packets", fields[9])?,
-            tx_errors: parse_u64("net.tx_errors", fields[10])?,
+            rx_bytes: parse_u64("net.rx_bytes", rx_bytes.unwrap_or_default())?,
+            rx_packets: parse_u64("net.rx_packets", rx_packets.unwrap_or_default())?,
+            rx_errors: parse_u64("net.rx_errors", rx_errors.unwrap_or_default())?,
+            tx_bytes: parse_u64("net.tx_bytes", tx_bytes.unwrap_or_default())?,
+            tx_packets: parse_u64("net.tx_packets", tx_packets.unwrap_or_default())?,
+            tx_errors: parse_u64("net.tx_errors", tx_errors.unwrap_or_default())?,
         });
     }
     Ok(interfaces)
@@ -325,18 +352,30 @@ impl FilesystemUsage {
 pub fn parse_df(input: &str) -> Result<Vec<FilesystemUsage>> {
     let mut rows = Vec::new();
     for line in input.lines().skip(1) {
-        let fields: Vec<&str> = line.split_whitespace().collect();
-        if fields.len() < 6 {
+        let mut fields = line.split_whitespace();
+        let (Some(filesystem), Some(total), Some(used), Some(available), Some(_capacity)) = (
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+        ) else {
             continue;
+        };
+        // Mount points may contain spaces; everything after the
+        // capacity column belongs to the mount point.
+        let Some(first) = fields.next() else { continue };
+        let mut mount_point = String::from(first);
+        for part in fields {
+            mount_point.push(' ');
+            mount_point.push_str(part);
         }
         rows.push(FilesystemUsage {
-            filesystem: fields[0].to_string(),
-            total_bytes: parse_u64("df.total", fields[1])?,
-            used_bytes: parse_u64("df.used", fields[2])?,
-            available_bytes: parse_u64("df.available", fields[3])?,
-            // Mount points may contain spaces; everything after the
-            // capacity column belongs to the mount point.
-            mount_point: fields[5..].join(" "),
+            filesystem: filesystem.to_string(),
+            total_bytes: parse_u64("df.total", total)?,
+            used_bytes: parse_u64("df.used", used)?,
+            available_bytes: parse_u64("df.available", available)?,
+            mount_point,
         });
     }
     Ok(rows)
@@ -365,17 +404,34 @@ pub struct DiskStat {
 pub fn parse_diskstats(input: &str) -> Result<Vec<DiskStat>> {
     let mut rows = Vec::new();
     for line in input.lines() {
-        let fields: Vec<&str> = line.split_whitespace().collect();
-        if fields.len() < 14 {
+        let (mut name, mut reads, mut sectors_read) = (None, None, None);
+        let (mut writes, mut sectors_written, mut io_time) = (None, None, None);
+        let mut count = 0;
+        for (index, field) in line.split_whitespace().enumerate() {
+            count = index + 1;
+            match index {
+                2 => name = Some(field),
+                3 => reads = Some(field),
+                5 => sectors_read = Some(field),
+                7 => writes = Some(field),
+                9 => sectors_written = Some(field),
+                12 => io_time = Some(field),
+                _ => {}
+            }
+        }
+        if count < 14 {
             continue;
         }
         rows.push(DiskStat {
-            name: fields[2].to_string(),
-            reads_completed: parse_u64("diskstats.reads", fields[3])?,
-            sectors_read: parse_u64("diskstats.sectors_read", fields[5])?,
-            writes_completed: parse_u64("diskstats.writes", fields[7])?,
-            sectors_written: parse_u64("diskstats.sectors_written", fields[9])?,
-            io_time_ms: parse_u64("diskstats.io_time", fields[12])?,
+            name: name.unwrap_or_default().to_string(),
+            reads_completed: parse_u64("diskstats.reads", reads.unwrap_or_default())?,
+            sectors_read: parse_u64("diskstats.sectors_read", sectors_read.unwrap_or_default())?,
+            writes_completed: parse_u64("diskstats.writes", writes.unwrap_or_default())?,
+            sectors_written: parse_u64(
+                "diskstats.sectors_written",
+                sectors_written.unwrap_or_default(),
+            )?,
+            io_time_ms: parse_u64("diskstats.io_time", io_time.unwrap_or_default())?,
         });
     }
     Ok(rows)
@@ -414,20 +470,34 @@ pub fn parse_proc_pid_stat(input: &str) -> Result<ProcessStat> {
             value: line[..open].trim().to_string(),
         })?;
     // Fields after comm start at field 3 (state) of the man page.
-    let fields: Vec<&str> = line[close + 1..].split_whitespace().collect();
-    if fields.len() < 20 {
+    // Pick the seven we keep without collecting all ~52 fields.
+    let (mut state, mut ppid, mut utime, mut stime, mut threads, mut start_time) =
+        (None, None, None, None, None, None);
+    let mut count = 0;
+    for (index, field) in line[close + 1..].split_whitespace().enumerate() {
+        count = index + 1;
+        match index {
+            0 => state = Some(field),
+            1 => ppid = Some(field),
+            11 => utime = Some(field),
+            12 => stime = Some(field),
+            17 => threads = Some(field),
+            19 => start_time = Some(field),
+            _ => {}
+        }
+    }
+    if count < 20 {
         return Err(ParseError::MissingField("stat.fields"));
     }
-    let num = |index: usize, field: &'static str| parse_u64(field, fields[index]);
     Ok(ProcessStat {
         pid,
         comm: line[open + 1..close].to_string(),
-        state: fields[0].to_string(),
-        ppid: parse_u32("stat.ppid", fields[1])?,
-        utime: num(11, "stat.utime")?,
-        stime: num(12, "stat.stime")?,
-        threads: num(17, "stat.threads")?,
-        start_time: num(19, "stat.start_time")?,
+        state: state.unwrap_or_default().to_string(),
+        ppid: parse_u32("stat.ppid", ppid.unwrap_or_default())?,
+        utime: parse_u64("stat.utime", utime.unwrap_or_default())?,
+        stime: parse_u64("stat.stime", stime.unwrap_or_default())?,
+        threads: parse_u64("stat.threads", threads.unwrap_or_default())?,
+        start_time: parse_u64("stat.start_time", start_time.unwrap_or_default())?,
     })
 }
 
@@ -446,16 +516,20 @@ pub fn parse_proc_status(input: &str) -> Result<ProcStatus> {
         let Some((key, rest)) = line.split_once(':') else {
             continue;
         };
-        let mut fields = rest.split_whitespace();
-        let Some(value) = fields.next() else { continue };
+        // Match the key first: only three of ~50 lines parse.
+        if !matches!(key, "Uid" | "VmRSS" | "Threads") {
+            continue;
+        }
+        let Some(value) = rest.split_whitespace().next() else {
+            continue;
+        };
         match key {
             "Uid" => {
                 status.uid = parse_u32("status.uid", value)?;
                 seen_uid = true;
             }
             "VmRSS" => status.rss_kb = parse_u64("status.rss", value)?,
-            "Threads" => status.threads = parse_u64("status.threads", value)?,
-            _ => {}
+            _ => status.threads = parse_u64("status.threads", value)?,
         }
     }
     if !seen_uid {
@@ -468,10 +542,14 @@ pub fn parse_proc_status(input: &str) -> Result<ProcStatus> {
 /// threads; the caller substitutes `[comm]`.
 pub fn parse_cmdline(input: &[u8]) -> String {
     let text = String::from_utf8_lossy(input);
-    text.split('\0')
-        .filter(|arg| !arg.is_empty())
-        .collect::<Vec<_>>()
-        .join(" ")
+    let mut out = String::with_capacity(text.len());
+    for arg in text.split('\0').filter(|arg| !arg.is_empty()) {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(arg);
+    }
+    out
 }
 
 /// One thermal sensor: label plus millidegrees Celsius, as read from

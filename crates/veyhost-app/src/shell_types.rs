@@ -171,15 +171,36 @@ pub(crate) fn distro_from_facts(facts: &veyhost_monitor::HostFacts) -> veyhost_c
     }
 }
 
+/// Case-insensitive substring test against an already-lowercased
+/// `needle`, without allocating a lowercased copy of `haystack`.
+/// Host filtering runs per host per render; the old
+/// `to_lowercase().contains(..)` allocated 4+ strings per host per
+/// frame. ASCII haystacks (the common case: hostnames, users,
+/// groups) scan byte windows; anything else falls back to the
+/// allocating Unicode path so folding semantics never change.
+pub(crate) fn contains_ignore_case(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    if haystack.is_ascii() {
+        let (hay, needle) = (haystack.as_bytes(), needle.as_bytes());
+        return needle.len() <= hay.len()
+            && hay
+                .windows(needle.len())
+                .any(|window| window.eq_ignore_ascii_case(needle));
+    }
+    haystack.to_lowercase().contains(needle)
+}
+
 /// Does a host match the global search query (already
 /// lowercased)? Empty query matches everything.
 pub(crate) fn host_matches_query(host: &HostInfo, query: &str) -> bool {
     query.is_empty()
-        || host.name.to_lowercase().contains(query)
-        || host.address.to_lowercase().contains(query)
-        || host.group.to_lowercase().contains(query)
-        || host.username.to_lowercase().contains(query)
-        || host.tags.iter().any(|t| t.to_lowercase().contains(query))
+        || contains_ignore_case(&host.name, query)
+        || contains_ignore_case(&host.address, query)
+        || contains_ignore_case(&host.group, query)
+        || contains_ignore_case(&host.username, query)
+        || host.tags.iter().any(|t| contains_ignore_case(t, query))
 }
 
 /// Destructive or disruptive actions always pass through a confirmation
@@ -349,8 +370,8 @@ pub(crate) fn expand_home(path: &str) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::{
-        DOUBLE_ESCAPE_WINDOW, FOCUS_TABS, HostInfo, Tab, TabKeyAction, cycle_index,
-        escape_exits_focus, host_matches_query, is_focus_tab, tab_key_action,
+        DOUBLE_ESCAPE_WINDOW, FOCUS_TABS, HostInfo, Tab, TabKeyAction, contains_ignore_case,
+        cycle_index, escape_exits_focus, host_matches_query, is_focus_tab, tab_key_action,
     };
     use std::time::{Duration, Instant};
 
@@ -428,6 +449,20 @@ mod tests {
         assert!(host_matches_query(&host, "deploy"));
         assert!(host_matches_query(&host, "postgres"));
         assert!(!host_matches_query(&host, "staging"));
+    }
+
+    #[test]
+    fn contains_ignore_case_matches_lowercase_semantics() {
+        assert!(contains_ignore_case("Prod-DB-01", ""));
+        assert!(contains_ignore_case("Prod-DB-01", "prod-db"));
+        assert!(contains_ignore_case("Prod-DB-01", "db-01"));
+        assert!(!contains_ignore_case("Prod-DB-01", "staging"));
+        assert!(!contains_ignore_case("db", "database"));
+        assert!(!contains_ignore_case("", "x"));
+        // Non-ASCII haystacks keep Unicode folding (fallback path).
+        assert!(contains_ignore_case("München-01", "münchen"));
+        assert!(contains_ignore_case("سرور-01", "سرور"));
+        assert!(!contains_ignore_case("München-01", "berlin"));
     }
 
     fn host_key_prompt(hostname: &str, fingerprint: &str) -> veyhost_ssh::HostKeyPrompt {

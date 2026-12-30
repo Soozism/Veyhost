@@ -35,7 +35,7 @@ use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 
 use crate::client::SftpClient;
-use crate::{EntryKind, Result, SftpError, base_name_remote, join_remote};
+use crate::{EntryKind, FileEntry, Result, SftpError, base_name_remote, join_remote};
 
 const CHUNK: usize = 128 * 1024;
 /// Recursion cap so a symlink cycle errors per-file instead of
@@ -485,6 +485,7 @@ async fn run_transfer_inner(
                     Path::new(&spec.dest_dir),
                     None,
                     0,
+                    None,
                     &mut sink,
                 )
                 .await
@@ -495,7 +496,7 @@ async fn run_transfer_inner(
                     dirs: &mut dirs_to_create,
                     errors: &mut outcome.errors,
                 };
-                plan_remote(client, source, &spec.dest_dir, None, 0, &mut sink).await
+                plan_remote(client, source, &spec.dest_dir, None, 0, None, &mut sink).await
             }
         };
         if let Err(e) = planned {
@@ -529,22 +530,72 @@ async fn run_transfer_inner(
     };
 
     // ---- create destination directories (merge semantics) ----
-    for dir in &dirs_to_create {
-        if control.is_cancelled() {
-            outcome.cancelled = true;
-            return Ok(outcome);
+    if matches!(
+        spec.direction,
+        Direction::Upload | Direction::RemoteToRemote
+    ) {
+        // Remote mkdir is a round-trip per directory; a tree of
+        // hundreds of folders paid them sequentially. Directories
+        // at the same depth are independent (parents are shallower
+        // and complete first), so create each depth level
+        // concurrently, bounded. Errors keep plan order.
+        let mut dirs: Vec<&String> = dirs_to_create.iter().collect();
+        dirs.sort_by_key(|dir| dir.matches('/').count());
+        let mut level_start = 0;
+        while level_start < dirs.len() {
+            if control.is_cancelled() {
+                outcome.cancelled = true;
+                return Ok(outcome);
+            }
+            let depth = dirs[level_start].matches('/').count();
+            let level_end = dirs[level_start..]
+                .iter()
+                .position(|dir| dir.matches('/').count() != depth)
+                .map_or(dirs.len(), |rel| level_start + rel);
+            let semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(16));
+            let mut tasks = tokio::task::JoinSet::new();
+            for (offset, dir) in dirs[level_start..level_end].iter().enumerate() {
+                let client = dest_client.clone();
+                let dir = (*dir).clone();
+                let semaphore = std::sync::Arc::clone(&semaphore);
+                tasks.spawn(async move {
+                    let _permit = semaphore.acquire().await;
+                    let created = match client.mkdir(&dir).await {
+                        Ok(()) | Err(SftpError::AlreadyExists { .. }) => Ok(()),
+                        // Some servers answer plain Failure for
+                        // existing dirs; verify before believing it.
+                        Err(e) => match client.exists(&dir).await {
+                            Ok(Some(entry)) if entry.is_dir() => Ok(()),
+                            _ => Err(e),
+                        },
+                    };
+                    (offset, dir, created)
+                });
+            }
+            let mut results: Vec<Option<(String, Result<()>)>> =
+                (0..level_end - level_start).map(|_| None).collect();
+            while let Some(joined) = tasks.join_next().await {
+                if let Ok((offset, dir, created)) = joined {
+                    results[offset] = Some((dir, created));
+                }
+            }
+            for (dir, created) in results.into_iter().flatten() {
+                if let Err(e) = created {
+                    outcome.errors.push(TransferFileError {
+                        path: dir,
+                        message: e.user_message(),
+                    });
+                }
+            }
+            level_start = level_end;
         }
-        let created = match spec.direction {
-            Direction::Upload | Direction::RemoteToRemote => match dest_client.mkdir(dir).await {
-                Ok(()) | Err(SftpError::AlreadyExists { .. }) => Ok(()),
-                // Some servers answer plain Failure for existing
-                // dirs; verify existence before believing it.
-                Err(e) => match dest_client.exists(dir).await {
-                    Ok(Some(entry)) if entry.is_dir() => Ok(()),
-                    _ => Err(e),
-                },
-            },
-            Direction::Download => {
+    } else {
+        for dir in &dirs_to_create {
+            if control.is_cancelled() {
+                outcome.cancelled = true;
+                return Ok(outcome);
+            }
+            let created = {
                 let created = match tokio::fs::create_dir(dir).await {
                     Ok(()) => Ok(()),
                     Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
@@ -557,17 +608,20 @@ async fn run_transfer_inner(
                     let root = download_root.as_deref().unwrap_or_else(|| Path::new("."));
                     ensure_dir_contained(root, Path::new(dir))
                 })
+            };
+            if let Err(e) = created {
+                outcome.errors.push(TransferFileError {
+                    path: dir.clone(),
+                    message: e.user_message(),
+                });
             }
-        };
-        if let Err(e) = created {
-            outcome.errors.push(TransferFileError {
-                path: dir.clone(),
-                message: e.user_message(),
-            });
         }
     }
 
     // ---- transfer file by file ----
+    // One chunk buffer for the whole job: allocating and zeroing
+    // 128 KiB per file dominated many-small-files transfers.
+    let mut buffer: Vec<u8> = Vec::new();
     for file in &plan {
         if control.wait_if_paused().await.is_err() {
             outcome.cancelled = true;
@@ -734,6 +788,7 @@ async fn run_transfer_inner(
                     &dest_path,
                     resume_from,
                     control,
+                    &mut buffer,
                     &mut file_progress,
                 )
                 .await
@@ -746,6 +801,7 @@ async fn run_transfer_inner(
                     &dest_path,
                     resume_from,
                     control,
+                    &mut buffer,
                     &mut file_progress,
                 )
                 .await
@@ -758,6 +814,7 @@ async fn run_transfer_inner(
                     &dest_path,
                     resume_from,
                     control,
+                    &mut buffer,
                     &mut file_progress,
                 )
                 .await
@@ -785,12 +842,35 @@ async fn run_transfer_inner(
     Ok(outcome)
 }
 
+/// Mode + mtime in one setstat round-trip; if the server
+/// refuses the combined form, fall back to the individual
+/// best-effort calls so one refusal does not lose both.
+async fn preserve_mode_mtime(
+    client: &SftpClient,
+    path: &str,
+    mode: Option<u32>,
+    mtime: Option<i64>,
+) {
+    if mode.is_none() && mtime.is_none() {
+        return;
+    }
+    if client.set_mode_mtime(path, mode, mtime).await.is_err() {
+        if let Some(mode) = mode {
+            let _ = client.chmod(path, mode & 0o7777).await;
+        }
+        if let Some(mtime) = mtime {
+            let _ = client.set_mtime(path, mtime).await;
+        }
+    }
+}
+
 async fn upload_one(
     client: &SftpClient,
     file: &PlannedFile,
     dest_path: &str,
     resume_from: u64,
     control: &TransferControl,
+    buffer: &mut Vec<u8>,
     progress: &mut (dyn FnMut(u64) + Send),
 ) -> Result<()> {
     let mut local = tokio::fs::File::open(&file.source_path)
@@ -814,11 +894,13 @@ async fn upload_one(
             })?;
     }
     let mut done = resume_from;
-    let mut buffer = vec![0u8; CHUNK];
+    if buffer.len() < CHUNK {
+        buffer.resize(CHUNK, 0);
+    }
     loop {
         control.wait_if_paused().await?;
         let read = local
-            .read(&mut buffer)
+            .read(&mut buffer[..])
             .await
             .map_err(|e| SftpError::local(&file.source_path, &e))?;
         if read == 0 {
@@ -842,15 +924,11 @@ async fn upload_one(
     })?;
     let _ = remote.shutdown().await;
     // Preserve mode + mtime best-effort; the bytes are the contract.
-    if let Some(mode) = file.mode {
-        let _ = client.chmod(dest_path, mode & 0o7777).await;
-    }
-    if let Some(mtime) = file.modified_unix {
-        let _ = client.set_mtime(dest_path, mtime).await;
-    }
+    preserve_mode_mtime(client, dest_path, file.mode, file.modified_unix).await;
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn download_one(
     client: &SftpClient,
     file: &PlannedFile,
@@ -858,6 +936,7 @@ async fn download_one(
     dest_path: &str,
     resume_from: u64,
     control: &TransferControl,
+    buffer: &mut Vec<u8>,
     progress: &mut (dyn FnMut(u64) + Send),
 ) -> Result<()> {
     let mut remote = client.open_read(&file.source_path).await?;
@@ -876,11 +955,13 @@ async fn download_one(
     let local = open_download_dest(download_root, Path::new(dest_path), resume_from)?;
     let mut local = tokio::fs::File::from_std(local);
     let mut done = resume_from;
-    let mut buffer = vec![0u8; CHUNK];
+    if buffer.len() < CHUNK {
+        buffer.resize(CHUNK, 0);
+    }
     loop {
         control.wait_if_paused().await?;
         let read = remote
-            .read(&mut buffer)
+            .read(&mut buffer[..])
             .await
             .map_err(|e| SftpError::Failed {
                 operation: "download".into(),
@@ -912,6 +993,7 @@ async fn download_one(
 
 /// Stream one file source-server -> dest-server (issue #124).
 /// Chunked relay through this machine; no local temp file.
+#[allow(clippy::too_many_arguments)]
 async fn copy_remote_one(
     source: &SftpClient,
     dest: &SftpClient,
@@ -919,6 +1001,7 @@ async fn copy_remote_one(
     dest_path: &str,
     resume_from: u64,
     control: &TransferControl,
+    buffer: &mut Vec<u8>,
     progress: &mut (dyn FnMut(u64) + Send),
 ) -> Result<()> {
     let mut remote_src = source.open_read(&file.source_path).await?;
@@ -944,11 +1027,13 @@ async fn copy_remote_one(
             })?;
     }
     let mut done = resume_from;
-    let mut buffer = vec![0u8; CHUNK];
+    if buffer.len() < CHUNK {
+        buffer.resize(CHUNK, 0);
+    }
     loop {
         control.wait_if_paused().await?;
         let read = remote_src
-            .read(&mut buffer)
+            .read(&mut buffer[..])
             .await
             .map_err(|e| SftpError::Failed {
                 operation: "transfer (read source)".into(),
@@ -977,12 +1062,13 @@ async fn copy_remote_one(
     let _ = remote_dst.shutdown().await;
     // Preserve permissions + mtime best-effort, special bits
     // stripped (see run_remote_transfer docs).
-    if let Some(mode) = file.mode {
-        let _ = dest.chmod(dest_path, download_mode(mode)).await;
-    }
-    if let Some(mtime) = file.modified_unix {
-        let _ = dest.set_mtime(dest_path, mtime).await;
-    }
+    preserve_mode_mtime(
+        dest,
+        dest_path,
+        file.mode.map(download_mode),
+        file.modified_unix,
+    )
+    .await;
     Ok(())
 }
 
@@ -1022,14 +1108,17 @@ fn plan_upload(
         }
         Ok(())
     } else if meta.is_file() {
-        let entry = crate::stat_local(source)?;
+        // Mode/mtime from the metadata already fetched: the old
+        // extra stat_local re-stat'ed (and re-resolved symlinks)
+        // for every file in the tree.
+        let (mode, modified_unix) = crate::local::metadata_mode_mtime(&meta);
         plan.push(PlannedFile {
             source_path: source.to_string(),
             dest_path: join_remote(dest_dir, &name),
             name,
             size: meta.len(),
-            mode: entry.mode,
-            modified_unix: entry.modified_unix,
+            mode,
+            modified_unix,
         });
         Ok(())
     } else {
@@ -1054,6 +1143,7 @@ async fn plan_download(
     dest_parent: &Path,
     dest_name: Option<String>,
     depth: usize,
+    known: Option<FileEntry>,
     sink: &mut DownloadPlan<'_>,
 ) -> Result<()> {
     if depth > MAX_DEPTH {
@@ -1063,7 +1153,15 @@ async fn plan_download(
             detail: "directory nesting too deep (symlink cycle?)".into(),
         });
     }
-    let entry = client.stat(source).await?;
+    // Children arrive with their listing entry (kind/size/mode/
+    // mtime already known): stat'ing each one again was a
+    // round-trip per file in the tree. Symlinks still stat —
+    // the listing describes the link, the plan needs the
+    // target's size/mode/mtime.
+    let entry = match known {
+        Some(entry) if entry.kind != EntryKind::Symlink => entry,
+        _ => client.stat(source).await?,
+    };
     // The local name is validated before it ever touches a path:
     // for a child it was validated from the listing entry (not
     // derived from a server-built path), for a top-level source
@@ -1090,18 +1188,20 @@ async fn plan_download(
                     continue;
                 }
             };
+            let child_path = child.path.clone();
             if let Err(e) = Box::pin(plan_download(
                 client,
-                &child.path,
+                &child_path,
                 &dest,
                 Some(child_name),
                 depth + 1,
+                Some(child),
                 sink,
             ))
             .await
             {
                 sink.errors.push(TransferFileError {
-                    path: child.path.clone(),
+                    path: child_path,
                     message: e.user_message(),
                 });
             }
@@ -1150,6 +1250,7 @@ async fn plan_remote(
     dest_parent: &str,
     dest_name: Option<String>,
     depth: usize,
+    known: Option<FileEntry>,
     sink: &mut DownloadPlan<'_>,
 ) -> Result<()> {
     if depth > MAX_DEPTH {
@@ -1159,7 +1260,15 @@ async fn plan_remote(
             detail: "directory nesting too deep (symlink cycle?)".into(),
         });
     }
-    let entry = client.stat(source).await?;
+    // Children arrive with their listing entry (kind/size/mode/
+    // mtime already known): stat'ing each one again was a
+    // round-trip per file in the tree. Symlinks still stat —
+    // the listing describes the link, the plan needs the
+    // target's size/mode/mtime.
+    let entry = match known {
+        Some(entry) if entry.kind != EntryKind::Symlink => entry,
+        _ => client.stat(source).await?,
+    };
     let name = match dest_name {
         Some(name) => name,
         None => validate_remote_component(&base_name_remote(source))?,
@@ -1180,18 +1289,20 @@ async fn plan_remote(
                     continue;
                 }
             };
+            let child_path = child.path.clone();
             if let Err(e) = Box::pin(plan_remote(
                 client,
-                &child.path,
+                &child_path,
                 &dest,
                 Some(child_name),
                 depth + 1,
+                Some(child),
                 sink,
             ))
             .await
             {
                 sink.errors.push(TransferFileError {
-                    path: child.path.clone(),
+                    path: child_path,
                     message: e.user_message(),
                 });
             }

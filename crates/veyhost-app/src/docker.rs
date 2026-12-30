@@ -68,7 +68,9 @@ pub(crate) struct LogState {
     /// is a container log, several are aggregated Compose logs.
     pub targets: Vec<(String, String)>,
     pub title: String,
-    pub lines: VecDeque<PrefixedLogLine>,
+    /// Rc per line so the filtered-lines cache clones pointers,
+    /// not every buffered line's strings, on each new line.
+    pub lines: VecDeque<Rc<PrefixedLogLine>>,
     pub follow: bool,
     pub tail: u32,
     pub timestamps: bool,
@@ -91,7 +93,7 @@ pub(crate) struct DockerLogCache {
     pub(crate) op: u64,
     pub(crate) received: u64,
     pub(crate) query: String,
-    pub(crate) lines: Rc<Vec<PrefixedLogLine>>,
+    pub(crate) lines: Rc<Vec<Rc<PrefixedLogLine>>>,
 }
 
 impl DockerLogCache {
@@ -214,6 +216,9 @@ pub(crate) struct HostDocker {
     pub action_op: u64,
     // ----- Stage F -----
     pub resources: Option<DockerResources>,
+    /// Dangling-image count for the daemon line, computed on
+    /// resources arrival instead of scanning images per render.
+    pub dangling_images: usize,
     pub resources_error: Option<String>,
     pub resources_loading: bool,
     pub resources_op: u64,
@@ -261,6 +266,7 @@ impl Default for HostDocker {
             action_busy: None,
             action_op: 0,
             resources: None,
+            dangling_images: 0,
             resources_error: None,
             resources_loading: false,
             resources_op: 0,
@@ -755,7 +761,7 @@ impl Shell {
             && docker.owner_session == Some(session_id)
             && docker.logs.op == op
         {
-            docker.logs.lines.push_back(line);
+            docker.logs.lines.push_back(Rc::new(line));
             docker.logs.received += 1;
             while docker.logs.lines.len() > LOG_BUFFER_MAX {
                 docker.logs.lines.pop_front();
@@ -951,6 +957,7 @@ impl Shell {
                     docker.selected_network = resources.networks.first().map(|n| n.id.clone());
                     docker.network_inspect = None;
                 }
+                docker.dangling_images = resources.images.iter().filter(|i| i.dangling()).count();
                 docker.resources = Some(*resources);
             }
             Err(message) => {
@@ -1730,18 +1737,6 @@ impl Shell {
         }
 
         let snapshot = docker.snapshot.as_ref().expect("checked above");
-        let query = self.docker_query.to_lowercase();
-        let containers: Vec<(usize, &ContainerSummary)> = snapshot
-            .containers
-            .iter()
-            .enumerate()
-            .filter(|(_, c)| {
-                query.is_empty()
-                    || contains_ci(&c.name, &query)
-                    || contains_ci(&c.image, &query)
-                    || c.state.label().contains(&query)
-            })
-            .collect();
         let wide = self.viewport_w >= breakpoints::XL;
         let medium = self.viewport_w >= breakpoints::MEDIUM;
 
@@ -1754,6 +1749,21 @@ impl Shell {
         if self.docker_subview != DockerSubview::Containers {
             return self.docker_resources_view(cx, host_id, docker, switcher);
         }
+        // Filter only for the containers table: resource
+        // sub-views used to pay this scan + collect per render
+        // and throw it away.
+        let query = self.docker_query.to_lowercase();
+        let containers: Vec<(usize, &ContainerSummary)> = snapshot
+            .containers
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| {
+                query.is_empty()
+                    || contains_ci(&c.name, &query)
+                    || contains_ci(&c.image, &query)
+                    || c.state.label().contains(&query)
+            })
+            .collect();
 
         let mut toolbar = div()
             .flex()
@@ -1974,11 +1984,7 @@ impl Shell {
         if let Some(snapshot) = &docker.snapshot {
             let engine = &snapshot.engine;
             let daemon = &snapshot.info;
-            let dangling = docker
-                .resources
-                .as_ref()
-                .map(|r| r.images.iter().filter(|i| i.dangling()).count())
-                .unwrap_or(0);
+            let dangling = docker.dangling_images;
             let mut detail = format!(
                 "{} {} · API {}\n{} running · {} containers · {} images{}\n{} CPU · {} memory\nSocket {} via SSH",
                 engine.kind.label(),
