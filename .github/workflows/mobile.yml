@@ -4,6 +4,7 @@ name: Mobile
 
 on:
   push:
+    branches: [main]
     paths:
       - "mobile/**"
       - ".github/workflows/mobile.yml"
