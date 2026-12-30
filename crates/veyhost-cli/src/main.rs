@@ -59,10 +59,16 @@ impl McpBackend for CliBackend {
         // refuse). Runs via the system ssh with the stored
         // address/user/port only — vault credentials are never
         // extracted; ssh-agent / the user's keys authenticate.
-        let host = self.hosts.iter().find(|h| h.id == host_id)
+        let host = self
+            .hosts
+            .iter()
+            .find(|h| h.id == host_id)
             .ok_or_else(|| format!("no host {host_id:?}"))?;
         if host.hostname.starts_with('-')
-            || host.username.as_deref().is_some_and(|u| u.starts_with('-') || u.contains('@'))
+            || host
+                .username
+                .as_deref()
+                .is_some_and(|u| u.starts_with('-') || u.contains('@'))
         {
             return Err("host address/user would be read as an ssh flag; refusing".into());
         }
@@ -71,16 +77,25 @@ impl McpBackend for CliBackend {
             None => host.hostname.clone(),
         };
         let output = std::process::Command::new("ssh")
-            .arg("-p").arg(host.port.to_string())
-            .arg("-o").arg("BatchMode=yes")
-            .arg("--").arg(&target).arg(command)
+            .arg("-p")
+            .arg(host.port.to_string())
+            .arg("-o")
+            .arg("BatchMode=yes")
+            .arg("--")
+            .arg(&target)
+            .arg(command)
             .output()
             .map_err(|e| format!("could not run ssh: {e}"))?;
         let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
         if output.status.success() {
             Ok(stdout)
         } else {
-            Err(format!("ssh/command exited with {}: {}{}", output.status, stdout, String::from_utf8_lossy(&output.stderr)))
+            Err(format!(
+                "ssh/command exited with {}: {}{}",
+                output.status,
+                stdout,
+                String::from_utf8_lossy(&output.stderr)
+            ))
         }
     }
 }

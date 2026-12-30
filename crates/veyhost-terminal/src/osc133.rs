@@ -157,7 +157,8 @@ impl ShellIntegration {
         let text = strip_escapes(bytes);
         if self.current_output.len() < COMMAND_OUTPUT_CAP {
             let room = COMMAND_OUTPUT_CAP - self.current_output.len();
-            self.current_output.push_str(&text.chars().take(room).collect::<String>());
+            self.current_output
+                .push_str(&text.chars().take(room).collect::<String>());
         }
     }
 

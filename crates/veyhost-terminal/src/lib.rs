@@ -24,6 +24,7 @@ pub use input::{KeyInput, MouseButton, encode_key, encode_mouse, encode_paste};
 
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 use alacritty_terminal::Term;
 use alacritty_terminal::event::{Event, EventListener};
@@ -214,7 +215,20 @@ pub struct Terminal {
     /// logical match (one segment unless it wraps).
     search_matches: Vec<Vec<SearchMatch>>,
     search_current: Option<usize>,
+    /// Output/resize changed the grid since matches were computed.
+    /// Recomputing walks all 10k scrollback lines, so `feed`
+    /// debounces it (see `SEARCH_REFRESH_DEBOUNCE`) instead of
+    /// paying it per PTY chunk during a flood.
+    search_dirty: bool,
+    search_last_refresh: Option<Instant>,
 }
+
+/// Minimum interval between search recomputes driven by output.
+/// A flood chunk every few ms used to re-walk 10k lines each
+/// time; highlights/count may lag this long during a flood and
+/// are flushed by `refresh_search_if_due` (shell ticker) or
+/// immediately on search navigation.
+pub const SEARCH_REFRESH_DEBOUNCE: Duration = Duration::from_millis(150);
 
 impl Terminal {
     pub fn new(cols: usize, rows: usize) -> Self {
@@ -235,6 +249,8 @@ impl Terminal {
             search_query: String::new(),
             search_matches: Vec::new(),
             search_current: None,
+            search_dirty: false,
+            search_last_refresh: None,
         }
     }
 
@@ -250,10 +266,38 @@ impl Terminal {
     /// `PtyWrite` bytes back to the PTY, update the tab title, …).
     pub fn feed(&mut self, bytes: &[u8]) -> Vec<TermEvent> {
         self.parser.advance(&mut self.term, bytes);
-        if !self.search_query.is_empty() {
+        self.mark_search_dirty();
+        std::mem::take(&mut *self.events.borrow_mut())
+    }
+
+    fn mark_search_dirty(&mut self) {
+        if self.search_query.is_empty() {
+            return;
+        }
+        self.search_dirty = true;
+        self.refresh_search_if_due();
+    }
+
+    /// Recompute debounced search matches when the debounce has
+    /// elapsed. The shell ticker calls this so highlights catch
+    /// up after a flood stops; returns whether it recomputed.
+    pub fn refresh_search_if_due(&mut self) -> bool {
+        if !self.search_dirty {
+            return false;
+        }
+        let due = self
+            .search_last_refresh
+            .is_none_or(|at| at.elapsed() >= SEARCH_REFRESH_DEBOUNCE);
+        if due {
             self.refresh_search();
         }
-        std::mem::take(&mut *self.events.borrow_mut())
+        due
+    }
+
+    fn flush_search(&mut self) {
+        if self.search_dirty {
+            self.refresh_search();
+        }
     }
 
     pub fn resize(&mut self, cols: usize, rows: usize) {
@@ -265,9 +309,7 @@ impl Terminal {
         self.cols = cols;
         self.rows = rows;
         self.term.resize(Size { cols, rows });
-        if !self.search_query.is_empty() {
-            self.refresh_search();
-        }
+        self.mark_search_dirty();
     }
 
     // ---------- modes the input layer needs ----------
@@ -325,6 +367,8 @@ impl Terminal {
     /// query is empty or nothing matches.
     pub fn set_search(&mut self, query: &str) -> Option<(usize, usize)> {
         self.search_query = query.to_string();
+        self.search_dirty = false;
+        self.search_last_refresh = Some(Instant::now());
         self.search_matches = self.compute_matches();
         if self.search_matches.is_empty() {
             self.search_current = None;
@@ -346,6 +390,7 @@ impl Terminal {
         self.search_query.clear();
         self.search_matches.clear();
         self.search_current = None;
+        self.search_dirty = false;
     }
 
     pub fn search_query(&self) -> &str {
@@ -367,6 +412,9 @@ impl Terminal {
     }
 
     fn step_search(&mut self, delta: isize) -> Option<(usize, usize)> {
+        // Navigation must act on current matches, not the
+        // debounced snapshot from before the last flood chunk.
+        self.flush_search();
         let total = self.search_matches.len();
         if total == 0 {
             return None;
@@ -381,6 +429,8 @@ impl Terminal {
     /// Recompute after output/resize, keeping the current match
     /// anchored by its line when it still exists.
     fn refresh_search(&mut self) {
+        self.search_dirty = false;
+        self.search_last_refresh = Some(Instant::now());
         let anchor = self
             .search_current
             .and_then(|i| self.search_matches.get(i))
@@ -559,27 +609,15 @@ impl Terminal {
             row.clear();
             row.resize_with(self.cols, CellSnapshot::default);
         }
-        // Search highlight lookup for the visible lines only:
-        // (line, col) -> is-current. Built once per snapshot when a
-        // search is active; empty (and free) otherwise.
-        let search_cells: std::collections::HashMap<(i32, usize), bool> =
-            if self.search_matches.is_empty() {
-                std::collections::HashMap::new()
-            } else {
-                let top = -(display_offset as i32);
-                let bottom = top + self.rows as i32;
-                let mut map = std::collections::HashMap::new();
-                for (index, segments) in self.search_matches.iter().enumerate() {
-                    for segment in segments {
-                        if segment.line >= top && segment.line < bottom {
-                            for col in segment.col..segment.col + segment.len {
-                                map.insert((segment.line, col), Some(index) == self.search_current);
-                            }
-                        }
-                    }
-                }
-                map
-            };
+        // Visible search segments only, found by binary search:
+        // matches are in line order, so a snapshot never scans
+        // (or hash-joins) all 10k stored matches to paint ~45
+        // rows. Applied directly to the filled rows below.
+        let search_top = -(display_offset as i32);
+        let search_bottom = search_top + self.rows as i32;
+        let first_visible = self
+            .search_matches
+            .partition_point(|segments| segments.last().is_some_and(|s| s.line < search_top));
         let rows = &mut out.rows;
         for indexed in content.display_iter {
             let row = indexed.point.line.0 + display_offset as i32;
@@ -613,13 +651,29 @@ impl Terminal {
                 selected: content
                     .selection
                     .is_some_and(|range| range.contains(indexed.point)),
-                search_match: search_cells
-                    .contains_key(&(indexed.point.line.0, indexed.point.column.0)),
-                search_current: search_cells
-                    .get(&(indexed.point.line.0, indexed.point.column.0))
-                    .copied()
-                    .unwrap_or(false),
+                search_match: false,
+                search_current: false,
             };
+        }
+        for (index, segments) in self
+            .search_matches
+            .iter()
+            .enumerate()
+            .skip(first_visible)
+            .take_while(|(_, segments)| segments.first().is_some_and(|s| s.line < search_bottom))
+        {
+            for segment in segments {
+                if segment.line < search_top || segment.line >= search_bottom {
+                    continue;
+                }
+                let row = (segment.line - search_top) as usize;
+                for col in segment.col..segment.col + segment.len {
+                    if let Some(cell) = rows.get_mut(row).and_then(|r| r.get_mut(col)) {
+                        cell.search_match = true;
+                        cell.search_current = Some(index) == self.search_current;
+                    }
+                }
+            }
         }
         let cursor = match content.cursor.shape {
             CursorShape::Hidden => None,
@@ -858,6 +912,28 @@ mod tests {
         // "89ABC" straddles the wrap at column 10.
         assert_eq!(term.set_search("89abc"), Some((1, 1)));
         assert_eq!(term.set_search("needle"), Some((1, 1)));
+    }
+
+    #[test]
+    fn search_refresh_is_debounced_during_output() {
+        let mut term = Terminal::new(20, 3);
+        term.feed(b"needle one\r\n");
+        assert_eq!(term.set_search("needle"), Some((1, 1)));
+        // A burst of chunks inside the debounce window must not
+        // recompute matches per chunk (10k-line walk each).
+        for _ in 0..20 {
+            term.feed(b"needle again\r\n");
+        }
+        assert_eq!(term.search_state(), Some((1, 1)), "still debounced");
+        assert!(!term.refresh_search_if_due());
+        // Once due, one recompute catches up with every chunk.
+        term.search_last_refresh =
+            Some(Instant::now() - SEARCH_REFRESH_DEBOUNCE - Duration::from_millis(1));
+        assert!(term.refresh_search_if_due());
+        assert_eq!(term.search_state().map(|(_, total)| total), Some(21));
+        // Navigation flushes immediately regardless of debounce.
+        term.feed(b"needle last\r\n");
+        assert_eq!(term.search_next().map(|(_, total)| total), Some(22));
     }
 
     #[test]
