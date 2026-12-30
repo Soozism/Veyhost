@@ -259,7 +259,7 @@ impl Shell {
             })
             .collect();
         let mut selected = HashSet::new();
-        if let Some(host_id) = self.host().and_then(|h| h.id) {
+        if let Some(host_id) = self.selected_host_id() {
             selected.insert(host_id);
         }
         self.snippets_ui.run = Some(SnippetRunDialog {
@@ -346,7 +346,7 @@ impl Shell {
         command: String,
         mutating: bool,
     ) {
-        let Some(host) = self.hosts().into_iter().find(|h| h.id == Some(host_id)) else {
+        let Some(host) = self.hosts().iter().find(|h| h.id == Some(host_id)).cloned() else {
             self.status_message = Some("Host not found.".into());
             return;
         };
@@ -394,9 +394,10 @@ impl Shell {
         match run.target {
             SnippetTarget::Terminal | SnippetTarget::Insert => {
                 let insert_only = run.target == SnippetTarget::Insert;
-                let Some(session) = self.active_session().filter(|s| {
-                    s.is_terminal_transport() && s.state == SessionState::Connected
-                }) else {
+                let Some(session) = self
+                    .active_session()
+                    .filter(|s| s.is_terminal_transport() && s.state == SessionState::Connected)
+                else {
                     self.snippets_ui.run = Some(SnippetRunDialog {
                         error: Some(
                             "No connected terminal — connect to a host first, or run as exec."
@@ -412,7 +413,7 @@ impl Shell {
                     self.refuse_read_only(host_id, "snippet run");
                     return;
                 }
-                let host = self.hosts().into_iter().find(|h| h.id == Some(host_id));
+                let host = self.hosts().iter().find(|h| h.id == Some(host_id)).cloned();
                 match expand_for_host(&run.command, &run.vars, host.as_ref()) {
                     Ok(expanded) => {
                         if let Some(session) =
@@ -474,8 +475,9 @@ impl Shell {
             SnippetTarget::Multiple => {
                 let hosts: Vec<HostInfo> = self
                     .hosts()
-                    .into_iter()
+                    .iter()
                     .filter(|h| h.id.is_some_and(|id| run.selected.contains(&id)))
+                    .cloned()
                     .collect();
                 if hosts.is_empty() {
                     self.snippets_ui.run = Some(SnippetRunDialog {
@@ -1050,7 +1052,7 @@ impl Shell {
         result: &SnippetResult,
     ) -> Div {
         let (state_chip, detail): (gpui::AnyElement, Option<Div>) = match &result.state {
-            SnippetResultState::Running => (busy_chip("Running…").into_any_element(), None),
+            SnippetResultState::Running => (busy_chip(("snippet-result-busy", index), "Running…").into_any_element(), None),
             SnippetResultState::NotConnected => (
                 chip("○ Not connected", warning()).into_any_element(),
                 Some(

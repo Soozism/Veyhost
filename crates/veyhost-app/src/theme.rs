@@ -134,7 +134,10 @@ impl TerminalScheme {
     ];
 
     pub fn is_light(self) -> bool {
-        matches!(self, TerminalScheme::SolarizedLight | TerminalScheme::OneLight)
+        matches!(
+            self,
+            TerminalScheme::SolarizedLight | TerminalScheme::OneLight
+        )
     }
 
     pub fn id(self) -> &'static str {

@@ -952,6 +952,12 @@ impl Shell {
 
     /// Advance the replay from the shell ticker; true = repaint.
     pub fn replay_tick(&mut self) -> bool {
+        if !self.window_active {
+            // Paused while away: no repaint is possible and the
+            // cast must not jump by the inactive span on return.
+            self.replay_last_tick = None;
+            return false;
+        }
         let Some(player) = &mut self.replay else {
             return false;
         };

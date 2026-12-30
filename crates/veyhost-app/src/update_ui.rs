@@ -533,7 +533,11 @@ impl Shell {
                     .flex()
                     .items_center()
                     .gap_3()
-                    .child(div().text_size(px(scaled(type_scale::BODY))).child("Channel"))
+                    .child(
+                        div()
+                            .text_size(px(scaled(type_scale::BODY)))
+                            .child("Channel"),
+                    )
                     .child(channel_btn("Stable", "stable", 0, cx))
                     .child(channel_btn("Beta", "beta", 1, cx)),
             )

@@ -17,7 +17,7 @@ impl Shell {
         // host-based (issue #5).
         if self.tab == Tab::Terminal
             && (!self.layout_leaves().is_empty() || self.replay.is_some())
-            && (self.host().is_none()
+            && (self.selected_host_id().is_none()
                 || self
                     .active_session()
                     .is_some_and(|session| session.is_local()))
