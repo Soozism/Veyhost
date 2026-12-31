@@ -53,6 +53,20 @@ pub(crate) fn dev_connect_name() -> Option<String> {
     None
 }
 
+/// Session lifecycle diagnostics (`VEYHOST_SESSION_LOG=1`):
+/// one stderr line per spawn / connected / closed / failed /
+/// reconnect decision, so a terminal that opens and closes by
+/// itself can be traced to the exact event that did it instead
+/// of guessed at. Off unless the variable is set; never logs
+/// credentials or terminal content.
+pub(crate) fn session_log(line: impl std::fmt::Display) {
+    use std::sync::OnceLock;
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    if *ENABLED.get_or_init(|| std::env::var("VEYHOST_SESSION_LOG").as_deref() == Ok("1")) {
+        eprintln!("[veyhost-session] {line}");
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Tab {
     Terminal,

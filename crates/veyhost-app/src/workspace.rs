@@ -423,7 +423,7 @@ impl Shell {
                         ButtonVariant::Secondary,
                     )
                     .on_click(cx.listener(move |this, _, window, cx| {
-                        this.connect_host(host_id, window, cx);
+                        this.connect_new_session(host_id, window, cx);
                         cx.notify();
                     })),
                 );

@@ -38,12 +38,12 @@ use crate::terminal_workspace::{
 };
 use crate::theme::*;
 
-use crate::shell_types::dev_connect_name;
 pub(crate) use crate::shell_types::{
     Confirm, FOCUS_TABS, HostInfo, HostKeyQueue, MainView, NAV, TABS, Tab, TabKeyAction,
     contains_ignore_case, cycle_index, distro_from_facts, escape_exits_focus, expand_home,
     host_matches_query, is_focus_tab, tab_key_action,
 };
+use crate::shell_types::{dev_connect_name, session_log};
 #[cfg(debug_assertions)]
 use crate::shell_types::{dev_send_env, dev_trust_host_key_env, dev_unlock_password_env};
 
@@ -2334,6 +2334,7 @@ impl Shell {
             if let veyhost_core::WorkspaceTab::Terminal { host_id } = tab
                 && seen.insert(*host_id)
             {
+                session_log(format_args!("restore connect host={host_id}"));
                 self.connect_host(*host_id, window, cx);
             }
         }
@@ -3498,7 +3499,21 @@ impl Shell {
         // own counter every cycle and reopen forever.
         self.reconnect_queue.retain(|(h, _, _)| *h != host_id);
         self.reconnect_attempts.remove(&host_id);
-        let _ = self.connect_host_with(host_id, window, cx, None);
+        let _ = self.connect_host_with(host_id, window, cx, None, false);
+    }
+
+    /// Explicit "New session": always a fresh terminal, even
+    /// when the host already has a live one. Every other connect
+    /// entry point reuses the live session (see connect_host_with).
+    pub fn connect_new_session(
+        &mut self,
+        host_id: Uuid,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.reconnect_queue.retain(|(h, _, _)| *h != host_id);
+        self.reconnect_attempts.remove(&host_id);
+        let _ = self.connect_host_with(host_id, window, cx, None, true);
     }
 
     /// Connect and return the new session id (`None` when a
@@ -3509,22 +3524,55 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<u64> {
-        self.connect_host_with(host_id, window, cx, None)
+        // Splits and reconnects deliberately open a fresh
+        // terminal beside / instead of the existing one.
+        self.connect_host_with(host_id, window, cx, None, true)
     }
 
     /// Connect, optionally with a transient connect-time credential
     /// for one hop (typed in the password prompt, not saved).
+    /// `allow_duplicate` is only for explicit new-session, split
+    /// and reconnect: a plain connect reuses the host's live
+    /// session instead of spawning another terminal. Without
+    /// this, a double-click on Connect (or clicking Connect
+    /// while session restore was already connecting the same
+    /// host) spawned several SSH terminals at once; they raced
+    /// for channels/monitoring and opened and closed in turn.
     fn connect_host_with(
         &mut self,
         host_id: Uuid,
         window: &mut Window,
         cx: &mut Context<Self>,
         transient: Option<(Uuid, veyhost_core::Identity)>,
+        allow_duplicate: bool,
     ) -> Option<u64> {
         let Some(vault) = &self.vault else {
             self.status_message = Some("Unlock your vault first".into());
             return None;
         };
+        if !allow_duplicate
+            && transient.is_none()
+            && let Some(existing) = self
+                .term_sessions
+                .iter()
+                .filter(|t| t.host_id == host_id && t.is_terminal_transport() && t.is_live())
+                .max_by_key(|t| t.state == SessionState::Connected)
+                .map(|t| t.id)
+        {
+            session_log(format_args!(
+                "connect host={host_id} reuses live session={existing}"
+            ));
+            self.show_session(existing);
+            self.nav = 0;
+            if self.main_view != MainView::Workspace {
+                self.tab = Tab::Terminal;
+            }
+            self.main_view = MainView::Workspace;
+            if self.tab == Tab::Terminal {
+                self.focus_terminal_pane(window, cx);
+            }
+            return Some(existing);
+        }
         // Non-SSH transports (issue #104) are plain terminal
         // sessions: no jump chain, proxy or vault credential.
         // Refuse a configured jump/proxy instead of bypassing it.
@@ -3724,6 +3772,10 @@ impl Shell {
             rows,
             self.session_event_tx.clone(),
         );
+        session_log(format_args!(
+            "spawn ssh session={id} host={host_name} sessions={}",
+            self.term_sessions.len() + 1
+        ));
         self.term_sessions.push(session);
         self.active_session = Some(id);
         self.nav = 0;
@@ -3844,6 +3896,7 @@ impl Shell {
                 window,
                 cx,
                 Some((credential_host_id, identity)),
+                false,
             );
         }
     }
@@ -3873,6 +3926,7 @@ impl Shell {
     }
 
     pub fn close_session(&mut self, id: u64) {
+        session_log(format_args!("close_session session={id}"));
         let closing = self
             .term_sessions
             .iter()
@@ -4050,6 +4104,10 @@ impl Shell {
                 {
                     session.state = SessionState::Connected;
                     session.connected_at = Some(Instant::now());
+                    session_log(format_args!(
+                        "connected session={id} host={}",
+                        session.host_name
+                    ));
                     session.send_resize(session.term.cols() as u32, session.term.rows() as u32);
                     self.status_message = Some(format!("Connected to {}", session.host_name));
                     if self.active_session == Some(id) && self.tab == Tab::Terminal {
@@ -4351,6 +4409,13 @@ impl Shell {
                 }
             }
             SessionEvent::Closed { id, reason } => {
+                session_log(format_args!(
+                    "closed event session={id} reason={reason:?} state={:?}",
+                    self.term_sessions
+                        .iter()
+                        .find(|t| t.id == id)
+                        .map(|t| t.state.label())
+                ));
                 self.finalize_recording(id);
                 // Auto-reconnect: only for shell sessions that were
                 // connected and dropped (reason present), bounded by
@@ -4388,6 +4453,9 @@ impl Shell {
                     ) {
                         Some((attempt, delay)) => {
                             self.reconnect_attempts.insert(host_id, attempt);
+                            session_log(format_args!(
+                                "queue auto-reconnect host={host_id} attempt={attempt}                                  connected_for={connected_for:?} clean_exit={clean_exit}"
+                            ));
                             if !self.reconnect_queue.iter().any(|(h, _, _)| *h == host_id) {
                                 self.reconnect_queue.push((
                                     host_id,
@@ -4456,6 +4524,7 @@ impl Shell {
                 self.release_snippet_runs(id);
             }
             SessionEvent::Failed { id, message } => {
+                session_log(format_args!("failed event session={id}: {message}"));
                 self.wake_ticker();
                 self.finalize_recording(id);
                 if let Some(session) = self
@@ -6463,7 +6532,15 @@ impl Shell {
         } else {
             None
         };
-        if self.files_on_key(key, mods.control, mods.shift, mods.alt, files_insert, window, cx) {
+        if self.files_on_key(
+            key,
+            mods.control,
+            mods.shift,
+            mods.alt,
+            files_insert,
+            window,
+            cx,
+        ) {
             return;
         }
 
