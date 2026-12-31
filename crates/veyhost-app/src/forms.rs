@@ -66,6 +66,10 @@ pub(crate) struct HostForm {
     /// the field shows masked bullets so it never looks empty
     /// (empty typed value = keep the stored password).
     pub has_stored_password: bool,
+    /// The stored password itself (edit mode), so the eye
+    /// toggle can reveal it; zeroized on drop. Empty typed
+    /// value still means "keep stored" on submit.
+    pub stored_password: Option<String>,
     pub show_password: bool,
     pub key_path: String,
     pub key_text: String,
@@ -116,6 +120,7 @@ impl HostForm {
             original_identity_id: None,
             password: String::new(),
             has_stored_password: false,
+            stored_password: None,
             show_password: false,
             key_path: String::new(),
             key_text: String::new(),
@@ -175,6 +180,9 @@ impl HostForm {
 impl Drop for HostForm {
     fn drop(&mut self) {
         self.password.zeroize();
+        if let Some(stored) = &mut self.stored_password {
+            stored.zeroize();
+        }
         self.key_text.zeroize();
         self.key_passphrase.zeroize();
         self.proxy_url.zeroize();
@@ -599,13 +607,15 @@ impl Shell {
                             action_button(
                                 "gate-use-biometric",
                                 IconName::ShieldCheck,
-                                "Unlock with biometrics",
+                                "Unlock (staying signed in)",
                                 ButtonVariant::Secondary,
                             )
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.biometric_unlock_attempt();
-                                cx.notify();
-                            })),
+                            .on_click(cx.listener(
+                                |this, _, window, cx| {
+                                    this.biometric_unlock_attempt(window, cx);
+                                    cx.notify();
+                                },
+                            )),
                         ),
                     )
                 })
@@ -770,11 +780,17 @@ impl Shell {
                             })),
                         ),
                 );
-            return Some(side_panel_shell(scroll_area(
-                &self.scroll_state("host-form-panel"),
-                div().flex_1().min_h(px(0.)),
-                body.p_5(),
-            )));
+            return Some(side_panel_shell(
+                scroll_area(
+                    &self.scroll_state("host-form-panel"),
+                    div().flex_1().min_h(px(0.)),
+                    body.p_5(),
+                ),
+                cx.listener(|this, _, _, cx| {
+                    this.host_form = None;
+                    cx.notify();
+                }),
+            ));
         }
         let labels: [(&str, &str); 6] = [
             ("Name", "api-prod-01"),
@@ -797,7 +813,7 @@ impl Shell {
                         div()
                             .text_size(px(15.))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child(if editing { "Edit host" } else { "Add host" }),
+                            .child(if editing { "Host Details" } else { "New host" }),
                     )
                     .child(
                         icon_button("host-form-close", IconName::X, "Close panel", 30.).on_click(
@@ -942,11 +958,17 @@ impl Shell {
                         ),
                 ),
         );
-        Some(side_panel_shell(scroll_area(
-            &self.scroll_state("host-form-panel"),
-            div().flex_1().min_h(px(0.)),
-            body.p_5(),
-        )))
+        Some(side_panel_shell(
+            scroll_area(
+                &self.scroll_state("host-form-panel"),
+                div().flex_1().min_h(px(0.)),
+                body.p_5(),
+            ),
+            cx.listener(|this, _, _, cx| {
+                this.host_form = None;
+                cx.notify();
+            }),
+        ))
     }
 
     fn host_field(
@@ -988,10 +1010,10 @@ impl Shell {
         let (value, masked, toggle): (String, bool, Option<(&'static str, bool, &'static str)>) =
             match index {
                 6 => (
-                    if form.password.is_empty() && form.has_stored_password {
-                        // Masked placeholder: a password is saved;
-                        // typing replaces it, leaving it keeps it.
-                        "••••••••••".to_string()
+                    if form.password.is_empty() {
+                        // Saved password: bullets while masked,
+                        // the real value when the eye reveals it.
+                        form.stored_password.clone().unwrap_or_default()
                     } else {
                         form.password.clone()
                     },
@@ -1056,6 +1078,11 @@ impl Shell {
                         if let Some(form) = &mut this.host_form {
                             if index == 6 {
                                 form.show_password = !form.show_password;
+                                if form.show_password && form.password.is_empty() {
+                                    if let Some(stored) = &form.stored_password {
+                                        form.password = stored.clone();
+                                    }
+                                }
                             } else {
                                 form.show_passphrase = !form.show_passphrase;
                             }

@@ -5,8 +5,11 @@
 //! public names, so existing `crate::forms::{form_field, …}`
 //! call sites are unchanged.
 
+use std::time::Duration;
+
 use gpui::{
-    Div, ElementId, FontWeight, MouseButton, Role, SharedString, canvas, div, prelude::*, px, rgb,
+    Animation, AnimationExt, App, Div, ElementId, FontWeight, MouseButton, MouseDownEvent, Role,
+    SharedString, Window, canvas, div, ease_out_quint, prelude::*, px, rgb,
 };
 use gpui_kit_assets::IconName;
 
@@ -31,22 +34,44 @@ pub(crate) fn dialog_shell(width: f32, body: Div) -> Div {
         )
 }
 
-/// Right sidebar panel shell: host add/edit opens as a panel
-/// docked to the right edge (not a centered popup), with its
-/// own close affordance in the header the caller renders.
-pub(crate) fn side_panel_shell(body: Div) -> Div {
+/// Right sidebar panel shell (Termius Host Details pattern):
+/// a 400px full-height panel docked to the right edge over a
+/// light scrim, sliding in from the right. Clicking anywhere
+/// outside the panel closes it; clicks inside never reach the
+/// scrim. The header (with its close button) is the caller's.
+pub(crate) fn side_panel_shell(
+    body: Div,
+    on_close: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
+) -> Div {
     div()
         .absolute()
-        .top_0()
-        .right_0()
-        .bottom_0()
-        .w(px(440.))
-        .flex()
-        .flex_col()
-        .bg(rgb(popover()))
-        .border_l_1()
-        .border_color(stroke_strong())
-        .child(body.flex_1().min_h(px(0.)))
+        .inset_0()
+        .bg(scrim())
+        .occlude()
+        .on_mouse_down(MouseButton::Left, on_close)
+        .child(
+            div()
+                .id("host-form-side-panel")
+                .absolute()
+                .top_0()
+                .right_0()
+                .bottom_0()
+                .w(px(400.))
+                .flex()
+                .flex_col()
+                .bg(rgb(popover()))
+                .border_l_1()
+                .border_color(stroke_strong())
+                .shadow_lg()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(body.flex_1().min_h(px(0.)))
+                .with_animation(
+                    "host-form-side-panel-in",
+                    Animation::new(Duration::from_millis(motion::BASE))
+                        .with_easing(ease_out_quint()),
+                    |panel, delta| panel.right(px(-400.0 * (1.0 - delta))).opacity(delta),
+                ),
+        )
 }
 
 /// One labelled text field. The label is always visible; the placeholder is

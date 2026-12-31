@@ -144,6 +144,12 @@ pub enum SessionCmd {
         op: u64,
         remote_path: String,
     },
+    /// Editor Open button: stat the typed/selected path so a
+    /// directory becomes the workspace and a file opens.
+    EditorStat {
+        op: u64,
+        remote_path: String,
+    },
     /// In-app editor save: write the buffer back over SFTP
     /// (truncate-in-place, preserving mode/symlink target).
     EditorSave {
@@ -563,6 +569,11 @@ pub enum SessionEvent {
         path: String,
         result: Result<String, String>,
     },
+    EditorStatDone {
+        op: u64,
+        path: String,
+        result: Result<FileEntry, String>,
+    },
     /// In-app editor save finished (issue #123).
     EditorSaved {
         op: u64,
@@ -953,6 +964,12 @@ impl TermSession {
         let _ = self
             .cmd_tx
             .unbounded_send(SessionCmd::EditorLoad { op, remote_path });
+    }
+
+    pub fn editor_stat(&self, op: u64, remote_path: String) {
+        let _ = self
+            .cmd_tx
+            .unbounded_send(SessionCmd::EditorStat { op, remote_path });
     }
 
     pub fn editor_save(&self, op: u64, remote_path: String, contents: String) {
@@ -2034,6 +2051,31 @@ async fn run_session(
                         Err(message) => {
                             let _ = event_tx.unbounded_send(SessionEvent::EditorLoaded {
                                                                 op,
+                                path: remote_path,
+                                result: Err(message),
+                            });
+                        }
+                    }
+                }
+                Some(SessionCmd::EditorStat { op, remote_path }) => {
+                    match ensure_sftp(&connection, &mut sftp).await {
+                        Ok(client) => {
+                            let event_tx = event_tx.clone();
+                            tokio::spawn(async move {
+                                let result = client
+                                    .stat(&remote_path)
+                                    .await
+                                    .map_err(|e| e.user_message());
+                                let _ = event_tx.unbounded_send(SessionEvent::EditorStatDone {
+                                    op,
+                                    path: remote_path,
+                                    result,
+                                });
+                            });
+                        }
+                        Err(message) => {
+                            let _ = event_tx.unbounded_send(SessionEvent::EditorStatDone {
+                                op,
                                 path: remote_path,
                                 result: Err(message),
                             });

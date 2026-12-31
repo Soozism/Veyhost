@@ -77,6 +77,9 @@ pub struct AppearanceSettings {
     pub alert_cpu_percent: u8,
     pub alert_memory_percent: u8,
     pub alert_disk_percent: u8,
+    /// Stay signed in across restarts (device-local preference;
+    /// the secret itself lives in the OS credential store).
+    pub stay_signed_in: bool,
 }
 
 impl Default for AppearanceSettings {
@@ -95,6 +98,7 @@ impl Default for AppearanceSettings {
             alert_cpu_percent: 90,
             alert_memory_percent: 90,
             alert_disk_percent: 85,
+            stay_signed_in: true,
         }
     }
 }
@@ -175,6 +179,11 @@ impl AppearanceSettings {
                         settings.alert_disk_percent = v.clamp(50, 100);
                     }
                 }
+                "stay_signed_in" => match value {
+                    "on" | "true" | "1" => settings.stay_signed_in = true,
+                    "off" | "false" | "0" => settings.stay_signed_in = false,
+                    _ => {}
+                },
                 "window_x" => wx = value.parse().ok(),
                 "window_y" => wy = value.parse().ok(),
                 "window_w" => ww = value.parse().ok(),
@@ -224,7 +233,8 @@ impl AppearanceSettings {
              ui_scale={}\n\
              alert_cpu_percent={}\n\
              alert_memory_percent={}\n\
-             alert_disk_percent={}\n{window}",
+             alert_disk_percent={}\n\
+             stay_signed_in={}\n{window}",
             self.theme_pref.id(),
             self.preset.id(),
             self.terminal_scheme.id(),
@@ -237,6 +247,7 @@ impl AppearanceSettings {
             self.alert_cpu_percent,
             self.alert_memory_percent,
             self.alert_disk_percent,
+            if self.stay_signed_in { "on" } else { "off" },
         )
     }
 
@@ -294,6 +305,7 @@ mod tests {
             alert_cpu_percent: 80,
             alert_memory_percent: 75,
             alert_disk_percent: 70,
+            stay_signed_in: false,
             window: Some(WindowState {
                 x: -100.0,
                 y: 50.0,

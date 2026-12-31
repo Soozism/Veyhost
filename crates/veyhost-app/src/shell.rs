@@ -116,6 +116,8 @@ pub(crate) struct Shell {
     /// biometric slot (#103), so the gate offers that button
     /// without reading the file every frame.
     pub biometric_slot_present: bool,
+    /// Stay signed in across restarts on this device.
+    pub stay_signed_in: bool,
     pub gate_password: String,
     pub gate_confirm: String,
     pub gate_recovery_input: String,
@@ -596,7 +598,7 @@ impl Shell {
                             vault.data.settings.auto_lock_minutes,
                         )
                     {
-                        this.lock_vault();
+                        this.auto_lock_vault();
                         this.status_message = Some("Vault locked after inactivity".into());
                     }
                     // Files tab: make sure the shown host's panes are
@@ -1086,6 +1088,7 @@ impl Shell {
             vault_path,
             vault_exists,
             biometric_slot_present,
+            stay_signed_in: appearance.stay_signed_in,
             gate_password: String::new(),
             gate_confirm: String::new(),
             gate_recovery_input: String::new(),
@@ -1366,6 +1369,12 @@ impl Shell {
             })
             .unwrap_or(true)
         });
+        // Stay signed in: reopen unlocked from the OS credential
+        // store, no master password, until explicit lock/logout.
+        if shell.try_persistent_unlock() {
+            shell.status_message = Some("Vault unlocked (staying signed in)".into());
+            shell.after_unlock(window, cx);
+        }
         // Dev/screenshot affordance only: unlock a throwaway vault without
         // typing. Never set this for a real vault; the password is read
         // from the environment the user themselves launched with.
@@ -1441,6 +1450,7 @@ impl Shell {
             alert_cpu_percent: self.alert_cpu_percent,
             alert_memory_percent: self.alert_memory_percent,
             alert_disk_percent: self.alert_disk_percent,
+            stay_signed_in: self.stay_signed_in,
         }
     }
 
@@ -2033,7 +2043,26 @@ impl Shell {
         self.gate_show_recovery = false;
     }
 
+    /// Explicit lock = log out of this device: the persistent
+    /// session secret is deleted, so the next launch asks for
+    /// the master password again.
     pub fn lock_vault(&mut self) {
+        if self.vault.is_some() {
+            self.persistent_session_disable();
+            self.stay_signed_in = false;
+            self.save_appearance();
+        }
+        self.lock_vault_inner();
+    }
+
+    /// Auto-lock: same teardown, but the persistent session
+    /// survives — reopening the app (or the gate button)
+    /// unlocks without the master password.
+    pub fn auto_lock_vault(&mut self) {
+        self.lock_vault_inner();
+    }
+
+    fn lock_vault_inner(&mut self) {
         self.snippets_open = false;
         self.close_all_sessions();
         self.vault = None;
@@ -2523,7 +2552,7 @@ impl Shell {
         }
     }
 
-    fn after_unlock(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn after_unlock(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.vault_exists = true;
         self.gate_error = None;
         self.gate_busy = false;
@@ -2654,6 +2683,7 @@ impl Shell {
                         this.vault = Some(Box::new(vault));
                         this.recovery_to_show = recovery;
                         this.status_message = Some("Vault unlocked".into());
+                        this.arm_persistent_session();
                         this.after_unlock(window, cx);
                     }
                     Err(e) => {
@@ -2740,6 +2770,10 @@ impl Shell {
                 identity.map(|i| &i.auth),
                 Some(veyhost_core::AuthMethod::Password { .. })
             );
+            form.stored_password = match identity.map(|i| &i.auth) {
+                Some(veyhost_core::AuthMethod::Password { password }) => Some(password.clone()),
+                _ => None,
+            };
             form.jump_host_id = host.jump_host_ids.first().copied();
             form.proxy_url = host.proxy.as_ref().map(|p| p.to_url()).unwrap_or_default();
             form.agent_forwarding = host.agent_forwarding;
@@ -2858,7 +2892,12 @@ impl Shell {
                     ),
                 },
                 HostAuthMode::Password => {
-                    let password = form.password.clone();
+                    let password =
+                        if form.stored_password.as_deref() == Some(form.password.as_str()) {
+                            String::new()
+                        } else {
+                            form.password.clone()
+                        };
                     let has_stored = self
                         .vault
                         .as_ref()
@@ -4581,6 +4620,9 @@ impl Shell {
             }
             SessionEvent::EditorSaved { op, path, result } => {
                 self.on_editor_saved(op, path, result);
+            }
+            SessionEvent::EditorStatDone { op, path, result } => {
+                self.on_editor_stat(op, path, result);
             }
             SessionEvent::DockerSnapshot {
                 id,

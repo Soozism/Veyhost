@@ -82,6 +82,9 @@ pub(crate) struct EditorTabState {
     pub path_input: String,
     pub path_cursor: usize,
     pub path_focused: bool,
+    /// Open-button stat in flight (typed path kind unknown).
+    pub open_op: u64,
+    pub resolving: bool,
     /// Remote path of the in-app document (also while loading
     /// or after a refused load, so Retry names the file).
     pub open_path: Option<String>,
@@ -458,14 +461,7 @@ impl Shell {
                     }
                 }
                 "enter" => {
-                    let is_dir = self
-                        .files
-                        .get(&host_id)
-                        .is_some_and(|f| f.editor.path_input.trim().ends_with('/'));
-                    self.editor_open_path(host_id, is_dir);
-                    if !is_dir {
-                        self.editor_focus(window, cx);
-                    }
+                    self.editor_open_path(host_id);
                 }
                 _ => {
                     set_current_input_key(Some("editor-path-0".into()));
@@ -632,6 +628,7 @@ impl Shell {
             .unwrap_or_default();
         let path_cursor = files.map(|f| f.editor.path_cursor).unwrap_or(0);
         let path_focused = files.is_some_and(|f| f.editor.path_focused);
+        let resolving = files.is_some_and(|f| f.editor.resolving);
 
         let mut bar = div()
             .flex()
@@ -706,35 +703,23 @@ impl Shell {
                 })),
             )
             .child(
+                action_button(
+                    "editor-open",
+                    IconName::FolderOpen,
+                    if resolving { "Opening…" } else { "Open" },
+                    ButtonVariant::Primary,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.editor_open_path(host_id);
+                    cx.notify();
+                })),
+            )
+            .child(
                 div()
-                    .flex()
-                    .gap_2()
+                    .text_size(px(11.5))
+                    .text_color(rgb(text_faint()))
                     .child(
-                        action_button(
-                            "editor-open-file",
-                            IconName::FileCode,
-                            "Open file",
-                            ButtonVariant::Primary,
-                        )
-                        .on_click(cx.listener(
-                            move |this, _, window, cx| {
-                                this.editor_open_path(host_id, false);
-                                this.editor_focus(window, cx);
-                                cx.notify();
-                            },
-                        )),
-                    )
-                    .child(
-                        action_button(
-                            "editor-open-dir",
-                            IconName::FolderOpen,
-                            "Open directory",
-                            ButtonVariant::Secondary,
-                        )
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.editor_open_path(host_id, true);
-                            cx.notify();
-                        })),
+                        "Click an item to put its address above, then Open — or double-click it.",
                     ),
             )
             .child(caption("Workspace"))
@@ -763,17 +748,38 @@ impl Shell {
                     .hover(|el| el.bg(hover()))
                     .child(icon(IconName::FolderUp, 14., text_muted()))
                     .child("..")
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.files_go_up(host_id, PaneSide::Remote);
-                        if let Some(f) = this.files.get_mut(&host_id) {
-                            f.editor.workspace_dir = Some(f.remote.path.clone());
+                    .on_click(cx.listener(move |this, event: &gpui::ClickEvent, _, cx| {
+                        if event.click_count() >= 2 {
+                            this.files_go_up(host_id, PaneSide::Remote);
+                            if let Some(f) = this.files.get_mut(&host_id) {
+                                f.editor.workspace_dir = Some(f.remote.path.clone());
+                                f.editor.path_input = f.remote.path.clone();
+                                f.editor.path_cursor = f.editor.path_input.len();
+                            }
+                        } else if let Some(f) = this.files.get_mut(&host_id) {
+                            let parent = f
+                                .remote
+                                .path
+                                .rsplit_once('/')
+                                .map(|(p, _)| {
+                                    if p.is_empty() {
+                                        "/".into()
+                                    } else {
+                                        p.to_string()
+                                    }
+                                })
+                                .unwrap_or_else(|| "/".into());
+                            f.editor.path_input = parent;
+                            f.editor.path_cursor = f.editor.path_input.len();
+                            f.editor.error = None;
                         }
                         cx.notify();
                     })),
             );
         }
         for (index, entry) in entries.into_iter().enumerate() {
-            let is_open = open_path.as_deref() == Some(entry.path.as_str());
+            let is_open =
+                open_path.as_deref() == Some(entry.path.as_str()) || path_input == entry.path;
             let entry_click = entry.clone();
             tree = tree.child(
                 div()
@@ -802,23 +808,22 @@ impl Shell {
                         },
                     ))
                     .child(div().truncate().child(entry.name.clone()))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        if entry_click.is_dir() {
-                            this.files_navigate(
-                                host_id,
-                                PaneSide::Remote,
-                                entry_click.path.clone(),
-                            );
-                            if let Some(f) = this.files.get_mut(&host_id) {
-                                f.editor.workspace_dir = Some(entry_click.path.clone());
+                    .on_click(
+                        cx.listener(move |this, event: &gpui::ClickEvent, window, cx| {
+                            if event.click_count() >= 2 {
+                                this.editor_open_entry(host_id, &entry_click);
+                                if !entry_click.is_dir() {
+                                    this.editor_focus(window, cx);
+                                }
+                            } else if let Some(f) = this.files.get_mut(&host_id) {
+                                f.editor.path_input = entry_click.path.clone();
+                                f.editor.path_cursor = f.editor.path_input.len();
                                 f.editor.path_focused = false;
+                                f.editor.error = None;
                             }
-                        } else {
-                            this.editor_open(host_id, PaneSide::Remote, &entry_click);
-                            this.editor_focus(window, cx);
-                        }
-                        cx.notify();
-                    })),
+                            cx.notify();
+                        }),
+                    ),
             );
         }
         bar.child(scroll_area(
@@ -828,15 +833,54 @@ impl Shell {
         ))
     }
 
-    /// Open the typed path: a directory becomes the explorer
-    /// workspace; a file opens in the editor (edit + Ctrl+S).
-    pub(crate) fn editor_open_path(&mut self, host_id: Uuid, directory: bool) {
+    /// Open a known entry (double-click / resolved stat):
+    /// directory becomes the workspace, file opens for editing.
+    pub(crate) fn editor_open_entry(&mut self, host_id: Uuid, entry: &FileEntry) {
+        if let Some(f) = self.files.get_mut(&host_id) {
+            f.editor.path_input = entry.path.clone();
+            f.editor.path_cursor = f.editor.path_input.len();
+            f.editor.path_focused = false;
+            f.editor.error = None;
+            f.editor.resolving = false;
+        }
+        if entry.is_dir() {
+            if let Some(f) = self.files.get_mut(&host_id) {
+                f.editor.workspace_dir = Some(entry.path.clone());
+            }
+            self.files_navigate(host_id, PaneSide::Remote, entry.path.clone());
+        } else {
+            if let Some(parent) = entry.path.rsplit_once('/').map(|(p, _)| {
+                if p.is_empty() {
+                    "/".to_string()
+                } else {
+                    p.to_string()
+                }
+            }) {
+                if let Some(f) = self.files.get_mut(&host_id) {
+                    f.editor.workspace_dir = Some(parent.clone());
+                }
+                self.files_navigate(host_id, PaneSide::Remote, parent);
+            }
+            self.editor_open(host_id, PaneSide::Remote, entry);
+        }
+    }
+
+    /// Open button / Enter: resolve the address above (typed or
+    /// filled by clicking the tree). Known tree entries open
+    /// immediately; anything else is statted on the server so
+    /// file vs directory is never guessed.
+    pub(crate) fn editor_open_path(&mut self, host_id: Uuid) {
         let Some(files) = self.files.get_mut(&host_id) else {
             return;
         };
         let raw = files.editor.path_input.trim().to_string();
         if raw.is_empty() {
-            files.editor.error = Some("Type a file or directory path on the server first".into());
+            // Nothing typed: put the current directory address
+            // up and focus it, so Open never dead-ends.
+            files.editor.path_input = files.remote.path.clone();
+            files.editor.path_cursor = files.editor.path_input.len();
+            files.editor.path_focused = true;
+            files.editor.error = None;
             return;
         }
         let home = files.remote_home.clone().unwrap_or_else(|| "/".into());
@@ -849,16 +893,28 @@ impl Shell {
         } else {
             format!("{}/{raw}", files.remote.path.trim_end_matches('/'))
         };
+        let path = path.trim_end_matches('/').to_string();
+        let path = if path.is_empty() { "/".into() } else { path };
+        files.editor.path_input = path.clone();
+        files.editor.path_cursor = path.len();
         files.editor.path_focused = false;
-        if directory {
-            files.editor.workspace_dir = Some(path.clone());
-            files.editor.error = None;
-            self.files_navigate(host_id, PaneSide::Remote, path);
-        } else {
+        files.editor.error = None;
+        // Already in the current listing: kind is known.
+        if let Some(entry) = files
+            .remote
+            .entries
+            .iter()
+            .find(|e| e.path == path)
+            .cloned()
+        {
+            self.editor_open_entry(host_id, &entry);
+            return;
+        }
+        if path == files.remote.path {
             let entry = FileEntry {
                 name: veyhost_sftp::base_name_remote(&path),
-                path: path.clone(),
-                kind: veyhost_sftp::EntryKind::File,
+                path,
+                kind: veyhost_sftp::EntryKind::Dir,
                 link_to_dir: false,
                 link_target: None,
                 size: 0,
@@ -867,19 +923,52 @@ impl Shell {
                 uid: None,
                 gid: None,
             };
-            if let Some(parent) = path.rsplit_once('/').map(|(p, _)| {
-                if p.is_empty() {
-                    "/".to_string()
-                } else {
-                    p.to_string()
-                }
-            }) {
-                if let Some(f) = self.files.get_mut(&host_id) {
-                    f.editor.workspace_dir = Some(parent.clone());
-                }
-                self.files_navigate(host_id, PaneSide::Remote, parent);
+            self.editor_open_entry(host_id, &entry);
+            return;
+        }
+        let session_id = files.session_for(PaneSide::Remote);
+        let op = self.next_files_op();
+        if let Some(files) = self.files.get_mut(&host_id) {
+            files.editor.open_op = op;
+            files.editor.resolving = session_id.is_some();
+            if session_id.is_none() {
+                files.editor.error =
+                    Some("Not connected — connect to open files from the server".into());
             }
-            self.editor_open(host_id, PaneSide::Remote, &entry);
+        }
+        if let Some(session_id) = session_id
+            && let Some(session) = self.term_sessions.iter().find(|s| s.id == session_id)
+        {
+            session.editor_stat(op, path);
+        }
+    }
+
+    /// Stat result for the Open button.
+    pub(crate) fn on_editor_stat(
+        &mut self,
+        op: u64,
+        path: String,
+        result: Result<FileEntry, String>,
+    ) {
+        let Some(host_id) = self
+            .files
+            .iter()
+            .find(|(_, f)| f.editor.open_op == op && f.editor.resolving)
+            .map(|(id, _)| *id)
+        else {
+            return;
+        };
+        match result {
+            Ok(mut entry) => {
+                entry.path = path;
+                self.editor_open_entry(host_id, &entry);
+            }
+            Err(message) => {
+                if let Some(files) = self.files.get_mut(&host_id) {
+                    files.editor.resolving = false;
+                    files.editor.error = Some(message);
+                }
+            }
         }
     }
 

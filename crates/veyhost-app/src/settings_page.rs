@@ -950,7 +950,7 @@ impl Shell {
                     .text_size(px(scaled(type_scale::META)))
                     .text_color(rgb(text_muted()))
                     .child(format!(
-                        "Encrypted vault file: {}. Ctrl+L locks immediately. Re-unlock uses your master password or recovery key; Windows Hello / Touch ID unlock is not available yet, so no biometric copy of the vault key exists.",
+                        "Encrypted vault file: {}. You stay signed in across restarts until you lock (Ctrl+L), which logs this device out; the session secret lives in the OS credential store, never a plain file.",
                         self.vault_path.display()
                     )),
             )
@@ -962,39 +962,45 @@ impl Shell {
             )
             .child(
                 div()
+                    .id("settings-stay-signed-in")
+                    .role(Role::Button)
+                    .aria_label("Stay signed in on this device")
+                    .aria_selected(self.stay_signed_in)
                     .flex()
+                    .items_center()
                     .gap_2()
+                    .cursor_pointer()
+                    .text_size(px(scaled(type_scale::BODY)))
+                    .rounded(px(radius::CONTROL))
+                    .px_2()
+                    .py_1()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        let on = !this.stay_signed_in;
+                        this.set_stay_signed_in(on);
+                        cx.notify();
+                    }))
                     .child(
-                        action_button(
-                            "settings-biometric-enable",
-                            IconName::ShieldCheck,
-                            "Enable biometric unlock",
-                            ButtonVariant::Secondary,
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.biometric_enable();
-                            cx.notify();
-                        })),
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .size(px(18.))
+                            .rounded(px(5.))
+                            .border_1()
+                            .border_color(stroke_strong())
+                            .when(self.stay_signed_in, |el| {
+                                el.bg(rgb(accent_deep()))
+                                    .child(icon(IconName::Check, 13., on_accent()))
+                            }),
                     )
-                    .child(
-                        action_button(
-                            "settings-biometric-disable",
-                            IconName::Trash,
-                            "Remove biometric unlock",
-                            ButtonVariant::Secondary,
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.biometric_disable();
-                            cx.notify();
-                        })),
-                    ),
+                    .child("Stay signed in on this device"),
             )
             .child(
                 div().flex().child(
                     action_button(
                         "settings-lock-vault",
                         IconName::Lock,
-                        "Lock vault now",
+                        "Lock vault now (log out)",
                         ButtonVariant::Secondary,
                     )
                     .on_click(cx.listener(|this, _, _, cx| {
