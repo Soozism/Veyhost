@@ -71,6 +71,7 @@ mod ai_ui;
 mod biometric;
 mod charts;
 mod components;
+mod connect_progress;
 mod crash;
 mod distro;
 mod docker;

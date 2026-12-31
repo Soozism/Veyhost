@@ -225,7 +225,7 @@ pub(crate) struct Shell {
     pub chart_entities: [gpui::Entity<crate::charts::FlowChart>; 5],
     /// Connecting-screen progress entity: its sweep repaints
     /// only itself, never the whole shell (connect freeze fix).
-    pub connect_progress: [gpui::Entity<crate::terminal_workspace::ConnectProgress>;
+    pub connect_progress: [gpui::Entity<crate::connect_progress::ConnectProgress>;
         crate::terminal_workspace::MAX_PANES],
     /// Cached sorted process rows (issue #86, see monitor.rs).
     pub proc_rows_cache: RefCell<Option<crate::monitor::ProcRowsCache>>,
@@ -359,6 +359,12 @@ pub(crate) struct Shell {
     last_rec_clock: Option<u64>,
     pub next_session_id: u64,
     pub session_event_tx: mpsc::UnboundedSender<SessionEvent>,
+    /// Wakes the ticker out of its idle sleep (up to 5 s) when
+    /// new deadline-bearing work appears — a connect attempt
+    /// starting above all: the connecting screen's progress
+    /// entity is first synced by the ticker, so without a wake
+    /// the loading bar sat frozen until the sleep expired.
+    pub ticker_wake_tx: mpsc::UnboundedSender<()>,
     /// Host-key decisions waiting on the user, oldest first
     /// (issue #81: a queue, so simultaneous connects never
     /// overwrite each other's prompt).
@@ -535,15 +541,25 @@ impl Shell {
         // shell_idle::ticker_delay_ms for the policy. Chart flow
         // repaints on interpolation frames between 480 ms data
         // samples; reduced motion steps sample-to-sample.
+        let (ticker_wake_tx, mut ticker_wake_rx) = mpsc::unbounded::<()>();
         let ticker = cx.spawn_in(window, async move |this, cx| {
+            use futures::{FutureExt as _, StreamExt as _};
             loop {
                 let delay = match this.read_with(cx, |s, _| s.ticker_delay_ms()) {
                     Ok(delay) => delay,
                     Err(_) => return,
                 };
-                cx.background_executor()
-                    .timer(Duration::from_millis(delay))
-                    .await;
+                // Sleep until the next deadline OR a wake: work
+                // that appears mid-sleep (a connect attempt, a
+                // reconnect coming due) must not wait out an idle
+                // sleep chosen before it existed.
+                futures::select! {
+                    _ = cx.background_executor()
+                        .timer(Duration::from_millis(delay)).fuse() => {}
+                    _ = ticker_wake_rx.next().fuse() => {
+                        while ticker_wake_rx.try_recv().is_ok() {}
+                    }
+                }
                 let alive = this.update_in(cx, |this, window, cx| {
                     // Sync results from the Tokio runtime; periodic
                     // delta sync while signed in (offline-first: a
@@ -689,8 +705,10 @@ impl Shell {
                                     .find(|t| t.host_id == host_id && t.is_shell())
                                     .map(|t| t.id);
                                 match dropped {
-                                    Some(id) => this.reconnect_session(id, window, cx),
-                                    None => this.connect_host(host_id, window, cx),
+                                    Some(id) => this.reconnect_session_auto(id, window, cx),
+                                    None => {
+                                        this.connect_host_id(host_id, window, cx);
+                                    }
                                 }
                             }
                         }
@@ -1194,7 +1212,7 @@ impl Shell {
             monitors: HashMap::new(),
             chart_entities: std::array::from_fn(|_| cx.new(|_| crate::charts::FlowChart::new(38.))),
             connect_progress: std::array::from_fn(|_| {
-                cx.new(|_| crate::terminal_workspace::ConnectProgress::new())
+                cx.new(|_| crate::connect_progress::ConnectProgress::new())
             }),
             proc_rows_cache: RefCell::new(None),
             chart_scratch: Vec::new(),
@@ -1280,6 +1298,7 @@ impl Shell {
             last_rec_clock: None,
             next_session_id: 1,
             session_event_tx,
+            ticker_wake_tx,
             pending_host_keys: HostKeyQueue::default(),
             term_pane_focus,
             connect_pane_focus,
@@ -3419,10 +3438,23 @@ impl Shell {
         self.divider_drag = None;
     }
 
+    /// Interrupt the ticker's idle sleep so it recomputes its
+    /// deadlines now (connect attempts, session state changes,
+    /// pane swaps onto a connecting session).
+    pub(crate) fn wake_ticker(&self) {
+        let _ = self.ticker_wake_tx.unbounded_send(());
+    }
+
     /// Connect to a real host from the vault. Builds the hop chain
     /// (jump hosts first, target last) from vault records; every hop's
     /// pinned fingerprint travels with its parameters.
     pub fn connect_host(&mut self, host_id: Uuid, window: &mut Window, cx: &mut Context<Self>) {
+        // An explicit user connect earns a fresh auto-reconnect
+        // budget; the auto-reconnect path deliberately does not
+        // come through here, or a flapping host would reset its
+        // own counter every cycle and reopen forever.
+        self.reconnect_queue.retain(|(h, _, _)| *h != host_id);
+        self.reconnect_attempts.remove(&host_id);
         let _ = self.connect_host_with(host_id, window, cx, None);
     }
 
@@ -3535,6 +3567,7 @@ impl Shell {
                 self.host = i;
             }
             self.status_message = Some(format!("Connecting to {host_name}…"));
+            self.wake_ticker();
             self.reconcile_layout();
             if self.tab == Tab::Terminal {
                 self.focus_terminal_pane(window, cx);
@@ -3665,6 +3698,7 @@ impl Shell {
             self.host = i;
         }
         self.status_message = Some(format!("Connecting to {host_name}…"));
+        self.wake_ticker();
         self.reconcile_layout();
         if self.tab == Tab::Terminal {
             self.focus_terminal_pane(window, cx);
@@ -3867,10 +3901,32 @@ impl Shell {
         self.save_workspace();
     }
 
-    /// Reconnect: replace a dead session in place with a fresh
-    /// attempt to the same host (or a fresh local shell), keeping
-    /// tab order and the pane it occupied.
+    /// Manual reconnect (Start over / Reconnect button): fresh
+    /// auto-reconnect budget, like an explicit connect.
     pub fn reconnect_session(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(host_id) = self
+            .term_sessions
+            .iter()
+            .find(|t| t.id == id)
+            .map(|t| t.host_id)
+        {
+            self.reconnect_queue.retain(|(h, _, _)| *h != host_id);
+            self.reconnect_attempts.remove(&host_id);
+        }
+        self.reconnect_session_inner(id, window, cx);
+    }
+
+    /// Auto-reconnect: must NOT reset the attempt budget, or a
+    /// host whose shell drops seconds after connecting loops
+    /// open/close forever.
+    fn reconnect_session_auto(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        self.reconnect_session_inner(id, window, cx);
+    }
+
+    /// Replace a dead session in place with a fresh attempt to
+    /// the same host (or a fresh local shell), keeping tab order
+    /// and the pane it occupied.
+    fn reconnect_session_inner(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
         let Some(position) = self.term_sessions.iter().position(|t| t.id == id) else {
             return;
         };
@@ -3938,6 +3994,7 @@ impl Shell {
                 }
             }
             SessionEvent::Connected { id } => {
+                self.wake_ticker();
                 let host_id = self
                     .term_sessions
                     .iter()
@@ -3973,7 +4030,12 @@ impl Shell {
                 }
                 if let Some(host_id) = host_id {
                     self.reconnect_queue.retain(|(h, _, _)| *h != host_id);
-                    self.reconnect_attempts.remove(&host_id);
+                    // Attempts are NOT reset here: a shell that
+                    // connects and drops seconds later is flapping,
+                    // and resetting on every Connected made the
+                    // terminal reopen forever. The budget resets
+                    // after a stable connection (see Closed), a
+                    // clean exit, or an explicit user connect.
                     self.tunnels_auto_start(host_id, id);
                     self.audit(
                         veyhost_core::resilience::AuditAction::Connect,
@@ -4250,7 +4312,7 @@ impl Shell {
                 // Auto-reconnect: only for shell sessions that were
                 // connected and dropped (reason present), bounded by
                 // ReconnectPolicy; user-initiated close has no reason.
-                let dropped_host = self
+                let dropped = self
                     .term_sessions
                     .iter()
                     .find(|t| {
@@ -4259,17 +4321,50 @@ impl Shell {
                             && t.state == SessionState::Connected
                             && reason.is_some()
                     })
-                    .map(|t| t.host_id);
-                if let Some(host_id) = dropped_host {
-                    let attempt = {
-                        let entry = self.reconnect_attempts.entry(host_id).or_insert(0);
-                        *entry += 1;
-                        *entry
-                    };
+                    .map(|t| {
+                        (
+                            t.host_id,
+                            t.connected_at.map(|at| at.elapsed()).unwrap_or_default(),
+                            t.exit_status == Some(0),
+                        )
+                    });
+                if let Some((host_id, connected_for, clean_exit)) = dropped {
+                    // Stability-gated budget (see
+                    // resilience::next_reconnect_attempt): brief
+                    // connections count toward exhaustion, a clean
+                    // shell exit never reopens, and only a stable
+                    // connection earns a fresh budget. Queue one
+                    // entry per host at most.
                     let policy = veyhost_core::resilience::ReconnectPolicy::default();
-                    if let Some(delay) = policy.delay_for_attempt(attempt) {
-                        self.reconnect_queue
-                            .push((host_id, attempt, Instant::now() + delay));
+                    let previous = self.reconnect_attempts.get(&host_id).copied().unwrap_or(0);
+                    match veyhost_core::resilience::next_reconnect_attempt(
+                        &policy,
+                        previous,
+                        connected_for,
+                        clean_exit,
+                    ) {
+                        Some((attempt, delay)) => {
+                            self.reconnect_attempts.insert(host_id, attempt);
+                            if !self.reconnect_queue.iter().any(|(h, _, _)| *h == host_id) {
+                                self.reconnect_queue.push((
+                                    host_id,
+                                    attempt,
+                                    Instant::now() + delay,
+                                ));
+                            }
+                            self.wake_ticker();
+                        }
+                        None => {
+                            // Clean exit or exhausted: no pending
+                            // reopen, and the next explicit connect
+                            // starts fresh either way.
+                            self.reconnect_queue.retain(|(h, _, _)| *h != host_id);
+                            if clean_exit
+                                || connected_for >= veyhost_core::resilience::RECONNECT_STABLE_AFTER
+                            {
+                                self.reconnect_attempts.remove(&host_id);
+                            }
+                        }
                     }
                     // Tunnels on this host died with the connection.
                     let dead_rules: Vec<Uuid> = self
@@ -4318,6 +4413,7 @@ impl Shell {
                 self.release_snippet_runs(id);
             }
             SessionEvent::Failed { id, message } => {
+                self.wake_ticker();
                 self.finalize_recording(id);
                 if let Some(session) = self
                     .term_sessions
@@ -4868,12 +4964,10 @@ impl Shell {
                     .is_some_and(|m| m.state == MonitorState::Live),
             // Connecting-screen progress line (issue #119):
             // 10 fps is plenty for a progress segment.
-            connecting_animating: !self.reduced_motion
-                && self.tab == Tab::Terminal
-                && self
-                    .term_sessions
-                    .iter()
-                    .any(|t| t.is_shell() && t.state == SessionState::Connecting),
+            // The progress entity animates itself; the ticker
+            // only syncs its discrete state (woken on connect /
+            // connected / failed), so no 10 fps shell wakeups.
+            connecting_animating: false,
             drain_busy: self.sync_pending
                 || self.sync_ui.busy
                 || self.ai_ui.busy

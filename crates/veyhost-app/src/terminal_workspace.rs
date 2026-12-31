@@ -29,9 +29,7 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::Instant;
 
-use gpui::{
-    Context, Div, Render, Role, SharedString, Stateful, Window, canvas, div, prelude::*, px, rgb,
-};
+use gpui::{Context, Div, Role, SharedString, Stateful, Window, canvas, div, prelude::*, px, rgb};
 use gpui_kit_assets::IconName;
 use veyhost_terminal::cast::{Cast, CastHeader, CastPlayer, CastRecorder};
 
@@ -45,109 +43,6 @@ use crate::theme::*;
 /// to read and the focus-handle pool would need to grow. Splitting
 /// past the cap says so instead of silently doing nothing.
 pub(crate) const MAX_PANES: usize = 16;
-
-/// Connecting-screen progress as its own GPUI entity.
-///
-/// The sweep animation used to `cx.notify()` the whole shell at
-/// 10 fps for the entire connect attempt: every frame rebuilt
-/// the sidebar, tab bar and workspace just to move a 3 px bar,
-/// and on Windows (glass/acrylic, debug profile) one such frame
-/// could exceed the 100 ms tick, starving input — the window
-/// felt frozen until the connection landed. Like the monitor
-/// charts (issue #86), only this entity repaints now; the shell
-/// re-renders on real state changes (log lines, connected,
-/// failed) and user input.
-pub(crate) struct ConnectProgress {
-    started: Option<Instant>,
-    failed: bool,
-    reduced_motion: bool,
-}
-
-impl ConnectProgress {
-    pub(crate) fn new() -> Self {
-        Self {
-            started: None,
-            failed: false,
-            reduced_motion: false,
-        }
-    }
-
-    /// Sync from the session being shown; notify only on change
-    /// of the discrete state (the ticker calls this at frame
-    /// cadence while connecting, and the sweep itself is derived
-    /// from `started` at render time).
-    pub(crate) fn sync(
-        &mut self,
-        started: Option<Instant>,
-        failed: bool,
-        reduced_motion: bool,
-        cx: &mut Context<Self>,
-    ) {
-        let changed = self.started != started
-            || self.failed != failed
-            || self.reduced_motion != reduced_motion;
-        self.started = started;
-        self.failed = failed;
-        self.reduced_motion = reduced_motion;
-        if changed || (started.is_some() && !failed && !reduced_motion) {
-            cx.notify();
-        }
-    }
-}
-
-impl Render for ConnectProgress {
-    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        let elapsed = self
-            .started
-            .map(|at| at.elapsed().as_secs_f32())
-            .unwrap_or(0.0);
-        let (seg_left, seg_width) =
-            connect_progress_segment(elapsed, self.reduced_motion, self.failed);
-        let accent_color = if self.failed { danger() } else { accent() };
-        div()
-            .flex()
-            .flex_col()
-            .items_center()
-            .gap_3()
-            .w_full()
-            .child(
-                div()
-                    .text_size(px(scaled(type_scale::BODY)))
-                    .text_color(rgb(if self.failed {
-                        danger()
-                    } else {
-                        text_secondary()
-                    }))
-                    .child(if self.failed {
-                        "Connection failed".to_string()
-                    } else if elapsed >= 1.0 {
-                        format!("Connecting\u{2026} {elapsed:.0}s")
-                    } else {
-                        "Connecting\u{2026}".to_string()
-                    }),
-            )
-            .child(
-                div()
-                    .relative()
-                    .w_full()
-                    .max_w(px(420.))
-                    .h(px(3.))
-                    .rounded_full()
-                    .bg(pressed())
-                    .overflow_hidden()
-                    .child(
-                        div()
-                            .absolute()
-                            .left(gpui::relative(seg_left))
-                            .top(px(0.))
-                            .w(gpui::relative(seg_width))
-                            .h_full()
-                            .rounded_full()
-                            .bg(rgb(accent_color)),
-                    ),
-            )
-    }
-}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum SplitDir {
@@ -496,6 +391,10 @@ impl Shell {
         if self.term_search_open {
             self.apply_search();
         }
+        // The ticker may be in its idle sleep; a pane swap onto a
+        // connecting session must sync its progress entity now,
+        // not up to 5 s later.
+        self.wake_ticker();
     }
 
     // ---------- local terminal & splits ----------
@@ -2255,31 +2154,6 @@ fn trim_speed(speed: f64) -> String {
     }
 }
 
-/// Connecting-screen progress segment (issue #119): `(left,
-/// width)` as track fractions. Connecting sweeps a 35% segment
-/// back and forth on a 1.4 s cycle; reduced motion parks it at
-/// the start; failure fills the track.
-pub(crate) fn connect_progress_segment(
-    elapsed_secs: f32,
-    reduced_motion: bool,
-    failed: bool,
-) -> (f32, f32) {
-    const WIDTH: f32 = 0.35;
-    if failed {
-        return (0.0, 1.0);
-    }
-    if reduced_motion {
-        return (0.0, WIDTH);
-    }
-    let phase = (elapsed_secs.max(0.0) % 1.4) / 1.4;
-    let triangle = if phase < 0.5 {
-        phase * 2.0
-    } else {
-        2.0 - phase * 2.0
-    };
-    (triangle * (1.0 - WIDTH), WIDTH)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2349,19 +2223,5 @@ mod tests {
         assert_eq!(fmt_clock(0.0), "0:00");
         assert_eq!(fmt_clock(65.9), "1:05");
         assert_eq!(fmt_clock(3600.0), "60:00");
-    }
-
-    #[test]
-    fn connect_progress_segment_sweeps_parks_and_fills() {
-        // Start of cycle: segment at the left edge.
-        assert_eq!(connect_progress_segment(0.0, false, false), (0.0, 0.35));
-        // Half cycle: segment at the right edge, never past it.
-        let (left, width) = connect_progress_segment(0.7, false, false);
-        assert!((left + width - 1.0).abs() < 0.001, "{left}+{width}");
-        // Full cycle wraps back to the start.
-        assert_eq!(connect_progress_segment(1.4, false, false), (0.0, 0.35));
-        // Reduced motion parks; failure fills the track.
-        assert_eq!(connect_progress_segment(9.9, true, false), (0.0, 0.35));
-        assert_eq!(connect_progress_segment(9.9, false, true), (0.0, 1.0));
     }
 }

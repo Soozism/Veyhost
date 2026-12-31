@@ -51,6 +51,43 @@ impl ReconnectPolicy {
     }
 }
 
+/// How long a connection must stay up before it counts as stable
+/// and earns a fresh reconnect budget. A shell that connects and
+/// drops again inside this window is flapping: counting it as a
+/// success reset the attempt counter on every cycle, so the
+/// terminal reopened forever (connect -> close -> reconnect ->
+/// connect ...) and the policy bound never engaged.
+pub const RECONNECT_STABLE_AFTER: Duration = Duration::from_secs(30);
+
+/// Decide the next auto-reconnect after a dropped shell session.
+///
+/// `previous_attempts` is the consecutive-attempt count so far,
+/// `connected_for` how long this session stayed connected, and
+/// `clean_exit` whether the shell exited with status 0 (the user
+/// typed `exit`, or a startup command finished — reopening that
+/// terminal unasked is the open/close loop users reported).
+/// Returns the new attempt number and its delay, or `None` when
+/// no auto-reconnect should happen.
+pub fn next_reconnect_attempt(
+    policy: &ReconnectPolicy,
+    previous_attempts: u32,
+    connected_for: Duration,
+    clean_exit: bool,
+) -> Option<(u32, Duration)> {
+    if clean_exit {
+        return None;
+    }
+    let base = if connected_for >= RECONNECT_STABLE_AFTER {
+        0
+    } else {
+        previous_attempts
+    };
+    let attempt = base.saturating_add(1);
+    policy
+        .delay_for_attempt(attempt)
+        .map(|delay| (attempt, delay))
+}
+
 /// Filter a saved workspace down to tabs whose hosts still exist,
 /// clamping the active index. Returns `None` when nothing remains,
 /// so restore never opens an empty ghost workspace.
@@ -271,6 +308,38 @@ mod tests {
             max_attempts: 10,
         };
         assert_eq!(capped.delay_for_attempt(4), Some(Duration::from_secs(30)));
+    }
+
+    #[test]
+    fn flapping_terminal_exhausts_reconnect_budget() {
+        // Simulated disconnect/reconnect cycles: the shell
+        // connects, drops two seconds later, auto-reconnects,
+        // drops again... The budget must exhaust instead of
+        // resetting on every brief Connected.
+        let policy = ReconnectPolicy::default();
+        let mut attempts = 0;
+        let mut reconnects = 0;
+        for _ in 0..20 {
+            match next_reconnect_attempt(&policy, attempts, Duration::from_secs(2), false) {
+                Some((attempt, _)) => {
+                    attempts = attempt;
+                    reconnects += 1;
+                }
+                None => break,
+            }
+        }
+        assert_eq!(reconnects, policy.max_attempts);
+        // A clean shell exit never auto-reopens.
+        assert_eq!(
+            next_reconnect_attempt(&policy, 0, Duration::from_secs(2), true),
+            None
+        );
+        // A long-lived connection that finally drops earns a
+        // fresh budget starting at attempt 1.
+        assert_eq!(
+            next_reconnect_attempt(&policy, 5, Duration::from_secs(3600), false),
+            Some((1, Duration::from_secs(1)))
+        );
     }
 
     #[test]
