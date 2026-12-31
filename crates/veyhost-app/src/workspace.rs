@@ -1,7 +1,7 @@
 //! Host workspace: header, segmented tabs, real tab content
 //! and the honest empty state.
 
-use gpui::{Context, Div, FontWeight, Role, SharedString, div, prelude::*, px, rgb};
+use gpui::{Context, Div, FontWeight, Role, SharedString, Stateful, div, prelude::*, px, rgb};
 use gpui_kit_assets::IconName;
 
 use crate::components::*;
@@ -17,7 +17,7 @@ impl Shell {
         // host-based (issue #5).
         if self.tab == Tab::Terminal
             && (!self.layout_leaves().is_empty() || self.replay.is_some())
-            && (self.host().is_none()
+            && (self.selected_host_id().is_none()
                 || self
                     .active_session()
                     .is_some_and(|session| session.is_local()))
@@ -63,7 +63,7 @@ impl Shell {
                 )
                 .child(
                     div()
-                        .text_size(px(type_scale::BODY))
+                        .text_size(px(scaled(type_scale::BODY)))
                         .text_color(rgb(text_muted()))
                         .child("Hosts, keys and snippets live in your encrypted vault and sync across devices."),
                 )
@@ -83,7 +83,7 @@ impl Shell {
                             action_button(
                                 "empty-local-terminal",
                                 IconName::SquareTerminal,
-                                "Local terminal",
+                                self.t("Local terminal"),
                                 ButtonVariant::Secondary,
                             )
                             .on_click(cx.listener(|this, _, window, cx| {
@@ -98,7 +98,7 @@ impl Shell {
                             )
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.status_message =
-                                    Some("ssh config import arrives with issue #2".into());
+                                    Some("SSH config import is not available yet".into());
                                 cx.notify();
                             })),
                         )
@@ -108,27 +108,28 @@ impl Shell {
         self.real_host_workspace(cx, &host)
     }
 
-    /// Segmented workspace tabs (Fluent pill group). Focus handles
-    /// follow the canonical TABS order so Ctrl+1..7 and Tab order
-    /// agree.
+    /// Workspace section tabs: one underline row (issue #70 —
+    /// session chips in the title bar are layer one, these
+    /// underlined sections layer two, and in-view sub-views are
+    /// plain text toggles; no pill-in-pill nesting). Focus
+    /// handles follow the canonical TABS order so Ctrl+1..8 and
+    /// Tab order agree.
     pub(crate) fn segmented_tabs(
         &self,
         cx: &mut Context<Self>,
         tabs: &[(Tab, &'static str, IconName)],
-    ) -> Div {
+    ) -> Stateful<Div> {
         let mut segmented = div()
+            .id("workspace-tabs")
+            .role(Role::TabList)
+            .aria_label("Workspace sections")
             .flex()
             .items_center()
-            .gap_1()
-            .p_1()
-            .rounded(px(10.))
-            .bg(rgb(inset()))
-            .border_1()
-            .border_color(stroke());
-        // All seven sections always render (there is no right
+            .gap_1();
+        // All eight sections always render (there is no right
         // rail to carry Services/Logs/Network); on a narrow
         // window the pills tighten instead of dropping tabs.
-        let compact = self.viewport_w < 1320.0;
+        let compact = self.viewport_w < breakpoints::MEDIUM;
         for (tab, label, ic) in tabs {
             let (tab, label, ic) = (*tab, *label, *ic);
             let active = tab == self.tab;
@@ -137,13 +138,14 @@ impl Shell {
                 div()
                     .id(("workspace-tab", focus_index))
                     .role(Role::Tab)
-                    .aria_label(label)
+                    .aria_selected(active)
+                    .aria_keyshortcuts(SharedString::from(format!("Ctrl+{}", focus_index + 1)))
+                    .aria_label(self.t(label))
                     .flex()
                     .items_center()
                     .gap_2()
                     .px(px(if compact { 8. } else { 12. }))
-                    .py(px(6.))
-                    .rounded(px(7.))
+                    .py(px(7.))
                     .cursor_pointer()
                     .text_size(px(12.5))
                     .font_weight(if active {
@@ -152,12 +154,13 @@ impl Shell {
                         FontWeight::NORMAL
                     })
                     .text_color(rgb(if active { text() } else { text_muted() }))
-                    .when(active, |el| {
-                        el.bg(rgb(raised()))
-                            .border_1()
-                            .border_color(stroke_strong())
+                    .border_b_2()
+                    .border_color(if active {
+                        rgb(accent())
+                    } else {
+                        tint(accent(), 0.0)
                     })
-                    .hover(|el| el.bg(rgb(surface())))
+                    .hover(|el| el.bg(hover()))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.tab = tab;
                         if tab == Tab::Files
@@ -175,10 +178,18 @@ impl Shell {
                         {
                             this.ensure_ops(host_id);
                         }
+                        if tab == Tab::Ops
+                            && let Some(host_id) = this.ops_host_id()
+                        {
+                            this.ensure_ops_center(host_id);
+                        }
+                        if tab == Tab::Monitor {
+                            this.reconcile_monitor_cadence();
+                        }
                         cx.notify();
                     }))
                     .child(icon(ic, 15., if active { accent() } else { text_muted() }))
-                    .child(label),
+                    .child(self.t(label)),
                 &self.tab_focus[focus_index],
             ));
         }
@@ -188,23 +199,20 @@ impl Shell {
     /// Honest placeholder for a real-host tab whose issue has not
     /// landed yet. No sample data, ever.
     fn real_tab_placeholder(&self, cx: &mut Context<Self>) -> Div {
-        let (title, body, issue, ic) = match self.tab {
+        let (title, body, ic) = match self.tab {
             Tab::Files => (
                 "Files",
                 "Dual-pane SFTP over this host's SSH connection.",
-                "Issue #6",
                 IconName::Folder,
             ),
             Tab::Docker => (
                 "Docker",
-                "Containers over the Docker/Podman socket forwarded through SSH (issue #16).",
-                "Issue #16",
+                "Containers over the Docker/Podman socket forwarded through SSH.",
                 IconName::Container,
             ),
             _ => (
                 "Terminal",
                 "The real SSH terminal for this host.",
-                "Issues #4/#5",
                 IconName::SquareTerminal,
             ),
         };
@@ -227,12 +235,11 @@ impl Shell {
             .child(
                 div()
                     .max_w(px(480.))
-                    .text_size(px(type_scale::BODY))
+                    .text_size(px(scaled(type_scale::BODY)))
                     .text_color(rgb(text_muted()))
                     .text_center()
                     .child(body),
             )
-            .child(chip(issue, info()))
             .child(
                 div()
                     .flex()
@@ -290,7 +297,14 @@ impl Shell {
         let active = self
             .active_session()
             .filter(|s| Some(s.host_id) == host_id)
-            .or_else(|| sessions.last().copied());
+            .or_else(|| {
+                sessions
+                    .iter()
+                    .rev()
+                    .find(|s| s.is_live())
+                    .copied()
+                    .or_else(|| sessions.last().copied())
+            });
         let state_chip = match active.map(|s| &s.state) {
             Some(crate::session::SessionState::Connected) => chip("● Connected", success()),
             Some(crate::session::SessionState::Connecting) => chip("◐ Connecting", warning()),
@@ -318,7 +332,10 @@ impl Shell {
             return match self.tab {
                 Tab::Terminal => match active {
                     Some(session) => page.child(self.terminal_with_banner(cx, session, true)),
-                    None if !self.layout_leaves().is_empty() || self.replay.is_some() => {
+                    // Replay is host-independent; a leftover split
+                    // layout is not — it belongs to another host and
+                    // must never render under this host's header.
+                    None if self.replay.is_some() => {
                         page.child(self.terminal_workspace_view(cx, true))
                     }
                     // No session: details + Connect full-area, so
@@ -345,7 +362,7 @@ impl Shell {
                                         action_button(
                                             "focus-terminal-connect",
                                             IconName::SquareTerminal,
-                                            "Connect",
+                                            self.t("Connect"),
                                             ButtonVariant::Primary,
                                         )
                                         .on_click(
@@ -375,7 +392,7 @@ impl Shell {
                     action_button(
                         "real-header-disconnect",
                         IconName::Power,
-                        "Disconnect",
+                        self.t("Disconnect"),
                         ButtonVariant::Secondary,
                     )
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -388,7 +405,7 @@ impl Shell {
                     action_button(
                         "real-header-reconnect",
                         IconName::RefreshCw,
-                        "Reconnect",
+                        self.t("Reconnect"),
                         ButtonVariant::Primary,
                     )
                     .on_click(cx.listener(move |this, _, window, cx| {
@@ -402,11 +419,11 @@ impl Shell {
                     action_button(
                         "real-header-new-session",
                         IconName::Plus,
-                        "New session",
+                        self.t("New session"),
                         ButtonVariant::Secondary,
                     )
                     .on_click(cx.listener(move |this, _, window, cx| {
-                        this.connect_host(host_id, window, cx);
+                        this.connect_new_session(host_id, window, cx);
                         cx.notify();
                     })),
                 );
@@ -416,7 +433,7 @@ impl Shell {
                 action_button(
                     "real-header-connect",
                     IconName::SquareTerminal,
-                    "Connect",
+                    self.t("Connect"),
                     ButtonVariant::Primary,
                 )
                 .on_click(cx.listener(move |this, _, window, cx| {
@@ -451,14 +468,15 @@ impl Shell {
         {
             let inspector_open = self.inspector_open_for_tab();
             let label = if inspector_open {
-                "Hide inspector"
+                self.t("Hide inspector")
             } else {
-                "Show inspector"
+                self.t("Show inspector")
             };
             header_actions = header_actions.child(focus_ring(
                 div()
                     .id("workspace-inspector-toggle")
                     .role(Role::Button)
+                    .aria_expanded(inspector_open)
                     .aria_label(label)
                     .tooltip(tooltip_view(SharedString::from(label)))
                     .flex()
@@ -471,7 +489,7 @@ impl Shell {
                     .bg(rgb(surface()))
                     .border_1()
                     .border_color(stroke())
-                    .text_size(px(type_scale::META))
+                    .text_size(px(scaled(type_scale::META)))
                     .text_color(rgb(text_secondary()))
                     .when(inspector_open, |el| el.bg(selection()))
                     .hover(|el| el.bg(rgb(raised())))
@@ -489,22 +507,23 @@ impl Shell {
                             text_secondary()
                         },
                     ))
-                    .child("Inspector"),
+                    .child(self.t("Inspector")),
                 &self.inspector_toggle_focus,
             ));
         }
-        // Edit/Delete also live in the inspector; in the header
-        // they only appear when the window is wide enough that
-        // they cannot clip against it (seen at 1460px, issue 2).
+        // Edit/Delete live in the inspector; the header carries
+        // them only while the inspector is closed, so the same
+        // actions never render twice (issue #71).
         if let Some(host_id) = host_id
-            && self.viewport_w >= 1680.0
+            && !self.inspector_open_for_tab()
+            && self.viewport_w >= breakpoints::MEDIUM
         {
             header_actions = header_actions
                 .child(
                     action_button(
                         "real-header-edit-host",
                         IconName::Pencil,
-                        "Edit host",
+                        self.t("Edit host"),
                         ButtonVariant::Secondary,
                     )
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -516,7 +535,7 @@ impl Shell {
                     action_button(
                         "real-header-delete-host",
                         IconName::Trash,
-                        "Delete host",
+                        self.t("Delete host"),
                         ButtonVariant::Danger,
                     )
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -610,7 +629,7 @@ impl Shell {
             );
 
         // All seven workspace sections in the sub-tabs at every
-        // width (there is no right rail); Ctrl+1..7 mirrors
+        // width (there is no right rail); Ctrl+1..8 mirrors
         // them and the focus switcher covers the four focus
         // views. Narrow windows tighten the pills (see
         // `segmented_tabs`) instead of dropping sections.
@@ -619,7 +638,8 @@ impl Shell {
             div()
                 .flex()
                 .px_5()
-                .pb_3()
+                .border_b_1()
+                .border_color(stroke())
                 .child(self.segmented_tabs(cx, segmented)),
         );
         match self.tab {
@@ -629,6 +649,7 @@ impl Shell {
             Tab::Services => return page.child(self.real_services_view(cx, host)),
             Tab::Logs => return page.child(self.real_logs_view(cx, host)),
             Tab::Network => return page.child(self.real_network_view(cx, host)),
+            Tab::Ops => return page.child(self.ops_center_view(cx, host)),
             Tab::Terminal => {}
         }
 
@@ -638,7 +659,7 @@ impl Shell {
         if let Some(session) = active {
             return page.child(self.terminal_with_banner(cx, session, false));
         }
-        if !self.layout_leaves().is_empty() || self.replay.is_some() {
+        if self.replay.is_some() {
             return page.child(self.terminal_workspace_view(cx, false));
         }
 
@@ -659,7 +680,7 @@ impl Shell {
                 .gap_3()
                 .px_4()
                 .py(px(8.))
-                .text_size(px(type_scale::BODY))
+                .text_size(px(scaled(type_scale::BODY)))
                 .child(div().text_color(rgb(text_muted())).child(label))
                 .child(div().font_weight(FontWeight::MEDIUM).child(value))
         };
@@ -708,7 +729,7 @@ impl Shell {
                         .gap_3()
                         .px_4()
                         .py(px(8.))
-                        .text_size(px(type_scale::BODY))
+                        .text_size(px(scaled(type_scale::BODY)))
                         .child(
                             div()
                                 .flex()
@@ -758,7 +779,7 @@ impl Shell {
                     .gap_2()
                     .px_4()
                     .py_2()
-                    .text_size(px(type_scale::META))
+                    .text_size(px(scaled(type_scale::META)))
                     .text_color(rgb(warning()))
                     .child(icon(IconName::TriangleAlert, 14., warning()))
                     .child(
@@ -776,13 +797,13 @@ impl Shell {
                 .p_4()
                 .child(
                     div()
-                        .text_size(px(type_scale::BODY_STRONG))
+                        .text_size(px(scaled(type_scale::BODY_STRONG)))
                         .font_weight(FontWeight::SEMIBOLD)
                         .child("What happens next"),
                 )
                 .child(
                     div()
-                        .text_size(px(type_scale::BODY))
+                        .text_size(px(scaled(type_scale::BODY)))
                         .text_color(rgb(text_muted()))
                         .child(
                             "Connect opens a real SSH terminal and starts agentless monitoring over the same connection — nothing is installed on the server. Files is a dual-pane SFTP manager, Docker forwards the daemon socket through SSH, and Services, Logs and Network read systemd, the journal and the network state over exec channels; nothing here is simulated.",
