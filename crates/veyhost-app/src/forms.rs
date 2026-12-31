@@ -8,15 +8,14 @@
 //! wired to the encrypted store or labelled with its issue number. Dialogs
 //! grow from the center over a scrim; keyboard actions never animate.
 
-use gpui::{Context, Div, ElementId, FontWeight, Role, SharedString, div, prelude::*, px, rgb};
+use gpui::{Context, Div, FontWeight, Role, SharedString, div, prelude::*, px, rgb};
 use gpui_kit_assets::IconName;
 use uuid::Uuid;
-use veyhost_store::{
-    auth_label, identity_certificate_info, identity_public_key, identity_security_key_info,
-};
+use veyhost_store::auth_label;
+use zeroize::Zeroize;
 
 use crate::components::*;
-use crate::shell::{Confirm, Shell};
+use crate::shell::Shell;
 use crate::theme::*;
 
 /// How the host authenticates, chosen in the form's Authentication
@@ -63,13 +62,40 @@ pub(crate) struct HostForm {
     /// keep/fork/detach baseline for inline credentials.
     pub original_identity_id: Option<Uuid>,
     pub password: String,
+    /// Edit mode: a password is already stored in the vault;
+    /// the field shows masked bullets so it never looks empty
+    /// (empty typed value = keep the stored password).
+    pub has_stored_password: bool,
+    /// The stored password itself (edit mode), so the eye
+    /// toggle can reveal it; zeroized on drop. Empty typed
+    /// value still means "keep stored" on submit.
+    pub stored_password: Option<String>,
     pub show_password: bool,
     pub key_path: String,
     pub key_text: String,
     pub key_passphrase: String,
     pub show_passphrase: bool,
+    /// Read-only host mode (issues #25/#103): destructive
+    /// operations, terminal input and snippet runs are refused
+    /// before any server call.
+    pub read_only: bool,
     /// Public key of a just-generated inline key, shown after save.
     pub generated_public: Option<String>,
+    /// Jump host (issue #97): first hop; None = direct.
+    pub jump_host_id: Option<Uuid>,
+    /// Proxy URL field (index 10): socks5:// or http://, may
+    /// carry credentials, so it is masked and zeroized on drop.
+    pub proxy_url: String,
+    /// Explicit agent forwarding, default off (issue #97).
+    pub agent_forwarding: bool,
+    /// Session transport (issue #104).
+    pub protocol: veyhost_core::HostProtocol,
+    /// Serial device field (index 11) + baud field (index 12).
+    pub serial_device: String,
+    pub serial_baud: String,
+    /// X11 forwarding toggles (issue #104), SSH only.
+    pub x11_forwarding: bool,
+    pub x11_trusted: bool,
     pub error: Option<String>,
 }
 
@@ -93,12 +119,23 @@ impl HostForm {
             identity_id: None,
             original_identity_id: None,
             password: String::new(),
+            has_stored_password: false,
+            stored_password: None,
             show_password: false,
             key_path: String::new(),
             key_text: String::new(),
             key_passphrase: String::new(),
             show_passphrase: false,
+            read_only: false,
             generated_public: None,
+            jump_host_id: None,
+            proxy_url: String::new(),
+            agent_forwarding: false,
+            protocol: veyhost_core::HostProtocol::Ssh,
+            serial_device: String::new(),
+            serial_baud: "115200".into(),
+            x11_forwarding: false,
+            x11_trusted: false,
             error: None,
         }
     }
@@ -115,6 +152,10 @@ impl HostForm {
             },
             HostAuthMode::Identity | HostAuthMode::None => {}
         }
+        fields.push(10); // proxy URL, always visible
+        if self.protocol == veyhost_core::HostProtocol::Serial {
+            fields.extend([11, 12]);
+        }
         fields
     }
 
@@ -125,8 +166,26 @@ impl HostForm {
             7 => Some(&mut self.key_path),
             8 => Some(&mut self.key_text),
             9 => Some(&mut self.key_passphrase),
+            10 => Some(&mut self.proxy_url),
+            11 => Some(&mut self.serial_device),
+            12 => Some(&mut self.serial_baud),
             _ => None,
         }
+    }
+}
+
+// Issue #58: typed secrets in form buffers are zeroized when the
+// form is dropped (closed, replaced, or the app locks/exits),
+// not merely when a submit path remembers to clear them.
+impl Drop for HostForm {
+    fn drop(&mut self) {
+        self.password.zeroize();
+        if let Some(stored) = &mut self.stored_password {
+            stored.zeroize();
+        }
+        self.key_text.zeroize();
+        self.key_passphrase.zeroize();
+        self.proxy_url.zeroize();
     }
 }
 
@@ -151,6 +210,12 @@ pub(crate) struct ConnectPrompt {
     pub error: Option<String>,
 }
 
+impl Drop for ConnectPrompt {
+    fn drop(&mut self) {
+        self.password.zeroize();
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum IdentityKind {
     Password,
@@ -160,6 +225,8 @@ pub(crate) enum IdentityKind {
     /// FIDO2 security-key handle file, optional certificate (#3).
     SecurityKey,
     Generate,
+    /// Generate an RSA-3072 keypair (issue #3).
+    GenerateRsa,
 }
 
 /// Identity add/edit form state.
@@ -177,6 +244,13 @@ pub(crate) struct IdentityForm {
     pub error: Option<String>,
     /// Public key of a just-generated identity, shown with a Copy action.
     pub generated_public: Option<String>,
+}
+
+impl Drop for IdentityForm {
+    fn drop(&mut self) {
+        // fields[2] is the password/passphrase (#58).
+        self.fields[2].zeroize();
+    }
 }
 
 impl IdentityForm {
@@ -201,160 +275,17 @@ impl IdentityForm {
             IdentityKind::KeyFile => &[0, 1, 3, 2],
             IdentityKind::Certificate => &[0, 1, 3, 5, 2],
             IdentityKind::SecurityKey => &[0, 1, 3, 5, 2],
-            IdentityKind::Generate => &[0, 1, 4, 2],
+            IdentityKind::Generate | IdentityKind::GenerateRsa => &[0, 1, 4, 2],
         }
     }
 }
 
-fn dialog_shell(width: f32, body: Div) -> Div {
-    div()
-        .absolute()
-        .inset_0()
-        .flex()
-        .items_center()
-        .justify_center()
-        .bg(scrim())
-        .child(
-            body.w(px(width))
-                .p_5()
-                .rounded(px(radius::PANEL))
-                .bg(rgb(popover()))
-                .border_1()
-                .border_color(stroke_strong()),
-        )
-}
-
-/// One labelled text field. The label is always visible; the placeholder is
-/// only a hint. Masked fields show bullets, never the secret.
-/// `caret` is the cursor byte index into `value`, `Some` only
-/// while this is the form's active field; masked fields map it
-/// to the bullet after the same number of characters.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn form_field(
-    id: (&'static str, usize),
-    label: &str,
-    value: &str,
-    placeholder_text: &str,
-    active: bool,
-    masked: bool,
-    caret: Option<usize>,
-) -> gpui::Stateful<Div> {
-    let display = if masked && !value.is_empty() {
-        let bullets = "•".repeat(value.chars().count());
-        let bullet_caret =
-            caret.map(|pos| value[..clamp_cursor(value, pos)].chars().count() * "•".len());
-        caret_text(&bullets, bullet_caret)
-    } else {
-        input_text(value, placeholder_text, caret)
-    };
-    div()
-        .id(id)
-        .role(Role::TextInput)
-        .aria_label(SharedString::from(label.to_string()))
-        .flex()
-        .flex_col()
-        .gap_1()
-        .child(caption(label))
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .px_3()
-                .py(px(8.))
-                .rounded(px(radius::CONTROL))
-                .bg(rgb(inset()))
-                .border_1()
-                .border_color(if active {
-                    rgb(focus_ring_color())
-                } else {
-                    stroke()
-                })
-                .text_size(px(type_scale::BODY))
-                .cursor_text()
-                .child(div().flex_1().min_w(px(0.)).child(display)),
-        )
-}
-
-/// Show/hide eye toggle for a secret field (issue #34): one
-/// pattern everywhere — host form, connect prompt, vault gate,
-/// identity form. `id` is unique per rendered instance; the
-/// accessible name names the secret ("Show password" /
-/// "Hide passphrase" / "Show recovery key"). Callers attach the
-/// click that flips their visibility flag; every flag starts
-/// masked and resets on lock/close/submit/form switch.
-pub(crate) fn visibility_toggle(
-    id: &'static str,
-    shown: bool,
-    noun: &'static str,
-) -> gpui::Stateful<Div> {
-    icon_button(
-        id,
-        if shown {
-            IconName::EyeOff
-        } else {
-            IconName::Eye
-        },
-        &format!("{} {noun}", if shown { "Hide" } else { "Show" }),
-        34.,
-    )
-}
-
-/// Lay a secret field and its eye toggle out as one row, the
-/// toggle bottom-aligned with the input box.
-pub(crate) fn secret_field_row(field: gpui::Stateful<Div>, toggle: gpui::Stateful<Div>) -> Div {
-    div()
-        .flex()
-        .items_end()
-        .gap_2()
-        .child(div().flex_1().child(field))
-        .child(toggle)
-}
-
-fn error_line(error: &Option<String>) -> Option<Div> {
-    error.as_ref().map(|message| {
-        div()
-            .flex()
-            .items_center()
-            .gap_2()
-            .px_3()
-            .py_2()
-            .rounded(px(radius::CONTROL))
-            .bg(tint(danger(), 0.14))
-            .text_size(px(type_scale::META))
-            .text_color(rgb(danger()))
-            .child(icon(IconName::CircleAlert, 14., danger()))
-            .child(message.clone())
-    })
-}
-
-/// A selectable chip (identity choice, group suggestion, kind selector).
-/// `id` must be unique per rendered instance (see `components::action_button`):
-/// two identities can share a display label, so the label is never the id.
-fn choice_chip(id: impl Into<ElementId>, label: String, active: bool) -> gpui::Stateful<Div> {
-    div()
-        .id(id)
-        .role(Role::Button)
-        .aria_label(SharedString::from(label.clone()))
-        .px(px(10.))
-        .py(px(5.))
-        .rounded_full()
-        .cursor_pointer()
-        .border_1()
-        .text_size(px(12.))
-        .font_weight(FontWeight::SEMIBOLD)
-        .when(active, |el| {
-            el.bg(rgb(accent_deep()))
-                .border_color(rgb(accent_deep()))
-                .text_color(rgb(on_accent()))
-        })
-        .when(!active, |el| {
-            el.bg(rgb(surface()))
-                .border_color(stroke())
-                .text_color(rgb(text_secondary()))
-        })
-        .hover(|el| el.bg(rgb(raised())))
-        .child(label)
-}
+// Form primitives live in `form_fields.rs` (issue #79);
+// re-exported so `crate::forms::{form_field, …}` is unchanged.
+pub(crate) use crate::form_fields::{
+    choice_chip, dialog_shell, error_line, form_field, secret_field_row, side_panel_shell,
+    visibility_toggle,
+};
 
 impl Shell {
     // ---------- vault gate ----------
@@ -420,7 +351,7 @@ impl Shell {
                             )
                             .child(
                                 div()
-                                    .text_size(px(type_scale::META))
+                                    .text_size(px(scaled(type_scale::META)))
                                     .text_color(rgb(text_muted()))
                                     .child(
                                         "Hosts and keys are encrypted on this device. The master password never leaves it.",
@@ -434,7 +365,7 @@ impl Shell {
             card = card
                 .child(
                     div()
-                        .text_size(px(type_scale::BODY))
+                        .text_size(px(scaled(type_scale::BODY)))
                         .text_color(rgb(text_secondary()))
                         .child(
                             "Save this recovery key somewhere safe. It is the only way back in if you forget the master password, and it will not be shown again.",
@@ -486,7 +417,7 @@ impl Shell {
                         ("gate-field", 0),
                         "Master password",
                         &self.gate_password,
-                        "At least 8 characters; longer is stronger",
+                        "At least 12 characters; longer is stronger",
                         self.gate_field == 0,
                         !self.gate_show_password,
                         (self.gate_field == 0).then(|| {
@@ -546,7 +477,7 @@ impl Shell {
                 .children(error_line(&self.gate_error))
                 .child(
                     div().flex().items_center().justify_end().pt_1().child(
-                        action_button(
+                        action_button_busy(
                             "gate-create-vault",
                             IconName::ShieldCheck,
                             if self.gate_busy {
@@ -555,6 +486,7 @@ impl Shell {
                                 "Create vault"
                             },
                             ButtonVariant::Primary,
+                            self.gate_busy,
                         )
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.submit_gate(window, cx);
@@ -594,7 +526,7 @@ impl Shell {
                 .children(error_line(&self.gate_error))
                 .child(
                     div()
-                        .text_size(px(type_scale::META))
+                        .text_size(px(scaled(type_scale::META)))
                         .text_color(rgb(text_muted()))
                         .child(
                             "After unlocking with the recovery key, your master password stays the same. Keep the recovery key safe.",
@@ -620,7 +552,7 @@ impl Shell {
                             })),
                         )
                         .child(
-                            action_button("gate-unlock-recovery", 
+                            action_button_busy("gate-unlock-recovery", 
                                 IconName::LockOpen,
                                 if self.gate_busy {
                                     "Unlocking…"
@@ -628,6 +560,7 @@ impl Shell {
                                     "Unlock"
                                 },
                                 ButtonVariant::Primary,
+                                self.gate_busy,
                             )
                             .on_click(cx.listener(
                                 |this, _, window, cx| {
@@ -668,6 +601,24 @@ impl Shell {
                     })),
                 ))
                 .children(error_line(&self.gate_error))
+                .when(self.biometric_slot_present, |el| {
+                    el.child(
+                        div().flex().child(
+                            action_button(
+                                "gate-use-biometric",
+                                IconName::ShieldCheck,
+                                "Unlock (staying signed in)",
+                                ButtonVariant::Secondary,
+                            )
+                            .on_click(cx.listener(
+                                |this, _, window, cx| {
+                                    this.biometric_unlock_attempt(window, cx);
+                                    cx.notify();
+                                },
+                            )),
+                        ),
+                    )
+                })
                 .child(
                     div()
                         .flex()
@@ -689,7 +640,7 @@ impl Shell {
                             })),
                         )
                         .child(
-                            action_button(
+                            action_button_busy(
                                 "gate-unlock",
                                 IconName::LockOpen,
                                 if self.gate_busy {
@@ -698,6 +649,7 @@ impl Shell {
                                     "Unlock"
                                 },
                                 ButtonVariant::Primary,
+                                self.gate_busy,
                             )
                             .on_click(cx.listener(
                                 |this, _, window, cx| {
@@ -745,7 +697,7 @@ impl Shell {
             .child(card)
             .child(
                 div()
-                    .text_size(px(type_scale::CAPTION))
+                    .text_size(px(scaled(type_scale::CAPTION)))
                     .text_color(rgb(text_faint()))
                     .child(format!("Vault file: {}", self.vault_path.display())),
             )
@@ -771,7 +723,7 @@ impl Shell {
                 )
                 .child(
                     div()
-                        .text_size(px(type_scale::BODY))
+                        .text_size(px(scaled(type_scale::BODY)))
                         .text_color(rgb(text_muted()))
                         .child(
                             "The private key is stored in your encrypted vault. The server will accept it once this public key is in the login user's authorized_keys.",
@@ -828,7 +780,17 @@ impl Shell {
                             })),
                         ),
                 );
-            return Some(dialog_shell(560., body));
+            return Some(side_panel_shell(
+                scroll_area(
+                    &self.scroll_state("host-form-panel"),
+                    div().flex_1().min_h(px(0.)),
+                    body.p_5(),
+                ),
+                cx.listener(|this, _, _, cx| {
+                    this.host_form = None;
+                    cx.notify();
+                }),
+            ));
         }
         let labels: [(&str, &str); 6] = [
             ("Name", "api-prod-01"),
@@ -844,9 +806,23 @@ impl Shell {
             .gap_3()
             .child(
                 div()
-                    .text_size(px(15.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(if editing { "Edit host" } else { "Add host" }),
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_size(px(15.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(if editing { "Host Details" } else { "New host" }),
+                    )
+                    .child(
+                        icon_button("host-form-close", IconName::X, "Close panel", 30.).on_click(
+                            cx.listener(|this, _, _, cx| {
+                                this.host_form = None;
+                                cx.notify();
+                            }),
+                        ),
+                    ),
             )
             .child(
                 div()
@@ -898,6 +874,44 @@ impl Shell {
         }
 
         body = body.child(self.host_auth_section(cx));
+        body = body.child(self.host_connection_section(cx));
+        // Read-only toggle (issue #25), same checkbox pattern as
+        // the connect prompt's save-to-vault row.
+        body = body.child(
+            div()
+                .id("host-form-read-only")
+                .role(Role::Button)
+                .aria_label("Read-only host")
+                .flex()
+                .items_center()
+                .gap_2()
+                .cursor_pointer()
+                .text_size(px(scaled(type_scale::BODY)))
+                .rounded(px(radius::CONTROL))
+                .px_2()
+                .py_1()
+                .on_click(cx.listener(|this, _, _, cx| {
+                    if let Some(form) = &mut this.host_form {
+                        form.read_only = !form.read_only;
+                    }
+                    cx.notify();
+                }))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .size(px(18.))
+                        .rounded(px(5.))
+                        .border_1()
+                        .border_color(stroke_strong())
+                        .when(form.read_only, |el| {
+                            el.bg(rgb(accent_deep()))
+                                .child(icon(IconName::Check, 13., on_accent()))
+                        }),
+                )
+                .child("Read-only host (refuse container/service/Git changes)"),
+        );
         body = body.children(error_line(&form.error)).child(
             div()
                 .flex()
@@ -906,7 +920,7 @@ impl Shell {
                 .pt_1()
                 .child(
                     div()
-                        .text_size(px(type_scale::CAPTION))
+                        .text_size(px(scaled(type_scale::CAPTION)))
                         .text_color(rgb(text_faint()))
                         .child("Enter moves to the next field. Stored encrypted in your vault."),
                 )
@@ -944,7 +958,17 @@ impl Shell {
                         ),
                 ),
         );
-        Some(dialog_shell(560., body))
+        Some(side_panel_shell(
+            scroll_area(
+                &self.scroll_state("host-form-panel"),
+                div().flex_1().min_h(px(0.)),
+                body.p_5(),
+            ),
+            cx.listener(|this, _, _, cx| {
+                this.host_form = None;
+                cx.notify();
+            }),
+        ))
     }
 
     fn host_field(
@@ -975,7 +999,7 @@ impl Shell {
     /// One auth field (indices 6..=9) with the same click-to-focus
     /// behaviour as the host fields. Secret fields get a show/hide
     /// eye toggle with its own unique id.
-    fn host_auth_field(
+    pub(crate) fn host_auth_field(
         &self,
         cx: &mut Context<Self>,
         index: usize,
@@ -986,11 +1010,21 @@ impl Shell {
         let (value, masked, toggle): (String, bool, Option<(&'static str, bool, &'static str)>) =
             match index {
                 6 => (
-                    form.password.clone(),
+                    if form.password.is_empty() {
+                        // Saved password: bullets while masked,
+                        // the real value when the eye reveals it.
+                        form.stored_password.clone().unwrap_or_default()
+                    } else {
+                        form.password.clone()
+                    },
                     !form.show_password,
                     Some(("host-form-toggle-password", form.show_password, "password")),
                 ),
                 7 => (form.key_path.clone(), false, None),
+                // Proxy URL may embed credentials: masked.
+                10 => (form.proxy_url.clone(), true, None),
+                11 => (form.serial_device.clone(), false, None),
+                12 => (form.serial_baud.clone(), false, None),
                 8 => {
                     // Never render pasted key material back; show only
                     // that something is there and how big it is.
@@ -1044,6 +1078,11 @@ impl Shell {
                         if let Some(form) = &mut this.host_form {
                             if index == 6 {
                                 form.show_password = !form.show_password;
+                                if form.show_password && form.password.is_empty() {
+                                    if let Some(stored) = &form.stored_password {
+                                        form.password = stored.clone();
+                                    }
+                                }
                             } else {
                                 form.show_passphrase = !form.show_passphrase;
                             }
@@ -1119,7 +1158,7 @@ impl Shell {
         if let Some(identity) = current {
             section = section.child(
                 div()
-                    .text_size(px(type_scale::META))
+                    .text_size(px(scaled(type_scale::META)))
                     .text_color(rgb(text_muted()))
                     .child(format!(
                         "Current: {} · identity “{}” ({}){}",
@@ -1149,7 +1188,7 @@ impl Shell {
                     6,
                     "Password",
                     if has_stored_password {
-                        "Leave empty to keep the stored password"
+                        "Saved password — type only to replace it"
                     } else {
                         "SSH password for the user above"
                     },
@@ -1178,7 +1217,7 @@ impl Shell {
                             .bg(tint(info(), 0.12))
                             .border_1()
                             .border_color(tint(info(), 0.4))
-                            .text_size(px(type_scale::META))
+                            .text_size(px(scaled(type_scale::META)))
                             .child(div().child(format!(
                                 "Same login as identity \u{201c}{}\u{201d} (used by {used_by} host{}). Reuse it instead of storing it twice?",
                                 reuse.name,
@@ -1204,7 +1243,7 @@ impl Shell {
                 }
                 body.child(
                     div()
-                        .text_size(px(type_scale::META))
+                        .text_size(px(scaled(type_scale::META)))
                         .text_color(rgb(text_muted()))
                         .child(
                             "Stored encrypted in your vault and attached to this host — no need to create an identity under Keys first.",
@@ -1296,7 +1335,7 @@ impl Shell {
                         ))
                         .child(
                             div()
-                                .text_size(px(type_scale::META))
+                                .text_size(px(scaled(type_scale::META)))
                                 .text_color(rgb(text_muted()))
                                 .child(
                                     "The key is imported into the encrypted vault; the file on disk is not referenced afterwards.",
@@ -1344,7 +1383,7 @@ impl Shell {
                         ))
                         .child(
                             div()
-                                .text_size(px(type_scale::META))
+                                .text_size(px(scaled(type_scale::META)))
                                 .text_color(rgb(text_muted()))
                                 .child(
                                     "A new Ed25519 keypair is generated on save. The private key goes into the vault; you copy the public key to the server.",
@@ -1399,7 +1438,7 @@ impl Shell {
                     .flex_col()
                     .gap_2()
                     .child(chips)
-                    .child(div().text_size(px(type_scale::META)).text_color(rgb(text_muted())).child(
+                    .child(div().text_size(px(scaled(type_scale::META))).text_color(rgb(text_muted())).child(
                         if any {
                             "The login user comes from the chosen identity."
                         } else {
@@ -1408,7 +1447,7 @@ impl Shell {
                     ))
             }
             HostAuthMode::None => div()
-                .text_size(px(type_scale::META))
+                .text_size(px(scaled(type_scale::META)))
                 .text_color(rgb(text_muted()))
                 .child(if current.is_some() {
                     "Saving detaches the current credential from this host (the identity stays under Keys). You will be asked for a password when connecting."
@@ -1421,7 +1460,7 @@ impl Shell {
                 .flex()
                 .items_center()
                 .gap_2()
-                .text_size(px(type_scale::CAPTION))
+                .text_size(px(scaled(type_scale::CAPTION)))
                 .text_color(rgb(text_faint()))
                 .child(icon(IconName::Info, 12., text_faint()))
                 .child("Certificate and FIDO2 security-key logins: add them under Keys, then pick the saved identity here. Passkey sign-in for sync lives in Settings."),
@@ -1444,7 +1483,7 @@ impl Shell {
             )
             .child(
                 div()
-                    .text_size(px(type_scale::BODY))
+                    .text_size(px(scaled(type_scale::BODY)))
                     .text_color(rgb(text_muted()))
                     .child(
                         "This host has no stored credential. Enter the SSH login to connect now.",
@@ -1523,7 +1562,7 @@ impl Shell {
                     .items_center()
                     .gap_2()
                     .cursor_pointer()
-                    .text_size(px(type_scale::BODY))
+                    .text_size(px(scaled(type_scale::BODY)))
                     .when(prompt.active == 2, |el| {
                         el.border_1().border_color(rgb(focus_ring_color()))
                     })
@@ -1602,6 +1641,7 @@ impl Shell {
             (IdentityKind::Certificate, "Certificate"),
             (IdentityKind::SecurityKey, "Security key"),
             (IdentityKind::Generate, "Generate Ed25519"),
+            (IdentityKind::GenerateRsa, "Generate RSA-3072"),
         ];
         let mut kind_chips = div().flex().flex_wrap().gap_1();
         for (index, (kind, label)) in kinds.into_iter().enumerate() {
@@ -1646,7 +1686,7 @@ impl Shell {
                 2,
                 "Password",
                 if editing {
-                    "Leave empty to keep the stored password"
+                    "Saved password — type only to replace it"
                 } else {
                     "SSH password"
                 },
@@ -1661,7 +1701,7 @@ impl Shell {
                 ))
                 .child(
                     div()
-                        .text_size(px(type_scale::META))
+                        .text_size(px(scaled(type_scale::META)))
                         .text_color(rgb(text_muted()))
                         .child(
                             "The key is imported into the encrypted vault; the file on disk is not referenced afterwards.",
@@ -1683,7 +1723,7 @@ impl Shell {
                 ))
                 .child(
                     div()
-                        .text_size(px(type_scale::META))
+                        .text_size(px(scaled(type_scale::META)))
                         .text_color(rgb(text_muted()))
                         .child(
                             "OpenSSH user certificate: key, certificate and passphrase are                              imported into the encrypted vault. The certificate must belong                              to the key and be inside its validity window; its key ID,                              principals and validity are shown under Keys.",
@@ -1710,13 +1750,13 @@ impl Shell {
                 ))
                 .child(
                     div()
-                        .text_size(px(type_scale::META))
+                        .text_size(px(scaled(type_scale::META)))
                         .text_color(rgb(warning()))
                         .child(
                             "FIDO2 (sk-ssh-ed25519 / sk-ecdsa): the private key stays on the                              authenticator. Signing goes through your local ssh-agent — load                              the key with ssh-add and touch the device when it blinks.                              Hardware sign-in is pending verification on a real authenticator.",
                         ),
                 ),
-            IdentityKind::Generate => body
+            IdentityKind::Generate | IdentityKind::GenerateRsa => body
                 .child(self.identity_field(cx, 4, "Key comment", "deploy@veyhost"))
                 .child(self.identity_field(
                     cx,
@@ -1726,10 +1766,10 @@ impl Shell {
                 ))
                 .child(
                     div()
-                        .text_size(px(type_scale::META))
+                        .text_size(px(scaled(type_scale::META)))
                         .text_color(rgb(text_muted()))
                         .child(
-                            "A new Ed25519 keypair is generated here. The private key goes into the vault; you copy the public key to the server.",
+                            "A new keypair is generated here. The private key goes into the vault; you copy the public key to the server.",
                         ),
                 ),
         };
@@ -1885,226 +1925,5 @@ impl Shell {
         } else {
             div().child(field)
         }
-    }
-
-    // ---------- Keys page ----------
-
-    pub(crate) fn keys_page(&self, cx: &mut Context<Self>) -> Div {
-        // min_w(0): long unbreakable public-key lines must truncate
-        // inside the pane, never push the page past the window edge.
-        let page = div()
-            .flex_1()
-            .min_w(px(0.))
-            .flex()
-            .flex_col()
-            .gap_4()
-            .p_6()
-            .bg(canvas_bg())
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .child(
-                                div()
-                                    .text_size(px(type_scale::TITLE))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child("Keys"),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(type_scale::META))
-                                    .text_color(rgb(text_muted()))
-                                    .child(
-                                        "Reusable SSH identities, stored only inside your encrypted vault.",
-                                    ),
-                            ),
-                    )
-                    .child(
-                        action_button("keys-add-identity", IconName::Plus, "Add identity", ButtonVariant::Primary)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.open_add_identity();
-                                cx.notify();
-                            })),
-                    ),
-            );
-
-        let Some(vault) = &self.vault else {
-            return page.child(
-                div()
-                    .text_size(px(type_scale::BODY))
-                    .text_color(rgb(text_muted()))
-                    .child("Unlock your vault to see identities."),
-            );
-        };
-        if vault.data.identities.is_empty() {
-            return page.child(
-                card()
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .gap_2()
-                    .p_6()
-                    .child(icon(IconName::KeyRound, 32., text_faint()))
-                    .child(
-                        div()
-                            .text_size(px(15.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child("No identities yet"),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(type_scale::BODY))
-                            .text_color(rgb(text_muted()))
-                            .child(
-                                "Add a password, import a private key or certificate, use a FIDO2 security key, or generate an Ed25519 keypair.",
-                            ),
-                    ),
-            );
-        }
-
-        let mut list = div()
-            .id("identity-list")
-            .flex()
-            .flex_col()
-            .min_w(px(0.))
-            .gap_2()
-            .overflow_y_scroll();
-        for identity in &vault.data.identities {
-            let id = identity.id;
-            let public = identity_public_key(identity);
-            let used_by = vault.data.hosts_using_identity(id);
-            let mut row = card()
-                .flex()
-                .items_center()
-                .gap_3()
-                .px_4()
-                .py_3()
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .size(px(38.))
-                        .rounded(px(radius::CARD))
-                        .bg(tint(accent(), 0.14))
-                        .child(icon(IconName::KeyRound, 18., accent())),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .flex_1()
-                        .min_w(px(0.))
-                        .gap(px(1.))
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_2()
-                                .child(
-                                    div()
-                                        .text_size(px(type_scale::BODY_STRONG))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .child(identity.name.clone()),
-                                )
-                                .child(chip(auth_label(identity), info()))
-                                .children(
-                                    vault
-                                        .data
-                                        .team_badge(identity.vault_id)
-                                        .map(|badge| chip(badge, warning())),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(12.))
-                                .text_color(rgb(text_muted()))
-                                .truncate()
-                                .child(match &public {
-                                    Some(public) => format!("{} · {public}", identity.username),
-                                    None => format!(
-                                        "{} · used by {used_by} host{}",
-                                        identity.username,
-                                        if used_by == 1 { "" } else { "s" }
-                                    ),
-                                })
-                                .children(identity_certificate_info(identity).map(|info| {
-                                    div()
-                                        .text_size(px(12.))
-                                        .text_color(rgb(text_muted()))
-                                        .truncate()
-                                        .child(format!(
-                                            "{} · CA {}",
-                                            info.summary(),
-                                            info.ca_fingerprint
-                                        ))
-                                }))
-                                .children(identity_security_key_info(identity).map(|info| {
-                                    div()
-                                        .text_size(px(12.))
-                                        .text_color(rgb(warning()))
-                                        .truncate()
-                                        .child(format!(
-                                            "{} · signs via ssh-agent + touch (hardware pending)",
-                                            info.summary()
-                                        ))
-                                })),
-                        ),
-                );
-            if let Some(public) = public {
-                row = row.child(
-                    action_button(
-                        SharedString::from(format!("identity-copy-public-{id}")),
-                        IconName::Copy,
-                        "Copy public key",
-                        ButtonVariant::Secondary,
-                    )
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(public.clone()));
-                        this.status_message = Some("Public key copied".into());
-                        cx.notify();
-                    })),
-                );
-            }
-            if vault.data.can_edit_vault(identity.vault_id) {
-                row = row
-                    .child(
-                        row_action(
-                            SharedString::from(format!("identity-edit-{id}")),
-                            IconName::Pencil,
-                            "Edit identity",
-                            false,
-                        )
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.open_edit_identity(id);
-                            cx.notify();
-                        })),
-                    )
-                    .child(
-                        row_action(
-                            SharedString::from(format!("identity-delete-{id}")),
-                            IconName::Trash,
-                            "Delete identity",
-                            true,
-                        )
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            if let Some(vault) = &this.vault
-                                && let Some(identity) = vault.data.identity(Some(id))
-                            {
-                                this.confirm =
-                                    Some(Confirm::DeleteIdentity(id, identity.name.clone()));
-                            }
-                            cx.notify();
-                        })),
-                    );
-            }
-            list = list.child(row);
-        }
-        page.child(list)
     }
 }
