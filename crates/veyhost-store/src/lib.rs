@@ -223,13 +223,19 @@ impl std::fmt::Debug for UnlockedVault {
     }
 }
 
-impl UnlockedVault {
-    pub fn path(&self) -> &Path {
-        &self.path
-    }
+/// See [`UnlockedVault::save_snapshot`].
+pub struct VaultSaveSnapshot {
+    path: PathBuf,
+    vault_id: Uuid,
+    key: SecretKey,
+    wrapped_key: WrappedVaultKey,
+    recovery_wrapped: Option<EncryptedRecord>,
+    biometric_wrapped: Option<EncryptedRecord>,
+    data: VaultData,
+}
 
-    /// Encrypt and atomically persist the current data.
-    pub fn save(&self) -> Result<()> {
+impl VaultSaveSnapshot {
+    pub fn save(self) -> Result<()> {
         let plaintext = Zeroizing::new(
             serde_json::to_vec(&self.data).map_err(|e| StoreError::Io(e.to_string()))?,
         );
@@ -237,15 +243,43 @@ impl UnlockedVault {
             format: FORMAT.into(),
             version: FORMAT_VERSION,
             vault_id: self.vault_id,
-            wrapped_key: self.wrapped_key.clone(),
-            recovery_wrapped: self.recovery_wrapped.clone(),
-            biometric_wrapped: self.biometric_wrapped.clone(),
+            wrapped_key: self.wrapped_key,
+            recovery_wrapped: self.recovery_wrapped,
+            biometric_wrapped: self.biometric_wrapped,
             payload: encrypt_record(&self.key, &plaintext, &payload_aad(self.vault_id)),
         };
         // Compact, not pretty (#93): the payload is ciphertext, so
-        // indentation only bloats every save on the UI thread.
+        // indentation only bloats every save.
         let json = serde_json::to_vec(&file).map_err(|e| StoreError::Io(e.to_string()))?;
         write_atomic(&self.path, &json)
+    }
+}
+
+impl UnlockedVault {
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Encrypt and atomically persist the current data.
+    pub fn save(&self) -> Result<()> {
+        self.save_snapshot().save()
+    }
+
+    /// Owned snapshot for saving off the UI thread: cloning the
+    /// data is the only UI-thread cost; serialization, encryption
+    /// and the fsync'd atomic write happen in
+    /// [`VaultSaveSnapshot::save`] on a background worker, so a
+    /// connect-time stamp/audit save can never freeze the window.
+    pub fn save_snapshot(&self) -> VaultSaveSnapshot {
+        VaultSaveSnapshot {
+            path: self.path.clone(),
+            vault_id: self.vault_id,
+            key: self.key.clone(),
+            wrapped_key: self.wrapped_key.clone(),
+            recovery_wrapped: self.recovery_wrapped.clone(),
+            biometric_wrapped: self.biometric_wrapped.clone(),
+            data: self.data.clone(),
+        }
     }
 }
 

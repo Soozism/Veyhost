@@ -29,7 +29,9 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::Instant;
 
-use gpui::{Context, Div, Role, SharedString, Window, canvas, div, prelude::*, px, rgb};
+use gpui::{
+    Context, Div, Render, Role, SharedString, Stateful, Window, canvas, div, prelude::*, px, rgb,
+};
 use gpui_kit_assets::IconName;
 use veyhost_terminal::cast::{Cast, CastHeader, CastPlayer, CastRecorder};
 
@@ -43,6 +45,109 @@ use crate::theme::*;
 /// to read and the focus-handle pool would need to grow. Splitting
 /// past the cap says so instead of silently doing nothing.
 pub(crate) const MAX_PANES: usize = 16;
+
+/// Connecting-screen progress as its own GPUI entity.
+///
+/// The sweep animation used to `cx.notify()` the whole shell at
+/// 10 fps for the entire connect attempt: every frame rebuilt
+/// the sidebar, tab bar and workspace just to move a 3 px bar,
+/// and on Windows (glass/acrylic, debug profile) one such frame
+/// could exceed the 100 ms tick, starving input — the window
+/// felt frozen until the connection landed. Like the monitor
+/// charts (issue #86), only this entity repaints now; the shell
+/// re-renders on real state changes (log lines, connected,
+/// failed) and user input.
+pub(crate) struct ConnectProgress {
+    started: Option<Instant>,
+    failed: bool,
+    reduced_motion: bool,
+}
+
+impl ConnectProgress {
+    pub(crate) fn new() -> Self {
+        Self {
+            started: None,
+            failed: false,
+            reduced_motion: false,
+        }
+    }
+
+    /// Sync from the session being shown; notify only on change
+    /// of the discrete state (the ticker calls this at frame
+    /// cadence while connecting, and the sweep itself is derived
+    /// from `started` at render time).
+    pub(crate) fn sync(
+        &mut self,
+        started: Option<Instant>,
+        failed: bool,
+        reduced_motion: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let changed = self.started != started
+            || self.failed != failed
+            || self.reduced_motion != reduced_motion;
+        self.started = started;
+        self.failed = failed;
+        self.reduced_motion = reduced_motion;
+        if changed || (started.is_some() && !failed && !reduced_motion) {
+            cx.notify();
+        }
+    }
+}
+
+impl Render for ConnectProgress {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        let elapsed = self
+            .started
+            .map(|at| at.elapsed().as_secs_f32())
+            .unwrap_or(0.0);
+        let (seg_left, seg_width) =
+            connect_progress_segment(elapsed, self.reduced_motion, self.failed);
+        let accent_color = if self.failed { danger() } else { accent() };
+        div()
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap_3()
+            .w_full()
+            .child(
+                div()
+                    .text_size(px(scaled(type_scale::BODY)))
+                    .text_color(rgb(if self.failed {
+                        danger()
+                    } else {
+                        text_secondary()
+                    }))
+                    .child(if self.failed {
+                        "Connection failed".to_string()
+                    } else if elapsed >= 1.0 {
+                        format!("Connecting\u{2026} {elapsed:.0}s")
+                    } else {
+                        "Connecting\u{2026}".to_string()
+                    }),
+            )
+            .child(
+                div()
+                    .relative()
+                    .w_full()
+                    .max_w(px(420.))
+                    .h(px(3.))
+                    .rounded_full()
+                    .bg(pressed())
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .absolute()
+                            .left(gpui::relative(seg_left))
+                            .top(px(0.))
+                            .w(gpui::relative(seg_width))
+                            .h_full()
+                            .rounded_full()
+                            .bg(rgb(accent_color)),
+                    ),
+            )
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum SplitDir {
@@ -350,7 +455,18 @@ impl Shell {
             .unwrap_or(0);
         // Leaf count is capped at MAX_PANES = pool size.
         debug_assert!(index < self.term_pane_focus.len());
-        self.term_pane_focus[index].clone()
+        // While connecting/failed the pane renders the connecting
+        // screen, which tracks the connect pool — focusing the
+        // terminal handle then targets an element that is not in
+        // the tree (the GPUI a11y crash class, issue #33).
+        let connecting = self.active_session().is_some_and(|s| {
+            s.is_shell() && matches!(s.state, SessionState::Connecting | SessionState::Failed(_))
+        });
+        if connecting {
+            self.connect_pane_focus[index].clone()
+        } else {
+            self.term_pane_focus[index].clone()
+        }
     }
 
     pub fn focus_terminal_pane(&self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1184,7 +1300,7 @@ impl Shell {
                         SessionState::Connecting | SessionState::Failed(_)
                     )
                 {
-                    pane.child(self.connecting_screen(cx, session))
+                    pane.child(self.connecting_screen(cx, session, pane_index))
                 } else {
                     pane.child(self.terminal_pane(cx, session, pane_index, focused, !multi))
                 }
@@ -1358,7 +1474,8 @@ impl Shell {
         &self,
         cx: &mut Context<Self>,
         session: &crate::session::TermSession,
-    ) -> Div {
+        pane_index: usize,
+    ) -> Stateful<Div> {
         let id = session.id;
         let host_id = session.host_id;
         let (failed, message) = match &session.state {
@@ -1366,8 +1483,6 @@ impl Shell {
             _ => (false, None),
         };
         let show_logs = failed || session.show_connect_logs;
-        let elapsed = session.connect_started.elapsed().as_secs_f32();
-        let (seg_left, seg_width) = connect_progress_segment(elapsed, self.reduced_motion, failed);
         let accent_color = if failed { danger() } else { accent() };
 
         let mut column = div()
@@ -1417,41 +1532,9 @@ impl Shell {
                     .text_color(rgb(text_muted()))
                     .child(session.address_label.clone()),
             )
-            .child(
-                div()
-                    .text_size(px(scaled(type_scale::BODY)))
-                    .text_color(rgb(if failed { danger() } else { text_secondary() }))
-                    .child(if failed {
-                        "Connection failed".to_string()
-                    } else if elapsed >= 1.0 {
-                        format!("Connecting… {elapsed:.0}s")
-                    } else {
-                        "Connecting…".to_string()
-                    }),
-            )
-            // Progress line: a thin track with a sweeping segment
-            // while connecting (static under reduced motion), a
-            // full danger line on failure.
-            .child(
-                div()
-                    .relative()
-                    .w_full()
-                    .max_w(px(420.))
-                    .h(px(3.))
-                    .rounded_full()
-                    .bg(pressed())
-                    .overflow_hidden()
-                    .child(
-                        div()
-                            .absolute()
-                            .left(gpui::relative(seg_left))
-                            .top(px(0.))
-                            .w(gpui::relative(seg_width))
-                            .h_full()
-                            .rounded_full()
-                            .bg(rgb(accent_color)),
-                    ),
-            );
+            // Elapsed text + progress sweep live in their own
+            // entity so the animation never re-renders the shell.
+            .child(self.connect_progress[pane_index].clone());
         if let Some(message) = message {
             column = column.child(
                 div()
@@ -1565,7 +1648,14 @@ impl Shell {
                 log_lines,
             ));
         }
+        // Track the pane's focus handle here too: connect calls
+        // window.focus() on it immediately, and focusing a handle
+        // no rendered element tracks is the GPUI a11y panic class
+        // from issue #33 (set_focus on a missing node). The
+        // connecting pane previously rendered without it.
         div()
+            .id(("connecting-pane", id as usize))
+            .track_focus(&self.connect_pane_focus[pane_index])
             .flex()
             .flex_col()
             .flex_1()

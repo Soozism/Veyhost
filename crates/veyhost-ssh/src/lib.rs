@@ -1484,8 +1484,23 @@ async fn key_auth(
     certificate: Option<&str>,
     agent: Option<Option<&str>>,
 ) -> Result<bool> {
-    let key = decode_secret_key(key_pem, passphrase.as_deref().map(|p| p.as_str()))
-        .map_err(|e| SshError::InvalidKey(e.to_string()))?;
+    // Passphrase-protected keys run a bcrypt KDF here — seconds
+    // of pure CPU. Inline, it blocks a Tokio worker (the session
+    // runtime has two) and saturates a core for the whole
+    // connect attempt; on the blocking pool the handshake, other
+    // sessions and the UI stay responsive.
+    let key = {
+        let key_pem = key_pem.to_string();
+        let passphrase = passphrase
+            .as_ref()
+            .map(|p| Zeroizing::new(p.as_str().to_string()));
+        tokio::task::spawn_blocking(move || {
+            decode_secret_key(&key_pem, passphrase.as_deref().map(|p| p.as_str()))
+        })
+        .await
+        .map_err(|e| SshError::InvalidKey(format!("key decode task failed: {e}")))?
+        .map_err(|e| SshError::InvalidKey(e.to_string()))?
+    };
     let cert = certificate
         .map(|text| checked_certificate(text, &key, username))
         .transpose()?;

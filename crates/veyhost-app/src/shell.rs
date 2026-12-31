@@ -100,6 +100,16 @@ pub(crate) struct Shell {
     /// (connect used to save three times in one frame).
     pub vault_save_defer: u32,
     pub vault_save_pending: bool,
+    /// Async vault-save plumbing: sequence so an older snapshot
+    /// can never overwrite a newer one, and the error channel the
+    /// ticker drains (saves run on a blocking worker, never UI).
+    pub vault_save_seq: u64,
+    pub vault_save_errors: std::sync::mpsc::Receiver<String>,
+    pub vault_save_error_tx: std::sync::mpsc::Sender<String>,
+    /// A sync push is owed after a save; scheduled from the
+    /// ticker instead of cloning sync snapshots in the click /
+    /// connect-event handler.
+    pub sync_pending: bool,
     pub vault_path: PathBuf,
     pub vault_exists: bool,
     /// Cached at startup/lock/unlock: vault file carries a
@@ -213,6 +223,10 @@ pub(crate) struct Shell {
     /// Overview-band chart entities (issue #86): interpolation
     /// repaints only these, not the whole shell.
     pub chart_entities: [gpui::Entity<crate::charts::FlowChart>; 5],
+    /// Connecting-screen progress entity: its sweep repaints
+    /// only itself, never the whole shell (connect freeze fix).
+    pub connect_progress: [gpui::Entity<crate::terminal_workspace::ConnectProgress>;
+        crate::terminal_workspace::MAX_PANES],
     /// Cached sorted process rows (issue #86, see monitor.rs).
     pub proc_rows_cache: RefCell<Option<crate::monitor::ProcRowsCache>>,
     /// Reused chart-series scratch (one buffer for all five
@@ -353,6 +367,11 @@ pub(crate) struct Shell {
     /// order, capped by MAX_PANES). Sharing one handle across
     /// panes is the issue #33 crash; the pool is the fix.
     pub term_pane_focus: Vec<FocusHandle>,
+    /// Same pool discipline for the connecting/failed pane: it
+    /// must track a rendered handle (connect focuses it at once)
+    /// but may not share the terminal pane's handle (issue #33
+    /// guard: one render site per handle, no exceptions).
+    pub connect_pane_focus: Vec<FocusHandle>,
     pub term_focused: bool,
     /// Per-pane painted geometry (issue #5 splits): each pane's
     /// PTY is resized to its own rect, never the whole surface.
@@ -536,7 +555,8 @@ impl Shell {
                         this.window_state_dirty_at = None;
                         this.save_appearance();
                     }
-                    let sync_changed = this.sync_drain_results();
+                    let vault_changed = this.vault_save_tick();
+                    let sync_changed = this.sync_drain_results() || vault_changed;
                     let update_changed = this.update_drain();
                     let ai_changed = this.ai_drain();
                     if this.vault.is_some()
@@ -743,12 +763,37 @@ impl Shell {
                     // line animates while a shell attempt is live
                     // on the terminal tab; reduced motion keeps
                     // the static segment and no extra repaints.
-                    let connecting_animating = !this.reduced_motion
-                        && this.tab == Tab::Terminal
-                        && this
-                            .term_sessions
-                            .iter()
-                            .any(|s| s.is_shell() && s.state == SessionState::Connecting);
+                    // Progress sweep: update only the progress
+                    // entity. Notifying the shell here rebuilt the
+                    // whole window at 10 fps for the whole connect
+                    // attempt and starved input on Windows.
+                    {
+                        let reduced = this.reduced_motion;
+                        // One entity per pane: the same GPUI entity
+                        // rendered in two panes at once panics.
+                        let leaves = this.layout_leaves();
+                        for (index, entity) in this.connect_progress.iter().enumerate() {
+                            let session = leaves
+                                .get(index)
+                                .and_then(|id| this.term_sessions.iter().find(|s| s.id == *id));
+                            let (started, failed) = match session {
+                                Some(s) if s.is_shell() && s.state == SessionState::Connecting => {
+                                    (Some(s.connect_started), false)
+                                }
+                                Some(s)
+                                    if s.is_shell()
+                                        && matches!(s.state, SessionState::Failed(_)) =>
+                                {
+                                    (Some(s.connect_started), true)
+                                }
+                                _ => (None, false),
+                            };
+                            let entity = entity.clone();
+                            entity.update(cx, |progress, cx| {
+                                progress.sync(started, failed, reduced, cx)
+                            });
+                        }
+                    }
                     // Chart flow repaints only the chart entities
                     // (issue #86), never the whole shell. The 1 s
                     // age tick also refreshes them so stale colour
@@ -779,7 +824,6 @@ impl Shell {
                             || output_changed
                             || ops_changed
                             || replay_changed
-                            || connecting_animating
                             || rec_changed)
                     {
                         cx.notify();
@@ -841,9 +885,13 @@ impl Shell {
             }
         });
 
+        let (vault_save_error_tx, vault_save_error_rx) = std::sync::mpsc::channel::<String>();
         let root_focus = cx.focus_handle();
         window.focus(&root_focus, cx);
         let term_pane_focus: Vec<FocusHandle> = (0..MAX_PANES)
+            .map(|i| cx.focus_handle().tab_index(55 + i as isize).tab_stop(true))
+            .collect();
+        let connect_pane_focus: Vec<FocusHandle> = (0..MAX_PANES)
             .map(|i| cx.focus_handle().tab_index(55 + i as isize).tab_stop(true))
             .collect();
         let vault_path = data_dir.join(VAULT_FILE_NAME);
@@ -1033,6 +1081,10 @@ impl Shell {
             status_message: None,
             vault_save_defer: 0,
             vault_save_pending: false,
+            vault_save_seq: 0,
+            vault_save_errors: vault_save_error_rx,
+            vault_save_error_tx,
+            sync_pending: false,
             viewport_w: 1460.0,
             viewport_h: 900.0,
             root_focus,
@@ -1129,6 +1181,9 @@ impl Shell {
             divider_drag: None,
             monitors: HashMap::new(),
             chart_entities: std::array::from_fn(|_| cx.new(|_| crate::charts::FlowChart::new(38.))),
+            connect_progress: std::array::from_fn(|_| {
+                cx.new(|_| crate::terminal_workspace::ConnectProgress::new())
+            }),
             proc_rows_cache: RefCell::new(None),
             chart_scratch: Vec::new(),
             proc_tree_cache: RefCell::new(None),
@@ -1215,6 +1270,7 @@ impl Shell {
             session_event_tx,
             pending_host_keys: HostKeyQueue::default(),
             term_pane_focus,
+            connect_pane_focus,
             term_focused: false,
             term_geometries: RefCell::new(HashMap::new()),
             scroll_states: RefCell::new(HashMap::new()),
@@ -1984,15 +2040,54 @@ impl Shell {
             self.vault_save_pending = true;
             return;
         }
-        if let Some(vault) = &self.vault
-            && let Err(e) = vault.save()
-        {
-            self.status_message = Some(format!("Could not save vault: {e}"));
-            return;
+        if let Some(vault) = &self.vault {
+            // Serialize + encrypt + fsync'd write on a blocking
+            // worker. This used to run inline: connect stamps,
+            // audit entries and credential saves froze the window
+            // for the whole write (worst on Windows with AV
+            // scanning the temp file). Only the data clone stays
+            // on the UI thread. Sequence-guarded so snapshots
+            // landing out of order cannot resurrect older data.
+            let snapshot = vault.save_snapshot();
+            self.vault_save_seq += 1;
+            let seq = self.vault_save_seq;
+            let errors = self.vault_save_error_tx.clone();
+            crate::session::runtime().spawn_blocking(move || {
+                use std::sync::atomic::{AtomicU64, Ordering};
+                static LAST_SAVED: AtomicU64 = AtomicU64::new(0);
+                static SAVE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+                let _guard = SAVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+                if seq <= LAST_SAVED.load(Ordering::SeqCst) {
+                    return;
+                }
+                match snapshot.save() {
+                    Ok(()) => LAST_SAVED.store(seq, Ordering::SeqCst),
+                    Err(e) => {
+                        let _ = errors.send(format!("Could not save vault: {e}"));
+                    }
+                }
+            });
         }
-        // Offline-first: every mutation is already saved locally;
-        // sync pushes the delta in the background when signed in.
-        self.sync_schedule(false);
+        // Offline-first: sync pushes the delta in the background
+        // when signed in. Deferred to the ticker: scheduling
+        // clones the whole vault twice for baseline+snapshot,
+        // which must not happen in a click/connect handler.
+        self.sync_pending = true;
+    }
+
+    /// Drain async vault-save errors + schedule owed sync.
+    /// Called from the ticker; returns whether status changed.
+    pub(crate) fn vault_save_tick(&mut self) -> bool {
+        let mut changed = false;
+        while let Ok(error) = self.vault_save_errors.try_recv() {
+            self.status_message = Some(error);
+            changed = true;
+        }
+        if self.sync_pending {
+            self.sync_pending = false;
+            self.sync_schedule(false);
+        }
+        changed
     }
 
     /// Append to the local audit log (device-local, in the vault).
@@ -4697,7 +4792,8 @@ impl Shell {
                     .term_sessions
                     .iter()
                     .any(|t| t.is_shell() && t.state == SessionState::Connecting),
-            drain_busy: self.sync_ui.busy
+            drain_busy: self.sync_pending
+                || self.sync_ui.busy
                 || self.ai_ui.busy
                 || self.update_ui.busy()
                 || self.ops_center.ai_busy,
