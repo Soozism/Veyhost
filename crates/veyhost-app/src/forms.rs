@@ -62,6 +62,10 @@ pub(crate) struct HostForm {
     /// keep/fork/detach baseline for inline credentials.
     pub original_identity_id: Option<Uuid>,
     pub password: String,
+    /// Edit mode: a password is already stored in the vault;
+    /// the field shows masked bullets so it never looks empty
+    /// (empty typed value = keep the stored password).
+    pub has_stored_password: bool,
     pub show_password: bool,
     pub key_path: String,
     pub key_text: String,
@@ -111,6 +115,7 @@ impl HostForm {
             identity_id: None,
             original_identity_id: None,
             password: String::new(),
+            has_stored_password: false,
             show_password: false,
             key_path: String::new(),
             key_text: String::new(),
@@ -270,7 +275,8 @@ impl IdentityForm {
 // Form primitives live in `form_fields.rs` (issue #79);
 // re-exported so `crate::forms::{form_field, …}` is unchanged.
 pub(crate) use crate::form_fields::{
-    choice_chip, dialog_shell, error_line, form_field, secret_field_row, visibility_toggle,
+    choice_chip, dialog_shell, error_line, form_field, secret_field_row, side_panel_shell,
+    visibility_toggle,
 };
 
 impl Shell {
@@ -764,7 +770,11 @@ impl Shell {
                             })),
                         ),
                 );
-            return Some(dialog_shell(560., body));
+            return Some(side_panel_shell(scroll_area(
+                &self.scroll_state("host-form-panel"),
+                div().flex_1().min_h(px(0.)),
+                body.p_5(),
+            )));
         }
         let labels: [(&str, &str); 6] = [
             ("Name", "api-prod-01"),
@@ -780,9 +790,23 @@ impl Shell {
             .gap_3()
             .child(
                 div()
-                    .text_size(px(15.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(if editing { "Edit host" } else { "Add host" }),
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_size(px(15.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(if editing { "Edit host" } else { "Add host" }),
+                    )
+                    .child(
+                        icon_button("host-form-close", IconName::X, "Close panel", 30.).on_click(
+                            cx.listener(|this, _, _, cx| {
+                                this.host_form = None;
+                                cx.notify();
+                            }),
+                        ),
+                    ),
             )
             .child(
                 div()
@@ -918,7 +942,11 @@ impl Shell {
                         ),
                 ),
         );
-        Some(dialog_shell(560., body))
+        Some(side_panel_shell(scroll_area(
+            &self.scroll_state("host-form-panel"),
+            div().flex_1().min_h(px(0.)),
+            body.p_5(),
+        )))
     }
 
     fn host_field(
@@ -960,7 +988,13 @@ impl Shell {
         let (value, masked, toggle): (String, bool, Option<(&'static str, bool, &'static str)>) =
             match index {
                 6 => (
-                    form.password.clone(),
+                    if form.password.is_empty() && form.has_stored_password {
+                        // Masked placeholder: a password is saved;
+                        // typing replaces it, leaving it keeps it.
+                        "••••••••••".to_string()
+                    } else {
+                        form.password.clone()
+                    },
                     !form.show_password,
                     Some(("host-form-toggle-password", form.show_password, "password")),
                 ),
@@ -1127,7 +1161,7 @@ impl Shell {
                     6,
                     "Password",
                     if has_stored_password {
-                        "Leave empty to keep the stored password"
+                        "Saved password — type only to replace it"
                     } else {
                         "SSH password for the user above"
                     },
@@ -1625,7 +1659,7 @@ impl Shell {
                 2,
                 "Password",
                 if editing {
-                    "Leave empty to keep the stored password"
+                    "Saved password — type only to replace it"
                 } else {
                     "SSH password"
                 },

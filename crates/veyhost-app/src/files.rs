@@ -95,8 +95,8 @@ pub(crate) enum FilesSubTab {
 }
 
 impl FilesSubTab {
-    pub(crate) const ALL: [FilesSubTab; 3] =
-        [FilesSubTab::Sftp, FilesSubTab::Git, FilesSubTab::Editor];
+    /// Git is a subsection of Editor, not a top-level sub-tab.
+    pub(crate) const ALL: [FilesSubTab; 2] = [FilesSubTab::Sftp, FilesSubTab::Editor];
 
     pub(crate) fn label(self) -> &'static str {
         match self {
@@ -123,6 +123,9 @@ impl FilesSubTab {
     }
 
     pub(crate) fn from_key(key: &str) -> Option<Self> {
+        if key == "git" {
+            return Some(FilesSubTab::Editor);
+        }
         Self::ALL.into_iter().find(|t| t.key() == key)
     }
 }
@@ -607,15 +610,23 @@ impl Shell {
 
     /// Switch the Files sub-tab for a host (issue #124).
     pub(crate) fn files_set_sub_tab(&mut self, host_id: Uuid, sub_tab: FilesSubTab) {
+        // Git lives under Editor: selecting it opens Editor with
+        // the Git panel showing.
+        let sub_tab = if sub_tab == FilesSubTab::Git {
+            if let Some(files) = self.files.get_mut(&host_id) {
+                files.editor.panel = crate::editor::EditorPanel::Git;
+            }
+            self.ensure_git(host_id);
+            FilesSubTab::Editor
+        } else {
+            sub_tab
+        };
         if let Some(files) = self.files.get_mut(&host_id) {
             files.sub_tab = sub_tab;
             files.peer_picker_open = false;
         }
-        if sub_tab == FilesSubTab::Sftp {
+        if sub_tab == FilesSubTab::Sftp || sub_tab == FilesSubTab::Editor {
             self.ensure_files(host_id);
-        }
-        if sub_tab == FilesSubTab::Git {
-            self.ensure_git(host_id);
         }
     }
 
@@ -2083,7 +2094,7 @@ impl Shell {
             .child(self.files_subtab_bar(cx, host_id, sub_tab));
         match sub_tab {
             FilesSubTab::Sftp => page.child(self.files_sftp_view(cx, host_id, host)),
-            FilesSubTab::Git => page.child(self.files_git_view(cx, host_id, host)),
+            FilesSubTab::Git => page.child(self.files_editor_view(cx, host_id, host)),
             FilesSubTab::Editor => page.child(self.files_editor_view(cx, host_id, host)),
         }
     }
@@ -3414,7 +3425,7 @@ mod tests {
     #[test]
     fn sub_tabs_are_stable_and_round_trip_keys() {
         let labels: Vec<&str> = FilesSubTab::ALL.iter().map(|t| t.label()).collect();
-        assert_eq!(labels, ["SFTP", "Git", "Editor"]);
+        assert_eq!(labels, ["SFTP", "Editor"]);
         for tab in FilesSubTab::ALL {
             assert_eq!(FilesSubTab::from_key(tab.key()), Some(tab));
         }

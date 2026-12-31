@@ -5,7 +5,9 @@
 //! public names, so existing `crate::forms::{form_field, …}`
 //! call sites are unchanged.
 
-use gpui::{Div, ElementId, FontWeight, Role, SharedString, div, prelude::*, px, rgb};
+use gpui::{
+    Div, ElementId, FontWeight, MouseButton, Role, SharedString, canvas, div, prelude::*, px, rgb,
+};
 use gpui_kit_assets::IconName;
 
 use crate::components::*;
@@ -29,6 +31,24 @@ pub(crate) fn dialog_shell(width: f32, body: Div) -> Div {
         )
 }
 
+/// Right sidebar panel shell: host add/edit opens as a panel
+/// docked to the right edge (not a centered popup), with its
+/// own close affordance in the header the caller renders.
+pub(crate) fn side_panel_shell(body: Div) -> Div {
+    div()
+        .absolute()
+        .top_0()
+        .right_0()
+        .bottom_0()
+        .w(px(440.))
+        .flex()
+        .flex_col()
+        .bg(rgb(popover()))
+        .border_l_1()
+        .border_color(stroke_strong())
+        .child(body.flex_1().min_h(px(0.)))
+}
+
 /// One labelled text field. The label is always visible; the placeholder is
 /// only a hint. Masked fields show bullets, never the secret.
 /// `caret` is the cursor byte index into `value`, `Some` only
@@ -44,14 +64,38 @@ pub(crate) fn form_field(
     masked: bool,
     caret: Option<usize>,
 ) -> gpui::Stateful<Div> {
-    let display = if masked && !value.is_empty() {
-        let bullets = "•".repeat(value.chars().count());
-        let bullet_caret =
-            caret.map(|pos| value[..clamp_cursor(value, pos)].chars().count() * "•".len());
-        caret_text(&bullets, bullet_caret)
+    let key = format!("{}-{}", id.0, id.1);
+    let selection = input_selection_for(&key);
+    let display_text: String = if masked && !value.is_empty() {
+        "•".repeat(value.chars().count())
     } else {
-        input_text(value, placeholder_text, caret)
+        value.to_string()
     };
+    let display = if value.is_empty() {
+        input_text(value, placeholder_text, caret)
+    } else {
+        let map_pos = |pos: usize| -> usize {
+            if masked {
+                value[..clamp_cursor(value, pos)].chars().count() * "•".len()
+            } else {
+                clamp_cursor(value, pos)
+            }
+        };
+        caret_text_sel(
+            &display_text,
+            caret.map(map_pos),
+            selection.map(|(a, h)| (map_pos(a), map_pos(h))),
+        )
+    };
+    let font_px = scaled(type_scale::BODY);
+    let (key_down, key_move, key_up, key_bounds) =
+        (key.clone(), key.clone(), key.clone(), key.clone());
+    let (disp_down, disp_move, disp_up) = (
+        display_text.clone(),
+        display_text.clone(),
+        display_text.clone(),
+    );
+    let (val_down, val_move, val_up) = (value.to_string(), value.to_string(), value.to_string());
     div()
         .id(id)
         .role(Role::TextInput)
@@ -62,6 +106,7 @@ pub(crate) fn form_field(
         .child(caption(label))
         .child(
             div()
+                .relative()
                 .flex()
                 .items_center()
                 .px_3()
@@ -74,9 +119,64 @@ pub(crate) fn form_field(
                 } else {
                     stroke()
                 })
-                .text_size(px(scaled(type_scale::BODY)))
+                .text_size(px(font_px))
                 .cursor_text()
-                .child(div().flex_1().min_w(px(0.)).child(display)),
+                .on_mouse_down(MouseButton::Left, move |event, window, _cx| {
+                    input_mouse(
+                        &key_down,
+                        &disp_down,
+                        &val_down,
+                        masked,
+                        0,
+                        event.position,
+                        window,
+                        font_px,
+                    );
+                    window.refresh();
+                })
+                .on_mouse_move(move |event, window, _cx| {
+                    if event.pressed_button == Some(MouseButton::Left) {
+                        input_mouse(
+                            &key_move,
+                            &disp_move,
+                            &val_move,
+                            masked,
+                            1,
+                            event.position,
+                            window,
+                            font_px,
+                        );
+                        window.refresh();
+                    }
+                })
+                .on_mouse_up(MouseButton::Left, move |event, window, _cx| {
+                    input_mouse(
+                        &key_up,
+                        &disp_up,
+                        &val_up,
+                        masked,
+                        2,
+                        event.position,
+                        window,
+                        font_px,
+                    );
+                    window.refresh();
+                })
+                .child(div().flex_1().min_w(px(0.)).child(display))
+                .child(
+                    canvas(
+                        |_, _, _| (),
+                        move |bounds, _, _, _| {
+                            register_input_bounds(
+                                &key_bounds,
+                                bounds.origin.x.as_f32() + 12.0,
+                                bounds.size.width.as_f32(),
+                            );
+                        },
+                    )
+                    .absolute()
+                    .inset_0(),
+                ),
         )
 }
 

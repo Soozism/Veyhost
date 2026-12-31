@@ -2736,6 +2736,10 @@ impl Shell {
             form.auth_mode = auth_mode;
             form.identity_id = draft.identity_id;
             form.original_identity_id = draft.identity_id;
+            form.has_stored_password = matches!(
+                identity.map(|i| &i.auth),
+                Some(veyhost_core::AuthMethod::Password { .. })
+            );
             form.jump_host_id = host.jump_host_ids.first().copied();
             form.proxy_url = host.proxy.as_ref().map(|p| p.to_url()).unwrap_or_default();
             form.agent_forwarding = host.agent_forwarding;
@@ -5248,8 +5252,8 @@ impl Shell {
             if let (Some((col, row)), Some(session)) = (cell, self.active_session_mut()) {
                 session.term.selection_update(col, row);
             }
-            // Copy on select, like Termius/iTerm2 defaults.
-            self.term_copy_selection(cx);
+            // Selection never auto-copies; Ctrl+C / Ctrl+Shift+C
+            // copies explicitly.
         } else if !event.modifiers.shift
             && let Some((col, row)) = cell
             && let Some(session) = self.active_session_mut()
@@ -5326,6 +5330,114 @@ impl Shell {
 
     // ---------- keyboard ----------
 
+    /// Field key of the currently edited input, matching the
+    /// `form_field` id, for keyboard text selection.
+    fn current_input_key(&self) -> Option<String> {
+        if self.gate_visible() {
+            let buf = if self.gate_mode_recovery && self.vault_exists {
+                0
+            } else if self.gate_field == 1 && !self.vault_exists {
+                1
+            } else {
+                0
+            };
+            return Some(format!("gate-field-{buf}"));
+        }
+        if let Some(prompt) = &self.connect_prompt {
+            return Some(format!("connect-prompt-field-{}", prompt.active.min(1)));
+        }
+        if let Some(form) = &self.host_form {
+            return Some(format!("host-field-{}", form.active));
+        }
+        if let Some(form) = &self.identity_form {
+            return Some(format!("identity-field-{}", form.active));
+        }
+        if let Some(form) = &self.snippets_ui.form {
+            return Some(format!("snippet-form-field-{}", form.active));
+        }
+        if let Some(run) = &self.snippets_ui.run {
+            return Some(format!("snippet-var-field-{}", run.active));
+        }
+        if let Some(dialog) = &self.ops_center.dialog {
+            return Some(format!("ops-dialog-field-{}", dialog.active));
+        }
+        None
+    }
+
+    /// Apply a mouse click/drag caret from an input field to the
+    /// owning form, and flush a pending selection copy.
+    pub(crate) fn apply_pending_input(&mut self, cx: &mut Context<Self>) {
+        if let Some(text) = take_pending_input_copy() {
+            cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
+        }
+        let Some((key, index)) = take_pending_input_caret() else {
+            return;
+        };
+        let (prefix, field) = match key.rsplit_once('-') {
+            Some((p, n)) => (p.to_string(), n.parse::<usize>().unwrap_or(0)),
+            None => return,
+        };
+        match prefix.as_str() {
+            "host-field" => {
+                if let Some(form) = &mut self.host_form {
+                    form.active = field;
+                    form.cursor = index;
+                    form.cursor_field = field;
+                }
+            }
+            "identity-field" => {
+                if let Some(form) = &mut self.identity_form {
+                    form.active = field;
+                    form.cursor = index;
+                    form.cursor_field = field;
+                }
+            }
+            "connect-prompt-field" => {
+                if let Some(prompt) = &mut self.connect_prompt {
+                    prompt.active = field.min(1);
+                    prompt.cursor = index;
+                    prompt.cursor_field = field;
+                }
+            }
+            "gate-field" => {
+                self.gate_field = field.min(1);
+                self.gate_cursor = index;
+                self.gate_cursor_field = field;
+            }
+            "snippet-form-field" => {
+                if let Some(form) = &mut self.snippets_ui.form {
+                    form.active = field;
+                    form.cursor = index;
+                    form.cursor_field = field;
+                }
+            }
+            "snippet-var-field" => {
+                if let Some(run) = &mut self.snippets_ui.run {
+                    run.active = field;
+                    run.cursor = index;
+                    run.cursor_field = field;
+                }
+            }
+            "ops-dialog-field" => {
+                if let Some(dialog) = &mut self.ops_center.dialog {
+                    dialog.active = field;
+                    dialog.cursor = index;
+                    dialog.cursor_field = field;
+                }
+            }
+            _ => match key.as_str() {
+                "palette-title" | "palette-focus-bar" => self.palette_cursor = index,
+                "process-search" => self.process_cursor = index,
+                "docker-search-containers" | "docker-search-resources" => {
+                    self.docker_cursor = index
+                }
+                "docker-log-search" => self.docker_log_cursor = index,
+                "docker-pull-input" => self.docker_pull_cursor = index,
+                _ => {}
+            },
+        }
+    }
+
     pub(crate) fn on_key(
         &mut self,
         event: &KeyDownEvent,
@@ -5335,6 +5447,8 @@ impl Shell {
         self.last_activity = Instant::now();
         let key = event.keystroke.key.as_str();
         let mods = event.keystroke.modifiers;
+        set_input_modifiers(mods.shift, mods.control || mods.platform);
+        set_current_input_key(self.current_input_key());
 
         // Paste into whichever text field is active. The raw
         // variant keeps newlines for the pasted-private-key field.
@@ -5935,58 +6049,108 @@ impl Shell {
         // docker/ops/snippet filters — each with its cursor. Git
         // fields bind to the shown host's per-host Git state.
         let git_host = self.files_host_id();
-        let input: Option<(&mut String, &mut usize)> = if self.palette_focused(window) {
-            Some((&mut self.palette_query, &mut self.palette_cursor))
+        let input: Option<(&'static str, &mut String, &mut usize)> = if self.palette_focused(window)
+        {
+            Some((
+                "palette-title",
+                &mut self.palette_query,
+                &mut self.palette_cursor,
+            ))
         } else if self.process_search_focused(window) {
-            Some((&mut self.process_query, &mut self.process_cursor))
+            Some((
+                "process-search",
+                &mut self.process_query,
+                &mut self.process_cursor,
+            ))
         } else if self.docker_search_focused(window) {
-            Some((&mut self.docker_query, &mut self.docker_cursor))
+            Some((
+                "docker-search-containers",
+                &mut self.docker_query,
+                &mut self.docker_cursor,
+            ))
         } else if self.docker_log_search_focus.is_focused(window) {
-            Some((&mut self.docker_log_query, &mut self.docker_log_cursor))
+            Some((
+                "docker-log-search",
+                &mut self.docker_log_query,
+                &mut self.docker_log_cursor,
+            ))
         } else if self.docker_pull_focus.is_focused(window) {
-            Some((&mut self.docker_pull_query, &mut self.docker_pull_cursor))
+            Some((
+                "docker-pull-input",
+                &mut self.docker_pull_query,
+                &mut self.docker_pull_cursor,
+            ))
         } else if self.git_commit_focus.is_focused(window) {
-            git_host
-                .and_then(|id| self.files.get_mut(&id))
-                .map(|f| (&mut f.git.commit_message, &mut f.git.commit_cursor))
+            git_host.and_then(|id| self.files.get_mut(&id)).map(|f| {
+                (
+                    "search-input",
+                    &mut f.git.commit_message,
+                    &mut f.git.commit_cursor,
+                )
+            })
         } else if self.git_clone_focus.is_focused(window) {
-            git_host
-                .and_then(|id| self.files.get_mut(&id))
-                .map(|f| (&mut f.git.clone_url, &mut f.git.clone_cursor))
+            git_host.and_then(|id| self.files.get_mut(&id)).map(|f| {
+                (
+                    "search-input",
+                    &mut f.git.clone_url,
+                    &mut f.git.clone_cursor,
+                )
+            })
         } else if self.git_clone_dir_focus.is_focused(window) {
-            git_host
-                .and_then(|id| self.files.get_mut(&id))
-                .map(|f| (&mut f.git.clone_dir, &mut f.git.clone_dir_cursor))
+            git_host.and_then(|id| self.files.get_mut(&id)).map(|f| {
+                (
+                    "search-input",
+                    &mut f.git.clone_dir,
+                    &mut f.git.clone_dir_cursor,
+                )
+            })
         } else if self.git_branch_focus.is_focused(window) {
-            git_host
-                .and_then(|id| self.files.get_mut(&id))
-                .map(|f| (&mut f.git.new_branch, &mut f.git.new_branch_cursor))
+            git_host.and_then(|id| self.files.get_mut(&id)).map(|f| {
+                (
+                    "search-input",
+                    &mut f.git.new_branch,
+                    &mut f.git.new_branch_cursor,
+                )
+            })
         } else if self.logs_unit_focus.is_focused(window) {
             Some((
+                "search-input",
                 &mut self.ops_ui.logs_unit,
                 &mut self.ops_ui.logs_unit_cursor,
             ))
         } else if self.logs_search_focus.is_focused(window) {
             Some((
+                "search-input",
                 &mut self.ops_ui.logs_search,
                 &mut self.ops_ui.logs_search_cursor,
             ))
         } else if self.ops_form_focused(window) {
-            Some((&mut self.ops_ui.form, &mut self.ops_ui.form_cursor))
+            Some((
+                "search-input",
+                &mut self.ops_ui.form,
+                &mut self.ops_ui.form_cursor,
+            ))
         } else if self.ops_form2_focused(window) {
-            Some((&mut self.ops_ui.form2, &mut self.ops_ui.form2_cursor))
+            Some((
+                "search-input",
+                &mut self.ops_ui.form2,
+                &mut self.ops_ui.form2_cursor,
+            ))
         } else if self.network_search_focus.is_focused(window) {
             Some((
+                "search-input",
                 &mut self.ops_ui.network_search,
                 &mut self.ops_ui.network_cursor,
             ))
         } else if self.services_search_focus.is_focused(window) {
             Some((
+                "search-input",
                 &mut self.ops_ui.services_search,
                 &mut self.ops_ui.services_cursor,
             ))
         } else if self.snippets_search_focus.is_focused(window) {
             Some((
+                "search-input",
                 &mut self.snippets_ui.query,
                 &mut self.snippets_ui.query_cursor,
             ))
@@ -5996,13 +6160,15 @@ impl Shell {
             .position(|handle| handle.is_focused(window))
         {
             Some((
+                "search-input",
                 &mut self.tunnels_ui.fields[i],
                 &mut self.tunnels_ui.cursors[i],
             ))
         } else {
             None
         };
-        if let Some((buf, cursor)) = input {
+        if let Some((input_key, buf, cursor)) = input {
+            set_current_input_key(Some(input_key.to_string()));
             match key {
                 "escape" => {
                     buf.clear();
@@ -6390,6 +6556,18 @@ impl Shell {
                 if let Some(session) = self.active_session_mut() {
                     session.term.scroll_page(key == "pageup");
                 }
+                cx.notify();
+                return;
+            }
+            if mods.control
+                && !mods.shift
+                && !mods.alt
+                && key == "c"
+                && self
+                    .active_session()
+                    .is_some_and(|s| s.term.selection_text().is_some_and(|t| !t.is_empty()))
+            {
+                self.term_copy_selection(cx);
                 cx.notify();
                 return;
             }

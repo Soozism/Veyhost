@@ -1367,6 +1367,7 @@ impl Shell {
 
 impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.apply_pending_input(cx);
         set_appearance(
             self.theme_kind(window),
             self.effective_preset(),

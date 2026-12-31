@@ -27,6 +27,7 @@ use veyhost_sftp::{FileEntry, format_size};
 
 use crate::components::*;
 use crate::files::{FilesSubTab, PaneKind, PaneSide};
+use crate::forms::{choice_chip, form_field};
 use crate::shell::Shell;
 use crate::theme::*;
 
@@ -63,8 +64,24 @@ pub(crate) enum EditorPending {
 /// belongs to a pane side: the workspace host's own remote
 /// pane, or the peer server's pane (issue #124) — saves ride
 /// that side's session.
+/// Sidebar section inside Editor (VS Code-like): file explorer
+/// or source control (Git).
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum EditorPanel {
+    #[default]
+    Explorer,
+    Git,
+}
+
 #[derive(Default)]
 pub(crate) struct EditorTabState {
+    pub panel: EditorPanel,
+    /// Opened workspace directory on the server (explorer root).
+    pub workspace_dir: Option<String>,
+    /// Path typed to open a single file or a directory.
+    pub path_input: String,
+    pub path_cursor: usize,
+    pub path_focused: bool,
     /// Remote path of the in-app document (also while loading
     /// or after a refused load, so Retry names the file).
     pub open_path: Option<String>,
@@ -429,6 +446,39 @@ impl Shell {
         // after opening from the SFTP context menu). A real
         // text field elsewhere keeps its keys: those handlers
         // run before this one in the shell anyway.
+        if self
+            .files
+            .get(&host_id)
+            .is_some_and(|f| f.editor.path_focused)
+        {
+            match key {
+                "escape" => {
+                    if let Some(f) = self.files.get_mut(&host_id) {
+                        f.editor.path_focused = false;
+                    }
+                }
+                "enter" => {
+                    let is_dir = self
+                        .files
+                        .get(&host_id)
+                        .is_some_and(|f| f.editor.path_input.trim().ends_with('/'));
+                    self.editor_open_path(host_id, is_dir);
+                    if !is_dir {
+                        self.editor_focus(window, cx);
+                    }
+                }
+                _ => {
+                    set_current_input_key(Some("editor-path-0".into()));
+                    if let Some(f) = self.files.get_mut(&host_id) {
+                        let mut cursor = f.editor.path_cursor.min(f.editor.path_input.len());
+                        text_edit(&mut f.editor.path_input, &mut cursor, key, insert);
+                        f.editor.path_cursor = cursor;
+                    }
+                }
+            }
+            cx.notify();
+            return true;
+        }
         let claimed = self.files_focus_editor.is_focused(window)
             || self.root_focus.is_focused(window)
             || self.files_focus_local.is_focused(window)
@@ -532,7 +582,308 @@ impl Shell {
     /// The Editor sub-tab: header (path, dirty state, actions),
     /// banners (error / discard confirm), the windowed code
     /// surface or the empty state, and a status strip.
+
+    /// Editor sub-tab (VS Code-like): explorer/Git sidebar on
+    /// the left, code surface (or Git panel) on the right.
     pub(crate) fn files_editor_view(
+        &self,
+        cx: &mut Context<Self>,
+        host_id: Uuid,
+        host: &crate::shell::HostInfo,
+    ) -> Div {
+        let panel = self
+            .files
+            .get(&host_id)
+            .map(|f| f.editor.panel)
+            .unwrap_or_default();
+        let main = if panel == EditorPanel::Git {
+            self.files_git_view(cx, host_id, host)
+        } else {
+            self.editor_main_view(cx, host_id, host)
+        };
+        div()
+            .flex()
+            .flex_row()
+            .flex_1()
+            .min_h(px(0.))
+            .gap_3()
+            .child(self.editor_sidebar(cx, host_id))
+            .child(div().flex().flex_col().flex_1().min_w(px(0.)).child(main))
+    }
+
+    fn editor_sidebar(&self, cx: &mut Context<Self>, host_id: Uuid) -> Div {
+        let files = self.files.get(&host_id);
+        let panel = files.map(|f| f.editor.panel).unwrap_or_default();
+        let workspace = files.and_then(|f| f.editor.workspace_dir.clone());
+        let remote_path = files.map(|f| f.remote.path.clone()).unwrap_or_default();
+        let entries: Vec<FileEntry> = files
+            .map(|f| {
+                f.remote
+                    .visible(f.show_hidden)
+                    .iter()
+                    .take(300)
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        let open_path = files.and_then(|f| f.editor.open_path.clone());
+        let path_input = files
+            .map(|f| f.editor.path_input.clone())
+            .unwrap_or_default();
+        let path_cursor = files.map(|f| f.editor.path_cursor).unwrap_or(0);
+        let path_focused = files.is_some_and(|f| f.editor.path_focused);
+
+        let mut bar = div()
+            .flex()
+            .flex_col()
+            .w(px(264.))
+            .flex_shrink_0()
+            .min_h(px(0.))
+            .gap_2()
+            .p_3()
+            .rounded(px(radius::PANEL))
+            .bg(rgb(surface()))
+            .border_1()
+            .border_color(stroke())
+            .overflow_hidden()
+            .child(
+                div()
+                    .flex()
+                    .gap_1()
+                    .child(
+                        choice_chip(
+                            ("editor-panel", 0usize),
+                            "Explorer".into(),
+                            panel == EditorPanel::Explorer,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if let Some(f) = this.files.get_mut(&host_id) {
+                                f.editor.panel = EditorPanel::Explorer;
+                            }
+                            cx.notify();
+                        })),
+                    )
+                    .child(
+                        choice_chip(
+                            ("editor-panel", 1usize),
+                            "Git".into(),
+                            panel == EditorPanel::Git,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if let Some(f) = this.files.get_mut(&host_id) {
+                                f.editor.panel = EditorPanel::Git;
+                            }
+                            this.ensure_git(host_id);
+                            cx.notify();
+                        })),
+                    ),
+            );
+        if panel == EditorPanel::Git {
+            return bar.child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(rgb(text_muted()))
+                    .child("Source control for the opened directory / repository."),
+            );
+        }
+        bar = bar
+            .child(caption("Open from server"))
+            .child(
+                form_field(
+                    ("editor-path", 0),
+                    "File or directory path",
+                    &path_input,
+                    "/srv/app or /srv/app/main.rs",
+                    path_focused,
+                    false,
+                    path_focused.then_some(path_cursor),
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if let Some(f) = this.files.get_mut(&host_id) {
+                        f.editor.path_focused = true;
+                    }
+                    cx.notify();
+                })),
+            )
+            .child(
+                div()
+                    .flex()
+                    .gap_2()
+                    .child(
+                        action_button(
+                            "editor-open-file",
+                            IconName::FileCode,
+                            "Open file",
+                            ButtonVariant::Primary,
+                        )
+                        .on_click(cx.listener(
+                            move |this, _, window, cx| {
+                                this.editor_open_path(host_id, false);
+                                this.editor_focus(window, cx);
+                                cx.notify();
+                            },
+                        )),
+                    )
+                    .child(
+                        action_button(
+                            "editor-open-dir",
+                            IconName::FolderOpen,
+                            "Open directory",
+                            ButtonVariant::Secondary,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.editor_open_path(host_id, true);
+                            cx.notify();
+                        })),
+                    ),
+            )
+            .child(caption("Workspace"))
+            .child(
+                div()
+                    .font_family(MONO_FONT)
+                    .text_size(px(11.5))
+                    .text_color(rgb(text_muted()))
+                    .truncate()
+                    .child(workspace.clone().unwrap_or_else(|| remote_path.clone())),
+            );
+        // Explorer tree: current remote directory listing.
+        let mut tree = div().flex().flex_col().gap(px(1.));
+        if remote_path != "/" && !remote_path.is_empty() {
+            tree = tree.child(
+                div()
+                    .id("editor-tree-up")
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .px_2()
+                    .py(px(3.))
+                    .rounded(px(radius::CONTROL))
+                    .cursor_pointer()
+                    .text_size(px(12.5))
+                    .hover(|el| el.bg(hover()))
+                    .child(icon(IconName::FolderUp, 14., text_muted()))
+                    .child("..")
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.files_go_up(host_id, PaneSide::Remote);
+                        if let Some(f) = this.files.get_mut(&host_id) {
+                            f.editor.workspace_dir = Some(f.remote.path.clone());
+                        }
+                        cx.notify();
+                    })),
+            );
+        }
+        for (index, entry) in entries.into_iter().enumerate() {
+            let is_open = open_path.as_deref() == Some(entry.path.as_str());
+            let entry_click = entry.clone();
+            tree = tree.child(
+                div()
+                    .id(("editor-tree", index))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .px_2()
+                    .py(px(3.))
+                    .rounded(px(radius::CONTROL))
+                    .cursor_pointer()
+                    .text_size(px(12.5))
+                    .when(is_open, |el| el.bg(tint(accent(), 0.14)))
+                    .hover(|el| el.bg(hover()))
+                    .child(icon(
+                        if entry.is_dir() {
+                            IconName::Folder
+                        } else {
+                            IconName::File
+                        },
+                        14.,
+                        if entry.is_dir() {
+                            accent()
+                        } else {
+                            text_muted()
+                        },
+                    ))
+                    .child(div().truncate().child(entry.name.clone()))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        if entry_click.is_dir() {
+                            this.files_navigate(
+                                host_id,
+                                PaneSide::Remote,
+                                entry_click.path.clone(),
+                            );
+                            if let Some(f) = this.files.get_mut(&host_id) {
+                                f.editor.workspace_dir = Some(entry_click.path.clone());
+                                f.editor.path_focused = false;
+                            }
+                        } else {
+                            this.editor_open(host_id, PaneSide::Remote, &entry_click);
+                            this.editor_focus(window, cx);
+                        }
+                        cx.notify();
+                    })),
+            );
+        }
+        bar.child(scroll_area(
+            &self.scroll_state(&format!("editor-explorer-{host_id}")),
+            div().flex_1().min_h(px(0.)),
+            tree,
+        ))
+    }
+
+    /// Open the typed path: a directory becomes the explorer
+    /// workspace; a file opens in the editor (edit + Ctrl+S).
+    pub(crate) fn editor_open_path(&mut self, host_id: Uuid, directory: bool) {
+        let Some(files) = self.files.get_mut(&host_id) else {
+            return;
+        };
+        let raw = files.editor.path_input.trim().to_string();
+        if raw.is_empty() {
+            files.editor.error = Some("Type a file or directory path on the server first".into());
+            return;
+        }
+        let home = files.remote_home.clone().unwrap_or_else(|| "/".into());
+        let path = if raw == "~" {
+            home.clone()
+        } else if let Some(rest) = raw.strip_prefix("~/") {
+            format!("{}/{rest}", home.trim_end_matches('/'))
+        } else if raw.starts_with('/') {
+            raw.clone()
+        } else {
+            format!("{}/{raw}", files.remote.path.trim_end_matches('/'))
+        };
+        files.editor.path_focused = false;
+        if directory {
+            files.editor.workspace_dir = Some(path.clone());
+            files.editor.error = None;
+            self.files_navigate(host_id, PaneSide::Remote, path);
+        } else {
+            let entry = FileEntry {
+                name: veyhost_sftp::base_name_remote(&path),
+                path: path.clone(),
+                kind: veyhost_sftp::EntryKind::File,
+                link_to_dir: false,
+                link_target: None,
+                size: 0,
+                modified_unix: None,
+                mode: None,
+                uid: None,
+                gid: None,
+            };
+            if let Some(parent) = path.rsplit_once('/').map(|(p, _)| {
+                if p.is_empty() {
+                    "/".to_string()
+                } else {
+                    p.to_string()
+                }
+            }) {
+                if let Some(f) = self.files.get_mut(&host_id) {
+                    f.editor.workspace_dir = Some(parent.clone());
+                }
+                self.files_navigate(host_id, PaneSide::Remote, parent);
+            }
+            self.editor_open(host_id, PaneSide::Remote, &entry);
+        }
+    }
+
+    fn editor_main_view(
         &self,
         cx: &mut Context<Self>,
         host_id: Uuid,

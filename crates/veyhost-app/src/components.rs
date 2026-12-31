@@ -4,7 +4,8 @@
 //! re-drawing controls. One primary action per view; destructive actions
 //! use the danger variant and always confirm.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use gpui::{
@@ -277,6 +278,154 @@ pub(crate) fn tool_button(id: impl Into<ElementId>, ic: IconName, label: &str) -
 /// index into its field's string; this is the one place that
 /// keeps a stale cursor (field cleared, shorter value loaded)
 /// from splitting a multi-byte character.
+
+/// Shared single-line input selection state: mouse caret/drag in
+/// `form_field`/`search_field` and keyboard selection in
+/// `text_edit` must agree on one selection per field key.
+#[derive(Default)]
+pub(crate) struct InputState {
+    pub selection: Option<(String, usize, usize)>,
+    pub pending_caret: Option<(String, usize)>,
+    pub pending_copy: Option<String>,
+    pub drag_key: Option<String>,
+    pub bounds: HashMap<String, (f32, f32)>,
+    pub shift: bool,
+    pub ctrl: bool,
+    pub current_key: Option<String>,
+}
+thread_local! {
+    pub(crate) static INPUT_STATE: RefCell<InputState> = RefCell::new(InputState::default());
+}
+pub(crate) fn set_input_modifiers(shift: bool, ctrl: bool) {
+    INPUT_STATE.with(|s| {
+        let mut s = s.borrow_mut();
+        s.shift = shift;
+        s.ctrl = ctrl;
+    });
+}
+pub(crate) fn set_current_input_key(key: Option<String>) {
+    INPUT_STATE.with(|s| s.borrow_mut().current_key = key);
+}
+pub(crate) fn input_selection_for(key: &str) -> Option<(usize, usize)> {
+    INPUT_STATE.with(|s| {
+        s.borrow()
+            .selection
+            .as_ref()
+            .filter(|(k, _, _)| k == key)
+            .map(|(_, a, h)| (*a, *h))
+    })
+}
+pub(crate) fn take_pending_input_caret() -> Option<(String, usize)> {
+    INPUT_STATE.with(|s| s.borrow_mut().pending_caret.take())
+}
+pub(crate) fn take_pending_input_copy() -> Option<String> {
+    INPUT_STATE.with(|s| s.borrow_mut().pending_copy.take())
+}
+/// Byte index in `text` closest to x-offset `dx` from text start,
+/// shaped with the UI font at `font_px` (prefix widths, cached).
+pub(crate) fn input_index_at_x(window: &mut Window, text: &str, dx: f32, font_px: f32) -> usize {
+    if dx <= 0.0 || text.is_empty() {
+        return 0;
+    }
+    let font = gpui::Font {
+        family: SharedString::from(UI_FONT),
+        weight: FontWeight::NORMAL,
+        style: gpui::FontStyle::Normal,
+        features: Default::default(),
+        fallbacks: None,
+    };
+    let mut best = 0usize;
+    let mut best_dist = dx.abs();
+    for (i, _) in text.char_indices().chain([(text.len(), ' ')]) {
+        if i == 0 {
+            continue;
+        }
+        let line = window.text_system().shape_line(
+            SharedString::from(text[..i].to_string()),
+            px(font_px),
+            &[gpui::TextRun {
+                len: i,
+                font: font.clone(),
+                color: rgb(crate::theme::text()).into(),
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            }],
+            None,
+        );
+        let d = (line.width.as_f32() - dx).abs();
+        if d < best_dist {
+            best_dist = d;
+            best = i;
+        }
+    }
+    best
+}
+/// Mouse down/move/up handling for one input field: click sets
+/// caret, drag selects. `display` is what is rendered (bullets
+/// for masked fields map back by character count).
+pub(crate) fn input_mouse(
+    key: &str,
+    display: &str,
+    value: &str,
+    masked: bool,
+    phase: u8,
+    position: Point<gpui::Pixels>,
+    window: &mut Window,
+    font_px: f32,
+) {
+    let (origin_x, _) = INPUT_STATE.with(|s| {
+        s.borrow()
+            .bounds
+            .get(key)
+            .copied()
+            .unwrap_or((position.x.as_f32(), 0.0))
+    });
+    let display_index = input_index_at_x(window, display, position.x.as_f32() - origin_x, font_px);
+    // Map display byte index to value byte index.
+    let index = if masked {
+        let chars = display[..display_index.min(display.len())].chars().count();
+        value
+            .char_indices()
+            .nth(chars)
+            .map(|(i, _)| i)
+            .unwrap_or(value.len())
+    } else {
+        display_index.min(value.len())
+    };
+    INPUT_STATE.with(|s| {
+        let mut s = s.borrow_mut();
+        match phase {
+            0 => {
+                s.drag_key = Some(key.to_string());
+                s.selection = Some((key.to_string(), index, index));
+            }
+            1 => {
+                if s.drag_key.as_deref() == Some(key) {
+                    if let Some((_, anchor, head)) = &mut s.selection {
+                        *head = index;
+                        let _ = anchor;
+                    } else {
+                        s.selection = Some((key.to_string(), index, index));
+                    }
+                } else {
+                    return;
+                }
+            }
+            _ => {
+                s.drag_key = None;
+            }
+        }
+        s.pending_caret = Some((key.to_string(), index));
+        s.current_key = Some(key.to_string());
+    });
+}
+pub(crate) fn register_input_bounds(key: &str, x: f32, width: f32) {
+    INPUT_STATE.with(|s| {
+        s.borrow_mut().bounds.insert(key.to_string(), (x, width));
+    });
+}
+
 pub(crate) fn clamp_cursor(text: &str, cursor: usize) -> usize {
     let mut pos = cursor.min(text.len());
     while pos > 0 && !text.is_char_boundary(pos) {
@@ -314,6 +463,111 @@ pub(crate) fn text_edit(
     insert: Option<&str>,
 ) -> Option<bool> {
     *cursor = clamp_cursor(buf, *cursor);
+    let (shift, ctrl, current_key) = INPUT_STATE.with(|s| {
+        let s = s.borrow();
+        (s.shift, s.ctrl, s.current_key.clone())
+    });
+    let selection = current_key.as_deref().and_then(input_selection_for);
+    let sel_range = selection
+        .map(|(a, h)| {
+            let (lo, hi) = if a <= h { (a, h) } else { (h, a) };
+            (clamp_cursor(buf, lo), clamp_cursor(buf, hi))
+        })
+        .filter(|(lo, hi)| lo < hi);
+    let set_selection = |anchor: usize, head: usize| {
+        if let Some(k) = &current_key {
+            INPUT_STATE.with(|s| s.borrow_mut().selection = Some((k.clone(), anchor, head)));
+        }
+    };
+    let clear_selection = || {
+        INPUT_STATE.with(|s| {
+            let mut s = s.borrow_mut();
+            if s.selection
+                .as_ref()
+                .is_some_and(|(k, _, _)| Some(k) == current_key.as_ref())
+            {
+                s.selection = None;
+            }
+        });
+    };
+    if ctrl && matches!(key, "a" | "c" | "x") {
+        match key {
+            "a" => {
+                set_selection(0, buf.len());
+                *cursor = buf.len();
+                return Some(false);
+            }
+            "c" => {
+                if let Some((lo, hi)) = sel_range {
+                    INPUT_STATE
+                        .with(|s| s.borrow_mut().pending_copy = Some(buf[lo..hi].to_string()));
+                }
+                return Some(false);
+            }
+            _ => {
+                if let Some((lo, hi)) = sel_range {
+                    INPUT_STATE
+                        .with(|s| s.borrow_mut().pending_copy = Some(buf[lo..hi].to_string()));
+                    buf.replace_range(lo..hi, "");
+                    *cursor = lo;
+                    clear_selection();
+                    return Some(true);
+                }
+                return Some(false);
+            }
+        }
+    }
+    if shift && matches!(key, "left" | "right" | "home" | "end") {
+        let anchor = selection
+            .map(|(a, _)| clamp_cursor(buf, a))
+            .unwrap_or(*cursor);
+        let head = match key {
+            "left" => buf[..*cursor]
+                .char_indices()
+                .next_back()
+                .map(|(i, _)| i)
+                .unwrap_or(0),
+            "right" => {
+                (*cursor + buf[*cursor..].chars().next().map_or(0, |c| c.len_utf8())).min(buf.len())
+            }
+            "home" => 0,
+            _ => buf.len(),
+        };
+        *cursor = head;
+        set_selection(anchor, head);
+        return Some(false);
+    }
+    // Editing with a selection replaces/deletes it first.
+    if let Some((lo, hi)) = sel_range {
+        match key {
+            "left" => {
+                *cursor = lo;
+                clear_selection();
+                return Some(false);
+            }
+            "right" => {
+                *cursor = hi;
+                clear_selection();
+                return Some(false);
+            }
+            "backspace" | "delete" => {
+                buf.replace_range(lo..hi, "");
+                *cursor = lo;
+                clear_selection();
+                return Some(true);
+            }
+            _ => {
+                if let Some(text) = insert.filter(|t| !t.is_empty()) {
+                    buf.replace_range(lo..hi, text);
+                    *cursor = lo + text.len();
+                    clear_selection();
+                    return Some(true);
+                }
+            }
+        }
+    } else if matches!(key, "left" | "right" | "home" | "end") {
+        clear_selection();
+    }
     match key {
         "left" => {
             if *cursor > 0 {
@@ -378,6 +632,81 @@ pub(crate) fn text_edit(
 /// visible at the start, middle and end of over-long text.
 /// `caret: None` renders plain truncated text (unfocused).
 pub(crate) fn caret_text(display: &str, caret: Option<usize>) -> Div {
+    caret_text_sel(display, caret, None)
+}
+pub(crate) fn caret_text_sel(
+    display: &str,
+    caret: Option<usize>,
+    selection: Option<(usize, usize)>,
+) -> Div {
+    let sel = selection
+        .map(|(a, h)| {
+            let (lo, hi) = if a <= h { (a, h) } else { (h, a) };
+            (clamp_cursor(display, lo), clamp_cursor(display, hi))
+        })
+        .filter(|(lo, hi)| lo < hi);
+    if let Some((lo, hi)) = sel {
+        let caret_pos = clamp_cursor(display, caret.unwrap_or(hi));
+        let mut row = div()
+            .flex()
+            .items_center()
+            .overflow_hidden()
+            .whitespace_nowrap();
+        let segments = [(0, lo, false), (lo, hi, true), (hi, display.len(), false)];
+        for (start, end, selected) in segments {
+            if caret_pos > start && caret_pos < end {
+                row = row.child(
+                    div()
+                        .whitespace_nowrap()
+                        .child(display[start..caret_pos].to_string()),
+                );
+                row = row.child(
+                    div()
+                        .w(px(2.))
+                        .h(px(15.))
+                        .flex_shrink_0()
+                        .rounded_full()
+                        .bg(rgb(accent())),
+                );
+                row = row.child(
+                    div()
+                        .whitespace_nowrap()
+                        .when(selected, |el| el.bg(tint(accent(), 0.35)))
+                        .child(display[caret_pos..end].to_string()),
+                );
+            } else {
+                if caret_pos == start {
+                    row = row.child(
+                        div()
+                            .w(px(2.))
+                            .h(px(15.))
+                            .flex_shrink_0()
+                            .rounded_full()
+                            .bg(rgb(accent())),
+                    );
+                }
+                if start < end {
+                    row = row.child(
+                        div()
+                            .whitespace_nowrap()
+                            .when(selected, |el| el.bg(tint(accent(), 0.35)))
+                            .child(display[start..end].to_string()),
+                    );
+                }
+                if caret_pos == end && end == display.len() {
+                    row = row.child(
+                        div()
+                            .w(px(2.))
+                            .h(px(15.))
+                            .flex_shrink_0()
+                            .rounded_full()
+                            .bg(rgb(accent())),
+                    );
+                }
+            }
+        }
+        return row;
+    }
     let Some(caret) = caret else {
         return div().truncate().child(display.to_string());
     };
@@ -461,6 +790,10 @@ pub(crate) fn search_field(
     show_shortcut: bool,
     caret: Option<usize>,
 ) -> Stateful<Div> {
+    let key = id.to_string();
+    let selection = input_selection_for(&key);
+    let (kd, km, ku, kb) = (key.clone(), key.clone(), key.clone(), key.clone());
+    let (qd, qm, qu) = (query.to_string(), query.to_string(), query.to_string());
     focus_ring(
         div()
             .id(id)
@@ -480,12 +813,40 @@ pub(crate) fn search_field(
             .border_color(stroke())
             .text_size(px(12.5))
             .cursor_text()
+            .relative()
+            .on_mouse_down(MouseButton::Left, move |event, window, _cx| {
+                input_mouse(&kd, &qd, &qd, false, 0, event.position, window, 12.5);
+                window.refresh();
+            })
+            .on_mouse_move(move |event, window, _cx| {
+                if event.pressed_button == Some(MouseButton::Left) {
+                    input_mouse(&km, &qm, &qm, false, 1, event.position, window, 12.5);
+                    window.refresh();
+                }
+            })
+            .on_mouse_up(MouseButton::Left, move |event, window, _cx| {
+                input_mouse(&ku, &qu, &qu, false, 2, event.position, window, 12.5);
+                window.refresh();
+            })
             .child(icon(IconName::Search, 14., text_muted()))
+            .child(div().flex_1().min_w(px(0.)).child(if query.is_empty() {
+                input_text(query, placeholder_text, caret)
+            } else {
+                caret_text_sel(query, caret, selection)
+            }))
             .child(
-                div()
-                    .flex_1()
-                    .min_w(px(0.))
-                    .child(input_text(query, placeholder_text, caret)),
+                canvas(
+                    |_, _, _| (),
+                    move |bounds, _, _, _| {
+                        register_input_bounds(
+                            &kb,
+                            bounds.origin.x.as_f32() + 34.0,
+                            bounds.size.width.as_f32(),
+                        );
+                    },
+                )
+                .absolute()
+                .inset_0(),
             )
             .when(show_shortcut, |el| {
                 el.child(
@@ -936,8 +1297,9 @@ fn scrollbar(state: &ScrollState) -> Stateful<Div> {
 #[cfg(test)]
 mod tests {
     use super::{
-        clamp_cursor, field_caret, scrollbar_geometry, scrollbar_offset_for_thumb_top, single_line,
-        text_edit,
+        clamp_cursor, field_caret, input_selection_for, scrollbar_geometry,
+        scrollbar_offset_for_thumb_top, set_current_input_key, set_input_modifiers, single_line,
+        take_pending_input_copy, text_edit,
     };
 
     #[test]
@@ -1008,6 +1370,28 @@ mod tests {
         assert_eq!(clamp_cursor("é", 1), 0);
         assert_eq!(field_caret(2, 0, 1, "hello"), 5);
         assert_eq!(field_caret(2, 1, 1, "hello"), 2);
+    }
+
+    #[test]
+    fn text_selection_keyboard() {
+        set_current_input_key(Some("test-field-0".into()));
+        let mut buf = "hello world".to_string();
+        let mut cursor = 5;
+        set_input_modifiers(true, false);
+        text_edit(&mut buf, &mut cursor, "right", None);
+        text_edit(&mut buf, &mut cursor, "right", None);
+        assert_eq!(input_selection_for("test-field-0"), Some((5, 7)));
+        set_input_modifiers(false, true);
+        text_edit(&mut buf, &mut cursor, "c", None);
+        assert_eq!(take_pending_input_copy().as_deref(), Some(" w"));
+        set_input_modifiers(false, false);
+        text_edit(&mut buf, &mut cursor, "x", Some("X"));
+        assert_eq!(buf, "helloXorld");
+        set_input_modifiers(false, true);
+        text_edit(&mut buf, &mut cursor, "a", None);
+        assert_eq!(input_selection_for("test-field-0"), Some((0, buf.len())));
+        set_input_modifiers(false, false);
+        set_current_input_key(None);
     }
 
     #[test]
