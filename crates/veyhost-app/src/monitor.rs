@@ -21,6 +21,7 @@ use crate::components::*;
 use crate::session::SessionState;
 use crate::shell::{HostInfo, Shell, Tab};
 use crate::theme::*;
+use crate::workspace_ui::*;
 
 /// A sample older than this (more than two missed 2 s samples) is
 /// stale: banner, muted values, age always visible. At slower
@@ -62,7 +63,7 @@ const HISTORY_WINDOW_S: f64 = 180.0;
 /// virtualization), so every row must measure the same for the
 /// spacer math in [`process_window`] to keep the scrollbar honest
 /// over 10,000+ rows while only the visible slice is rendered.
-pub(crate) const PROCESS_ROW_H: f32 = 32.0;
+pub(crate) const PROCESS_ROW_H: f32 = density::ROW;
 /// Extra rows rendered above/below the viewport so a fast scroll
 /// does not flash blank space before the next frame.
 const PROCESS_OVERSCAN: usize = 8;
@@ -342,7 +343,12 @@ fn pid_contains(pid: u32, query: &str) -> bool {
 /// inside their card/banner instead of overlapping each other (the
 /// CRLF-failure screenshot) or clipping at the surface edge.
 fn message_lines(message: &str, centered: bool) -> Div {
-    let mut column = div().flex().flex_col().w_full().min_w(px(0.)).gap(px(2.));
+    let mut column = div()
+        .flex()
+        .flex_col()
+        .w_full()
+        .min_w(px(0.))
+        .gap(px(space::HAIR));
     for line in message.lines() {
         column = column.child(
             div()
@@ -717,7 +723,7 @@ impl Shell {
         let stale = monitor.is_stale(now);
         let age = monitor.age(now).unwrap_or_default();
 
-        let mut page = div().flex().flex_col().gap_3().px_5().pb_5();
+        let mut page = ws_page().pb(px(space::PAGE));
 
         // Status banner: stale / disconnected / collector error.
         let banner: Option<(String, u32, bool)> = match &monitor.state {
@@ -756,33 +762,18 @@ impl Shell {
             MonitorState::Live => None,
         };
         if let Some((message, color, can_retry)) = banner {
-            let mut banner = div()
-                .flex()
-                .flex_shrink_0()
-                .items_start()
-                .gap_2()
-                .px_4()
-                .py_2()
-                .rounded(px(radius::CONTROL))
-                .bg(tint(color, 0.12))
-                .border_1()
-                .border_color(tint(color, 0.4))
-                .text_size(px(scaled(type_scale::BODY)))
-                .text_color(rgb(text()))
-                .child(div().flex_shrink_0().pt(px(1.)).child(icon(
-                    IconName::TriangleAlert,
-                    15.,
-                    color,
-                )))
-                // Full message, wrapped: collector stderr is
-                // multi-line and must never overlap or clip here —
-                // the status bar shows the one-line summary.
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w(px(0.))
-                        .child(message_lines(&message, false)),
-                );
+            // Full message, wrapped: collector stderr is
+            // multi-line and must never overlap or clip here —
+            // the status bar shows the one-line summary.
+            let mut banner = ws_banner(
+                color,
+                if color == info() {
+                    IconName::Info
+                } else {
+                    IconName::TriangleAlert
+                },
+                message_lines(&message, false),
+            );
             if can_retry
                 && live_session.is_some()
                 && let Some(host_id) = host_id
@@ -823,7 +814,7 @@ impl Shell {
             .gap_2()
             .text_size(px(scaled(type_scale::CAPTION)))
             .text_color(rgb(text_faint()))
-            .child(icon(IconName::Activity, 12., text_faint()))
+            .child(icon(IconName::Activity, icon_size::INLINE, text_faint()))
             .child(format!(
                 "Agentless collector over SSH · sample every {}s · updated {} · {} samples · nothing installed on the server",
                 monitor.interval_secs,
@@ -889,45 +880,10 @@ impl Shell {
                 text_muted(),
             ),
         };
-        let mut card = div()
-            .flex()
-            .flex_col()
-            .items_center()
-            .justify_center()
-            .gap_3()
-            .flex_1()
-            .px_5()
-            .pb_5()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .size(px(64.))
-                    .rounded(px(18.))
-                    .bg(tint(color, 0.14))
-                    .border_1()
-                    .border_color(tint(color, 0.3))
-                    .child(icon(IconName::Activity, 30., color)),
-            )
-            .child(
-                div()
-                    .text_size(px(19.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(title),
-            )
-            .child(
-                // Full-width up to the reading measure so long and
-                // multi-line bodies (collector stderr) wrap inside
-                // the card instead of overflowing or overlapping.
-                div()
-                    .w_full()
-                    .max_w(px(520.))
-                    .min_w(px(0.))
-                    .text_size(px(scaled(type_scale::BODY)))
-                    .text_color(rgb(text_muted()))
-                    .child(message_lines(&body, true)),
-            );
+        // Full-width up to the reading measure so long and
+        // multi-line bodies (collector stderr) wrap inside
+        // the state instead of overflowing or overlapping.
+        let mut card = ws_state(IconName::Activity, color, title, message_lines(&body, true));
         if let Some(host_id) = host.id {
             if has_live_session {
                 card = card.child(
@@ -1087,7 +1043,7 @@ impl Shell {
                 div()
                     .flex()
                     .flex_col()
-                    .gap(px(2.))
+                    .gap(px(space::HAIR))
                     .px_4()
                     .pt_3()
                     .child(
@@ -1095,10 +1051,10 @@ impl Shell {
                             .flex()
                             .items_center()
                             .gap_2()
-                            .child(icon(ic, 15., chart_color))
+                            .child(icon(ic, icon_size::MEDIUM, chart_color))
                             .child(
                                 div()
-                                    .text_size(px(12.))
+                                    .text_size(px(scaled(type_scale::META)))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(rgb(text_secondary()))
                                     .child(label.to_string()),
@@ -1107,11 +1063,11 @@ impl Shell {
                     )
                     .child(
                         div()
-                            .text_size(px(if self.viewport_w < breakpoints::COMPACT {
-                                24.
+                            .text_size(px(scaled(if self.viewport_w < breakpoints::COMPACT {
+                                type_scale::DISPLAY_COMPACT
                             } else {
                                 type_scale::DISPLAY
-                            }))
+                            })))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(value_color))
                             .truncate()
@@ -1119,7 +1075,7 @@ impl Shell {
                     )
                     .child(
                         div()
-                            .text_size(px(11.5))
+                            .text_size(px(scaled(type_scale::CAPTION)))
                             .text_color(rgb(text_muted()))
                             .truncate()
                             .child(sub),
@@ -1141,7 +1097,7 @@ impl Shell {
                     .flex()
                     .items_center()
                     .gap_2()
-                    .child(icon(ic, 15., color))
+                    .child(icon(ic, icon_size::MEDIUM, color))
                     .child(
                         div()
                             .text_size(px(scaled(type_scale::BODY_STRONG)))
@@ -1453,7 +1409,7 @@ impl Shell {
                                 .gap_2()
                                 .child(
                                     div()
-                                        .text_size(px(14.))
+                                        .text_size(px(scaled(type_scale::SECTION)))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .child("Processes"),
                                 )
@@ -1597,18 +1553,11 @@ impl Shell {
             );
         }
         if rows.is_empty() {
-            rows_div = rows_div.child(
-                div()
-                    .px_4()
-                    .py_4()
-                    .text_size(px(scaled(type_scale::BODY)))
-                    .text_color(rgb(text_muted()))
-                    .child(if self.process_query.is_empty() {
-                        "No processes reported.".to_string()
-                    } else {
-                        format!("No processes match “{}”.", self.process_query)
-                    }),
-            );
+            rows_div = rows_div.child(ws_table_empty(if self.process_query.is_empty() {
+                "No processes reported.".to_string()
+            } else {
+                format!("No processes match \u{201c}{}\u{201d}.", self.process_query)
+            }));
         }
 
         for (row_pos, &index) in rows
@@ -1640,7 +1589,7 @@ impl Shell {
                 .h(px(PROCESS_ROW_H))
                 .px_4()
                 .cursor_pointer()
-                .text_size(px(12.5))
+                .text_size(px(scaled(type_scale::BODY)))
                 .when(active, |el| el.bg(selection()))
                 .hover(|el| el.bg(hover()))
                 .on_click(cx.listener(move |this, _, _, cx| {

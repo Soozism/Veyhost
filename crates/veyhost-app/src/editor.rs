@@ -35,6 +35,7 @@ use crate::components::*;
 use crate::files::{FilesSubTab, HostFiles, PaneKind, PaneSide};
 use crate::shell::Shell;
 use crate::theme::*;
+use crate::workspace_ui::*;
 
 /// Editor line height / font size. Fixed metrics are what make
 /// windowed rendering and click-to-cursor arithmetic possible
@@ -852,7 +853,7 @@ impl Shell {
             .gap_2()
             .px_4()
             .pt_3()
-            .child(icon(IconName::FileCode, 18., accent()))
+            .child(icon(IconName::FileCode, icon_size::LARGE, accent()))
             .child(
                 div()
                     .flex()
@@ -865,7 +866,7 @@ impl Shell {
                             .gap_2()
                             .child(
                                 div()
-                                    .text_size(px(15.))
+                                    .text_size(px(scaled(type_scale::HEADING)))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .child(title),
                             )
@@ -880,7 +881,7 @@ impl Shell {
                         el.child(
                             div()
                                 .font_family(MONO_FONT)
-                                .text_size(px(11.5))
+                                .text_size(px(scaled(type_scale::CAPTION)))
                                 .text_color(rgb(text_muted()))
                                 .truncate()
                                 .child(path),
@@ -1038,7 +1039,7 @@ impl Shell {
                     .bg(tint(warning(), 0.12))
                     .border_1()
                     .border_color(tint(warning(), 0.45))
-                    .child(icon(IconName::TriangleAlert, 14., warning()))
+                    .child(icon(IconName::TriangleAlert, icon_size::SMALL, warning()))
                     .child(
                         div()
                             .flex_1()
@@ -1098,7 +1099,7 @@ impl Shell {
                     .bg(tint(danger(), 0.10))
                     .border_1()
                     .border_color(tint(danger(), 0.4))
-                    .child(icon(IconName::CircleAlert, 14., danger()))
+                    .child(icon(IconName::CircleAlert, icon_size::SMALL, danger()))
                     .child(
                         div()
                             .flex_1()
@@ -1165,7 +1166,7 @@ impl Shell {
                 .gap_3()
                 .px_4()
                 .pb_3()
-                .text_size(px(11.5))
+                .text_size(px(scaled(type_scale::CAPTION)))
                 .text_color(rgb(text_faint()))
                 .child(div().truncate().child(status))
                 .when_some(notice, |el, notice| {
@@ -1194,18 +1195,13 @@ impl Shell {
             .min_h(px(0.))
             .gap_3()
             .px_4()
-            .child(
-                div()
-                    .max_w(px(560.))
-                    .text_size(px(scaled(type_scale::BODY)))
-                    .text_color(rgb(text_muted()))
-                    .child(
-                        "Open a remote file here to edit it in the app and save it back over SFTP, \
-                         or keep using your system editor (saves re-upload automatically). \
-                         Select a file in the SFTP tab first — or right-click it there and choose \
-                         “Edit in app”.",
-                    ),
-            );
+            .pb_4()
+            .child(ws_state(
+                IconName::FileCode,
+                accent(),
+                "No file open",
+                "Open a remote file here to edit it in the app and save it back over SFTP, or keep using your system editor (saves re-upload automatically). Select a file in the SFTP tab first — or right-click it there and choose \u{201c}Edit in app\u{201d}.",
+            ));
         if let Some(path) = &last_system {
             body = body.child(
                 div()
@@ -1218,7 +1214,7 @@ impl Shell {
                     .child(
                         div()
                             .font_family(MONO_FONT)
-                            .text_size(px(12.5))
+                            .text_size(px(scaled(type_scale::BODY)))
                             .text_color(rgb(text()))
                             .child(path.clone()),
                     ),
@@ -1237,19 +1233,19 @@ impl Shell {
                     .bg(tint(info(), 0.12))
                     .border_1()
                     .border_color(tint(info(), 0.4))
-                    .child(icon(IconName::PencilLine, 14., info()))
+                    .child(icon(IconName::PencilLine, icon_size::SMALL, info()))
                     .child(
                         div()
                             .flex_1()
                             .min_w(px(0.))
                             .truncate()
                             .font_family(MONO_FONT)
-                            .text_size(px(12.5))
+                            .text_size(px(scaled(type_scale::BODY)))
                             .child(path.clone()),
                     )
                     .child(
                         div()
-                            .text_size(px(11.5))
+                            .text_size(px(scaled(type_scale::CAPTION)))
                             .text_color(rgb(text_muted()))
                             .child("system editor · saves upload"),
                     )
@@ -1267,7 +1263,7 @@ impl Shell {
                     ),
             );
         }
-        let mut actions = div().flex().flex_wrap().gap_2();
+        let mut actions = div().flex().flex_wrap().justify_center().gap_2();
         if let Some((side, entry)) = candidate {
             let in_app = entry.clone();
             actions = actions
@@ -1309,7 +1305,7 @@ impl Shell {
                 cx.notify();
             })),
         );
-        body.child(actions).child(div().flex_1())
+        body.child(actions)
     }
 
     /// The code surface: windowed lines (gutter + highlighted
@@ -1627,7 +1623,7 @@ impl Shell {
                     .pr_3()
                     .text_right()
                     .font_family(MONO_FONT)
-                    .text_size(px(11.))
+                    .text_size(px(scaled(type_scale::CAPTION)))
                     .text_color(rgb(if is_cursor_line {
                         accent()
                     } else {

@@ -120,6 +120,7 @@ mod theme;
 mod tunnels_page;
 mod update_ui;
 mod workspace;
+mod workspace_ui;
 
 use gpui::{
     App, Bounds, KeyBinding, TitlebarOptions, WindowBounds, WindowDecorations, WindowOptions,

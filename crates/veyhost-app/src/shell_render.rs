@@ -642,6 +642,25 @@ impl Shell {
             .bg(sidebar_bg())
             .border_b_1()
             .border_color(stroke())
+            .child(focus_ring(
+                icon_button(
+                    "title-sidebar-toggle",
+                    IconName::PanelLeft,
+                    if self.sidebar_collapsed {
+                        "Expand sidebar (Ctrl+B)"
+                    } else {
+                        "Collapse sidebar (Ctrl+B)"
+                    },
+                    30.,
+                )
+                .aria_expanded(!self.sidebar_collapsed)
+                .aria_keyshortcuts("Ctrl+B")
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.toggle_sidebar();
+                    cx.notify();
+                })),
+                &self.sidebar_toggle_focus_title,
+            ))
             .child(
                 div()
                     .flex()

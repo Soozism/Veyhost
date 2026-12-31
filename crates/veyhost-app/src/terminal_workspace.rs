@@ -38,6 +38,7 @@ use crate::session::{SessionState, spawn_local_session};
 use crate::shell::{Shell, Tab};
 use crate::terminal_view::TermGeometry;
 use crate::theme::*;
+use crate::workspace_ui::*;
 
 /// Hard cap on visible panes: beyond this the panes are too small
 /// to read and the focus-handle pool would need to grow. Splitting
@@ -1089,7 +1090,7 @@ impl Shell {
     /// search bar, then the split layout (or the replay viewer).
     /// `focus` tightens padding like the old single-pane surface.
     pub(crate) fn terminal_workspace_view(&self, cx: &mut Context<Self>, focus: bool) -> Div {
-        let pad = if focus { 8. } else { 20. };
+        let pad = if focus { space::SM } else { space::PAGE };
         let mut wrap = div()
             .flex()
             .flex_col()
@@ -1124,22 +1125,7 @@ impl Shell {
                 _ => None,
             };
             if let Some((message, color)) = banner {
-                wrap = wrap.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .px_4()
-                        .py_2()
-                        .rounded(px(radius::CONTROL))
-                        .bg(tint(color, 0.12))
-                        .border_1()
-                        .border_color(tint(color, 0.4))
-                        .text_size(px(scaled(type_scale::BODY)))
-                        .text_color(rgb(text()))
-                        .child(icon(IconName::TriangleAlert, 15., color))
-                        .child(message),
-                );
+                wrap = wrap.child(ws_banner(color, IconName::TriangleAlert, message));
             }
         }
         let mut counter = 0usize;
@@ -1279,7 +1265,7 @@ impl Shell {
                 el.w(px(6.)).cursor(gpui::CursorStyle::ResizeColumn)
             })
             .when(!row, |el| el.h(px(6.)).cursor(gpui::CursorStyle::ResizeRow))
-            .rounded(px(3.))
+            .rounded(px(radius::SMALL))
             .hover(|el| el.bg(tint(accent(), 0.35)))
             .on_mouse_down(
                 gpui::MouseButton::Left,
@@ -1393,14 +1379,14 @@ impl Shell {
             .items_center()
             .gap_3()
             .w_full()
-            .max_w(px(560.))
+            .max_w(px(density::STATE_MEASURE))
             .child(
                 div()
                     .flex()
                     .items_center()
                     .justify_center()
-                    .size(px(56.))
-                    .rounded(px(14.))
+                    .size(px(density::STATE_TILE))
+                    .rounded(px(radius::HERO))
                     .bg(tint(accent_color, 0.14))
                     .border_1()
                     .border_color(tint(accent_color, 0.35))
@@ -1410,7 +1396,7 @@ impl Shell {
                         } else {
                             IconName::Server
                         },
-                        28.,
+                        density::ROW_ACTION,
                         accent_color,
                     )),
             )
@@ -1529,7 +1515,7 @@ impl Shell {
                 .px_4()
                 .py_3()
                 .font_family(MONO_FONT)
-                .text_size(px(11.5))
+                .text_size(px(scaled(type_scale::CAPTION)))
                 .text_color(rgb(text_secondary()));
             if session.connect_log.is_empty() {
                 log_lines = log_lines.child(div().child("No connection log yet."));
@@ -1565,8 +1551,8 @@ impl Shell {
             .min_w(px(0.))
             .items_center()
             .justify_center()
-            .px_5()
-            .py_5()
+            .px(px(space::PAGE))
+            .py(px(space::PAGE))
             .rounded(px(radius::PANEL))
             .overflow_hidden()
             .bg(surface_bg())
@@ -1596,11 +1582,11 @@ impl Shell {
             .flex()
             .items_center()
             .gap_2()
+            .h(px(density::ROW_COMPACT))
             .px_3()
-            .py(px(4.))
             .rounded(px(radius::CONTROL))
             .cursor_pointer()
-            .text_size(px(11.5))
+            .text_size(px(scaled(type_scale::CAPTION)))
             .text_color(rgb(if focused { text() } else { text_muted() }))
             .when(focused, |el| el.bg(rgb(raised())))
             .hover(|el| el.bg(rgb(surface())))
@@ -1612,6 +1598,8 @@ impl Shell {
             .child(dot(dot_color, 7.))
             .child(
                 div()
+                    .min_w(px(0.))
+                    .truncate()
                     .font_weight(if focused {
                         gpui::FontWeight::SEMIBOLD
                     } else {
@@ -1621,6 +1609,8 @@ impl Shell {
             )
             .child(
                 div()
+                    .min_w(px(0.))
+                    .truncate()
                     .text_color(rgb(text_faint()))
                     .child(session.address_label.clone()),
             );
@@ -1654,43 +1644,33 @@ impl Shell {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .size(px(18.))
-                    .rounded(px(5.))
+                    .size(px(density::ROW_ACTION - space::SM))
+                    .rounded(px(radius::SMALL))
                     .hover(|el| el.bg(pressed()))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.close_session(id);
                         cx.notify();
                     }))
-                    .child(icon(IconName::X, 12., text_faint())),
+                    .child(icon(IconName::X, icon_size::INLINE, text_faint())),
             )
     }
 
     fn broadcast_banner(&self, cx: &mut Context<Self>) -> Div {
-        div()
-            .flex()
-            .items_center()
-            .gap_2()
-            .px_4()
-            .py_2()
-            .rounded(px(radius::CONTROL))
-            .bg(tint(danger(), 0.14))
-            .border_1()
-            .border_color(tint(danger(), 0.5))
-            .text_size(px(scaled(type_scale::BODY)))
-            .text_color(rgb(text()))
-            .child(icon(IconName::Radio, 16., danger()))
-            .child(format!(
+        ws_banner(
+            danger(),
+            IconName::Radio,
+            format!(
                 "Broadcasting input to {} sessions — keystrokes and paste go to every marked session (toggle marks on the tabs)",
                 self.broadcast_targets.len()
-            ))
-            .child(div().flex_1())
-            .child(
-                tool_button("broadcast-off", IconName::X, "Turn off (Ctrl+Shift+B)").on_click(
-                    cx.listener(|this, _, _, cx| {
-                        this.toggle_broadcast(cx);
-                    }),
-                ),
-            )
+            ),
+        )
+        .child(
+            tool_button("broadcast-off", IconName::X, "Turn off (Ctrl+Shift+B)").on_click(
+                cx.listener(|this, _, _, cx| {
+                    this.toggle_broadcast(cx);
+                }),
+            ),
+        )
     }
 
     fn terminal_toolbar(&self, cx: &mut Context<Self>) -> Div {
@@ -1706,7 +1686,7 @@ impl Shell {
                     "term-split-right",
                     IconName::Columns2,
                     "Split right (Ctrl+Shift+Right)",
-                    28.,
+                    density::ROW_ACTION,
                 )
                 .on_click(cx.listener(|this, _, window, cx| {
                     this.split_focused(SplitDir::Right, window, cx);
@@ -1717,7 +1697,7 @@ impl Shell {
                     "term-split-down",
                     IconName::Rows2,
                     "Split down (Ctrl+Shift+Down)",
-                    28.,
+                    density::ROW_ACTION,
                 )
                 .on_click(cx.listener(|this, _, window, cx| {
                     this.split_focused(SplitDir::Down, window, cx);
@@ -1728,13 +1708,13 @@ impl Shell {
                     "term-local",
                     IconName::SquareTerminal,
                     "Local terminal (Ctrl+Shift+T)",
-                    28.,
+                    density::ROW_ACTION,
                 )
                 .on_click(cx.listener(|this, _, window, cx| {
                     this.open_local_terminal(window, cx);
                 })),
             )
-            .child(div().w(px(1.)).h(px(18.)).bg(stroke_strong()))
+            .child(ws_toolbar_divider())
             .child(
                 div()
                     .id("term-broadcast-toggle")
@@ -1746,11 +1726,11 @@ impl Shell {
                     .flex()
                     .items_center()
                     .gap_2()
-                    .px(px(8.))
-                    .py(px(5.))
+                    .px(px(space::INSET))
+                    .py(px(space::TIGHT))
                     .rounded(px(radius::CONTROL))
                     .cursor_pointer()
-                    .text_size(px(12.))
+                    .text_size(px(scaled(type_scale::META)))
                     .when(self.broadcast_on, |el| {
                         el.bg(tint(danger(), 0.16))
                             .border_1()
@@ -1784,13 +1764,13 @@ impl Shell {
                     "term-search-open",
                     IconName::Search,
                     "Search scrollback (Ctrl+Shift+S)",
-                    28.,
+                    density::ROW_ACTION,
                 )
                 .on_click(cx.listener(|this, _, window, cx| {
                     this.open_search(window, cx);
                 })),
             )
-            .child(div().w(px(1.)).h(px(18.)).bg(stroke_strong()));
+            .child(ws_toolbar_divider());
         // Recording controls for the focused pane.
         if recording {
             let elapsed = active
@@ -1808,11 +1788,11 @@ impl Shell {
                     .flex()
                     .items_center()
                     .gap_2()
-                    .px(px(8.))
-                    .py(px(5.))
+                    .px(px(space::INSET))
+                    .py(px(space::TIGHT))
                     .rounded(px(radius::CONTROL))
                     .cursor_pointer()
-                    .text_size(px(12.))
+                    .text_size(px(scaled(type_scale::META)))
                     .bg(tint(danger(), 0.16))
                     .border_1()
                     .border_color(tint(danger(), 0.5))
@@ -1829,7 +1809,7 @@ impl Shell {
                     "term-record-start",
                     IconName::Circle,
                     "Record session output as asciinema cast (Ctrl+Shift+R)",
-                    28.,
+                    density::ROW_ACTION,
                 )
                 .on_click(cx.listener(|this, _, window, cx| {
                     this.toggle_recording(window, cx);
@@ -1843,7 +1823,7 @@ impl Shell {
                         "term-cast-export",
                         IconName::Download,
                         "Export last recording as .cast",
-                        28.,
+                        density::ROW_ACTION,
                     )
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.export_last_cast(window, cx);
@@ -1854,7 +1834,7 @@ impl Shell {
                         "term-cast-replay-last",
                         IconName::Play,
                         "Replay last recording",
-                        28.,
+                        density::ROW_ACTION,
                     )
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.replay_last_cast(cx);
@@ -1874,12 +1854,9 @@ impl Shell {
         )
         .child(div().flex_1())
         .when(self.layout_leaves().len() > 1, |el| {
-            el.child(
-                div()
-                    .text_size(px(11.))
-                    .text_color(rgb(text_faint()))
-                    .child("Alt+←→↑↓ focus pane · Ctrl+Alt+←→↑↓ resize · drag divider"),
-            )
+            el.child(ws_hint(
+                "Alt+←→↑↓ focus pane · Ctrl+Alt+←→↑↓ resize · drag divider",
+            ))
         })
     }
 
@@ -1899,13 +1876,14 @@ impl Shell {
             .flex()
             .items_center()
             .gap_2()
+            .min_h(px(density::TOOLBAR + space::SM))
             .px_3()
-            .py(px(6.))
+            .py(px(space::XS))
             .rounded(px(radius::CONTROL))
             .bg(rgb(inset()))
             .border_1()
             .border_color(stroke_strong())
-            .child(icon(IconName::Search, 15., text_muted()))
+            .child(icon(IconName::Search, icon_size::MEDIUM, text_muted()))
             .child(focus_ring(
                 div()
                     .id("term-search-input")
@@ -1915,7 +1893,7 @@ impl Shell {
                     .items_center()
                     .flex_1()
                     .min_w(px(0.))
-                    .text_size(px(13.))
+                    .text_size(px(scaled(type_scale::BODY)))
                     .cursor_text()
                     .child(input_text(
                         &self.term_search_query,
@@ -1930,7 +1908,7 @@ impl Shell {
             ))
             .child(
                 div()
-                    .text_size(px(12.))
+                    .text_size(px(scaled(type_scale::META)))
                     .text_color(rgb(if state.is_some() {
                         text_secondary()
                     } else {
@@ -1943,7 +1921,7 @@ impl Shell {
                     "term-search-prev",
                     IconName::ChevronUp,
                     "Previous match (Shift+Enter)",
-                    26.,
+                    density::ROW_COMPACT,
                 )
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.search_step(false, cx);
@@ -1954,18 +1932,22 @@ impl Shell {
                     "term-search-next",
                     IconName::ChevronDown,
                     "Next match (Enter)",
-                    26.,
+                    density::ROW_COMPACT,
                 )
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.search_step(true, cx);
                 })),
             )
             .child(
-                icon_button("term-search-close", IconName::X, "Close search (Esc)", 26.).on_click(
-                    cx.listener(|this, _, window, cx| {
-                        this.close_search(window, cx);
-                    }),
-                ),
+                icon_button(
+                    "term-search-close",
+                    IconName::X,
+                    "Close search (Esc)",
+                    density::ROW_COMPACT,
+                )
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.close_search(window, cx);
+                })),
             )
     }
 
@@ -1997,21 +1979,21 @@ impl Shell {
                     .items_center()
                     .gap_2()
                     .px_3()
-                    .py(px(6.))
+                    .py(px(space::TIGHT))
                     .rounded(px(radius::CONTROL))
                     .bg(tint(accent(), 0.10))
                     .border_1()
                     .border_color(tint(accent(), 0.4))
-                    .child(icon(IconName::Play, 15., accent()))
+                    .child(icon(IconName::Play, icon_size::MEDIUM, accent()))
                     .child(
                         div()
-                            .text_size(px(12.5))
+                            .text_size(px(scaled(type_scale::BODY)))
                             .font_weight(gpui::FontWeight::SEMIBOLD)
                             .child(format!("Replay · {}", self.replay_name)),
                     )
                     .child(
                         div()
-                            .text_size(px(12.))
+                            .text_size(px(scaled(type_scale::META)))
                             .text_color(rgb(text_muted()))
                             .child(format!(
                                 "{} / {} · {}×{}",
@@ -2051,7 +2033,7 @@ impl Shell {
                                 IconName::Play
                             },
                             if playing { "Pause" } else { "Play" },
-                            28.,
+                            density::ROW_ACTION,
                         )
                         .on_click(cx.listener(|this, _, _, cx| {
                             if let Some(player) = &mut this.replay {
@@ -2066,7 +2048,7 @@ impl Shell {
                             "replay-forward",
                             IconName::ChevronDown,
                             "Forward 10 seconds",
-                            26.,
+                            density::ROW_COMPACT,
                         )
                         .on_click(cx.listener(|this, _, _, cx| {
                             if let Some(player) = &mut this.replay {

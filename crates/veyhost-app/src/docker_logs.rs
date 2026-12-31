@@ -30,7 +30,7 @@ impl Shell {
         let mut pane = card()
             .flex()
             .flex_col()
-            .mx_5()
+            .mx(px(space::PAGE))
             .mt_3()
             .mb_4()
             // Fixed drawer height: the table keeps the rest
@@ -42,17 +42,18 @@ impl Shell {
             .child(
                 div()
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .gap_2()
                     .px_3()
                     .py_2()
                     .border_b_1()
                     .border_color(stroke())
-                    .child(icon(IconName::ScrollText, 15., text_muted()))
+                    .child(icon(IconName::ScrollText, icon_size::MEDIUM, text_muted()))
                     .child(
                         div()
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_size(px(12.5))
+                            .text_size(px(scaled(type_scale::BODY)))
                             .child(if logs.title.is_empty() {
                                 "Logs".to_string()
                             } else {
@@ -182,8 +183,8 @@ impl Shell {
                 .min_h(px(0.))
                 .px_3()
                 .py_2()
-                .font_family("monospace")
-                .text_size(px(11.5))
+                .font_family(MONO_FONT)
+                .text_size(px(scaled(type_scale::CAPTION)))
                 .text_color(rgb(text_muted()))
                 .child(if logs.targets.is_empty() {
                     "Select a container or Compose project, then open Logs.".to_string()
@@ -212,8 +213,8 @@ impl Shell {
                                 .gap_2()
                                 .h(px(LOG_ROW_H))
                                 .px_3()
-                                .font_family("monospace")
-                                .text_size(px(11.5))
+                                .font_family(MONO_FONT)
+                                .text_size(px(scaled(type_scale::CAPTION)))
                                 .when(!entry.prefix.is_empty(), |el| {
                                     el.child(chip(entry.prefix.to_string(), info()))
                                 })
@@ -245,8 +246,8 @@ impl Shell {
                     .px_3()
                     .py_2()
                     .flex_shrink_0()
-                    .font_family("monospace")
-                    .text_size(px(11.5))
+                    .font_family(MONO_FONT)
+                    .text_size(px(scaled(type_scale::CAPTION)))
                     .text_color(rgb(danger()))
                     .child(format!("Log stream ended: {error}")),
             );

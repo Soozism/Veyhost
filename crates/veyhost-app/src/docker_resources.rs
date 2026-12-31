@@ -29,6 +29,7 @@ use crate::monitor::fmt_bytes;
 use crate::session::DockerResourceAction;
 use crate::shell::{Confirm, Shell};
 use crate::theme::*;
+use crate::workspace_ui::*;
 
 /// Render cap like the containers table (a Div per row):
 /// resource tables render a window; switcher counts stay true.
@@ -37,8 +38,9 @@ const MAX_RESOURCE_ROWS: usize = 200;
 fn capped_footer(total: usize, noun: &str) -> Option<Div> {
     (total > MAX_RESOURCE_ROWS).then(|| {
         div()
-            .px_3()
+            .px_4()
             .py_2()
+            .text_size(px(scaled(type_scale::CAPTION)))
             .text_color(rgb(text_muted()))
             .child(format!(
                 "Showing first {MAX_RESOURCE_ROWS} of {total} {noun} — filter to narrow."
@@ -91,15 +93,7 @@ fn in_use_chip(users: &[String]) -> Div {
 }
 
 fn empty_row(message: String) -> Div {
-    div()
-        .flex()
-        .items_center()
-        .justify_center()
-        .py_6()
-        .px_4()
-        .text_color(rgb(text_muted()))
-        .text_center()
-        .child(message)
+    ws_table_empty(message)
 }
 
 impl Shell {
@@ -120,7 +114,7 @@ impl Shell {
                 .flex()
                 .flex_col()
                 .gap_2()
-                .mx_5()
+                .mx(px(space::PAGE))
                 .mb_3()
                 .px_4()
                 .py_3()
@@ -129,11 +123,11 @@ impl Shell {
                         .flex()
                         .items_center()
                         .gap_2()
-                        .child(icon(IconName::Download, 15., accent()))
+                        .child(icon(IconName::Download, icon_size::MEDIUM, accent()))
                         .child(
                             div()
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .text_size(px(12.5))
+                                .text_size(px(scaled(type_scale::BODY)))
                                 .child(if pull.busy {
                                     format!("Pulling {}…", pull.label)
                                 } else if pull.error.is_some() {
@@ -183,8 +177,8 @@ impl Shell {
             for line in &pull.lines {
                 card = card.child(
                     div()
-                        .font_family("monospace")
-                        .text_size(px(11.5))
+                        .font_family(MONO_FONT)
+                        .text_size(px(scaled(type_scale::CAPTION)))
                         .text_color(rgb(text_muted()))
                         .truncate()
                         .child(line.clone()),
@@ -193,7 +187,7 @@ impl Shell {
             if let Some(error) = &pull.error {
                 card = card.child(
                     div()
-                        .text_size(px(12.5))
+                        .text_size(px(scaled(type_scale::BODY)))
                         .text_color(rgb(danger()))
                         .child(error.clone()),
                 );
@@ -207,7 +201,7 @@ impl Shell {
                 .flex()
                 .flex_col()
                 .gap_1()
-                .mx_5()
+                .mx(px(space::PAGE))
                 .mb_3()
                 .px_4()
                 .py_3()
@@ -216,11 +210,11 @@ impl Shell {
                         .flex()
                         .items_center()
                         .gap_2()
-                        .child(icon(IconName::ListChecks, 15., success()))
+                        .child(icon(IconName::ListChecks, icon_size::MEDIUM, success()))
                         .child(
                             div()
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .text_size(px(12.5))
+                                .text_size(px(scaled(type_scale::BODY)))
                                 .child("Result"),
                         )
                         .child(div().flex_1())
@@ -244,7 +238,7 @@ impl Shell {
             for line in report.lines() {
                 card = card.child(
                     div()
-                        .text_size(px(12.5))
+                        .text_size(px(scaled(type_scale::BODY)))
                         .text_color(rgb(text_secondary()))
                         .child(line.to_string()),
                 );
@@ -255,29 +249,21 @@ impl Shell {
         if let Some(error) = &docker.resources_error {
             has_banner = true;
             banners = banners.child(
-                card()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .mx_5()
-                    .mb_3()
-                    .px_4()
-                    .py_3()
-                    .child(icon(IconName::TriangleAlert, 15., danger()))
-                    .child(
-                        div()
-                            .flex_1()
-                            .text_size(px(12.5))
-                            .text_color(rgb(danger()))
-                            .child(format!("Could not load images/volumes/networks: {error}")),
-                    )
-                    .child(
-                        tool_button("docker-resources-retry", IconName::RefreshCw, "Retry")
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.docker_resources_refresh(host_id);
-                                cx.notify();
-                            })),
+                ws_banner(
+                    danger(),
+                    IconName::TriangleAlert,
+                    format!("Could not load images/volumes/networks: {error}"),
+                )
+                .mx(px(space::PAGE))
+                .mb_3()
+                .child(
+                    tool_button("docker-resources-retry", IconName::RefreshCw, "Retry").on_click(
+                        cx.listener(move |this, _, _, cx| {
+                            this.docker_resources_refresh(host_id);
+                            cx.notify();
+                        }),
                     ),
+                ),
             );
         }
 
@@ -302,11 +288,8 @@ impl Shell {
             DockerSubview::Compose => "Filter projects…",
             DockerSubview::Containers => "Filter containers…",
         };
-        let mut toolbar = div()
-            .flex()
-            .items_center()
-            .gap_2()
-            .px_5()
+        let mut toolbar = ws_toolbar()
+            .px(px(space::PAGE))
             .pb_2()
             .child(search_field(
                 "docker-search-resources",
@@ -495,23 +478,26 @@ impl Shell {
         if docker.resources.is_some() {
             return None;
         }
-        Some(
-            card()
-                .flex()
-                .items_center()
-                .justify_center()
-                .flex_1()
-                .min_h(px(0.))
-                .mx_5()
-                .text_color(rgb(text_muted()))
-                .child(if docker.resources_loading {
-                    "Loading from the daemon…".to_string()
-                } else if let Some(error) = &docker.resources_error {
-                    format!("Could not load: {error}")
-                } else {
-                    "Not loaded yet — Refresh loads images, volumes and networks.".to_string()
-                }),
-        )
+        Some(ws_state(
+            IconName::Container,
+            if docker.resources_error.is_some() {
+                danger()
+            } else {
+                info()
+            },
+            if docker.resources_loading {
+                "Loading from the daemon…"
+            } else if docker.resources_error.is_some() {
+                "Couldn't load resources"
+            } else {
+                "Resources not loaded yet"
+            },
+            if let Some(error) = &docker.resources_error {
+                error.clone()
+            } else {
+                "Refresh loads images, volumes and networks from the daemon.".to_string()
+            },
+        ))
     }
 
     // ---------- images ----------
@@ -548,7 +534,7 @@ impl Shell {
             .flex_col()
             .flex_1()
             .min_h(px(0.))
-            .mx_5()
+            .mx(px(space::PAGE))
             .overflow_hidden()
             .child(table_header(&cols));
         let mut rows = div().flex().flex_col();
@@ -608,11 +594,11 @@ impl Shell {
             .flex()
             .items_center()
             .px_4()
-            .py(px(7.))
+            .py(px(space::TIGHT))
             .border_b_1()
             .border_color(stroke())
             .cursor_pointer()
-            .text_size(px(12.5))
+            .text_size(px(scaled(type_scale::BODY)))
             .when(selected, |el| el.bg(tint(accent(), 0.10)))
             .hover(|el| el.bg(rgb(surface())))
             .on_click(cx.listener(move |this, _, _, cx| {
@@ -748,7 +734,7 @@ impl Shell {
             .flex_col()
             .flex_1()
             .min_h(px(0.))
-            .mx_5()
+            .mx(px(space::PAGE))
             .overflow_hidden()
             .child(table_header(&cols));
         let mut rows = div().flex().flex_col();
@@ -773,11 +759,11 @@ impl Shell {
                 .flex()
                 .items_center()
                 .px_4()
-                .py(px(7.))
+                .py(px(space::TIGHT))
                 .border_b_1()
                 .border_color(stroke())
                 .cursor_pointer()
-                .text_size(px(12.5))
+                .text_size(px(scaled(type_scale::BODY)))
                 .when(selected, |el| el.bg(tint(accent(), 0.10)))
                 .hover(|el| el.bg(rgb(surface())))
                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -908,7 +894,7 @@ impl Shell {
             .flex_col()
             .flex_1()
             .min_h(px(0.))
-            .mx_5()
+            .mx(px(space::PAGE))
             .overflow_hidden()
             .child(table_header(&cols));
         let mut rows = div().flex().flex_col();
@@ -939,11 +925,11 @@ impl Shell {
                 .flex()
                 .items_center()
                 .px_4()
-                .py(px(7.))
+                .py(px(space::TIGHT))
                 .border_b_1()
                 .border_color(stroke())
                 .cursor_pointer()
-                .text_size(px(12.5))
+                .text_size(px(scaled(type_scale::BODY)))
                 .when(selected, |el| el.bg(tint(accent(), 0.10)))
                 .hover(|el| el.bg(rgb(surface())))
                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -1209,7 +1195,7 @@ impl Shell {
             .flex_col()
             .flex_1()
             .min_h(px(0.))
-            .mx_5()
+            .mx(px(space::PAGE))
             .overflow_hidden()
             .child(
                 div()
@@ -1221,7 +1207,7 @@ impl Shell {
                     .bg(rgb(inset()))
                     .border_b_1()
                     .border_color(stroke())
-                    .child(icon(IconName::Info, 14., info()))
+                    .child(icon(IconName::Info, icon_size::SMALL, info()))
                     .child(
                         div()
                             .flex_1()
@@ -1261,11 +1247,11 @@ impl Shell {
                     .items_center()
                     .gap_2()
                     .px_4()
-                    .py(px(8.))
+                    .py(px(space::TIGHT))
                     .border_b_1()
                     .border_color(stroke())
                     .cursor_pointer()
-                    .text_size(px(12.5))
+                    .text_size(px(scaled(type_scale::BODY)))
                     .bg(rgb(inset()))
                     .when(project_selected, |el| el.bg(tint(accent(), 0.10)))
                     .hover(|el| el.bg(rgb(surface())))
@@ -1273,7 +1259,7 @@ impl Shell {
                         this.docker_select_project(host_id, project_name.clone());
                         cx.notify();
                     }))
-                    .child(icon(IconName::Layers, 16., accent()))
+                    .child(icon(IconName::Layers, icon_size::LARGE, accent()))
                     .child(
                         div()
                             .flex_1()
@@ -1406,11 +1392,11 @@ impl Shell {
             .gap_2()
             .pl(px(44.))
             .pr_4()
-            .py(px(7.))
+            .py(px(space::TIGHT))
             .border_b_1()
             .border_color(stroke())
             .cursor_pointer()
-            .text_size(px(12.5))
+            .text_size(px(scaled(type_scale::BODY)))
             .when(selected, |el| el.bg(tint(accent(), 0.10)))
             .hover(|el| el.bg(rgb(surface())))
             .on_click(cx.listener(move |this, _, _, cx| {
@@ -1520,14 +1506,14 @@ impl Shell {
             .flex_col()
             .gap_3()
             .w(px(420.))
-            .p_5()
+            .p(px(space::PAGE))
             .rounded(px(radius::PANEL))
             .bg(rgb(popover()))
             .border_1()
             .border_color(stroke_strong())
             .child(
                 div()
-                    .text_size(px(15.))
+                    .text_size(px(scaled(type_scale::HEADING)))
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(title),
             );
@@ -1543,7 +1529,7 @@ impl Shell {
                         .flex()
                         .items_center()
                         .px_3()
-                        .py(px(7.))
+                        .py(px(space::TIGHT))
                         .rounded(px(radius::CONTROL))
                         .bg(rgb(inset()))
                         .border_1()
@@ -1552,7 +1538,7 @@ impl Shell {
                         } else {
                             stroke()
                         })
-                        .text_size(px(12.5))
+                        .text_size(px(scaled(type_scale::BODY)))
                         .cursor_text()
                         .child(div().flex_1().min_w(px(0.)).child(input_text(
                             &value,
@@ -1581,7 +1567,7 @@ impl Shell {
                     .items_center()
                     .gap_2()
                     .cursor_pointer()
-                    .text_size(px(12.5))
+                    .text_size(px(scaled(type_scale::BODY)))
                     .child(chip(
                         if internal {
                             "✓ Internal"
@@ -1606,7 +1592,7 @@ impl Shell {
         if let Some(error) = &dialog.error {
             card = card.child(
                 div()
-                    .text_size(px(12.5))
+                    .text_size(px(scaled(type_scale::BODY)))
                     .text_color(rgb(danger()))
                     .child(error.clone()),
             );
@@ -1669,7 +1655,7 @@ impl Shell {
             .gap_3()
             .w(px(520.))
             .max_h(px(640.))
-            .p_5()
+            .p(px(space::PAGE))
             .rounded(px(radius::PANEL))
             .bg(rgb(popover()))
             .border_1()
@@ -1679,10 +1665,10 @@ impl Shell {
                     .flex()
                     .items_center()
                     .gap_2()
-                    .child(icon(IconName::TriangleAlert, 18., danger()))
+                    .child(icon(IconName::TriangleAlert, icon_size::LARGE, danger()))
                     .child(
                         div()
-                            .text_size(px(15.))
+                            .text_size(px(scaled(type_scale::HEADING)))
                             .font_weight(FontWeight::SEMIBOLD)
                             .child(title.clone()),
                     ),
@@ -1699,11 +1685,11 @@ impl Shell {
                         .id(("docker-prune-mode", index))
                         .role(Role::Button)
                         .aria_label(SharedString::from(format!("Prune mode {label}")))
-                        .px(px(10.))
-                        .py(px(5.))
+                        .px(px(space::INSET))
+                        .py(px(space::TIGHT))
                         .rounded(px(radius::CONTROL))
                         .cursor_pointer()
-                        .text_size(px(12.))
+                        .text_size(px(scaled(type_scale::META)))
                         .when(selected, |el| {
                             el.bg(tint(accent(), 0.14))
                                 .border_1()
@@ -1774,10 +1760,10 @@ impl Shell {
                             .items_center()
                             .gap_2()
                             .px_3()
-                            .py(px(6.))
+                            .py(px(space::TIGHT))
                             .border_b_1()
                             .border_color(stroke())
-                            .text_size(px(12.5))
+                            .text_size(px(scaled(type_scale::BODY)))
                             .child(
                                 div()
                                     .flex_1()
@@ -1886,7 +1872,7 @@ impl Shell {
         if docker.resource_inspect_loading {
             return Some(
                 div()
-                    .text_size(px(12.5))
+                    .text_size(px(scaled(type_scale::BODY)))
                     .text_color(rgb(text_muted()))
                     .child("Loading inspect…"),
             );
@@ -1894,7 +1880,7 @@ impl Shell {
         if let Some(error) = &docker.resource_inspect_error {
             return Some(
                 div()
-                    .text_size(px(12.5))
+                    .text_size(px(scaled(type_scale::BODY)))
                     .text_color(rgb(danger()))
                     .child(format!("Inspect failed: {error}")),
             );
@@ -1971,8 +1957,8 @@ impl Shell {
                         .justify_between()
                         .gap_2()
                         .px_3()
-                        .py(px(4.))
-                        .text_size(px(12.))
+                        .py(px(space::TIGHT))
+                        .text_size(px(scaled(type_scale::META)))
                         .child(div().truncate().child(tag.clone()))
                         .child(
                             row_action(
@@ -2090,8 +2076,8 @@ impl Shell {
                     .justify_between()
                     .gap_2()
                     .px_3()
-                    .py(px(4.))
-                    .text_size(px(12.))
+                    .py(px(space::TIGHT))
+                    .text_size(px(scaled(type_scale::META)))
                     .child(
                         div()
                             .flex_shrink_0()
@@ -2388,7 +2374,7 @@ impl Shell {
                 .child(caption("Engine API boundary"))
                 .child(
                     div()
-                        .text_size(px(12.))
+                        .text_size(px(scaled(type_scale::META)))
                         .text_color(rgb(text_muted()))
                         .child(
                             "Up starts existing containers in depends_on order. Recreating containers from the compose file (build, interpolation, reconciliation) needs Compose tooling on the server; Veyhost does not shell out to it. Down removes containers and project networks, keeps volumes.",

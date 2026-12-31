@@ -870,34 +870,87 @@ pub mod breakpoints {
 }
 
 /// Spacing scale (px). Gaps express relationship: related < group < section.
+/// `PAGE` is the one workspace page inset every section shares
+/// (header, tab row, toolbars, tables and state pages align on
+/// it); it is a named role, not a stray 20px step in the scale.
 #[allow(dead_code)] // documented scale contract; not every step is used yet
 pub mod space {
+    /// Micro gap inside one control/label pair.
+    pub const HAIR: f32 = 2.0;
     pub const XS: f32 = 4.0;
+    /// Half-step for dense row/control vertical padding.
+    pub const TIGHT: f32 = 6.0;
+    /// Control horizontal inset (chips, compact buttons).
+    pub const INSET: f32 = 10.0;
     pub const SM: f32 = 8.0;
     pub const MD: f32 = 12.0;
     pub const LG: f32 = 16.0;
+    pub const PAGE: f32 = 20.0;
     pub const XL: f32 = 24.0;
     pub const XXL: f32 = 32.0;
 }
 
-/// Radius scale by role.
-#[allow(dead_code)] // documented scale contract; not every step is used yet
+/// Radius scale by role. `SMALL` is for inline marks (code spans,
+/// row-action wells, mini badges) that would look inflated at
+/// control radius; `HERO` only for the empty-state icon tile.
 pub mod radius {
+    pub const SMALL: f32 = 6.0;
     pub const CONTROL: f32 = 8.0;
     pub const CARD: f32 = 10.0;
     pub const PANEL: f32 = 12.0;
+    pub const HERO: f32 = 18.0;
 }
 
-/// Type scale by role (px).
-#[allow(dead_code)] // documented scale contract; not every step is used yet
+/// Type scale by role (px). Every workspace text size is one of
+/// these, always through `scaled()` so the UI-scale setting
+/// reaches all of it; the old 11.5/12.5/15/17 literals that
+/// ignored the scale are `CAPTION`/`BODY`/`HEADING`/`SUBTITLE`.
 pub mod type_scale {
+    /// Dense inline marks only (badges, minimap labels) — never
+    /// running text.
+    pub const MICRO: f32 = 10.5;
     pub const CAPTION: f32 = 11.0;
     pub const META: f32 = 12.0;
     pub const BODY: f32 = 13.0;
     pub const BODY_STRONG: f32 = 13.5;
     pub const SECTION: f32 = 14.0;
+    pub const HEADING: f32 = 15.0;
+    pub const SUBTITLE: f32 = 17.0;
     pub const TITLE: f32 = 19.0;
     pub const DISPLAY: f32 = 30.0;
+    /// Overview-band numeral on compact windows.
+    pub const DISPLAY_COMPACT: f32 = 24.0;
+}
+
+/// Density contract (px): one row/toolbar rhythm for every
+/// workspace table and toolbar, so Terminal, Files, Monitor,
+/// Docker and Ops read as one product. Rows are dense desktop
+/// rows (Argus/RustyFiles), never touch-inflated; the pointer
+/// target of a row action stays `ROW_ACTION`.
+#[allow(dead_code)] // documented scale contract; not every step is used yet
+pub mod density {
+    /// Table/data row minimum height.
+    pub const ROW: f32 = 32.0;
+    /// Secondary list row (sidebar-like lists inside a section).
+    pub const ROW_COMPACT: f32 = 28.0;
+    /// Icon-button well inside a row / toolbar.
+    pub const ROW_ACTION: f32 = 28.0;
+    /// Toolbar control height (search, tool buttons, sub-tabs).
+    pub const TOOLBAR: f32 = 32.0;
+    /// Empty/loading/error state icon tile.
+    pub const STATE_TILE: f32 = 64.0;
+    /// Reading measure for state-page body copy.
+    pub const STATE_MEASURE: f32 = 540.0;
+}
+
+/// Icon sizes by role (px).
+#[allow(dead_code)] // documented scale contract; not every step is used yet
+pub mod icon_size {
+    pub const INLINE: f32 = 13.0;
+    pub const SMALL: f32 = 14.0;
+    pub const MEDIUM: f32 = 15.0;
+    pub const LARGE: f32 = 16.0;
+    pub const STATE: f32 = 30.0;
 }
 
 /// Motion durations (ms). Keyboard-initiated actions never animate.

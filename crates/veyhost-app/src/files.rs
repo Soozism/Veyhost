@@ -56,6 +56,7 @@ use crate::components::*;
 use crate::session::{FilesOpKind, LocalFilesOp, SessionState, run_local_files_op};
 use crate::shell::{Shell, Tab};
 use crate::theme::*;
+use crate::workspace_ui::*;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum PaneSide {
@@ -1753,12 +1754,12 @@ fn file_row(
         .flex()
         .items_center()
         .gap_3()
-        .h(px(30.))
-        .mx(px(6.))
+        .h(px(density::ROW))
+        .mx(px(space::SM))
         .px_2()
-        .rounded(px(7.))
+        .rounded(px(radius::CONTROL))
         .cursor_pointer()
-        .text_size(px(12.5))
+        .text_size(px(scaled(type_scale::BODY)))
         .when(is_selected, |el| el.bg(selection()))
         .when(is_cursor && active, |el| {
             el.border_1().border_color(tint(accent(), 0.65))
@@ -1849,7 +1850,7 @@ fn file_row(
                 })
             },
         )
-        .child(icon(entry_ic, 16., entry_color))
+        .child(icon(entry_ic, icon_size::LARGE, entry_color))
         .child(
             div()
                 .flex()
@@ -1871,7 +1872,7 @@ fn file_row(
                     el.child(
                         div()
                             .truncate()
-                            .text_size(px(11.))
+                            .text_size(px(scaled(type_scale::CAPTION)))
                             .text_color(rgb(text_faint()))
                             .child(format!("\u{2192} {target}")),
                     )
@@ -1883,7 +1884,7 @@ fn file_row(
                 .flex_shrink_0()
                 .text_right()
                 .font_family(MONO_FONT)
-                .text_size(px(11.5))
+                .text_size(px(scaled(type_scale::CAPTION)))
                 .text_color(rgb(text_muted()))
                 .child(if entry.is_dir() {
                     "\u{2014}".to_string()
@@ -1897,7 +1898,7 @@ fn file_row(
                     .w(px(112.))
                     .flex_shrink_0()
                     .font_family(MONO_FONT)
-                    .text_size(px(11.5))
+                    .text_size(px(scaled(type_scale::CAPTION)))
                     .text_color(rgb(text_muted()))
                     .child(fmt_modified(entry.modified_unix)),
             )
@@ -1908,7 +1909,7 @@ fn file_row(
                     .w(px(92.))
                     .flex_shrink_0()
                     .font_family(MONO_FONT)
-                    .text_size(px(11.5))
+                    .text_size(px(scaled(type_scale::CAPTION)))
                     .text_color(rgb(text_muted()))
                     .child(entry.permissions_string()),
             )
@@ -1931,9 +1932,9 @@ impl gpui::Render for DragGhost {
             .bg(rgb(popover()))
             .border_1()
             .border_color(tint(accent(), 0.5))
-            .text_size(px(12.5))
+            .text_size(px(scaled(type_scale::BODY)))
             .text_color(rgb(text()))
-            .child(icon(IconName::FileUp, 14., accent()))
+            .child(icon(IconName::FileUp, icon_size::SMALL, accent()))
             .child(self.label.clone())
     }
 }
@@ -2065,15 +2066,7 @@ impl Shell {
             .get(&host_id)
             .map(|f| f.sub_tab)
             .unwrap_or_default();
-        let page = div()
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_h(px(0.))
-            .px_5()
-            .pb_4()
-            .gap_3()
-            .child(self.files_subtab_bar(cx, host_id, sub_tab));
+        let page = ws_page().child(self.files_subtab_bar(cx, host_id, sub_tab));
         match sub_tab {
             FilesSubTab::Sftp => page.child(self.files_sftp_view(cx, host_id, host)),
             FilesSubTab::Git => page.child(self.files_editor_view(cx, host_id, host)),
@@ -2084,43 +2077,20 @@ impl Shell {
     /// Segmented SFTP/Git/Editor switcher, same language as the
     /// Docker sub-view pills.
     fn files_subtab_bar(&self, cx: &mut Context<Self>, host_id: Uuid, sub_tab: FilesSubTab) -> Div {
-        let mut bar = div().flex().items_center().gap_1();
+        let mut bar = ws_subtab_bar();
         for (index, tab) in FilesSubTab::ALL.into_iter().enumerate() {
-            let selected = tab == sub_tab;
             bar = bar.child(
-                div()
-                    .id(("files-subtab", index))
-                    .role(Role::Tab)
-                    .aria_selected(selected)
-                    .aria_label(SharedString::from(format!("Files {} tab", tab.label())))
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .px(px(9.))
-                    .py(px(4.))
-                    .rounded(px(radius::CONTROL))
-                    .cursor_pointer()
-                    .text_size(px(12.))
-                    .font_weight(if selected {
-                        FontWeight::SEMIBOLD
-                    } else {
-                        FontWeight::NORMAL
-                    })
-                    .when(selected, |el| {
-                        el.bg(tint(accent(), 0.14)).text_color(rgb(text()))
-                    })
-                    .when(!selected, |el| el.text_color(rgb(text_secondary())))
-                    .hover(|el| el.bg(hover()))
-                    .child(icon(
-                        tab.icon(),
-                        14.,
-                        if selected { accent() } else { text_muted() },
-                    ))
-                    .child(tab.label())
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.files_set_sub_tab(host_id, tab);
-                        cx.notify();
-                    })),
+                ws_subtab(
+                    ("files-subtab", index),
+                    tab.label().to_string(),
+                    format!("Files {} tab", tab.label()),
+                    Some(tab.icon()),
+                    tab == sub_tab,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.files_set_sub_tab(host_id, tab);
+                    cx.notify();
+                })),
             );
         }
         bar
@@ -2154,11 +2124,7 @@ impl Shell {
             (None, Some(_)) => "Peer: saved server".to_string(),
             _ => "Peer: This computer".to_string(),
         };
-        let mut toolbar = div()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap_2()
+        let mut toolbar = ws_toolbar()
             .child(if connected {
                 chip("● SFTP connected", success())
             } else if peer.host_id().is_some() {
@@ -2212,15 +2178,15 @@ impl Shell {
                     .flex()
                     .items_center()
                     .gap_2()
-                    .px(px(10.))
-                    .py(px(5.))
+                    .px(px(space::INSET))
+                    .py(px(space::TIGHT))
                     .rounded(px(radius::CONTROL))
                     .bg(tint(info(), 0.14))
                     .border_1()
                     .border_color(tint(info(), 0.4))
                     .text_size(px(scaled(type_scale::META)))
                     .text_color(rgb(text()))
-                    .child(icon(IconName::PencilLine, 13., info()))
+                    .child(icon(IconName::PencilLine, icon_size::INLINE, info()))
                     .child(format!("Editing {name} — saves upload"))
                     .child(
                         row_action(
@@ -2236,14 +2202,9 @@ impl Shell {
                     ),
             );
         }
-        toolbar = toolbar.child(div().flex_1()).child(
-            div()
-                .text_size(px(11.5))
-                .text_color(rgb(text_faint()))
-                .child(
-                    "F6 switch pane · Enter open/edit · F5 transfer · F7 new folder · Del delete",
-                ),
-        );
+        toolbar = toolbar.child(div().flex_1()).child(ws_hint(
+            "F6 switch pane · Enter open/edit · F5 transfer · F7 new folder · Del delete",
+        ));
         page = page.child(toolbar);
         if files.is_some_and(|f| f.peer_picker_open) {
             page = page.child(self.files_peer_picker(cx, host_id));
@@ -2283,7 +2244,7 @@ impl Shell {
                 div()
                     .px_2()
                     .py_1()
-                    .text_size(px(11.5))
+                    .text_size(px(scaled(type_scale::CAPTION)))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(rgb(text_muted()))
                     .child("Left pane (peer) — transfers stream through this computer"),
@@ -2307,8 +2268,8 @@ impl Shell {
                     .items_center()
                     .gap_2()
                     .px_2()
-                    .py(px(6.))
-                    .rounded(px(7.))
+                    .py(px(space::TIGHT))
+                    .rounded(px(radius::CONTROL))
                     .cursor_pointer()
                     .when(selected, |el| el.bg(tint(accent(), 0.14)))
                     .hover(|el| el.bg(rgb(raised())))
@@ -2323,17 +2284,22 @@ impl Shell {
                             .flex_col()
                             .flex_1()
                             .min_w(px(0.))
-                            .child(div().text_size(px(12.5)).truncate().child(label))
                             .child(
                                 div()
-                                    .text_size(px(11.))
+                                    .text_size(px(scaled(type_scale::BODY)))
+                                    .truncate()
+                                    .child(label),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(scaled(type_scale::CAPTION)))
                                     .text_color(rgb(text_muted()))
                                     .truncate()
                                     .child(detail),
                             ),
                     )
                     .when(selected, |el| {
-                        el.child(icon(IconName::Check, 14., accent()))
+                        el.child(icon(IconName::Check, icon_size::SMALL, accent()))
                     })
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.files_set_peer(host_id, pick);
@@ -2424,7 +2390,7 @@ impl Shell {
             )
             .child(
                 div()
-                    .text_size(px(10.5))
+                    .text_size(px(scaled(type_scale::MICRO)))
                     .text_color(rgb(text_faint()))
                     .child(right_label),
             )
@@ -2445,7 +2411,7 @@ impl Shell {
             )
             .child(
                 div()
-                    .text_size(px(10.5))
+                    .text_size(px(scaled(type_scale::MICRO)))
                     .text_color(rgb(text_faint()))
                     .child(left_label),
             )
@@ -2578,14 +2544,14 @@ impl Shell {
                     .min_w(px(0.))
                     .child(
                         div()
-                            .text_size(px(13.))
+                            .text_size(px(scaled(type_scale::BODY)))
                             .font_weight(FontWeight::SEMIBOLD)
                             .truncate()
                             .child(title),
                     )
                     .child(
                         div()
-                            .text_size(px(11.))
+                            .text_size(px(scaled(type_scale::CAPTION)))
                             .text_color(rgb(text_muted()))
                             .truncate()
                             .child(subtitle),
@@ -2599,7 +2565,7 @@ impl Shell {
                     SharedString::from(format!("files-{side_key}-up")),
                     IconName::CornerUpLeft,
                     "Up one folder (Backspace)",
-                    30.,
+                    density::ROW_ACTION,
                 )
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.files_go_up(host_id, side);
@@ -2611,7 +2577,7 @@ impl Shell {
                     SharedString::from(format!("files-{side_key}-home")),
                     IconName::House,
                     "Home folder",
-                    30.,
+                    density::ROW_ACTION,
                 )
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.files_go_home(host_id, side);
@@ -2623,7 +2589,7 @@ impl Shell {
                     SharedString::from(format!("files-{side_key}-refresh")),
                     IconName::RefreshCw,
                     "Refresh (Ctrl+R)",
-                    30.,
+                    density::ROW_ACTION,
                 )
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.files_refresh(host_id, side);
@@ -2635,7 +2601,7 @@ impl Shell {
                     SharedString::from(format!("files-{side_key}-new-folder")),
                     IconName::FolderPlus,
                     "New folder (F7)",
-                    30.,
+                    density::ROW_ACTION,
                 )
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.files_dialog = Some(FilesDialog::NewFolder {
@@ -2669,15 +2635,15 @@ impl Shell {
                 .mx_3()
                 .my_2()
                 .px_3()
-                .py(px(6.))
+                .py(px(space::TIGHT))
                 .rounded(px(radius::CONTROL))
                 .bg(rgb(inset()))
                 .border_1()
                 .border_color(tint(accent(), 0.6))
-                .text_size(px(12.5))
+                .text_size(px(scaled(type_scale::BODY)))
                 .font_family(MONO_FONT)
                 .cursor_text()
-                .child(icon(IconName::PencilLine, 13., accent()))
+                .child(icon(IconName::PencilLine, icon_size::INLINE, accent()))
                 .child(
                     div()
                         .flex_1()
@@ -2686,7 +2652,7 @@ impl Shell {
                 )
                 .child(
                     div()
-                        .text_size(px(11.))
+                        .text_size(px(scaled(type_scale::CAPTION)))
                         .text_color(rgb(text_faint()))
                         .child("Enter go · Esc cancel"),
                 )
@@ -2695,11 +2661,11 @@ impl Shell {
             let mut crumbs = div()
                 .flex()
                 .items_center()
-                .gap(px(2.))
+                .gap(px(space::HAIR))
                 .mx_3()
                 .my_2()
                 .px_2()
-                .py(px(4.))
+                .py(px(space::TIGHT))
                 .rounded(px(radius::CONTROL))
                 .bg(rgb(inset()))
                 .border_1()
@@ -2709,7 +2675,7 @@ impl Shell {
                 crumbs = crumbs.child(
                     div()
                         .px_2()
-                        .text_size(px(12.5))
+                        .text_size(px(scaled(type_scale::BODY)))
                         .text_color(rgb(text_faint()))
                         .child(if connected {
                             "Loading…"
@@ -2720,7 +2686,11 @@ impl Shell {
             } else {
                 for (index, (label, full)) in breadcrumbs(kind, &path).into_iter().enumerate() {
                     if index > 0 {
-                        crumbs = crumbs.child(icon(IconName::ChevronRight, 12., text_faint()));
+                        crumbs = crumbs.child(icon(
+                            IconName::ChevronRight,
+                            icon_size::INLINE,
+                            text_faint(),
+                        ));
                     }
                     crumbs = crumbs.child(
                         div()
@@ -2729,11 +2699,11 @@ impl Shell {
                             )))
                             .role(Role::Button)
                             .aria_label(SharedString::from(format!("Go to {full}")))
-                            .px(px(6.))
-                            .py(px(2.))
-                            .rounded(px(5.))
+                            .px(px(space::INSET))
+                            .py(px(space::TIGHT))
+                            .rounded(px(radius::SMALL))
                             .cursor_pointer()
-                            .text_size(px(12.5))
+                            .text_size(px(scaled(type_scale::BODY)))
                             .text_color(rgb(text_secondary()))
                             .hover(|el| el.bg(rgb(raised())).text_color(rgb(text())))
                             .on_click(cx.listener(move |this, _, _, cx| {
@@ -2785,11 +2755,11 @@ impl Shell {
                     .aria_label(SharedString::from(format!("Sort by {label}")))
                     .flex()
                     .items_center()
-                    .gap(px(3.))
+                    .gap(px(space::HAIR))
                     .when_some(width, |el, w| el.w(px(w)).flex_shrink_0())
                     .when(width.is_none(), |el| el.flex_1().min_w(px(0.)))
                     .cursor_pointer()
-                    .text_size(px(11.))
+                    .text_size(px(scaled(type_scale::CAPTION)))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(rgb(if is_sorted { accent() } else { text_muted() }))
                     .hover(|el| el.text_color(rgb(text())))
@@ -2824,7 +2794,7 @@ impl Shell {
                 .items_center()
                 .gap_3()
                 .px_3()
-                .py(px(5.))
+                .py(px(space::TIGHT))
                 .bg(rgb(inset()))
                 .border_y_1()
                 .border_color(stroke())
@@ -2839,7 +2809,7 @@ impl Shell {
                         div()
                             .w(px(92.))
                             .flex_shrink_0()
-                            .text_size(px(11.))
+                            .text_size(px(scaled(type_scale::CAPTION)))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(text_muted()))
                             .child("Permissions"),
@@ -2889,7 +2859,7 @@ impl Shell {
             .py_2()
             .border_t_1()
             .border_color(stroke())
-            .text_size(px(11.5))
+            .text_size(px(scaled(type_scale::CAPTION)))
             .text_color(rgb(text_muted()))
             .child(format!(
                 "{total} items{}{}",
@@ -2965,120 +2935,83 @@ impl Shell {
         if kind == PaneKind::Remote && !connected {
             let has_listing = pane.is_some_and(|p| p.loaded && !p.entries.is_empty());
             if !has_listing {
-                return div()
-                    .id(SharedString::from(format!(
-                        "files-{side_key}-disconnected"
-                    )))
-                    .flex()
-                    .flex_col()
-                    .flex_1()
-                    .items_center()
-                    .justify_center()
-                    .gap_3()
-                    .px_5()
-                    .child(icon(IconName::Server, 34., text_faint()))
-                    .child(
-                        div()
-                            .text_size(px(14.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child("Not connected"),
+                return ws_state(
+                    IconName::Server,
+                    text_muted(),
+                    "Not connected",
+                    match side {
+                        PaneSide::Remote => {
+                            "Connect to this host to browse its files over SFTP. The peer pane keeps working meanwhile."
+                        }
+                        PaneSide::Local => {
+                            "Connect to the peer server to browse its files over SFTP. Nothing connects automatically."
+                        }
+                    },
+                )
+                .id(SharedString::from(format!(
+                    "files-{side_key}-disconnected"
+                )))
+                .child(
+                    action_button(
+                        SharedString::from(format!("files-{side_key}-connect")),
+                        IconName::SquareTerminal,
+                        "Connect",
+                        ButtonVariant::Primary,
                     )
-                    .child(
-                        div()
-                            .max_w(px(340.))
-                            .text_center()
-                            .text_size(px(scaled(type_scale::BODY)))
-                            .text_color(rgb(text_muted()))
-                            .child(match side {
-                                PaneSide::Remote => {
-                                    "Connect to this host to browse its files over SFTP. The peer pane keeps working meanwhile."
-                                }
-                                PaneSide::Local => {
-                                    "Connect to the peer server to browse its files over SFTP. Nothing connects automatically."
-                                }
-                            }),
-                    )
-                    .child(
-                        action_button(
-                            SharedString::from(format!("files-{side_key}-connect")),
-                            IconName::SquareTerminal,
-                            "Connect",
-                            ButtonVariant::Primary,
-                        )
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.connect_host(connect_target, window, cx);
-                            cx.notify();
-                        })),
-                    );
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.connect_host(connect_target, window, cx);
+                        cx.notify();
+                    })),
+                );
             }
         }
 
         if let Some(error) = pane.and_then(|p| p.error.clone()) {
-            return div()
-                .id(SharedString::from(format!("files-{side_key}-error")))
-                .flex()
-                .flex_col()
-                .flex_1()
-                .items_center()
-                .justify_center()
-                .gap_3()
-                .px_5()
-                .child(icon(IconName::TriangleAlert, 30., danger()))
-                .child(
-                    div()
-                        .max_w(px(380.))
-                        .text_center()
-                        .text_size(px(scaled(type_scale::BODY)))
-                        .text_color(rgb(text_secondary()))
-                        .child(error),
+            return ws_state(
+                IconName::TriangleAlert,
+                danger(),
+                "Couldn't list this folder",
+                error,
+            )
+            .id(SharedString::from(format!("files-{side_key}-error")))
+            .child(
+                action_button(
+                    SharedString::from(format!("files-{side_key}-retry")),
+                    IconName::RefreshCw,
+                    "Retry",
+                    ButtonVariant::Secondary,
                 )
-                .child(
-                    action_button(
-                        SharedString::from(format!("files-{side_key}-retry")),
-                        IconName::RefreshCw,
-                        "Retry",
-                        ButtonVariant::Secondary,
-                    )
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.files_refresh(host_id, side);
-                        cx.notify();
-                    })),
-                );
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.files_refresh(host_id, side);
+                    cx.notify();
+                })),
+            );
         }
 
         let visible = pane.map(|p| p.visible(show_hidden)).unwrap_or_default();
         if visible.is_empty() {
             let loading = pane.is_some_and(|p| p.loading);
-            return div()
-                .id(SharedString::from(format!("files-{side_key}-empty")))
-                .flex()
-                .flex_col()
-                .flex_1()
-                .items_center()
-                .justify_center()
-                .gap_2()
-                .px_5()
-                .child(icon(
-                    if loading {
-                        IconName::RefreshCw
-                    } else {
-                        IconName::FolderOpen
-                    },
-                    30.,
-                    text_faint(),
-                ))
-                .child(
-                    div()
-                        .text_size(px(scaled(type_scale::BODY)))
-                        .text_color(rgb(text_muted()))
-                        .child(if loading {
-                            "Loading…"
-                        } else if show_hidden {
-                            "This folder is empty"
-                        } else {
-                            "This folder is empty (hidden files are not shown)"
-                        }),
-                );
+            return ws_state(
+                if loading {
+                    IconName::RefreshCw
+                } else {
+                    IconName::FolderOpen
+                },
+                if loading { info() } else { text_muted() },
+                if loading {
+                    "Loading…"
+                } else {
+                    "This folder is empty"
+                },
+                if loading {
+                    "Reading the directory listing."
+                } else if show_hidden {
+                    "New files and folders you create here will appear in this pane."
+                } else {
+                    "Hidden files are not shown — toggle them from the toolbar to check."
+                },
+            )
+            .id(SharedString::from(format!("files-{side_key}-empty")));
         }
 
         let cursor = pane.map(|p| p.cursor).unwrap_or(0);
@@ -3087,24 +3020,13 @@ impl Shell {
         let mut banner: Option<Div> = None;
         if kind == PaneKind::Remote && !connected {
             banner = Some(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .mx_3()
-                    .mt_2()
-                    .px_3()
-                    .py_2()
-                    .rounded(px(radius::CONTROL))
-                    .bg(tint(warning(), 0.12))
-                    .border_1()
-                    .border_color(tint(warning(), 0.4))
-                    .text_size(px(scaled(type_scale::META)))
-                    .text_color(rgb(text()))
-                    .child(icon(IconName::TriangleAlert, 14., warning()))
-                    .child(
-                        "Disconnected \u{2014} showing the last listing. Reconnect to browse or transfer.",
-                    ),
+                ws_banner(
+                    warning(),
+                    IconName::TriangleAlert,
+                    "Disconnected — showing the last listing. Reconnect to browse or transfer.",
+                )
+                .mx_3()
+                .mt_2(),
             );
         }
         // Virtualized list (issue #89): only visible rows are
@@ -3187,7 +3109,7 @@ impl Shell {
                 .border_color(stroke())
                 .text_size(px(scaled(type_scale::META)))
                 .text_color(rgb(text_faint()))
-                .child(icon(IconName::ListChecks, 14., text_faint()))
+                .child(icon(IconName::ListChecks, icon_size::SMALL, text_faint()))
                 .child(
                     "Transfer queue is empty — select files and press F5, use the upload/download buttons, or drag between panes.",
                 );
@@ -3207,17 +3129,17 @@ impl Shell {
                 .flex()
                 .items_center()
                 .gap_2()
-                .child(icon(IconName::ListChecks, 14., accent()))
+                .child(icon(IconName::ListChecks, icon_size::SMALL, accent()))
                 .child(
                     div()
-                        .text_size(px(12.5))
+                        .text_size(px(scaled(type_scale::BODY)))
                         .font_weight(FontWeight::SEMIBOLD)
                         .child("Transfers"),
                 )
                 .child(div().flex_1())
                 .child(
                     div()
-                        .text_size(px(11.5))
+                        .text_size(px(scaled(type_scale::CAPTION)))
                         .text_color(rgb(text_faint()))
                         .child(format!(
                             "{} active",
@@ -3276,10 +3198,10 @@ impl Shell {
         let mut row = div()
             .flex()
             .flex_col()
-            .gap(px(4.))
+            .gap(px(space::HAIR))
             .px_2()
-            .py(px(6.))
-            .rounded(px(8.))
+            .py(px(space::TIGHT))
+            .rounded(px(radius::CONTROL))
             .bg(rgb(inset()))
             .border_1()
             .border_color(stroke())
@@ -3302,7 +3224,7 @@ impl Shell {
                             .flex_1()
                             .min_w(px(0.))
                             .truncate()
-                            .text_size(px(12.5))
+                            .text_size(px(scaled(type_scale::BODY)))
                             .font_weight(FontWeight::MEDIUM)
                             .child(format!("{} · {}", job.host_name, job.label)),
                     )
@@ -3319,7 +3241,7 @@ impl Shell {
                             .flex_1()
                             .min_w(px(0.))
                             .truncate()
-                            .text_size(px(11.5))
+                            .text_size(px(scaled(type_scale::CAPTION)))
                             .text_color(rgb(text_muted()))
                             .child(detail),
                     ),
@@ -3379,9 +3301,9 @@ impl Shell {
                         .flex()
                         .items_start()
                         .gap_2()
-                        .text_size(px(11.5))
+                        .text_size(px(scaled(type_scale::CAPTION)))
                         .text_color(rgb(danger()))
-                        .child(icon(IconName::TriangleAlert, 13., danger()))
+                        .child(icon(IconName::TriangleAlert, icon_size::INLINE, danger()))
                         .child(div().flex_1().min_w(px(0.)).child(error.clone())),
                 );
             }

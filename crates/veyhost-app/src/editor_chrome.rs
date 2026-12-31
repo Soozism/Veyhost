@@ -49,11 +49,11 @@ impl Shell {
                     .flex()
                     .items_center()
                     .gap_2()
+                    .h(px(density::ROW_COMPACT))
                     .px_3()
-                    .py(px(5.))
                     .rounded(px(radius::CONTROL))
                     .cursor_pointer()
-                    .text_size(px(12.5))
+                    .text_size(px(scaled(type_scale::BODY)))
                     .border_1()
                     .when(active, |el| {
                         el.bg(tint(accent(), 0.16))
@@ -66,7 +66,7 @@ impl Shell {
                             .text_color(rgb(text_secondary()))
                     })
                     .hover(|el| el.bg(hover()))
-                    .child(icon(IconName::FileCode, 13., accent()))
+                    .child(icon(IconName::FileCode, icon_size::INLINE, accent()))
                     .child(div().truncate().max_w(px(180.)).child(doc.name()))
                     .child(
                         div()
@@ -76,18 +76,19 @@ impl Shell {
                             .flex()
                             .items_center()
                             .justify_center()
-                            .size(px(18.))
-                            .rounded(px(5.))
+                            .size(px(density::ROW_ACTION - space::SM))
+                            .rounded(px(radius::SMALL))
                             .cursor_pointer()
                             .hover(|el| el.bg(pressed()))
                             .child(if dirty {
                                 div()
-                                    .text_size(px(10.))
+                                    .text_size(px(scaled(type_scale::MICRO)))
                                     .text_color(rgb(warning()))
                                     .child("●")
                                     .into_any_element()
                             } else {
-                                icon(IconName::X, 12., text_muted()).into_any_element()
+                                icon(IconName::X, icon_size::INLINE, text_muted())
+                                    .into_any_element()
                             })
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 cx.stop_propagation();
@@ -130,12 +131,16 @@ impl Shell {
             .items_center()
             .gap_1()
             .px_4()
-            .text_size(px(12.))
+            .text_size(px(scaled(type_scale::META)))
             .text_color(rgb(text_muted()))
-            .child(icon(IconName::Folder, 13., text_faint()));
+            .child(icon(IconName::Folder, icon_size::INLINE, text_faint()));
         for (index, (label, full, is_file)) in crumbs.into_iter().enumerate() {
             if index > 0 {
-                bar = bar.child(icon(IconName::ChevronRight, 12., text_faint()));
+                bar = bar.child(icon(
+                    IconName::ChevronRight,
+                    icon_size::INLINE,
+                    text_faint(),
+                ));
             }
             bar = bar.child(
                 div()
@@ -143,8 +148,8 @@ impl Shell {
                     .role(Role::Button)
                     .aria_label(SharedString::from(label.clone()))
                     .px_1()
-                    .py(px(2.))
-                    .rounded(px(5.))
+                    .py(px(space::TIGHT))
+                    .rounded(px(radius::SMALL))
                     .when(!is_file, |el| {
                         el.cursor_pointer().hover(|el| el.bg(hover()))
                     })
@@ -167,7 +172,7 @@ impl Shell {
         if doc.is_dirty() {
             bar = bar.child(
                 div()
-                    .text_size(px(11.))
+                    .text_size(px(scaled(type_scale::CAPTION)))
                     .text_color(rgb(warning()))
                     .child("● unsaved"),
             );
@@ -241,8 +246,8 @@ impl Shell {
             )
             .child(
                 div()
-                    .pb(px(8.))
-                    .text_size(px(12.))
+                    .pb(px(space::SM))
+                    .text_size(px(scaled(type_scale::META)))
                     .text_color(rgb(text_muted()))
                     .child(status),
             )
@@ -343,8 +348,8 @@ impl Shell {
             )))
             .child(
                 div()
-                    .pb(px(8.))
-                    .text_size(px(12.))
+                    .pb(px(space::SM))
+                    .text_size(px(scaled(type_scale::META)))
                     .text_color(rgb(text_muted()))
                     .child(format!("of {total} lines · Enter to go · Esc to cancel")),
             )
@@ -384,7 +389,7 @@ impl Shell {
             .flex_shrink_0()
             .py_2()
             .px_1()
-            .gap(px(1.))
+            .gap(px(space::HAIR))
             .border_l_1()
             .border_color(stroke())
             .cursor_pointer()
@@ -675,14 +680,14 @@ impl Shell {
             .border_color(tint(accent(), 0.5))
             .child(
                 div()
-                    .text_size(px(12.5))
+                    .text_size(px(scaled(type_scale::BODY)))
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(title.to_string()),
             );
         if let EditorPromptKind::Delete { name, is_dir, .. } = &prompt.kind {
             body = body.child(
                 div()
-                    .text_size(px(12.))
+                    .text_size(px(scaled(type_scale::META)))
                     .text_color(rgb(text_secondary()))
                     .child(format!(
                         "Permanently delete {name}{}? This cannot be undone.",
@@ -707,7 +712,7 @@ impl Shell {
         if let Some(error) = &prompt.error {
             body = body.child(
                 div()
-                    .text_size(px(11.5))
+                    .text_size(px(scaled(type_scale::CAPTION)))
                     .text_color(rgb(danger()))
                     .child(error.clone()),
             );
@@ -784,10 +789,10 @@ impl Shell {
                     .items_center()
                     .gap_2()
                     .px_3()
-                    .py(px(7.))
-                    .rounded(px(7.))
+                    .py(px(space::TIGHT))
+                    .rounded(px(radius::CONTROL))
                     .cursor_pointer()
-                    .text_size(px(12.5))
+                    .text_size(px(scaled(type_scale::BODY)))
                     .text_color(rgb(if destructive { danger() } else { text() }))
                     .hover(|el| el.bg(hover()))
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -827,7 +832,7 @@ impl Shell {
                     .top(px(menu.y))
                     .flex()
                     .flex_col()
-                    .gap(px(1.))
+                    .gap(px(space::HAIR))
                     .w(px(240.))
                     .p(px(6.))
                     .rounded(px(radius::PANEL))
@@ -837,8 +842,8 @@ impl Shell {
                     .child(
                         div()
                             .px_3()
-                            .py(px(5.))
-                            .text_size(px(11.5))
+                            .py(px(space::TIGHT))
+                            .text_size(px(scaled(type_scale::CAPTION)))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(text_muted()))
                             .truncate()
@@ -1036,7 +1041,7 @@ impl Shell {
         if panel == EditorPanel::Git {
             return bar.child(
                 div()
-                    .text_size(px(12.))
+                    .text_size(px(scaled(type_scale::META)))
                     .text_color(rgb(text_muted()))
                     .child("Source control for the opened directory / repository."),
             );
@@ -1074,7 +1079,7 @@ impl Shell {
             )
             .child(
                 div()
-                    .text_size(px(11.5))
+                    .text_size(px(scaled(type_scale::CAPTION)))
                     .text_color(rgb(text_faint()))
                     .child(
                         "Click an item to put its address above, then Open — or double-click it.",
@@ -1084,7 +1089,7 @@ impl Shell {
             .child(
                 div()
                     .font_family(MONO_FONT)
-                    .text_size(px(11.5))
+                    .text_size(px(scaled(type_scale::CAPTION)))
                     .text_color(rgb(text_muted()))
                     .truncate()
                     .child(workspace.clone().unwrap_or_else(|| remote_path.clone())),
@@ -1123,7 +1128,7 @@ impl Shell {
             bar = bar.child(self.editor_prompt_view(cx, host_id));
         }
         // Explorer tree: current remote directory listing.
-        let mut tree = div().flex().flex_col().gap(px(1.));
+        let mut tree = div().flex().flex_col().gap(px(space::HAIR));
         if remote_path != "/" && !remote_path.is_empty() {
             tree = tree.child(
                 div()
@@ -1132,12 +1137,12 @@ impl Shell {
                     .items_center()
                     .gap_2()
                     .px_2()
-                    .py(px(3.))
+                    .py(px(space::TIGHT))
                     .rounded(px(radius::CONTROL))
                     .cursor_pointer()
-                    .text_size(px(12.5))
+                    .text_size(px(scaled(type_scale::BODY)))
                     .hover(|el| el.bg(hover()))
-                    .child(icon(IconName::FolderUp, 14., text_muted()))
+                    .child(icon(IconName::FolderUp, icon_size::SMALL, text_muted()))
                     .child("..")
                     .on_click(cx.listener(move |this, event: &gpui::ClickEvent, _, cx| {
                         if event.click_count() >= 2 {
@@ -1179,10 +1184,10 @@ impl Shell {
                     .items_center()
                     .gap_2()
                     .px_2()
-                    .py(px(3.))
+                    .py(px(space::TIGHT))
                     .rounded(px(radius::CONTROL))
                     .cursor_pointer()
-                    .text_size(px(12.5))
+                    .text_size(px(scaled(type_scale::BODY)))
                     .when(is_open, |el| el.bg(tint(accent(), 0.14)))
                     .hover(|el| el.bg(hover()))
                     .child(icon(
@@ -1208,7 +1213,7 @@ impl Shell {
                     .when(dirty_paths.contains(&entry.path), |el| {
                         el.child(
                             div()
-                                .text_size(px(10.))
+                                .text_size(px(scaled(type_scale::MICRO)))
                                 .text_color(rgb(warning()))
                                 .child("●"),
                         )

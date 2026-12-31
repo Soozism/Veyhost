@@ -466,6 +466,7 @@ pub(crate) struct Shell {
     /// only one form renders at a time (issue #33 rule).
     pub sidebar_toggle_focus_expanded: FocusHandle,
     pub sidebar_toggle_focus_collapsed: FocusHandle,
+    pub sidebar_toggle_focus_title: FocusHandle,
     pub add_focus: FocusHandle,
     pub host_focus: Vec<FocusHandle>,
     pub tab_focus: Vec<FocusHandle>,
@@ -1165,6 +1166,7 @@ impl Shell {
             add_rail_focus: cx.focus_handle().tab_index(20).tab_stop(true),
             sidebar_toggle_focus_expanded: cx.focus_handle().tab_index(25).tab_stop(true),
             sidebar_toggle_focus_collapsed: cx.focus_handle().tab_index(25).tab_stop(true),
+            sidebar_toggle_focus_title: cx.focus_handle().tab_index(1).tab_stop(true),
             add_focus: cx.focus_handle().tab_index(20).tab_stop(true),
             // Sidebar host rows: one handle per row from this pool.
             // Rows past the pool render without a focus ring rather

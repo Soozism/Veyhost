@@ -29,14 +29,14 @@ impl Shell {
                     .flex_col()
                     .gap_3()
                     .w(px(460.))
-                    .p_5()
+                    .p(px(space::PAGE))
                     .rounded(px(radius::PANEL))
                     .bg(rgb(popover()))
                     .border_1()
                     .border_color(stroke_strong())
                     .child(
                         div()
-                            .text_size(px(15.))
+                            .text_size(px(scaled(type_scale::HEADING)))
                             .font_weight(FontWeight::SEMIBOLD)
                             .child(title.to_string()),
                     )
@@ -60,12 +60,12 @@ impl Shell {
             .flex()
             .items_center()
             .px_3()
-            .py(px(8.))
+            .py(px(space::TIGHT))
             .rounded(px(radius::CONTROL))
             .bg(rgb(inset()))
             .border_1()
             .border_color(tint(accent(), 0.55))
-            .text_size(px(13.))
+            .text_size(px(scaled(type_scale::BODY)))
             .font_family(MONO_FONT)
             .cursor_text()
             .child(div().flex_1().min_w(px(0.)).child(input_text(
@@ -305,14 +305,14 @@ impl Shell {
                 targets,
             } => {
                 let where_text = self.files_pane_where(*host_id, *side);
-                let mut list = div().flex().flex_col().gap(px(2.));
+                let mut list = div().flex().flex_col().gap(px(space::HAIR));
                 for (_, name, is_dir) in targets.iter().take(8) {
                     list = list.child(
                         div()
                             .flex()
                             .items_center()
                             .gap_2()
-                            .text_size(px(12.5))
+                            .text_size(px(scaled(type_scale::BODY)))
                             .font_family(MONO_FONT)
                             .child(icon(
                                 if *is_dir {
@@ -437,10 +437,10 @@ impl Shell {
                     .items_center()
                     .gap_2()
                     .px_3()
-                    .py(px(7.))
-                    .rounded(px(7.))
+                    .py(px(space::TIGHT))
+                    .rounded(px(radius::CONTROL))
                     .cursor_pointer()
-                    .text_size(px(12.5))
+                    .text_size(px(scaled(type_scale::BODY)))
                     .text_color(rgb(if destructive { danger() } else { text() }))
                     .hover(|el| el.bg(hover()))
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -476,7 +476,7 @@ impl Shell {
                     .top(px(y))
                     .flex()
                     .flex_col()
-                    .gap(px(1.))
+                    .gap(px(space::HAIR))
                     .w(px(240.))
                     .p(px(6.))
                     .rounded(px(radius::PANEL))
@@ -486,8 +486,8 @@ impl Shell {
                     .child(
                         div()
                             .px_3()
-                            .py(px(5.))
-                            .text_size(px(11.5))
+                            .py(px(space::TIGHT))
+                            .text_size(px(scaled(type_scale::CAPTION)))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(text_muted()))
                             .truncate()
@@ -717,7 +717,7 @@ impl Shell {
                             .items_center()
                             .justify_center()
                             .size(px(18.))
-                            .rounded(px(5.))
+                            .rounded(px(radius::SMALL))
                             .border_1()
                             .border_color(stroke_strong())
                             .cursor_pointer()

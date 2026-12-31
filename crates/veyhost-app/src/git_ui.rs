@@ -26,6 +26,7 @@ use crate::files::FilesSubTab;
 use crate::session::GitFetchKind;
 use crate::shell::{Confirm, Shell};
 use crate::theme::*;
+use crate::workspace_ui::*;
 
 /// Rows rendered per list; the snapshot itself is already capped
 /// in `veyhost-ops` (status is the unbounded one).
@@ -443,10 +444,10 @@ impl Shell {
             .flex_wrap()
             .items_center()
             .gap_2()
-            .child(icon(IconName::Waypoints, 18., accent()))
+            .child(icon(IconName::Waypoints, icon_size::LARGE, accent()))
             .child(
                 div()
-                    .text_size(px(15.))
+                    .text_size(px(scaled(type_scale::HEADING)))
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(format!("Git on {}", host.name)),
             )
@@ -502,7 +503,7 @@ impl Shell {
             .child(
                 div()
                     .font_family(MONO_FONT)
-                    .text_size(px(12.5))
+                    .text_size(px(scaled(type_scale::BODY)))
                     .text_color(rgb(text()))
                     .child(match (&repo_path, &pinned) {
                         (Some(path), Some(_)) => path.clone(),
@@ -544,46 +545,24 @@ impl Shell {
 
         if !connected && snapshot.is_none() {
             return page.child(
-                div()
-                    .flex_1()
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .justify_center()
-                    .gap_3()
-                    .child(icon(IconName::Waypoints, 40., text_faint()))
-                    .child(
-                        div()
-                            .text_size(px(17.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child("Not connected"),
+                ws_state(
+                    IconName::Waypoints,
+                    text_muted(),
+                    "Not connected",
+                    "Git runs on the server over this host's SSH connection. Connect to discover repositories and read status, branches, diff and history.",
+                )
+                .child(
+                    action_button(
+                        "files-git-connect",
+                        IconName::SquareTerminal,
+                        "Connect",
+                        ButtonVariant::Primary,
                     )
-                    .child(
-                        div()
-                            .max_w(px(540.))
-                            .text_size(px(scaled(type_scale::BODY)))
-                            .text_color(rgb(text_muted()))
-                            .text_center()
-                            .child(
-                                "Git runs on the server over this host's SSH connection. \
-                                 Connect to discover repositories and read status, \
-                                 branches, diff and history.",
-                            ),
-                    )
-                    .child(
-                        action_button(
-                            "files-git-connect",
-                            IconName::SquareTerminal,
-                            "Connect",
-                            ButtonVariant::Primary,
-                        )
-                        .on_click(cx.listener(
-                            move |this, _, window, cx| {
-                                this.connect_host(host_id, window, cx);
-                                cx.notify();
-                            },
-                        )),
-                    ),
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.connect_host(host_id, window, cx);
+                        cx.notify();
+                    })),
+                ),
             );
         }
         if !connected {
@@ -658,7 +637,7 @@ impl Shell {
         if let Some(root) = &root {
             panel = panel.child(
                 div()
-                    .text_size(px(11.5))
+                    .text_size(px(scaled(type_scale::CAPTION)))
                     .text_color(rgb(text_muted()))
                     .child(format!("Searched under {root} (depth 5)")),
             );
@@ -728,8 +707,8 @@ impl Shell {
                             .items_center()
                             .gap_2()
                             .px_2()
-                            .py(px(5.))
-                            .rounded(px(7.))
+                            .py(px(space::TIGHT))
+                            .rounded(px(radius::CONTROL))
                             .cursor_pointer()
                             .when(selected, |el| el.bg(tint(accent(), 0.14)))
                             .hover(|el| el.bg(rgb(raised())))
@@ -744,18 +723,23 @@ impl Shell {
                                     .flex_col()
                                     .flex_1()
                                     .min_w(px(0.))
-                                    .child(div().text_size(px(12.5)).truncate().child(name))
+                                    .child(
+                                        div()
+                                            .text_size(px(scaled(type_scale::BODY)))
+                                            .truncate()
+                                            .child(name),
+                                    )
                                     .child(
                                         div()
                                             .font_family(MONO_FONT)
-                                            .text_size(px(11.))
+                                            .text_size(px(scaled(type_scale::CAPTION)))
                                             .text_color(rgb(text_muted()))
                                             .truncate()
                                             .child(repo.clone()),
                                     ),
                             )
                             .when(selected, |el| {
-                                el.child(icon(IconName::Check, 14., accent()))
+                                el.child(icon(IconName::Check, icon_size::SMALL, accent()))
                             })
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.git_open_repo(host_id, repo.clone());
@@ -805,8 +789,8 @@ impl Shell {
                 .items_center()
                 .gap_2()
                 .px_2()
-                .py(px(4.))
-                .rounded(px(7.))
+                .py(px(space::TIGHT))
+                .rounded(px(radius::CONTROL))
                 .when(branch.current, |el| el.bg(tint(accent(), 0.12)))
                 .child(icon(
                     if branch.current {
@@ -827,13 +811,13 @@ impl Shell {
                         .min_w(px(0.))
                         .truncate()
                         .font_family(MONO_FONT)
-                        .text_size(px(12.))
+                        .text_size(px(scaled(type_scale::META)))
                         .child(branch.name.clone()),
                 )
                 .child(
                     div()
                         .font_family(MONO_FONT)
-                        .text_size(px(11.))
+                        .text_size(px(scaled(type_scale::CAPTION)))
                         .text_color(rgb(text_faint()))
                         .child(branch.sha.clone()),
                 );
@@ -1139,8 +1123,8 @@ impl Shell {
                     .items_center()
                     .gap_2()
                     .px_2()
-                    .py(px(3.))
-                    .rounded(px(7.))
+                    .py(px(space::TIGHT))
+                    .rounded(px(radius::CONTROL))
                     .hover(|el| el.bg(rgb(raised())))
                     .child(chip(
                         entry.label(),
@@ -1158,7 +1142,7 @@ impl Shell {
                             .min_w(px(0.))
                             .truncate()
                             .font_family(MONO_FONT)
-                            .text_size(px(12.))
+                            .text_size(px(scaled(type_scale::META)))
                             .child(match &entry.orig_path {
                                 Some(orig) => format!("{orig} → {}", entry.path),
                                 None => entry.path.clone(),
@@ -1245,7 +1229,7 @@ impl Shell {
                 .pt_2()
                 .child(
                     div()
-                        .text_size(px(13.))
+                        .text_size(px(scaled(type_scale::BODY)))
                         .font_weight(FontWeight::SEMIBOLD)
                         .child("Diff (unstaged + staged)"),
                 )
@@ -1277,7 +1261,7 @@ impl Shell {
                     panel = panel.child(
                         div()
                             .font_family(MONO_FONT)
-                            .text_size(px(11.5))
+                            .text_size(px(scaled(type_scale::CAPTION)))
                             .text_color(rgb(text_muted()))
                             .child(snapshot.diff_stat.clone()),
                     );
@@ -1306,7 +1290,7 @@ impl Shell {
                     diff_box = diff_box.child(
                         div()
                             .font_family(MONO_FONT)
-                            .text_size(px(11.5))
+                            .text_size(px(scaled(type_scale::CAPTION)))
                             .text_color(rgb(color))
                             .whitespace_nowrap()
                             .overflow_hidden()
@@ -1341,7 +1325,7 @@ impl Shell {
                 .pt_2()
                 .child(
                     div()
-                        .text_size(px(13.))
+                        .text_size(px(scaled(type_scale::BODY)))
                         .font_weight(FontWeight::SEMIBOLD)
                         .child("Recent commits"),
                 )
@@ -1374,11 +1358,11 @@ impl Shell {
                         .items_center()
                         .gap_2()
                         .px_2()
-                        .py(px(3.))
+                        .py(px(space::TIGHT))
                         .child(
                             div()
                                 .font_family(MONO_FONT)
-                                .text_size(px(11.5))
+                                .text_size(px(scaled(type_scale::CAPTION)))
                                 .text_color(rgb(accent()))
                                 .child(commit.hash.clone()),
                         )
@@ -1387,12 +1371,12 @@ impl Shell {
                                 .flex_1()
                                 .min_w(px(0.))
                                 .truncate()
-                                .text_size(px(12.5))
+                                .text_size(px(scaled(type_scale::BODY)))
                                 .child(commit.subject.clone()),
                         )
                         .child(
                             div()
-                                .text_size(px(11.5))
+                                .text_size(px(scaled(type_scale::CAPTION)))
                                 .text_color(rgb(text_muted()))
                                 .child(format!("{} · {}", commit.author, commit.date)),
                         ),
@@ -1427,28 +1411,13 @@ fn cloned_path(parent: &str, url: &str, dir: Option<&str>) -> String {
 }
 
 fn git_panel(icon_name: IconName, title: &str) -> Div {
-    div()
+    card()
         .flex()
         .flex_col()
         .gap_2()
         .p_3()
         .rounded(px(radius::PANEL))
-        .bg(rgb(surface()))
-        .border_1()
-        .border_color(stroke())
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap_2()
-                .child(icon(icon_name, 15., accent()))
-                .child(
-                    div()
-                        .text_size(px(13.5))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child(title.to_string()),
-                ),
-        )
+        .child(ws_section_header(icon_name, title, None))
 }
 
 fn muted_text(text: &str) -> Div {
@@ -1459,20 +1428,16 @@ fn muted_text(text: &str) -> Div {
 }
 
 fn banner(color: u32, message: &str) -> Div {
-    div()
-        .flex()
-        .items_center()
-        .gap_2()
-        .px_3()
-        .py_2()
-        .rounded(px(radius::CONTROL))
-        .bg(tint(color, 0.12))
-        .border_1()
-        .border_color(tint(color, 0.4))
-        .text_size(px(scaled(type_scale::BODY)))
-        .text_color(rgb(text()))
-        .child(icon(IconName::TriangleAlert, 14., color))
-        .child(message.to_string())
+    // Icon matches the state: a successful action must not
+    // carry the warning triangle.
+    let ic = if color == success() {
+        IconName::Check
+    } else if color == info() {
+        IconName::Info
+    } else {
+        IconName::TriangleAlert
+    };
+    ws_banner(color, ic, message.to_string())
 }
 
 /// A plain text field bound to per-host Git state through the
@@ -1494,12 +1459,12 @@ fn git_text_field(
             .items_center()
             .w(px(width))
             .px_3()
-            .py(px(6.))
+            .py(px(space::TIGHT))
             .rounded(px(radius::CONTROL))
             .bg(rgb(inset()))
             .border_1()
             .border_color(stroke())
-            .text_size(px(12.5))
+            .text_size(px(scaled(type_scale::BODY)))
             .cursor_text()
             .child(
                 div()

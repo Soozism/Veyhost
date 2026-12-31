@@ -686,7 +686,7 @@ impl Shell {
             .px_4()
             .py_2()
             .bg(hover())
-            .text_size(px(11.5))
+            .text_size(px(scaled(type_scale::CAPTION)))
             .text_color(rgb(text_muted()))
             .child(dot(dot_color, 7.))
             .child(state_text)
@@ -749,7 +749,7 @@ impl Shell {
             .when(self.viewport_w >= breakpoints::COMPACT, |el| {
                 el.child(
                     div()
-                        .text_size(px(11.))
+                        .text_size(px(scaled(type_scale::CAPTION)))
                         .text_color(rgb(text_faint()))
                         .child("F11 focus · Ctrl+Shift+S search · Ctrl+Shift+→ split · Alt+←→↑↓ panes · Ctrl+Shift+B broadcast"),
                 )

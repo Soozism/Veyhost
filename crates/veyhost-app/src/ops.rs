@@ -13,9 +13,7 @@
 
 use std::collections::VecDeque;
 
-use gpui::{
-    Context, Div, FocusHandle, FontWeight, Role, SharedString, Stateful, div, prelude::*, px, rgb,
-};
+use gpui::{Context, Div, FocusHandle, FontWeight, Role, Stateful, div, prelude::*, px, rgb};
 use gpui_kit_assets::IconName;
 use uuid::Uuid;
 use veyhost_ops::logs::{LogEntry, LogFailure};
@@ -27,6 +25,7 @@ use crate::ops_actions::service_failure_text;
 pub(crate) use crate::ops_actions::{log_failure_text, priority_color};
 use crate::shell::{Confirm, HostInfo, Shell, Tab};
 use crate::theme::*;
+use crate::workspace_ui::*;
 
 /// Stored journal entries per host. A follow stream on a busy
 /// server would otherwise grow without bound; the page says
@@ -228,29 +227,7 @@ pub(crate) fn filter_chip(
     label: String,
     active: bool,
 ) -> Stateful<Div> {
-    div()
-        .id(id)
-        .role(Role::Button)
-        .aria_label(SharedString::from(label.clone()))
-        .px(px(10.))
-        .py(px(5.))
-        .rounded_full()
-        .cursor_pointer()
-        .border_1()
-        .text_size(px(12.))
-        .font_weight(FontWeight::SEMIBOLD)
-        .when(active, |el| {
-            el.bg(rgb(accent_deep()))
-                .border_color(rgb(accent_deep()))
-                .text_color(rgb(on_accent()))
-        })
-        .when(!active, |el| {
-            el.bg(rgb(surface()))
-                .border_color(stroke())
-                .text_color(rgb(text_secondary()))
-        })
-        .hover(|el| el.bg(rgb(raised())))
-        .child(label)
+    ws_filter_pill(id, label, active)
 }
 
 /// A plain text field bound to a shell string through the key
@@ -272,13 +249,13 @@ pub(crate) fn text_field(
             .flex()
             .items_center()
             .w(px(width))
+            .h(px(density::TOOLBAR))
             .px_3()
-            .py(px(6.))
             .rounded(px(radius::CONTROL))
             .bg(rgb(inset()))
             .border_1()
             .border_color(stroke())
-            .text_size(px(12.5))
+            .text_size(px(scaled(type_scale::BODY)))
             .cursor_text()
             .child(
                 div()
@@ -299,42 +276,18 @@ pub(crate) fn ops_not_connected(
     title: &'static str,
     body: &'static str,
 ) -> Div {
-    div()
-        .flex_1()
-        .flex()
-        .flex_col()
-        .items_center()
-        .justify_center()
-        .gap_3()
-        .px_5()
-        .pb_5()
-        .child(icon(ic, 40., text_faint()))
-        .child(
-            div()
-                .text_size(px(17.))
-                .font_weight(FontWeight::SEMIBOLD)
-                .child(title),
+    ws_state(ic, text_muted(), title, body).child(
+        action_button(
+            connect_id,
+            IconName::SquareTerminal,
+            "Connect",
+            ButtonVariant::Primary,
         )
-        .child(
-            div()
-                .max_w(px(540.))
-                .text_size(px(scaled(type_scale::BODY)))
-                .text_color(rgb(text_muted()))
-                .text_center()
-                .child(body),
-        )
-        .child(
-            action_button(
-                connect_id,
-                IconName::SquareTerminal,
-                "Connect",
-                ButtonVariant::Primary,
-            )
-            .on_click(cx.listener(move |this, _, window, cx| {
-                this.connect_host(host_id, window, cx);
-                cx.notify();
-            })),
-        )
+        .on_click(cx.listener(move |this, _, window, cx| {
+            this.connect_host(host_id, window, cx);
+            cx.notify();
+        })),
+    )
 }
 
 /// Centered honest state (loading / failure) with an optional
@@ -346,30 +299,12 @@ pub(crate) fn ops_state_card(
     body: String,
     retry: Option<(&'static str, Uuid, Tab)>,
 ) -> Div {
-    let mut card = div()
-        .flex_1()
-        .flex()
-        .flex_col()
-        .items_center()
-        .justify_center()
-        .gap_3()
-        .px_5()
-        .pb_5()
-        .child(icon(ic, 40., text_faint()))
-        .child(
-            div()
-                .text_size(px(17.))
-                .font_weight(FontWeight::SEMIBOLD)
-                .child(title),
-        )
-        .child(
-            div()
-                .max_w(px(560.))
-                .text_size(px(scaled(type_scale::BODY)))
-                .text_color(rgb(text_muted()))
-                .text_center()
-                .child(body),
-        );
+    let mut card = ws_state(
+        ic,
+        if retry.is_some() { danger() } else { info() },
+        title,
+        body,
+    );
     if let Some((id, host_id, tab)) = retry {
         card = card.child(
             action_button(id, IconName::RefreshCw, "Retry", ButtonVariant::Primary).on_click(
@@ -388,22 +323,17 @@ pub(crate) fn ops_state_card(
 }
 
 pub(crate) fn banner(message: String, color: u32) -> Div {
-    div()
-        .flex()
-        .items_center()
-        .gap_2()
-        .mx_5()
-        .mb_2()
-        .px_4()
-        .py_2()
-        .rounded(px(radius::CONTROL))
-        .bg(tint(color, 0.12))
-        .border_1()
-        .border_color(tint(color, 0.4))
-        .text_size(px(scaled(type_scale::BODY)))
-        .text_color(rgb(text()))
-        .child(icon(IconName::TriangleAlert, 15., color))
-        .child(div().flex_1().min_w(px(0.)).child(message))
+    ws_banner(
+        color,
+        if color == info() {
+            IconName::Info
+        } else {
+            IconName::TriangleAlert
+        },
+        message,
+    )
+    .mx(px(space::PAGE))
+    .mb_2()
 }
 
 fn socket_process_text(entry: &SocketEntry) -> String {
@@ -498,7 +428,7 @@ fn firewall_card(status: &FirewallStatus) -> Div {
                 .flex()
                 .items_center()
                 .gap_2()
-                .child(icon(IconName::ShieldCheck, 15., color))
+                .child(icon(IconName::ShieldCheck, icon_size::MEDIUM, color))
                 .child(
                     div()
                         .flex_1()
@@ -512,7 +442,7 @@ fn firewall_card(status: &FirewallStatus) -> Div {
         card = card.child(
             div()
                 .font_family(MONO_FONT)
-                .text_size(px(11.))
+                .text_size(px(scaled(type_scale::CAPTION)))
                 .text_color(rgb(text_muted()))
                 .truncate()
                 .child(detail.clone()),
@@ -529,20 +459,8 @@ fn firewall_card(status: &FirewallStatus) -> Div {
     card
 }
 
-fn section_title(title: &str, count: usize) -> Div {
-    div()
-        .flex()
-        .items_center()
-        .gap_2()
-        .px_1()
-        .pt_2()
-        .child(
-            div()
-                .text_size(px(scaled(type_scale::SECTION)))
-                .font_weight(FontWeight::SEMIBOLD)
-                .child(title.to_string()),
-        )
-        .child(chip(count.to_string(), info()))
+fn section_title(ic: IconName, title: &str, count: usize) -> Div {
+    ws_section_header(ic, title, Some(count)).pt_2()
 }
 
 impl Shell {
@@ -669,11 +587,8 @@ impl Shell {
         let snapshot = snapshot.expect("checked above");
         let query = self.ops_ui.network_search.to_lowercase();
 
-        let mut toolbar = div()
-            .flex()
-            .items_center()
-            .gap_2()
-            .px_5()
+        let mut toolbar = ws_toolbar()
+            .px(px(space::PAGE))
             .pb_2()
             .child(search_field(
                 "network-search",
@@ -706,7 +621,7 @@ impl Shell {
             toolbar = toolbar.child(chip(format!("⚠ {error}"), danger()));
         }
 
-        let mut body = div().flex().flex_col().gap_2().px_5().pb_4();
+        let mut body = div().flex().flex_col().gap_3().px(px(space::PAGE)).pb_4();
 
         // Firewall status cards.
         let mut firewalls = div().flex().flex_wrap().gap_2();
@@ -728,7 +643,7 @@ impl Shell {
                     .border_1()
                     .border_color(tint(warning(), 0.4))
                     .text_size(px(scaled(type_scale::BODY)))
-                    .child(icon(IconName::TriangleAlert, 15., warning()))
+                    .child(icon(IconName::TriangleAlert, icon_size::MEDIUM, warning()))
                     .child(format!(
                         "{}: {}",
                         error.section,
@@ -741,7 +656,11 @@ impl Shell {
         // firewall, tunnel suggestion for loopback/closed ports.
         let port_rows = self.port_map_rows(host_id, snapshot);
         if !port_rows.is_empty() {
-            body = body.child(section_title("Port map", port_rows.len()));
+            body = body.child(section_title(
+                IconName::Waypoints,
+                "Port map",
+                port_rows.len(),
+            ));
             let mut table = card()
                 .flex()
                 .flex_col()
@@ -777,10 +696,10 @@ impl Shell {
                         .items_center()
                         .gap_2()
                         .px_4()
-                        .py(px(5.))
+                        .py(px(space::TIGHT))
                         .border_b_1()
                         .border_color(stroke())
-                        .text_size(px(12.5))
+                        .text_size(px(scaled(type_scale::BODY)))
                         .child(cell(row.binding.port.to_string(), 82., text()))
                         .child(
                             div()
@@ -828,7 +747,11 @@ impl Shell {
             .iter()
             .filter(|entry| socket_matches(entry, &query))
             .collect();
-        body = body.child(section_title("Listening ports", listening.len()));
+        body = body.child(section_title(
+            IconName::Network,
+            "Listening ports",
+            listening.len(),
+        ));
         let mut table = card()
             .flex()
             .flex_col()
@@ -855,10 +778,10 @@ impl Shell {
                     .items_center()
                     .gap_2()
                     .px_4()
-                    .py(px(5.))
+                    .py(px(space::TIGHT))
                     .border_b_1()
                     .border_color(stroke())
-                    .text_size(px(12.5))
+                    .text_size(px(scaled(type_scale::BODY)))
                     .child(cell(entry.protocol.to_uppercase(), 82., text_secondary()))
                     .child(
                         div()
@@ -866,7 +789,7 @@ impl Shell {
                             .flex_shrink_0()
                             .truncate()
                             .font_family(MONO_FONT)
-                            .text_size(px(11.5))
+                            .text_size(px(scaled(type_scale::CAPTION)))
                             .child(entry.local.clone()),
                     )
                     .child(
@@ -893,7 +816,11 @@ impl Shell {
             .iter()
             .filter(|entry| !entry.is_listening() && socket_matches(entry, &query))
             .collect();
-        body = body.child(section_title("Connections", connections.len()));
+        body = body.child(section_title(
+            IconName::Network,
+            "Connections",
+            connections.len(),
+        ));
         let mut table = card()
             .flex()
             .flex_col()
@@ -919,10 +846,10 @@ impl Shell {
                     .items_center()
                     .gap_2()
                     .px_4()
-                    .py(px(5.))
+                    .py(px(space::TIGHT))
                     .border_b_1()
                     .border_color(stroke())
-                    .text_size(px(12.5))
+                    .text_size(px(scaled(type_scale::BODY)))
                     .child(cell(entry.protocol.to_uppercase(), 82., text_secondary()))
                     .child(
                         div()
@@ -936,7 +863,7 @@ impl Shell {
                             .flex_shrink_0()
                             .truncate()
                             .font_family(MONO_FONT)
-                            .text_size(px(11.5))
+                            .text_size(px(scaled(type_scale::CAPTION)))
                             .child(entry.local.clone()),
                     )
                     .child(
@@ -945,7 +872,7 @@ impl Shell {
                             .flex_shrink_0()
                             .truncate()
                             .font_family(MONO_FONT)
-                            .text_size(px(11.5))
+                            .text_size(px(scaled(type_scale::CAPTION)))
                             .child(entry.peer.clone()),
                     )
                     .child(
@@ -980,7 +907,11 @@ impl Shell {
                         .any(|addr| addr.address.to_lowercase().contains(&query))
             })
             .collect();
-        body = body.child(section_title("Interfaces", interfaces.len()));
+        body = body.child(section_title(
+            IconName::Network,
+            "Interfaces",
+            interfaces.len(),
+        ));
         let mut table = card()
             .flex()
             .flex_col()
@@ -1020,10 +951,10 @@ impl Shell {
                     .items_center()
                     .gap_2()
                     .px_4()
-                    .py(px(5.))
+                    .py(px(space::TIGHT))
                     .border_b_1()
                     .border_color(stroke())
-                    .text_size(px(12.5))
+                    .text_size(px(scaled(type_scale::BODY)))
                     .child(cell(iface.name.clone(), 132., text()))
                     .child(div().w(px(102.)).flex().flex_shrink_0().child(chip(
                         iface.state.clone(),
@@ -1035,7 +966,7 @@ impl Shell {
                             .min_w(px(0.))
                             .truncate()
                             .font_family(MONO_FONT)
-                            .text_size(px(11.5))
+                            .text_size(px(scaled(type_scale::CAPTION)))
                             .text_color(rgb(text_secondary()))
                             .child(addresses),
                     )
@@ -1058,7 +989,11 @@ impl Shell {
 
         // Routes (issue #19).
         if !snapshot.routes.is_empty() {
-            body = body.child(section_title("Routes", snapshot.routes.len()));
+            body = body.child(section_title(
+                IconName::Waypoints,
+                "Routes",
+                snapshot.routes.len(),
+            ));
             let mut table = card()
                 .flex()
                 .flex_col()
@@ -1077,10 +1012,10 @@ impl Shell {
                         .items_center()
                         .gap_2()
                         .px_4()
-                        .py(px(5.))
+                        .py(px(space::TIGHT))
                         .border_b_1()
                         .border_color(stroke())
-                        .text_size(px(12.5))
+                        .text_size(px(scaled(type_scale::BODY)))
                         .child(cell(route.destination.clone(), 252., text()))
                         .child(cell(
                             route.via.clone().unwrap_or_else(|| "—".into()),
@@ -1112,7 +1047,11 @@ impl Shell {
 
         // DNS configuration (issue #19).
         if !snapshot.dns.nameservers.is_empty() || !snapshot.dns.search.is_empty() {
-            body = body.child(section_title("DNS", snapshot.dns.nameservers.len()));
+            body = body.child(section_title(
+                IconName::Globe,
+                "DNS",
+                snapshot.dns.nameservers.len(),
+            ));
             let mut table = card().flex().flex_col().overflow_hidden();
             for server in &snapshot.dns.nameservers {
                 table = table.child(
@@ -1121,10 +1060,10 @@ impl Shell {
                         .items_center()
                         .gap_2()
                         .px_4()
-                        .py(px(5.))
+                        .py(px(space::TIGHT))
                         .border_b_1()
                         .border_color(stroke())
-                        .text_size(px(12.5))
+                        .text_size(px(scaled(type_scale::BODY)))
                         .child(cell("nameserver".into(), 140., text_muted()))
                         .child(cell(server.clone(), 300., text())),
                 );
@@ -1136,8 +1075,8 @@ impl Shell {
                         .items_center()
                         .gap_2()
                         .px_4()
-                        .py(px(5.))
-                        .text_size(px(12.5))
+                        .py(px(space::TIGHT))
+                        .text_size(px(scaled(type_scale::BODY)))
                         .child(cell("search".into(), 140., text_muted()))
                         .child(cell(snapshot.dns.search.join(", "), 500., text_secondary())),
                 );
@@ -1165,7 +1104,7 @@ impl Shell {
             .gap_2()
             .child(
                 div()
-                    .text_size(px(12.5))
+                    .text_size(px(scaled(type_scale::BODY)))
                     .font_weight(FontWeight::SEMIBOLD)
                     .child("Network tools (from this server)"),
             )
@@ -1280,7 +1219,7 @@ impl Shell {
                     .gap_2()
                     .child(
                         div()
-                            .text_size(px(12.5))
+                            .text_size(px(scaled(type_scale::BODY)))
                             .font_weight(FontWeight::SEMIBOLD)
                             .child(format!("Firewall ({backend_name}, TCP port above)")),
                     )
@@ -1376,7 +1315,7 @@ impl Shell {
             card()
                 .flex()
                 .flex_col()
-                .mx_5()
+                .mx(px(space::PAGE))
                 .mt_2()
                 .mb_4()
                 .px_4()
@@ -1387,10 +1326,10 @@ impl Shell {
                         .flex()
                         .items_center()
                         .gap_2()
-                        .child(icon(IconName::Terminal, 15., color))
+                        .child(icon(IconName::Terminal, icon_size::MEDIUM, color))
                         .child(
                             div()
-                                .text_size(px(12.5))
+                                .text_size(px(scaled(type_scale::BODY)))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .child(title),
                         ),
@@ -1400,7 +1339,7 @@ impl Shell {
                     div().max_h(px(220.)),
                     div()
                         .font_family(MONO_FONT)
-                        .text_size(px(11.5))
+                        .text_size(px(scaled(type_scale::CAPTION)))
                         .text_color(rgb(text_secondary()))
                         .child(body),
                 )),
@@ -1479,26 +1418,19 @@ impl Shell {
             .filter(|s| s.active == "failed" || s.sub == "failed")
             .count();
 
-        let mut toolbar = div()
-            .flex()
-            .items_center()
-            .flex_wrap()
-            .gap_2()
-            .px_5()
-            .pb_2()
-            .child(search_field(
-                "services-search",
-                &self.services_search_focus,
+        let mut toolbar = ws_toolbar().px(px(space::PAGE)).pb_2().child(search_field(
+            "services-search",
+            &self.services_search_focus,
+            &self.ops_ui.services_search,
+            "Filter services…",
+            240.,
+            false,
+            self.input_caret(
+                "services",
                 &self.ops_ui.services_search,
-                "Filter services…",
-                240.,
-                false,
-                self.input_caret(
-                    "services",
-                    &self.ops_ui.services_search,
-                    self.ops_ui.services_cursor,
-                ),
-            ));
+                self.ops_ui.services_cursor,
+            ),
+        ));
         for (index, option) in ServiceFilter::ALL.iter().enumerate() {
             let option = *option;
             toolbar = toolbar.child(
@@ -1550,7 +1482,7 @@ impl Shell {
             .flex_col()
             .flex_1()
             .min_h(px(0.))
-            .mx_5()
+            .mx(px(space::PAGE))
             .overflow_hidden()
             .child(table_header(&[
                 ("Service", 300.),
@@ -1612,7 +1544,7 @@ impl Shell {
             let mut timers_card = card()
                 .flex()
                 .flex_col()
-                .mx_5()
+                .mx(px(space::PAGE))
                 .mt_2()
                 .mb_4()
                 .overflow_hidden()
@@ -1623,7 +1555,7 @@ impl Shell {
                         .gap_2()
                         .px_4()
                         .py_2()
-                        .child(icon(IconName::Timer, 15., accent()))
+                        .child(icon(IconName::Timer, icon_size::MEDIUM, accent()))
                         .child(
                             div()
                                 .text_size(px(scaled(type_scale::BODY_STRONG)))
@@ -1653,10 +1585,10 @@ impl Shell {
                         .items_center()
                         .gap_2()
                         .px_4()
-                        .py(px(5.))
+                        .py(px(space::TIGHT))
                         .border_b_1()
                         .border_color(stroke())
-                        .text_size(px(12.5))
+                        .text_size(px(scaled(type_scale::BODY)))
                         .child(cell(timer.unit.clone(), 292., text()))
                         .child(cell(timer.activates.clone(), 252., text_secondary()))
                         .child(cell(
@@ -1738,7 +1670,7 @@ impl Shell {
             let mut cron_card = card()
                 .flex()
                 .flex_col()
-                .mx_5()
+                .mx(px(space::PAGE))
                 .mt_2()
                 .mb_4()
                 .overflow_hidden()
@@ -1749,7 +1681,7 @@ impl Shell {
                         .gap_2()
                         .px_4()
                         .py_2()
-                        .child(icon(IconName::Timer, 15., accent()))
+                        .child(icon(IconName::Timer, icon_size::MEDIUM, accent()))
                         .child(
                             div()
                                 .text_size(px(scaled(type_scale::BODY_STRONG)))
@@ -1778,10 +1710,10 @@ impl Shell {
                         .items_center()
                         .gap_2()
                         .px_4()
-                        .py(px(5.))
+                        .py(px(space::TIGHT))
                         .border_b_1()
                         .border_color(stroke())
-                        .text_size(px(12.5))
+                        .text_size(px(scaled(type_scale::BODY)))
                         .child(cell(entry.schedule.clone(), 172., text()))
                         .child(cell(
                             entry.user.clone().unwrap_or_else(|| "—".into()),
@@ -1795,7 +1727,7 @@ impl Shell {
                                 .min_w(px(0.))
                                 .truncate()
                                 .font_family(MONO_FONT)
-                                .text_size(px(11.5))
+                                .text_size(px(scaled(type_scale::CAPTION)))
                                 .text_color(rgb(text_secondary()))
                                 .child(entry.command.clone()),
                         )
@@ -1851,7 +1783,7 @@ impl Shell {
             card()
                 .flex()
                 .flex_col()
-                .mx_5()
+                .mx(px(space::PAGE))
                 .mt_2()
                 .mb_4()
                 .px_4()
@@ -1859,7 +1791,7 @@ impl Shell {
                 .gap_2()
                 .child(
                     div()
-                        .text_size(px(12.5))
+                        .text_size(px(scaled(type_scale::BODY)))
                         .font_weight(FontWeight::SEMIBOLD)
                         .child("Edit schedules"),
                 )
@@ -2043,15 +1975,10 @@ impl Shell {
                     .child("Connect to act"),
             );
         }
-        div()
-            .flex()
-            .items_center()
-            .gap_2()
-            .px_4()
-            .py(px(5.))
+        ws_row()
             .border_b_1()
             .border_color(stroke())
-            .text_size(px(12.5))
+            .text_size(px(scaled(type_scale::BODY)))
             .child(
                 div()
                     .w(px(292.))
@@ -2088,15 +2015,7 @@ impl Shell {
 }
 
 fn empty_row(message: String) -> Div {
-    div()
-        .flex()
-        .items_center()
-        .justify_center()
-        .py_5()
-        .px_4()
-        .text_size(px(scaled(type_scale::BODY)))
-        .text_color(rgb(text_muted()))
-        .child(message)
+    ws_table_empty(message)
 }
 
 #[cfg(test)]

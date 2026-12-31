@@ -56,7 +56,7 @@ impl Render for TooltipView {
         div()
             .px(px(8.))
             .py(px(4.))
-            .rounded(px(6.))
+            .rounded(px(radius::SMALL))
             .bg(rgb(popover()))
             .border_1()
             .border_color(stroke_strong())
@@ -125,12 +125,12 @@ fn action_button_state(
         .flex()
         .items_center()
         .gap_2()
-        .px(px(scaled(12.)))
-        .py(px(scaled(7.)))
+        .min_h(px(scaled(density::TOOLBAR)))
+        .px(px(scaled(space::MD)))
         .rounded(px(radius::CONTROL))
         .when(busy, |el| el.opacity(0.6).cursor_default())
         .when(!busy, |el| el.cursor_pointer())
-        .text_size(px(scaled(12.5)))
+        .text_size(px(scaled(type_scale::BODY)))
         .font_weight(FontWeight::SEMIBOLD)
         .when(variant == ButtonVariant::Primary, |el| {
             el.bg(rgb(accent_deep())).text_color(rgb(on_accent()))
@@ -164,7 +164,7 @@ fn action_button_state(
         })
         .child(icon(
             ic,
-            scaled(15.),
+            scaled(icon_size::MEDIUM),
             match variant {
                 ButtonVariant::Primary => on_accent(),
                 ButtonVariant::Secondary => text_secondary(),
@@ -211,7 +211,7 @@ pub(crate) fn icon_button(
         .cursor_pointer()
         .hover(|el| el.bg(rgb(surface())))
         .active(|el| el.bg(pressed()))
-        .child(icon(ic, 16., text_secondary()))
+        .child(icon(ic, icon_size::LARGE, text_secondary()))
 }
 
 /// Row action (table icon button) with label, tooltip, danger treatment.
@@ -231,15 +231,15 @@ pub(crate) fn row_action(
         .flex()
         .items_center()
         .justify_center()
-        .size(px(28.))
-        .rounded(px(7.))
+        .size(px(density::ROW_ACTION))
+        .rounded(px(radius::CONTROL))
         .cursor_pointer()
         .when(destructive, |el| el.hover(|el| el.bg(tint(danger(), 0.16))))
         .when(!destructive, |el| el.hover(|el| el.bg(pressed())))
         .active(|el| el.bg(pressed()))
         .child(icon(
             ic,
-            15.,
+            icon_size::MEDIUM,
             if destructive {
                 danger()
             } else {
@@ -258,8 +258,8 @@ pub(crate) fn tool_button(id: impl Into<ElementId>, ic: IconName, label: &str) -
         .flex()
         .items_center()
         .gap_2()
-        .px(px(10.))
-        .py(px(6.))
+        .h(px(density::TOOLBAR))
+        .px(px(space::MD))
         .rounded(px(radius::CONTROL))
         .cursor_pointer()
         .bg(rgb(surface()))
@@ -269,7 +269,7 @@ pub(crate) fn tool_button(id: impl Into<ElementId>, ic: IconName, label: &str) -
         .text_color(rgb(text_secondary()))
         .hover(|el| el.bg(rgb(raised())))
         .active(|el| el.bg(pressed()))
-        .child(icon(ic, 14., text_secondary()))
+        .child(icon(ic, icon_size::SMALL, text_secondary()))
         .child(label.to_string())
 }
 
@@ -805,30 +805,57 @@ pub(crate) fn search_field(
             .items_center()
             .gap_2()
             .w(px(width))
+            .h(px(density::TOOLBAR))
             .px_3()
-            .py(px(6.))
             .rounded(px(radius::CONTROL))
             .bg(rgb(inset()))
             .border_1()
             .border_color(stroke())
-            .text_size(px(12.5))
+            .text_size(px(scaled(type_scale::BODY)))
             .cursor_text()
             .relative()
             .on_mouse_down(MouseButton::Left, move |event, window, _cx| {
-                input_mouse(&kd, &qd, &qd, false, 0, event.position, window, 12.5);
+                input_mouse(
+                    &kd,
+                    &qd,
+                    &qd,
+                    false,
+                    0,
+                    event.position,
+                    window,
+                    scaled(type_scale::BODY),
+                );
                 window.refresh();
             })
             .on_mouse_move(move |event, window, _cx| {
                 if event.pressed_button == Some(MouseButton::Left) {
-                    input_mouse(&km, &qm, &qm, false, 1, event.position, window, 12.5);
+                    input_mouse(
+                        &km,
+                        &qm,
+                        &qm,
+                        false,
+                        1,
+                        event.position,
+                        window,
+                        scaled(type_scale::BODY),
+                    );
                     window.refresh();
                 }
             })
             .on_mouse_up(MouseButton::Left, move |event, window, _cx| {
-                input_mouse(&ku, &qu, &qu, false, 2, event.position, window, 12.5);
+                input_mouse(
+                    &ku,
+                    &qu,
+                    &qu,
+                    false,
+                    2,
+                    event.position,
+                    window,
+                    scaled(type_scale::BODY),
+                );
                 window.refresh();
             })
-            .child(icon(IconName::Search, 14., text_muted()))
+            .child(icon(IconName::Search, icon_size::SMALL, text_muted()))
             .child(div().flex_1().min_w(px(0.)).child(if query.is_empty() {
                 input_text(query, placeholder_text, caret)
             } else {
@@ -853,9 +880,9 @@ pub(crate) fn search_field(
                     div()
                         .px(px(6.))
                         .py(px(1.))
-                        .rounded(px(5.))
+                        .rounded(px(radius::SMALL))
                         .bg(pressed())
-                        .text_size(px(10.5))
+                        .text_size(px(scaled(type_scale::MICRO)))
                         .text_color(rgb(text_secondary()))
                         .child("Ctrl K"),
                 )
@@ -869,8 +896,8 @@ pub(crate) fn table_header(cols: &[(&str, f32)]) -> Div {
     let mut row = div()
         .flex()
         .items_center()
+        .min_h(px(density::ROW))
         .px_4()
-        .py_2()
         .bg(rgb(inset()))
         .border_y_1()
         .border_color(stroke())
@@ -879,9 +906,17 @@ pub(crate) fn table_header(cols: &[(&str, f32)]) -> Div {
         .text_color(rgb(text_faint()));
     for (label, w) in cols {
         row = row.child(if *w == 0. {
-            div().flex_1().child(label.to_string())
+            div()
+                .flex_1()
+                .min_w(px(0.))
+                .truncate()
+                .child(label.to_string())
         } else {
-            div().w(px(*w)).child(label.to_string())
+            div()
+                .w(px(*w))
+                .flex_shrink_0()
+                .truncate()
+                .child(label.to_string())
         });
     }
     row

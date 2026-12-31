@@ -15,10 +15,11 @@ use gpui_kit_assets::IconName;
 use uuid::Uuid;
 
 use crate::components::*;
-use crate::forms::{choice_chip, form_field};
+use crate::forms::form_field;
 use crate::session::{OpsCenterFetch, OpsCenterSnapshot, OpsFetchKind, SessionState};
 use crate::shell::{Confirm, HostInfo, Shell};
 use crate::theme::*;
+use crate::workspace_ui::*;
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) enum OpsSection {
@@ -755,7 +756,7 @@ impl Shell {
         let dialog = self.ops_center.dialog.as_ref()?;
         let mut body = div().flex().flex_col().gap_3().child(
             div()
-                .text_size(px(15.))
+                .text_size(px(scaled(type_scale::HEADING)))
                 .font_weight(FontWeight::SEMIBOLD)
                 .child(dialog.title.clone()),
         );
@@ -829,7 +830,7 @@ impl Shell {
                 .child(
                     body.w(px(560.))
                         .max_h(px(760.))
-                        .p_5()
+                        .p(px(space::PAGE))
                         .rounded(px(radius::PANEL))
                         .bg(rgb(popover()))
                         .border_1()
@@ -842,16 +843,18 @@ impl Shell {
 
     pub(crate) fn ops_center_view(&self, cx: &mut Context<Self>, host: &HostInfo) -> Div {
         let Some(host_id) = host.id else {
-            return div().p_5().child("Select a saved host first.");
+            return div().p(px(space::PAGE)).child("Select a saved host first.");
         };
         let section = self.ops_center.section;
-        let mut chips = div().flex().flex_wrap().gap_1();
+        let mut chips = ws_subtab_bar();
         for (index, (candidate, label)) in OpsSection::ALL.iter().enumerate() {
             let candidate = *candidate;
             chips = chips.child(
-                choice_chip(
+                ws_subtab(
                     ("ops-section", index),
                     label.to_string(),
+                    format!("Ops {label} section"),
+                    None,
                     section == candidate,
                 )
                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -863,30 +866,23 @@ impl Shell {
         }
         let connected = self.ops_center_owner(host_id).is_some();
         let state = self.ops_center.per_host.get(&host_id);
-        let mut page = div()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .p_5()
+        // Bounded page column: without flex_1/min_h(0) the
+        // inner scroll area could push past the workspace.
+        let mut page = ws_page()
+            .pt_3()
             .child(chips)
             .when(!connected, |el| {
-                el.child(
-                    div()
-                        .text_size(px(scaled(type_scale::META)))
-                        .text_color(rgb(warning()))
-                        .child("Not connected — connect to this host to load live data. Nothing here auto-connects."),
-                )
+                el.child(ws_banner(
+                    warning(),
+                    IconName::TriangleAlert,
+                    "Not connected — connect to this host to load live data. Nothing here auto-connects.",
+                ))
             })
             .when(state.is_some_and(|s| s.loading), |el| {
                 el.child(busy_chip("ops-center-loading", "Loading…"))
             })
             .when_some(state.and_then(|s| s.error.clone()), |el, error| {
-                el.child(
-                    div()
-                        .text_size(px(scaled(type_scale::META)))
-                        .text_color(rgb(danger()))
-                        .child(error),
-                )
+                el.child(ws_banner(danger(), IconName::TriangleAlert, error))
             });
         let body = match section {
             OpsSection::Users => self.ops_users_section(cx, host_id),

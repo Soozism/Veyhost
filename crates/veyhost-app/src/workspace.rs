@@ -7,6 +7,7 @@ use gpui_kit_assets::IconName;
 use crate::components::*;
 use crate::shell::{Confirm, Shell, TABS, Tab, is_focus_tab};
 use crate::theme::*;
+use crate::workspace_ui::*;
 
 impl Shell {
     // ---------- workspace ----------
@@ -35,74 +36,55 @@ impl Shell {
         let Some(host) = self.host() else {
             // One clear empty composition with next actions. No
             // sample data exists to preview.
-            return div()
-                .flex_1()
-                .flex()
-                .flex_col()
-                .items_center()
-                .justify_center()
-                .gap_3()
-                .bg(canvas_bg())
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .size(px(64.))
-                        .rounded(px(18.))
-                        .bg(tint(accent(), 0.14))
-                        .border_1()
-                        .border_color(tint(accent(), 0.3))
-                        .child(icon(IconName::Server, 30., accent())),
-                )
-                .child(
-                    div()
-                        .text_size(px(19.))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child("Connect your first server"),
-                )
-                .child(
-                    div()
-                        .text_size(px(scaled(type_scale::BODY)))
-                        .text_color(rgb(text_muted()))
-                        .child("Hosts, keys and snippets live in your encrypted vault and sync across devices."),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .gap_2()
-                        .pt_2()
-                        .child(
-                            action_button("empty-add-host", IconName::Plus, "Add host", ButtonVariant::Primary)
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.open_add_host();
-                                    cx.notify();
-                                })),
+            return ws_state(
+                IconName::Server,
+                accent(),
+                "Connect your first server",
+                "Hosts, keys and snippets live in your encrypted vault and sync across devices.",
+            )
+            .bg(canvas_bg())
+            .child(
+                div()
+                    .flex()
+                    .gap_2()
+                    .pt_2()
+                    .child(
+                        action_button(
+                            "empty-add-host",
+                            IconName::Plus,
+                            "Add host",
+                            ButtonVariant::Primary,
                         )
-                        .child(
-                            action_button(
-                                "empty-local-terminal",
-                                IconName::SquareTerminal,
-                                self.t("Local terminal"),
-                                ButtonVariant::Secondary,
-                            )
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.open_local_terminal(window, cx);
-                            })),
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.open_add_host();
+                            cx.notify();
+                        })),
+                    )
+                    .child(
+                        action_button(
+                            "empty-local-terminal",
+                            IconName::SquareTerminal,
+                            self.t("Local terminal"),
+                            ButtonVariant::Secondary,
                         )
-                        .child(
-                            action_button("empty-import-ssh-config", 
-                                IconName::Download,
-                                "Import from ~/.ssh/config",
-                                ButtonVariant::Secondary,
-                            )
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.status_message =
-                                    Some("SSH config import is not available yet".into());
-                                cx.notify();
-                            })),
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.open_local_terminal(window, cx);
+                        })),
+                    )
+                    .child(
+                        action_button(
+                            "empty-import-ssh-config",
+                            IconName::Download,
+                            "Import from ~/.ssh/config",
+                            ButtonVariant::Secondary,
                         )
-                );
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.status_message =
+                                Some("SSH config import is not available yet".into());
+                            cx.notify();
+                        })),
+                    ),
+            );
         };
 
         self.real_host_workspace(cx, &host)
@@ -130,6 +112,11 @@ impl Shell {
         // rail to carry Services/Logs/Network); on a narrow
         // window the pills tighten instead of dropping tabs.
         let compact = self.viewport_w < breakpoints::MEDIUM;
+        // Below NARROW eight labelled tabs cannot fit beside the
+        // sidebar: inactive sections go icon-only (aria label and
+        // tooltip naming stay), the active section keeps its
+        // label so the current place always reads in text.
+        let icon_only = self.viewport_w < breakpoints::NARROW;
         for (tab, label, ic) in tabs {
             let (tab, label, ic) = (*tab, *label, *ic);
             let active = tab == self.tab;
@@ -141,13 +128,14 @@ impl Shell {
                     .aria_selected(active)
                     .aria_keyshortcuts(SharedString::from(format!("Ctrl+{}", focus_index + 1)))
                     .aria_label(self.t(label))
+                    .tooltip(tooltip_view(SharedString::from(self.t(label))))
                     .flex()
                     .items_center()
                     .gap_2()
-                    .px(px(if compact { 8. } else { 12. }))
-                    .py(px(7.))
+                    .h(px(density::TOOLBAR + space::XS))
+                    .px(px(if compact { space::SM } else { space::MD }))
                     .cursor_pointer()
-                    .text_size(px(12.5))
+                    .text_size(px(scaled(type_scale::BODY)))
                     .font_weight(if active {
                         FontWeight::SEMIBOLD
                     } else {
@@ -188,8 +176,12 @@ impl Shell {
                         }
                         cx.notify();
                     }))
-                    .child(icon(ic, 15., if active { accent() } else { text_muted() }))
-                    .child(self.t(label)),
+                    .child(icon(
+                        ic,
+                        icon_size::MEDIUM,
+                        if active { accent() } else { text_muted() },
+                    ))
+                    .when(!icon_only || active, |el| el.child(self.t(label))),
                 &self.tab_focus[focus_index],
             ));
         }
@@ -216,60 +208,36 @@ impl Shell {
                 IconName::SquareTerminal,
             ),
         };
-        div()
-            .flex()
-            .flex_col()
-            .items_center()
-            .justify_center()
-            .gap_3()
-            .flex_1()
-            .px_5()
-            .pb_5()
-            .child(icon(ic, 40., text_faint()))
-            .child(
-                div()
-                    .text_size(px(17.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(title),
-            )
-            .child(
-                div()
-                    .max_w(px(480.))
-                    .text_size(px(scaled(type_scale::BODY)))
-                    .text_color(rgb(text_muted()))
-                    .text_center()
-                    .child(body),
-            )
-            .child(
-                div()
-                    .flex()
-                    .gap_2()
-                    .pt_2()
-                    .child(
-                        action_button(
-                            "placeholder-open-terminal",
-                            IconName::SquareTerminal,
-                            "Open terminal",
-                            ButtonVariant::Secondary,
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.tab = Tab::Terminal;
-                            cx.notify();
-                        })),
+        ws_state(ic, text_muted(), title, body).child(
+            div()
+                .flex()
+                .gap_2()
+                .pt_2()
+                .child(
+                    action_button(
+                        "placeholder-open-terminal",
+                        IconName::SquareTerminal,
+                        "Open terminal",
+                        ButtonVariant::Secondary,
                     )
-                    .child(
-                        action_button(
-                            "placeholder-open-monitor",
-                            IconName::Activity,
-                            "Open monitor",
-                            ButtonVariant::Secondary,
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.tab = Tab::Monitor;
-                            cx.notify();
-                        })),
-                    ),
-            )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.tab = Tab::Terminal;
+                        cx.notify();
+                    })),
+                )
+                .child(
+                    action_button(
+                        "placeholder-open-monitor",
+                        IconName::Activity,
+                        "Open monitor",
+                        ButtonVariant::Secondary,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.tab = Tab::Monitor;
+                        cx.notify();
+                    })),
+                ),
+        )
     }
 
     /// Terminal view content: toolbar, banners and the split
@@ -347,11 +315,11 @@ impl Shell {
                                 .flex()
                                 .items_center()
                                 .gap_3()
-                                .px_5()
+                                .px(px(space::PAGE))
                                 .pb_3()
                                 .child(
                                     div()
-                                        .text_size(px(17.))
+                                        .text_size(px(scaled(type_scale::SUBTITLE)))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .child(host.name.clone()),
                                 )
@@ -384,7 +352,7 @@ impl Shell {
             };
         }
 
-        let mut header_actions = div().flex().items_center().gap_2();
+        let mut header_actions = div().flex().items_center().gap_2().flex_shrink_0();
         if let Some(session) = active {
             let session_id = session.id;
             if session.is_live() {
@@ -482,8 +450,8 @@ impl Shell {
                     .flex()
                     .items_center()
                     .gap_2()
-                    .px(px(10.))
-                    .py(px(6.))
+                    .h(px(density::TOOLBAR))
+                    .px(px(space::MD))
                     .rounded(px(radius::CONTROL))
                     .cursor_pointer()
                     .bg(rgb(surface()))
@@ -559,7 +527,7 @@ impl Shell {
                     .flex()
                     .items_center()
                     .gap_3()
-                    .px_5()
+                    .px(px(space::PAGE))
                     .pt_4()
                     .pb_3()
                     .child(
@@ -567,18 +535,24 @@ impl Shell {
                             .flex()
                             .items_center()
                             .justify_center()
-                            .size(px(42.))
-                            .rounded(px(11.))
+                            .size(px(density::TOOLBAR + space::SM))
+                            .rounded(px(radius::CARD))
                             .bg(tint(accent(), 0.16))
                             .border_1()
                             .border_color(tint(accent(), 0.35))
-                            .child(icon(IconName::Server, 21., accent())),
+                            .child(icon(
+                                IconName::Server,
+                                icon_size::LARGE + space::XS,
+                                accent(),
+                            )),
                     )
                     .child(
                         div()
                             .flex()
                             .flex_col()
-                            .gap(px(1.))
+                            .flex_1()
+                            .min_w(px(0.))
+                            .gap(px(space::HAIR))
                             .child(
                                 div()
                                     .flex()
@@ -586,7 +560,9 @@ impl Shell {
                                     .gap_2()
                                     .child(
                                         div()
-                                            .text_size(px(19.))
+                                            .min_w(px(0.))
+                                            .truncate()
+                                            .text_size(px(scaled(type_scale::TITLE)))
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .child(host.name.clone()),
                                     )
@@ -599,7 +575,8 @@ impl Shell {
                             )
                             .child(
                                 div()
-                                    .text_size(px(12.5))
+                                    .truncate()
+                                    .text_size(px(scaled(type_scale::BODY)))
                                     .text_color(rgb(text_muted()))
                                     .child({
                                         let address = if host.username.is_empty() {
@@ -624,7 +601,6 @@ impl Shell {
                                     }),
                             ),
                     )
-                    .child(div().flex_1())
                     .child(header_actions),
             );
 
@@ -637,7 +613,7 @@ impl Shell {
         page = page.child(
             div()
                 .flex()
-                .px_5()
+                .px(px(space::PAGE))
                 .border_b_1()
                 .border_color(stroke())
                 .child(self.segmented_tabs(cx, segmented)),
@@ -679,7 +655,7 @@ impl Shell {
                 .justify_between()
                 .gap_3()
                 .px_4()
-                .py(px(8.))
+                .py(px(space::TIGHT))
                 .text_size(px(scaled(type_scale::BODY)))
                 .child(div().text_color(rgb(text_muted())).child(label))
                 .child(div().font_weight(FontWeight::MEDIUM).child(value))
@@ -692,7 +668,7 @@ impl Shell {
         let mut details = card()
             .flex()
             .flex_col()
-            .mx_5()
+            .mx(px(space::PAGE))
             .py_1()
             .child(detail_row("Address", host.address.clone()))
             .child(detail_row("Port", host.port.to_string()))
@@ -728,7 +704,7 @@ impl Shell {
                         .justify_between()
                         .gap_3()
                         .px_4()
-                        .py(px(8.))
+                        .py(px(space::TIGHT))
                         .text_size(px(scaled(type_scale::BODY)))
                         .child(
                             div()
@@ -736,7 +712,7 @@ impl Shell {
                                 .items_center()
                                 .gap_2()
                                 .text_color(rgb(text_muted()))
-                                .child(icon(IconName::ShieldCheck, 14., success()))
+                                .child(icon(IconName::ShieldCheck, icon_size::SMALL, success()))
                                 .child("Host key"),
                         )
                         .child(
@@ -747,7 +723,7 @@ impl Shell {
                                 .child(
                                     div()
                                         .font_family(MONO_FONT)
-                                        .text_size(px(11.5))
+                                        .text_size(px(scaled(type_scale::CAPTION)))
                                         .text_color(rgb(text_secondary()))
                                         .child(format!("{key_type} {fingerprint}")),
                                 )
@@ -781,7 +757,7 @@ impl Shell {
                     .py_2()
                     .text_size(px(scaled(type_scale::META)))
                     .text_color(rgb(warning()))
-                    .child(icon(IconName::TriangleAlert, 14., warning()))
+                    .child(icon(IconName::TriangleAlert, icon_size::SMALL, warning()))
                     .child(
                         "No credential stored — Connect will ask for a password (with the option to save it), or edit this host to add one inline.",
                     ),
@@ -792,7 +768,7 @@ impl Shell {
                 .flex()
                 .flex_col()
                 .gap_2()
-                .mx_5()
+                .mx(px(space::PAGE))
                 .mt_3()
                 .p_4()
                 .child(

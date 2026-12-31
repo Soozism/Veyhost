@@ -12,6 +12,7 @@ use crate::ops::{
 };
 use crate::shell::{HostInfo, Shell};
 use crate::theme::*;
+use crate::workspace_ui::*;
 use veyhost_ops::logs::LogEntry;
 
 impl Shell {
@@ -43,12 +44,8 @@ impl Shell {
         // Toolbar: unit filter, client-side search, refresh,
         // follow/pause. Priority/since/lines chips below refetch
         // immediately (the server applies them).
-        let mut toolbar = div()
-            .flex()
-            .items_center()
-            .flex_wrap()
-            .gap_2()
-            .px_5()
+        let mut toolbar = ws_toolbar()
+            .px(px(space::PAGE))
             .pb_2()
             .child(text_field(
                 "logs-unit",
@@ -222,7 +219,7 @@ impl Shell {
                     .flex()
                     .flex_col()
                     .gap_1()
-                    .px_5()
+                    .px(px(space::PAGE))
                     .pb_2()
                     .child(priority_row)
                     .child(since_row),
@@ -259,7 +256,7 @@ impl Shell {
             .flex_col()
             .flex_1()
             .min_h(px(0.))
-            .mx_5()
+            .mx(px(space::PAGE))
             .mb_4()
             .overflow_hidden()
             .child(table_header(&[
@@ -295,8 +292,8 @@ impl Shell {
                     .items_center()
                     .justify_center()
                     .gap_2()
-                    .py_8()
-                    .px_5()
+                    .py(px(space::XL))
+                    .px(px(space::PAGE))
                     .child(
                         div()
                             .text_size(px(scaled(type_scale::BODY_STRONG)))
@@ -305,7 +302,7 @@ impl Shell {
                     )
                     .child(
                         div()
-                            .max_w(px(520.))
+                            .max_w(px(density::STATE_MEASURE))
                             .text_size(px(scaled(type_scale::BODY)))
                             .text_color(rgb(text_muted()))
                             .text_center()
@@ -320,21 +317,16 @@ impl Shell {
                 .format("%m-%d %H:%M:%S")
                 .to_string();
             rows = rows.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .px_4()
-                    .py(px(5.))
+                ws_row()
                     .border_b_1()
                     .border_color(stroke())
-                    .text_size(px(12.5))
+                    .text_size(px(scaled(type_scale::BODY)))
                     .child(
                         div()
                             .w(px(142.))
                             .flex_shrink_0()
                             .font_family(MONO_FONT)
-                            .text_size(px(11.5))
+                            .text_size(px(scaled(type_scale::CAPTION)))
                             .text_color(rgb(text_muted()))
                             .child(time),
                     )
@@ -418,7 +410,7 @@ impl Shell {
                     .flex()
                     .flex_col()
                     .gap_1()
-                    .mx_5()
+                    .mx(px(space::PAGE))
                     .mb_3()
                     .px_4()
                     .py_3()
@@ -436,7 +428,7 @@ impl Shell {
                         div()
                             .flex()
                             .gap_2()
-                            .text_size(px(12.5))
+                            .text_size(px(scaled(type_scale::BODY)))
                             .child(chip(hit.host, info()))
                             .child(
                                 div()
@@ -499,7 +491,7 @@ fn highlighted_message(text: &str, query: &str) -> Div {
         row = row.child(
             div()
                 .flex_shrink_0()
-                .rounded(px(3.))
+                .rounded(px(radius::SMALL))
                 .bg(tint(warning(), 0.35))
                 .child(text[range.clone()].to_string()),
         );

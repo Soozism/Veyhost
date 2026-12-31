@@ -15,6 +15,7 @@ use crate::forms::choice_chip;
 use crate::ops_center::{OpsDialogAction, OpsField};
 use crate::shell::{HostInfo, Shell};
 use crate::theme::*;
+use crate::workspace_ui::*;
 
 fn section_header(
     cx: &mut Context<Shell>,
@@ -22,17 +23,18 @@ fn section_header(
     refresh_id: &'static str,
     host_id: Uuid,
 ) -> Div {
+    let ic = match title {
+        t if t.starts_with("Users") => IconName::KeyRound,
+        t if t.starts_with("Packages") => IconName::Archive,
+        t if t.starts_with("Certificates") || t.contains("TLS") => IconName::ShieldCheck,
+        _ => IconName::Layers,
+    };
     div()
         .flex()
         .items_center()
         .gap_2()
-        .child(
-            div()
-                .flex_1()
-                .text_size(px(15.))
-                .font_weight(FontWeight::SEMIBOLD)
-                .child(title.to_string()),
-        )
+        .child(ws_section_header(ic, title, None))
+        .child(div().flex_1())
         .child(
             tool_button(refresh_id, IconName::RefreshCw, "Refresh").on_click(cx.listener(
                 move |this, _, _, cx| {
@@ -51,12 +53,7 @@ fn note(text: &str) -> Div {
 }
 
 fn row_line(main: String, detail: String) -> Div {
-    div()
-        .flex()
-        .items_center()
-        .gap_2()
-        .px_3()
-        .py(px(6.))
+    ws_row()
         .rounded(px(radius::CONTROL))
         .bg(rgb(surface()))
         .border_1()
@@ -433,7 +430,7 @@ impl Shell {
     pub(crate) fn ops_automation_section(&self, cx: &mut Context<Self>, host_id: Uuid) -> Div {
         let mut col = div().flex().flex_col().gap_3().child(
             div()
-                .text_size(px(15.))
+                .text_size(px(scaled(type_scale::HEADING)))
                 .font_weight(FontWeight::SEMIBOLD)
                 .child("Automation, AI and MCP"),
         );
@@ -541,7 +538,7 @@ impl Shell {
                     .child(
                         div()
                             .font_family(MONO_FONT)
-                            .text_size(px(12.))
+                            .text_size(px(scaled(type_scale::META)))
                             .child(preview),
                     )
                     .child(
@@ -725,7 +722,7 @@ impl Shell {
             .map(|h| h.inventory.clone());
         let mut col = div().flex().flex_col().gap_3().child(
             div()
-                .text_size(px(15.))
+                .text_size(px(scaled(type_scale::HEADING)))
                 .font_weight(FontWeight::SEMIBOLD)
                 .child("Health, inventory and backup"),
         );
@@ -961,7 +958,7 @@ impl Shell {
             .gap_3()
             .child(
                 div()
-                    .text_size(px(15.))
+                    .text_size(px(scaled(type_scale::HEADING)))
                     .font_weight(FontWeight::SEMIBOLD)
                     .child("Protocols"),
             )

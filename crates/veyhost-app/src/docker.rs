@@ -31,6 +31,7 @@ use crate::session::{
 };
 use crate::shell::{Confirm, HostInfo, Shell, Tab};
 use crate::theme::*;
+use crate::workspace_ui::*;
 
 /// How often the open Docker tab re-lists containers + stats.
 /// 5 s (was 2 s): daemon events refresh immediately on change, so
@@ -1638,102 +1639,62 @@ impl Shell {
         let docker = self.docker.get(&host_id);
 
         if !connected && docker.and_then(|d| d.snapshot.as_ref()).is_none() {
-            return div()
-                .flex_1()
-                .flex()
-                .flex_col()
-                .items_center()
-                .justify_center()
-                .gap_3()
-                .px_5()
-                .pb_5()
-                .child(icon(IconName::Container, 40., text_faint()))
-                .child(
-                    div()
-                        .text_size(px(17.))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child("Docker containers"),
+            return ws_state(
+                IconName::Container,
+                text_muted(),
+                "Docker containers",
+                "Connect to this host and Veyhost forwards the Docker/Podman socket through the SSH connection — no Docker port is opened, and it works through jump hosts.",
+            )
+            .child(
+                action_button(
+                    "docker-connect",
+                    IconName::SquareTerminal,
+                    "Connect",
+                    ButtonVariant::Primary,
                 )
-                .child(
-                    div()
-                        .max_w(px(520.))
-                        .text_size(px(scaled(type_scale::BODY)))
-                        .text_color(rgb(text_muted()))
-                        .text_center()
-                        .child(
-                            "Connect to this host and Veyhost forwards the Docker/Podman socket through the SSH connection — no Docker port is opened, and it works through jump hosts.",
-                        ),
-                )
-                .child(
-                    action_button(
-                        "docker-connect",
-                        IconName::SquareTerminal,
-                        "Connect",
-                        ButtonVariant::Primary,
-                    )
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.connect_host(host_id, window, cx);
-                        cx.notify();
-                    })),
-                );
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.connect_host(host_id, window, cx);
+                    cx.notify();
+                })),
+            );
         }
 
         let Some(docker) = docker else {
-            return div()
-                .flex_1()
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_color(rgb(text_muted()))
-                .child("Discovering the Docker socket on this host…");
+            return ws_state(
+                IconName::Container,
+                info(),
+                "Discovering the Docker socket…",
+                "Forwarding the daemon socket through the SSH connection.",
+            );
         };
 
         if docker.snapshot.is_none() {
             if let Some(error) = &docker.error {
-                return div()
-                    .flex_1()
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .justify_center()
-                    .gap_3()
-                    .px_5()
-                    .pb_5()
-                    .child(icon(IconName::Container, 40., text_faint()))
-                    .child(
-                        div()
-                            .text_size(px(17.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child("No container daemon reachable"),
+                return ws_state(
+                    IconName::Container,
+                    danger(),
+                    "No container daemon reachable",
+                    error.clone(),
+                )
+                .child(
+                    action_button(
+                        "docker-retry",
+                        IconName::RefreshCw,
+                        "Retry",
+                        ButtonVariant::Primary,
                     )
-                    .child(
-                        div()
-                            .max_w(px(560.))
-                            .text_size(px(scaled(type_scale::BODY)))
-                            .text_color(rgb(text_muted()))
-                            .text_center()
-                            .child(error.clone()),
-                    )
-                    .child(
-                        action_button(
-                            "docker-retry",
-                            IconName::RefreshCw,
-                            "Retry",
-                            ButtonVariant::Primary,
-                        )
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.docker_refresh(host_id);
-                            cx.notify();
-                        })),
-                    );
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.docker_refresh(host_id);
+                        cx.notify();
+                    })),
+                );
             }
-            return div()
-                .flex_1()
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_color(rgb(text_muted()))
-                .child("Discovering the Docker socket on this host…");
+            return ws_state(
+                IconName::Container,
+                info(),
+                "Discovering the Docker socket…",
+                "Forwarding the daemon socket through the SSH connection.",
+            );
         }
 
         let snapshot = docker.snapshot.as_ref().expect("checked above");
@@ -1765,11 +1726,8 @@ impl Shell {
             })
             .collect();
 
-        let mut toolbar = div()
-            .flex()
-            .items_center()
-            .gap_2()
-            .px_5()
+        let mut toolbar = ws_toolbar()
+            .px(px(space::PAGE))
             .pb_2()
             .child(search_field(
                 "docker-search-containers",
@@ -1821,24 +1779,16 @@ impl Shell {
             .flex_col()
             .flex_1()
             .min_h(px(0.))
-            .mx_5()
+            .mx(px(space::PAGE))
             .overflow_hidden()
             .child(table_header(&cols));
         let mut rows = div().flex().flex_col();
         if containers.is_empty() {
-            rows = rows.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .py_6()
-                    .text_color(rgb(text_muted()))
-                    .child(if snapshot.containers.is_empty() {
-                        "No containers on this daemon yet.".to_string()
-                    } else {
-                        format!("No containers match “{}”.", self.docker_query)
-                    }),
-            );
+            rows = rows.child(ws_table_empty(if snapshot.containers.is_empty() {
+                "No containers on this daemon yet.".to_string()
+            } else {
+                format!("No containers match \u{201c}{}\u{201d}.", self.docker_query)
+            }));
         }
         let total_containers = containers.len();
         for (index, container) in containers.into_iter().take(MAX_CONTAINER_ROWS) {
@@ -1929,7 +1879,7 @@ impl Shell {
             docker.resources.as_ref().map(|r| r.networks.len()),
             docker.snapshot.as_ref().map(|_| docker.projects().len()),
         ];
-        let mut row = div().flex().items_center().gap_1().px_5().pb_3();
+        let mut row = ws_subtab_bar().px(px(space::PAGE)).pb_3();
         for (index, subview) in DockerSubview::ALL.into_iter().enumerate() {
             let selected = self.docker_subview == subview;
             let label = match counts[index] {
@@ -1937,37 +1887,17 @@ impl Shell {
                 None => subview.label().to_string(),
             };
             row = row.child(
-                div()
-                    .id(("docker-subview", index))
-                    .role(Role::Tab)
-                    .aria_selected(selected)
-                    .aria_label(SharedString::from(format!(
-                        "Docker {} view",
-                        subview.label()
-                    )))
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .px(px(9.))
-                    .py(px(4.))
-                    .rounded(px(radius::CONTROL))
-                    .cursor_pointer()
-                    .text_size(px(12.))
-                    .font_weight(if selected {
-                        FontWeight::SEMIBOLD
-                    } else {
-                        FontWeight::NORMAL
-                    })
-                    .when(selected, |el| {
-                        el.bg(tint(accent(), 0.14)).text_color(rgb(text()))
-                    })
-                    .when(!selected, |el| el.text_color(rgb(text_secondary())))
-                    .hover(|el| el.bg(hover()))
-                    .child(label)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.docker_set_subview(host_id, subview);
-                        cx.notify();
-                    })),
+                ws_subtab(
+                    ("docker-subview", index),
+                    label,
+                    format!("Docker {} view", subview.label()),
+                    None,
+                    selected,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.docker_set_subview(host_id, subview);
+                    cx.notify();
+                })),
             );
         }
         if docker.resources_loading {
@@ -2015,7 +1945,7 @@ impl Shell {
                     .text_size(px(scaled(type_scale::META)))
                     .text_color(rgb(text_muted()))
                     .tooltip(tooltip_view(SharedString::from(detail)))
-                    .child(icon(IconName::Container, 13., text_faint()))
+                    .child(icon(IconName::Container, icon_size::INLINE, text_faint()))
                     .child(div().truncate().child(format!(
                         "{} {} · {} running · {} via SSH",
                         engine.kind.label(),
@@ -2054,11 +1984,11 @@ impl Shell {
             .flex()
             .items_center()
             .px_4()
-            .py(px(7.))
+            .py(px(space::TIGHT))
             .border_b_1()
             .border_color(stroke())
             .cursor_pointer()
-            .text_size(px(12.5))
+            .text_size(px(scaled(type_scale::BODY)))
             .when(selected, |el| el.bg(tint(accent(), 0.10)))
             .hover(|el| el.bg(rgb(surface())))
             // Actions render only on the hovered/selected row
@@ -2457,7 +2387,7 @@ impl Shell {
         if docker.inspect_loading && docker.inspect.is_none() {
             panel = panel.child(
                 div()
-                    .text_size(px(12.5))
+                    .text_size(px(scaled(type_scale::BODY)))
                     .text_color(rgb(text_muted()))
                     .child("Loading inspect…"),
             );
@@ -2466,7 +2396,7 @@ impl Shell {
         if let Some(error) = &docker.inspect_error {
             panel = panel.child(
                 div()
-                    .text_size(px(12.5))
+                    .text_size(px(scaled(type_scale::BODY)))
                     .text_color(rgb(danger()))
                     .child(format!("Inspect failed: {error}")),
             );
@@ -2616,8 +2546,8 @@ impl Shell {
                     .justify_between()
                     .gap_2()
                     .px_3()
-                    .py(px(4.))
-                    .text_size(px(12.))
+                    .py(px(space::TIGHT))
+                    .text_size(px(scaled(type_scale::META)))
                     .child(
                         div()
                             .flex_shrink_0()
@@ -2682,8 +2612,8 @@ pub(crate) fn inspector_row(key: &str, value: String) -> Div {
         .justify_between()
         .gap_3()
         .px_3()
-        .py(px(5.))
-        .text_size(px(12.5))
+        .py(px(space::TIGHT))
+        .text_size(px(scaled(type_scale::BODY)))
         .child(div().text_color(rgb(text_muted())).child(key.to_string()))
         .child(
             div()
