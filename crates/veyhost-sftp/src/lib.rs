@@ -34,7 +34,8 @@ mod transfer;
 
 pub use client::SftpClient;
 pub use local::{
-    chmod_local, delete_local, list_local, local_home, mkdir_local, rename_local, stat_local,
+    chmod_local, create_file_local, delete_local, list_local, local_home, mkdir_local,
+    rename_local, stat_local,
 };
 pub use transfer::{
     ConflictDecision, ConflictInfo, ConflictResolver, Direction, TransferControl,

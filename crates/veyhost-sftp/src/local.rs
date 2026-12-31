@@ -136,6 +136,17 @@ pub fn stat_local(path: &str) -> Result<FileEntry> {
     Ok(entry_from_metadata(name, Path::new(path), &meta))
 }
 
+/// Create an empty local file without truncating an
+/// existing one (`create_new` is exclusive).
+pub fn create_file_local(path: &str) -> Result<()> {
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .map(|_| ())
+        .map_err(|e| SftpError::local(path, &e))
+}
+
 pub fn mkdir_local(path: &str) -> Result<()> {
     std::fs::create_dir(path).map_err(|e| SftpError::local(path, &e))
 }

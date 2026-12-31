@@ -424,6 +424,7 @@ pub enum DockerResourceAction {
 
 /// Remote file mutations, executed off the UI thread.
 pub enum FilesOpKind {
+    CreateFile { path: String },
     Mkdir { path: String },
     Rename { old: String, new: String },
     Delete { paths: Vec<String> },
