@@ -2085,6 +2085,19 @@ impl Shell {
     }
 }
 
+/// The app is a GUI-subsystem process with no console of its own:
+/// spawning a console program without `CREATE_NO_WINDOW` makes
+/// Windows allocate a brand-new visible cmd window for the child,
+/// which flashes open and shut on every call.
+fn no_console_window(cmd: &mut std::process::Command) -> &mut std::process::Command {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    cmd
+}
+
 /// Open a URL in the system browser (passkey ceremony, issue #3).
 /// The URL is built from the user-entered sync server address plus a
 /// server-issued ticket path; it is passed as one argument, never
@@ -2096,12 +2109,9 @@ fn open_in_browser(url: &str) -> Result<(), String> {
     let (program, args): (&str, Vec<&str>) = ("open", vec![]);
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     let (program, args): (&str, Vec<&str>) = ("xdg-open", vec![]);
-    std::process::Command::new(program)
-        .args(&args)
-        .arg(url)
-        .spawn()
-        .map(|_| ())
-        .map_err(|e| {
-            format!("Could not open your browser ({e}). Open this address manually: {url}")
-        })
+    let mut cmd = std::process::Command::new(program);
+    no_console_window(&mut cmd);
+    cmd.args(&args).arg(url).spawn().map(|_| ()).map_err(|e| {
+        format!("Could not open your browser ({e}). Open this address manually: {url}")
+    })
 }

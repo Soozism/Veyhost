@@ -86,8 +86,23 @@ fn xauth_display_name(display: &X11Display) -> String {
     }
 }
 
+/// The app is a GUI-subsystem process with no console of its own:
+/// spawning a console program without `CREATE_NO_WINDOW` makes
+/// Windows allocate a brand-new visible cmd window for the child,
+/// which flashes open and shut on every call.
+fn no_console_window(cmd: &mut std::process::Command) -> &mut std::process::Command {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    cmd
+}
+
 fn xauth_list_cookie(display: &X11Display) -> Option<String> {
-    let output = std::process::Command::new("xauth")
+    let mut cmd = std::process::Command::new("xauth");
+    no_console_window(&mut cmd);
+    let output = cmd
         .args(["list", &xauth_display_name(display)])
         .output()
         .ok()?;
@@ -113,7 +128,9 @@ pub(crate) fn x11_cookie(display: &X11Display, trusted: bool) -> Result<String> 
         let mixed = nanos ^ ((std::process::id() as u128) << 64) ^ nanos.rotate_left(37);
         return Ok(format!("{mixed:032x}"));
     }
-    let generated = std::process::Command::new("xauth")
+    let mut cmd = std::process::Command::new("xauth");
+    no_console_window(&mut cmd);
+    let generated = cmd
         .args([
             "generate",
             &xauth_display_name(display),

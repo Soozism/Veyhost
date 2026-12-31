@@ -8,6 +8,19 @@
 use std::fs::OpenOptions;
 use std::io::{Read, Write};
 
+/// The app is a GUI-subsystem process with no console of its own:
+/// spawning a console program without `CREATE_NO_WINDOW` makes
+/// Windows allocate a brand-new visible cmd window for the child,
+/// which flashes open and shut on every call.
+fn no_console_window(cmd: &mut std::process::Command) -> &mut std::process::Command {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    cmd
+}
+
 /// Open `device` at `baud`, 8N1, raw mode. The caller validates
 /// the device shape/baud first (`veyhost_core::SerialSettings`);
 /// this re-checks the baud mapping it can actually program.
@@ -104,7 +117,9 @@ fn open_serial_windows(
     device: &str,
     baud: u32,
 ) -> Result<(Box<dyn Read + Send>, Box<dyn Write + Send>), String> {
-    let status = std::process::Command::new("mode")
+    let mut mode = std::process::Command::new("mode");
+    no_console_window(&mut mode);
+    let status = mode
         .arg(format!("{device}:"))
         .arg(format!("baud={baud}"))
         .arg("parity=n")

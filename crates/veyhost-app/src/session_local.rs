@@ -7,6 +7,19 @@ use uuid::Uuid;
 
 use crate::session::{LocalFilesOp, SessionEvent, runtime};
 
+/// The app is a GUI-subsystem process with no console of its own:
+/// spawning a console program without `CREATE_NO_WINDOW` makes
+/// Windows allocate a brand-new visible cmd window for the child,
+/// which flashes open and shut on every call.
+fn no_console_window(cmd: &mut std::process::Command) -> &mut std::process::Command {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    cmd
+}
+
 /// Open a file in the user's editor: `$VISUAL`, then `$EDITOR`
 /// (split on whitespace — no shell quoting, documented), else the
 /// platform default opener. Returns the editor name for display.
@@ -32,8 +45,11 @@ pub(crate) fn open_in_editor(path: &std::path::Path) -> Result<String, String> {
     let (program, args): (&str, Vec<&str>) = ("open", vec![]);
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     let (program, args): (&str, Vec<&str>) = ("xdg-open", vec![]);
-    std::process::Command::new(program)
-        .args(&args)
+    // `cmd /C start` without CREATE_NO_WINDOW flashes a cmd
+    // window from this GUI process before the editor appears.
+    let mut cmd = std::process::Command::new(program);
+    no_console_window(&mut cmd);
+    cmd.args(&args)
         .arg(path)
         .spawn()
         .map(|_| "the system editor".to_string())

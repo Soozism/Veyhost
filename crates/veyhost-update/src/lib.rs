@@ -973,6 +973,19 @@ pub fn apply_replace_exe(staged: &Path, exe: &Path, artifact: &Artifact) -> Resu
     })
 }
 
+/// The app is a GUI-subsystem process with no console of its own:
+/// spawning a console program without `CREATE_NO_WINDOW` makes
+/// Windows allocate a brand-new visible cmd window for the child,
+/// which flashes open and shut on every call.
+fn no_console_window(cmd: &mut std::process::Command) -> &mut std::process::Command {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    cmd
+}
+
 /// Launch a verified OS installer. MSI/NSIS on Windows run
 /// directly (the installer shows its own UI / UAC prompt); a DMG
 /// is opened in Finder; a DEB is handed to the system package
@@ -999,6 +1012,7 @@ pub fn apply_installer(staged: &Path, artifact: &Artifact) -> Result<Applied> {
         cmd.arg(staged);
         cmd
     };
+    no_console_window(&mut command);
     command
         .spawn()
         .map_err(|e| UpdateError::Apply(format!("could not launch installer: {e}")))?;
@@ -1043,8 +1057,9 @@ pub fn update_target_exe() -> Result<PathBuf> {
 /// after. Environment is inherited so portable/data-dir settings
 /// carry over.
 pub fn restart(exe: &Path) -> Result<()> {
-    std::process::Command::new(exe)
-        .spawn()
+    let mut cmd = std::process::Command::new(exe);
+    no_console_window(&mut cmd);
+    cmd.spawn()
         .map_err(|e| UpdateError::Apply(format!("could not restart into new version: {e}")))?;
     Ok(())
 }

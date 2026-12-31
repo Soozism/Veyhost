@@ -504,6 +504,11 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
             let _ = fs::remove_file(&tmp);
             return Err(io_err(e));
         }
+        // Windows: the temp file inherits the restricted directory
+        // ACL, and the final path is restricted after the rename —
+        // running icacls on the (random-named) temp file too meant
+        // three console spawns per vault save.
+        #[cfg(not(windows))]
         restrict_file_permissions(&tmp);
         fs::rename(&tmp, path).map_err(|e| {
             let _ = fs::remove_file(&tmp);
@@ -562,6 +567,20 @@ fn restrict_file_permissions(path: &Path) {
 #[cfg(not(any(unix, windows)))]
 fn restrict_file_permissions(_path: &Path) {}
 
+/// The app is a GUI-subsystem process (`windows_subsystem =
+/// "windows"`), so it owns no console: spawning a console program
+/// without `CREATE_NO_WINDOW` makes Windows allocate a brand-new
+/// visible cmd window for the child, which flashes open and shut
+/// on every call. Every background spawn must set the flag.
+fn no_console_window(cmd: &mut std::process::Command) -> &mut std::process::Command {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    cmd
+}
+
 /// Explicit owner-only ACL on Windows (issue #81): remove
 /// inheritance and grant full control to the current user only.
 /// The vault normally lives under `%APPDATA%`, but portable mode
@@ -582,7 +601,26 @@ fn restrict_windows_acl(path: &Path, is_dir: bool) {
     } else {
         format!("{user}:F")
     };
-    let _ = std::process::Command::new("icacls")
+    // Once per path per process: the directory ACL and the final
+    // vault file only need restricting the first time; later saves
+    // rename a temp file that already inherited the restricted
+    // directory ACL over the target. Without this, every vault
+    // save (several happen during one host connect) spawned
+    // icacls again — and from a GUI process each spawn flashed a
+    // visible cmd window open and shut.
+    {
+        use std::collections::HashSet;
+        use std::sync::Mutex;
+        static ACL_DONE: Mutex<Option<HashSet<std::path::PathBuf>>> = Mutex::new(None);
+        let mut done = ACL_DONE.lock().unwrap_or_else(|e| e.into_inner());
+        let set = done.get_or_insert_with(HashSet::new);
+        if !set.insert(path.to_path_buf()) {
+            return;
+        }
+    }
+    let mut cmd = std::process::Command::new("icacls");
+    no_console_window(&mut cmd);
+    let _ = cmd
         .arg(path)
         .args(["/inheritance:r", "/grant:r", &grant])
         .stdout(std::process::Stdio::null())
