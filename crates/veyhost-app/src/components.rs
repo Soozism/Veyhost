@@ -936,6 +936,10 @@ impl ScrollState {
         self.handle.bounds().size.height.as_f32()
     }
 
+    pub(crate) fn viewport_width(&self) -> f32 {
+        self.handle.bounds().size.width.as_f32()
+    }
+
     /// Viewport origin in window coordinates (click mapping).
     pub(crate) fn viewport_origin(&self) -> (f32, f32) {
         let origin = self.handle.bounds().origin;

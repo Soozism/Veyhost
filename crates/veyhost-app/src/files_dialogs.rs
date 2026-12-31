@@ -80,6 +80,15 @@ impl Shell {
         if let Some(pending) = &self.pending_conflict {
             return Some(self.conflict_dialog(cx, pending));
         }
+        if self.files_dialog.is_none()
+            && let Some(host_id) = self.files_host_id()
+            && self
+                .files
+                .get(&host_id)
+                .is_some_and(|f| f.editor.context_menu.is_some())
+        {
+            return Some(self.editor_context_menu_view(cx, host_id));
+        }
         let dialog = self.files_dialog.as_ref()?;
         match dialog {
             FilesDialog::NewFolder {

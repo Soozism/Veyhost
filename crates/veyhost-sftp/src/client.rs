@@ -183,6 +183,26 @@ impl SftpClient {
         Ok(Some(entry))
     }
 
+    /// Create an empty file, refusing to truncate an existing
+    /// one (explorer New File must never clobber). Existence
+    /// is checked first; the open itself carries no TRUNCATE.
+    pub async fn create_empty_file(&self, path: &str) -> Result<()> {
+        if self.exists(path).await?.is_some() {
+            return Err(SftpError::Failed {
+                operation: "create file".into(),
+                path: path.to_string(),
+                detail: "a file or folder with that name already exists".into(),
+            });
+        }
+        let mut file = self
+            .inner
+            .open_with_flags(path.to_string(), OpenFlags::CREATE | OpenFlags::WRITE)
+            .await
+            .map_err(|e| SftpError::from_proto("create file", path, e))?;
+        let _ = file.shutdown().await;
+        Ok(())
+    }
+
     pub async fn mkdir(&self, path: &str) -> Result<()> {
         self.inner
             .create_dir(path.to_string())

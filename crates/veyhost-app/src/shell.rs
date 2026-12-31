@@ -6463,7 +6463,7 @@ impl Shell {
         } else {
             None
         };
-        if self.files_on_key(key, mods.control, mods.shift, files_insert, window, cx) {
+        if self.files_on_key(key, mods.control, mods.shift, mods.alt, files_insert, window, cx) {
             return;
         }
 

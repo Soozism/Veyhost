@@ -78,6 +78,8 @@ mod docker;
 mod docker_logs;
 mod docker_resources;
 mod editor;
+mod editor_chrome;
+mod editor_keys;
 mod files;
 mod files_dialogs;
 mod fleet_ui;

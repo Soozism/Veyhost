@@ -514,28 +514,6 @@ pub(crate) struct DraggedFiles {
     pub label: String,
 }
 
-/// A session carrying the editor document went away: clear
-/// in-flight load/save so the editor never spins forever, and
-/// say plainly that unsaved changes survive in the buffer.
-fn release_editor_side(files: &mut HostFiles, side: PaneSide) {
-    let editor = &mut files.editor;
-    if editor.side != Some(side) {
-        return;
-    }
-    if editor.loading {
-        editor.loading = false;
-        editor.error = Some("Connection closed while loading — reconnect and retry".into());
-    }
-    if editor.saving {
-        editor.saving = false;
-        editor.saving_text = None;
-        editor.error = Some(
-            "Connection closed while saving — the remote file may be partially written;              your changes are still in the editor"
-                .into(),
-        );
-    }
-}
-
 impl Shell {
     pub(crate) fn next_files_op(&mut self) -> u64 {
         self.next_files_op += 1;
@@ -684,14 +662,14 @@ impl Shell {
                 files.git.discovering = false;
                 files.git.action_busy = None;
                 files.edits.retain(|(_, _, side)| *side != PaneSide::Remote);
-                release_editor_side(files, PaneSide::Remote);
+                crate::editor::release_editor_side(files, PaneSide::Remote);
                 hit = true;
             }
             if files.peer_owner_session == Some(session_id) {
                 files.peer_owner_session = None;
                 files.peer_pane.loading = false;
                 files.edits.retain(|(_, _, side)| *side != PaneSide::Local);
-                release_editor_side(files, PaneSide::Local);
+                crate::editor::release_editor_side(files, PaneSide::Local);
                 hit = true;
             }
             if hit {
@@ -1125,12 +1103,14 @@ impl Shell {
         message: Result<String, String>,
         side: PaneSide,
     ) {
+        let ok = message.is_ok();
         match message {
             Ok(summary) => self.status_message = Some(summary),
             Err(message) => self.status_message = Some(message),
         }
         // Refresh either way: partial effects must be visible.
         self.files_refresh(host_id, side);
+        self.editor_on_fs_done(host_id, side, ok);
     }
 
     pub(crate) fn on_transfer_progress(&mut self, job: u64, progress: TransferProgress) {
@@ -1323,7 +1303,7 @@ impl Shell {
         }
     }
 
-    fn send_remote_op(&mut self, host_id: Uuid, side: PaneSide, kind: FilesOpKind) {
+    pub(crate) fn send_remote_op(&mut self, host_id: Uuid, side: PaneSide, kind: FilesOpKind) {
         let Some(session_id) = self.files.get(&host_id).and_then(|f| f.session_for(side)) else {
             self.status_message = Some("Not connected".into());
             return;
@@ -1432,11 +1412,13 @@ impl Shell {
     /// Keyboard handling for the Files tab. Returns true when the
     /// key was consumed. Called from `on_key` after dialogs and
     /// text inputs have had their chance.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn files_on_key(
         &mut self,
         key: &str,
         control: bool,
         shift: bool,
+        alt: bool,
         insert: Option<&str>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -1452,7 +1434,7 @@ impl Shell {
         // buffer (issue #123); Git claims nothing yet.
         let sub_tab = self.files.get(&host_id).map(|f| f.sub_tab);
         if sub_tab == Some(FilesSubTab::Editor) {
-            return self.editor_on_key(host_id, key, control, shift, insert, window, cx);
+            return self.editor_on_key(host_id, key, control, shift, alt, insert, window, cx);
         }
         if sub_tab != Some(FilesSubTab::Sftp) {
             return false;

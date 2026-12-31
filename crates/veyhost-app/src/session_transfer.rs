@@ -46,6 +46,11 @@ pub(crate) async fn ensure_sftp(
 
 pub(crate) async fn run_files_op(client: &SftpClient, kind: FilesOpKind) -> Result<String, String> {
     match kind {
+        FilesOpKind::CreateFile { path } => client
+            .create_empty_file(&path)
+            .await
+            .map(|()| format!("Created file {path}"))
+            .map_err(|e| e.user_message()),
         FilesOpKind::Mkdir { path } => client
             .mkdir(&path)
             .await
