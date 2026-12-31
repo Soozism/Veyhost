@@ -479,6 +479,9 @@ impl Shell {
     /// workspace header/inspector (local sessions keep the current
     /// host selection — they have none).
     pub fn show_session(&mut self, id: u64) {
+        if !self.term_sessions.iter().any(|s| s.id == id) {
+            return;
+        }
         self.active_session = Some(id);
         self.reconcile_layout();
         if let Some(session) = self.term_sessions.iter().find(|s| s.id == id) {

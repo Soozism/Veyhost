@@ -297,7 +297,14 @@ impl Shell {
         let active = self
             .active_session()
             .filter(|s| Some(s.host_id) == host_id)
-            .or_else(|| sessions.last().copied());
+            .or_else(|| {
+                sessions
+                    .iter()
+                    .rev()
+                    .find(|s| s.is_live())
+                    .copied()
+                    .or_else(|| sessions.last().copied())
+            });
         let state_chip = match active.map(|s| &s.state) {
             Some(crate::session::SessionState::Connected) => chip("● Connected", success()),
             Some(crate::session::SessionState::Connecting) => chip("◐ Connecting", warning()),

@@ -679,7 +679,19 @@ impl Shell {
                             if !already {
                                 this.status_message =
                                     Some(format!("Reconnecting (attempt {attempt})…"));
-                                this.connect_host(host_id, window, cx);
+                                // Reuse the dropped tab in place;
+                                // a fresh connect appended a new
+                                // tab and stole focus each retry.
+                                let dropped = this
+                                    .term_sessions
+                                    .iter()
+                                    .rev()
+                                    .find(|t| t.host_id == host_id && t.is_shell())
+                                    .map(|t| t.id);
+                                match dropped {
+                                    Some(id) => this.reconnect_session(id, window, cx),
+                                    None => this.connect_host(host_id, window, cx),
+                                }
                             }
                         }
                     }
@@ -1673,7 +1685,8 @@ impl Shell {
             self.term_sessions
                 .iter()
                 .rev()
-                .find(|t| t.host_id == id)
+                .find(|t| t.host_id == id && t.is_live())
+                .or_else(|| self.term_sessions.iter().rev().find(|t| t.host_id == id))
                 .map(|t| t.id)
         });
         if self.active_session.is_some() {
@@ -1702,6 +1715,29 @@ impl Shell {
             }
             Tab::Monitor => self.reconcile_monitor_cadence(),
             Tab::Terminal => {}
+        }
+    }
+
+    /// Close a host chip tab. Closing the selected tab moves
+    /// selection to its neighbour; closing the last tab lands on
+    /// the hosts page instead of leaving a phantom workspace.
+    pub fn close_host_tab(&mut self, index: usize) {
+        let Some(pos) = self.sessions.iter().position(|i| *i == index) else {
+            return;
+        };
+        self.sessions.remove(pos);
+        if self.host == index {
+            if let Some(next) = self
+                .sessions
+                .get(pos)
+                .or_else(|| self.sessions.last())
+                .copied()
+            {
+                self.select_host(next);
+            } else {
+                self.active_session = None;
+                self.main_view = MainView::Hosts;
+            }
         }
     }
 
@@ -3736,6 +3772,15 @@ impl Shell {
     }
 
     pub fn disconnect_session(&mut self, id: u64) {
+        if let Some(host_id) = self
+            .term_sessions
+            .iter()
+            .find(|t| t.id == id)
+            .map(|t| t.host_id)
+        {
+            self.reconnect_queue.retain(|(h, _, _)| *h != host_id);
+            self.reconnect_attempts.remove(&host_id);
+        }
         if let Some(session) = self.term_sessions.iter_mut().find(|t| t.id == id) {
             session.request_close();
             if session.is_live() {
@@ -3751,6 +3796,14 @@ impl Shell {
     }
 
     pub fn close_session(&mut self, id: u64) {
+        let closing = self
+            .term_sessions
+            .iter()
+            .position(|t| t.id == id)
+            .map(|pos| (pos, self.term_sessions[pos].host_id));
+        if let Some((_, host_id)) = closing {
+            self.reconnect_queue.retain(|(h, _, _)| *h != host_id);
+        }
         if let Some(session) = self.term_sessions.iter().find(|t| t.id == id) {
             session.request_close();
         }
@@ -3766,12 +3819,22 @@ impl Shell {
         if let Some(layout) = self.term_layout.take() {
             self.term_layout = layout.remove(id);
         }
+        // The host chip dies with its last session: otherwise
+        // closing the session tab resurrects it as a host tab.
+        if let Some((_, host_id)) = closing
+            && !self.term_sessions.iter().any(|t| t.host_id == host_id)
+            && let Some(i) = self.hosts().iter().position(|h| h.id == Some(host_id))
+        {
+            self.sessions.retain(|s| *s != i);
+        }
         if self.active_session == Some(id) {
-            self.active_session = self
-                .layout_leaves()
-                .first()
-                .copied()
-                .or_else(|| self.term_sessions.last().map(|t| t.id));
+            self.active_session = closing
+                .and_then(|(pos, _)| {
+                    self.term_sessions
+                        .get(pos.min(self.term_sessions.len().saturating_sub(1)))
+                        .map(|t| t.id)
+                })
+                .or_else(|| self.layout_leaves().first().copied());
             // Follow the session that took over, so the workspace
             // (and focus mode) shows the host that is now active.
             if let Some(session) = self.active_session() {
@@ -3779,6 +3842,17 @@ impl Shell {
                 if let Some(i) = self.hosts().iter().position(|h| h.id == Some(host_id)) {
                     self.host = i;
                 }
+            }
+        }
+        if self.active_session.is_none()
+            && closing.is_some_and(|(_, host_id)| {
+                self.hosts().get(self.host).and_then(|h| h.id) == Some(host_id)
+            })
+        {
+            if let Some(next) = self.sessions.first().copied() {
+                self.select_host(next);
+            } else if self.term_sessions.is_empty() {
+                self.main_view = MainView::Hosts;
             }
         }
         // Terminal focus dies with its last session; Monitor/
@@ -3869,7 +3943,11 @@ impl Shell {
                     .iter()
                     .find(|t| t.id == id && t.is_shell())
                     .map(|t| t.host_id);
-                if let Some(session) = self.term_sessions.iter_mut().find(|t| t.id == id) {
+                if let Some(session) = self
+                    .term_sessions
+                    .iter_mut()
+                    .find(|t| t.id == id && t.state == SessionState::Connecting)
+                {
                     session.state = SessionState::Connected;
                     session.connected_at = Some(Instant::now());
                     session.send_resize(session.term.cols() as u32, session.term.rows() as u32);
@@ -4241,7 +4319,11 @@ impl Shell {
             }
             SessionEvent::Failed { id, message } => {
                 self.finalize_recording(id);
-                if let Some(session) = self.term_sessions.iter_mut().find(|t| t.id == id) {
+                if let Some(session) = self
+                    .term_sessions
+                    .iter_mut()
+                    .find(|t| t.id == id && t.is_live())
+                {
                     session.state = SessionState::Failed(message.clone());
                     self.status_message = Some(message);
                 }

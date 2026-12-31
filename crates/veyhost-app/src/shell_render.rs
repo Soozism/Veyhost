@@ -58,10 +58,35 @@ impl Shell {
             .max_w(px(
                 (self.viewport_w - if focus { 560. } else { 700. }).max(220.)
             ));
-        // Session tabs: real SSH sessions; before any session
-        // exists, the selected host shows as a tab chip.
-        if !self.term_sessions.is_empty() {
-            for (tab_index, session) in self.term_sessions.iter().enumerate() {
+        // One stable strip: host tabs keep their position when a
+        // session opens (the session replaces its host chip in
+        // place), and hosts without a session keep their chip
+        // while another host is connected. Switching between two
+        // different strips made tabs vanish/reappear and jump.
+        let mut ordered: Vec<(usize, Option<usize>)> = Vec::new();
+        for &i in &self.sessions {
+            let host_id = hosts.get(i).and_then(|h| h.id);
+            let matching: Vec<usize> = self
+                .term_sessions
+                .iter()
+                .enumerate()
+                .filter(|(_, t)| Some(t.host_id) == host_id)
+                .map(|(ti, _)| ti)
+                .collect();
+            if matching.is_empty() {
+                ordered.push((i, None));
+            } else {
+                ordered.extend(matching.into_iter().map(|ti| (i, Some(ti))));
+            }
+        }
+        for ti in 0..self.term_sessions.len() {
+            if !ordered.iter().any(|(_, t)| *t == Some(ti)) {
+                ordered.push((usize::MAX, Some(ti)));
+            }
+        }
+        for (host_tab, term_tab) in ordered {
+            if let Some(tab_index) = term_tab {
+                let session = &self.term_sessions[tab_index];
                 let id = session.id;
                 let host_id = session.host_id;
                 let active = !new_tab_open && self.active_session == Some(id);
@@ -98,35 +123,44 @@ impl Shell {
                         el.bg(rgb(raised())).border_1().border_color(stroke())
                     })
                     .hover(|el| el.bg(rgb(surface())))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.show_session(id);
-                        this.nav = 0;
-                        // From the focus bar the current view
-                        // stays up and follows the session's
-                        // host; from the title bar a session
-                        // click lands on its terminal.
-                        if !focus {
-                            this.tab = Tab::Terminal;
-                        }
-                        this.main_view = MainView::Workspace;
-                        if let Some(i) = this.hosts().iter().position(|h| h.id == Some(host_id)) {
-                            this.host = i;
-                        }
-                        if this.tab == Tab::Files
-                            && let Some(host_id) = this.files_host_id()
-                        {
-                            this.ensure_files(host_id);
-                        }
-                        if this.tab == Tab::Docker
-                            && let Some(host_id) = this.docker_host_id()
-                        {
-                            this.ensure_docker(host_id);
-                        }
-                        this.focus_view_keyboard(window, cx);
-                        cx.notify();
-                    }))
-                    .child(dot(dot_color, 7.))
-                    .child(div().max_w(px(180.)).truncate().child(label))
+                    .child(
+                        div()
+                            .id(("term-session-open", id as usize))
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.show_session(id);
+                                this.nav = 0;
+                                // From the focus bar the current view
+                                // stays up and follows the session's
+                                // host; from the title bar a session
+                                // click lands on its terminal.
+                                if !focus {
+                                    this.tab = Tab::Terminal;
+                                }
+                                this.main_view = MainView::Workspace;
+                                if let Some(i) =
+                                    this.hosts().iter().position(|h| h.id == Some(host_id))
+                                {
+                                    this.host = i;
+                                }
+                                if this.tab == Tab::Files
+                                    && let Some(host_id) = this.files_host_id()
+                                {
+                                    this.ensure_files(host_id);
+                                }
+                                if this.tab == Tab::Docker
+                                    && let Some(host_id) = this.docker_host_id()
+                                {
+                                    this.ensure_docker(host_id);
+                                }
+                                this.focus_view_keyboard(window, cx);
+                                cx.notify();
+                            }))
+                            .child(dot(dot_color, 7.))
+                            .child(div().max_w(px(180.)).truncate().child(label)),
+                    )
                     // Recording indicator on the tab itself.
                     .when(self.is_recording(id), |el| el.child(dot(danger(), 7.)))
                     // Broadcast mark toggle: only while broadcast
@@ -223,10 +257,8 @@ impl Shell {
                     Some(handle) => focus_ring(tab_el, handle),
                     None => tab_el,
                 });
-            }
-        } else if !hosts.is_empty() {
-            for &i in &self.sessions {
-                let Some(host) = hosts.get(i) else { continue };
+            } else if let Some(host) = hosts.get(host_tab) {
+                let i = host_tab;
                 let active = !new_tab_open && i == self.host;
                 sessions = sessions.child(
                     div()
@@ -248,12 +280,19 @@ impl Shell {
                             el.bg(rgb(raised())).border_1().border_color(stroke())
                         })
                         .hover(|el| el.bg(rgb(surface())))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.select_host(i);
-                            cx.notify();
-                        }))
-                        .child(dot(if host.online { success() } else { text_faint() }, 7.))
-                        .child(host.name.clone())
+                        .child(
+                            div()
+                                .id(("session-open", i))
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.select_host(i);
+                                    cx.notify();
+                                }))
+                                .child(dot(if host.online { success() } else { text_faint() }, 7.))
+                                .child(host.name.clone()),
+                        )
                         .child(
                             div()
                                 .id(("session-close", i))
@@ -269,7 +308,7 @@ impl Shell {
                                 .rounded(px(5.))
                                 .hover(|el| el.bg(pressed()))
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.sessions.retain(|s| *s != i);
+                                    this.close_host_tab(i);
                                     cx.notify();
                                 }))
                                 .child(icon(IconName::X, 12., text_faint())),
@@ -297,13 +336,20 @@ impl Shell {
                     .bg(rgb(raised()))
                     .border_1()
                     .border_color(stroke())
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        let handle = this.new_tab_focus.clone();
-                        window.focus(&handle, cx);
-                        cx.notify();
-                    }))
-                    .child(icon(IconName::Plus, 13., accent()))
-                    .child("New tab")
+                    .child(
+                        div()
+                            .id("new-tab-chip-open")
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                let handle = this.new_tab_focus.clone();
+                                window.focus(&handle, cx);
+                                cx.notify();
+                            }))
+                            .child(icon(IconName::Plus, 13., accent()))
+                            .child("New tab"),
+                    )
                     .child(
                         div()
                             .id("new-tab-chip-close")
